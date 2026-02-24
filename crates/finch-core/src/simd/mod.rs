@@ -1,0 +1,105 @@
+//! SIMD-accelerated distance functions with runtime dispatch.
+
+mod scalar;
+
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+
+pub use scalar::*;
+
+/// L2 (squared Euclidean) distance between two f32 vectors
+pub fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { x86::avx2::l2_f32(a, b) };
+        }
+        if is_x86_feature_detected!("sse4.1") {
+            return unsafe { x86::sse4::l2_f32(a, b) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { aarch64::neon::l2_f32(a, b) };
+    }
+    scalar::l2_f32_scalar(a, b)
+}
+
+/// Inner product (dot product) between two f32 vectors
+pub fn ip_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { x86::avx2::ip_f32(a, b) };
+        }
+        if is_x86_feature_detected!("sse4.1") {
+            return unsafe { x86::sse4::ip_f32(a, b) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { aarch64::neon::ip_f32(a, b) };
+    }
+    scalar::ip_f32_scalar(a, b)
+}
+
+/// Cosine distance (1 - cosine_similarity) between two f32 vectors
+pub fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { x86::avx2::cosine_f32(a, b) };
+        }
+        if is_x86_feature_detected!("sse4.1") {
+            return unsafe { x86::sse4::cosine_f32(a, b) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { aarch64::neon::cosine_f32(a, b) };
+    }
+    scalar::cosine_f32_scalar(a, b)
+}
+
+/// Hamming distance between two byte slices (bit difference count)
+pub fn hamming_u8(a: &[u8], b: &[u8]) -> u32 {
+    debug_assert_eq!(a.len(), b.len());
+    scalar::hamming_u8_scalar(a, b)
+}
+
+/// Batch L2 distances: `matrix` is `m` row vectors of `dim` f32s, `query` is one vector.
+/// Writes distances into `out` (length m).
+pub fn l2_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+    debug_assert_eq!(matrix.len(), m * dim);
+    debug_assert_eq!(query.len(), dim);
+    debug_assert_eq!(out.len(), m);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            unsafe { x86::avx2::l2_batch_f32(matrix, query, m, dim, out) };
+            return;
+        }
+    }
+    scalar::l2_batch_f32_scalar(matrix, query, m, dim, out);
+}
+
+/// Batch inner product distances.
+pub fn ip_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+    debug_assert_eq!(matrix.len(), m * dim);
+    debug_assert_eq!(query.len(), dim);
+    debug_assert_eq!(out.len(), m);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            unsafe { x86::avx2::ip_batch_f32(matrix, query, m, dim, out) };
+            return;
+        }
+    }
+    scalar::ip_batch_f32_scalar(matrix, query, m, dim, out);
+}

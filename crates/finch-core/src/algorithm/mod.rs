@@ -1,0 +1,70 @@
+pub mod flat;
+pub mod flat_sparse;
+pub mod hnsw;
+pub mod hnsw_sparse;
+pub mod ivf;
+pub mod cluster;
+
+use finch_types::ZResult;
+
+/// Document filter trait for vector search
+pub trait DocFilter: Send + Sync {
+    fn is_valid(&self, doc_id: u64) -> bool;
+}
+
+/// Allow-all filter (no filtering)
+pub struct AllowAllFilter;
+impl DocFilter for AllowAllFilter {
+    fn is_valid(&self, _doc_id: u64) -> bool { true }
+}
+
+/// Top-K result accumulator using a bounded max-heap
+pub struct TopkHeap {
+    pub k: usize,
+    heap: std::collections::BinaryHeap<OrderedPair>,
+}
+
+#[derive(PartialEq)]
+struct OrderedPair(f32, u64);
+
+impl Eq for OrderedPair {}
+
+impl PartialOrd for OrderedPair {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.0.partial_cmp(&other.0)
+    }
+}
+
+impl Ord for OrderedPair {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.partial_cmp(other).unwrap_or(std::cmp::Ordering::Equal)
+    }
+}
+
+impl TopkHeap {
+    pub fn new(k: usize) -> Self {
+        TopkHeap { k, heap: std::collections::BinaryHeap::with_capacity(k + 1) }
+    }
+
+    pub fn push(&mut self, dist: f32, key: u64) {
+        if self.heap.len() < self.k {
+            self.heap.push(OrderedPair(dist, key));
+        } else if let Some(top) = self.heap.peek() {
+            if dist < top.0 {
+                self.heap.pop();
+                self.heap.push(OrderedPair(dist, key));
+            }
+        }
+    }
+
+    pub fn top_dist(&self) -> f32 {
+        self.heap.peek().map(|p| p.0).unwrap_or(f32::INFINITY)
+    }
+
+    /// Drain into sorted (ascending distance) result list
+    pub fn into_sorted(self) -> Vec<(u64, f32)> {
+        let mut v: Vec<(u64, f32)> = self.heap.into_iter().map(|p| (p.1, p.0)).collect();
+        v.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        v
+    }
+}

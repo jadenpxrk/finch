@@ -1,0 +1,17 @@
+[package]
+name = "finch-py"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "_finch"
+crate-type = ["cdylib"]
+
+[dependencies]
+finch-types.workspace = true
+finch-db.workspace = true
+pyo3.workspace = true
+thiserror.workspace = true
+
+[features]
+extension-module = ["pyo3/extension-module"]

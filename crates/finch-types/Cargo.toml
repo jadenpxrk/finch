@@ -1,0 +1,9 @@
+[package]
+name = "finch-types"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+half.workspace = true
+thiserror.workspace = true
+serde.workspace = true

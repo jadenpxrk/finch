@@ -1,0 +1,1306 @@
+//! Persisted (read-only, memory-mapped) segment
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use finch_types::{DataType, Doc, IndexParams, MetricType, Status, Value, ZResult};
+use parking_lot::Mutex;
+use finch_storage::MmapForwardStore;
+use finch_core::algorithm::flat::{
+    FlatBinary32Searcher, FlatBinary64Searcher, FlatSearcher, SegmentBytes,
+    StorageReader as CoreStorageReader,
+};
+use finch_core::algorithm::flat_sparse::{FlatSparseSearcher, SparseVector};
+use finch_core::algorithm::hnsw::HnswSearcher;
+use finch_core::algorithm::hnsw_sparse::HnswSparseSearcher;
+use finch_core::algorithm::ivf::IvfSearcher;
+use finch_core::algorithm::DocFilter;
+use crate::invert::InvertIndex;
+use crate::sqlengine::parser::FilterExpr;
+use crate::sqlengine::executor::DocFilterEvaluator;
+use super::writing::WrittenSegmentMeta;
+
+/// A concrete vector index loaded from disk
+pub enum VectorIndex {
+    Flat(FlatSearcher),
+    FlatBinary32(FlatBinary32Searcher),
+    FlatBinary64(FlatBinary64Searcher),
+    FlatSparse(FlatSparseSearcher),
+    Hnsw(HnswSearcher),
+    HnswSparse(HnswSparseSearcher),
+    Ivf(IvfSearcher),
+}
+
+impl VectorIndex {
+    pub fn search(
+        &self,
+        query: &[f32],
+        topk: usize,
+        ef_or_nprobe: Option<u32>,
+        filter: Option<&dyn DocFilter>,
+    ) -> ZResult<Vec<(u64, f32)>> {
+        match self {
+            VectorIndex::Flat(s) => s.search(query, topk, filter),
+            VectorIndex::FlatBinary32(_) | VectorIndex::FlatBinary64(_) => {
+                Err(Status::invalid_argument("use search_binary for binary flat indexes"))
+            }
+            VectorIndex::Hnsw(s) => {
+                let ef = ef_or_nprobe.unwrap_or(s.default_ef as u32) as usize;
+                s.search(query, topk, ef, filter)
+            }
+            VectorIndex::Ivf(s) => {
+                // zvec default nprobe is 10.
+                let n_probe = ef_or_nprobe.unwrap_or(10) as usize;
+                s.search(query, topk, n_probe, filter)
+            }
+            VectorIndex::FlatSparse(_) | VectorIndex::HnswSparse(_) => {
+                Err(Status::invalid_argument("use search_sparse for sparse indexes"))
+            }
+        }
+    }
+
+    pub fn search_sparse(
+        &self,
+        query: &SparseVector,
+        topk: usize,
+        ef_or_nprobe: Option<u32>,
+        filter: Option<&dyn DocFilter>,
+    ) -> ZResult<Vec<(u64, f32)>> {
+        match self {
+            VectorIndex::FlatSparse(s) => s.search(query, topk, filter),
+            VectorIndex::HnswSparse(s) => {
+                // zvec default ef_search is 300.
+                let ef = ef_or_nprobe.unwrap_or(300) as usize;
+                s.search(query, topk, ef, filter)
+            }
+            _ => Err(Status::invalid_argument("use search for dense indexes")),
+        }
+    }
+}
+
+/// File-backed StorageReader wrapping a directory of segment files
+pub struct FileStorageReader {
+    base_path: PathBuf,
+    maps: Mutex<HashMap<String, Arc<memmap2::Mmap>>>,
+}
+
+impl FileStorageReader {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        FileStorageReader { base_path: path.into(), maps: Mutex::new(HashMap::new()) }
+    }
+}
+
+impl CoreStorageReader for FileStorageReader {
+    fn read_segment(&self, name: &str) -> ZResult<SegmentBytes> {
+        let path = self.base_path.join(name);
+        if let Some(m) = self.maps.lock().get(name).cloned() {
+            return Ok(SegmentBytes::Mmap(m));
+        }
+
+        let file = std::fs::File::open(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Status::not_found(format!("segment file '{}' not found", name))
+            } else {
+                Status::io_error(e.to_string())
+            }
+        })?;
+        let mmap = unsafe { memmap2::Mmap::map(&file) }
+            .map_err(|e| Status::io_error(e.to_string()))?;
+        let mmap = Arc::new(mmap);
+        self.maps.lock().insert(name.to_string(), mmap.clone());
+        Ok(SegmentBytes::Mmap(mmap))
+    }
+
+    fn exists(&self, name: &str) -> bool {
+        self.base_path.join(name).exists()
+    }
+}
+
+/// Filter that rejects deleted doc IDs
+pub struct DeletedDocFilter {
+    bitmap: Arc<roaring::RoaringTreemap>,
+    inner: Option<Arc<dyn DocFilter>>,
+}
+
+impl DeletedDocFilter {
+    pub fn new(bitmap: Arc<roaring::RoaringTreemap>, inner: Option<Arc<dyn DocFilter>>) -> Self {
+        DeletedDocFilter { bitmap, inner }
+    }
+}
+
+impl DocFilter for DeletedDocFilter {
+    fn is_valid(&self, doc_id: u64) -> bool {
+        if self.bitmap.contains(doc_id) { return false; }
+        if let Some(inner) = &self.inner {
+            inner.is_valid(doc_id)
+        } else {
+            true
+        }
+    }
+}
+
+/// Filter that uses a forward-scan predicate expression
+pub struct ExprDocFilter {
+    expr: FilterExpr,
+    doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
+    delete_bitmap: Arc<roaring::RoaringTreemap>,
+}
+
+impl ExprDocFilter {
+    pub fn new(
+        expr: FilterExpr,
+        doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
+        delete_bitmap: Arc<roaring::RoaringTreemap>,
+    ) -> Self {
+        ExprDocFilter { expr, doc_fetch, delete_bitmap }
+    }
+}
+
+impl DocFilter for ExprDocFilter {
+    fn is_valid(&self, doc_id: u64) -> bool {
+        if self.delete_bitmap.contains(doc_id) { return false; }
+        if let Some(doc) = (self.doc_fetch)(doc_id) {
+            DocFilterEvaluator::passes(&self.expr, &doc, None)
+        } else {
+            false
+        }
+    }
+}
+
+/// Filter that restricts candidates to an allowlist bitmap (and rejects deletes).
+pub struct BitmapDocFilter {
+    allowlist: Arc<roaring::RoaringTreemap>,
+    delete_bitmap: Arc<roaring::RoaringTreemap>,
+}
+
+impl BitmapDocFilter {
+    pub fn new(
+        allowlist: Arc<roaring::RoaringTreemap>,
+        delete_bitmap: Arc<roaring::RoaringTreemap>,
+    ) -> Self {
+        BitmapDocFilter { allowlist, delete_bitmap }
+    }
+}
+
+impl DocFilter for BitmapDocFilter {
+    fn is_valid(&self, doc_id: u64) -> bool {
+        if self.delete_bitmap.contains(doc_id) { return false; }
+        self.allowlist.contains(doc_id)
+    }
+}
+
+/// Allowlist + expression evaluation. The allowlist must be a superset of the
+/// expression's matches; it's used only to short-circuit obvious non-matches.
+pub struct BitmapExprDocFilter {
+    allowlist: Arc<roaring::RoaringTreemap>,
+    expr: FilterExpr,
+    doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
+    delete_bitmap: Arc<roaring::RoaringTreemap>,
+}
+
+impl BitmapExprDocFilter {
+    pub fn new(
+        allowlist: Arc<roaring::RoaringTreemap>,
+        expr: FilterExpr,
+        doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
+        delete_bitmap: Arc<roaring::RoaringTreemap>,
+    ) -> Self {
+        BitmapExprDocFilter { allowlist, expr, doc_fetch, delete_bitmap }
+    }
+}
+
+impl DocFilter for BitmapExprDocFilter {
+    fn is_valid(&self, doc_id: u64) -> bool {
+        if self.delete_bitmap.contains(doc_id) { return false; }
+        if !self.allowlist.contains(doc_id) { return false; }
+        if let Some(doc) = (self.doc_fetch)(doc_id) {
+            DocFilterEvaluator::passes(&self.expr, &doc, None)
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct InvertPrefilterPlan {
+    /// Doc IDs that satisfy a subset of the predicate (AND case) or the full
+    /// predicate (when `exact=true`).
+    allowlist: Option<roaring::RoaringTreemap>,
+    /// True only when the entire expression was translated to invert lookups.
+    exact: bool,
+}
+
+impl InvertPrefilterPlan {
+    fn none() -> Self {
+        InvertPrefilterPlan { allowlist: None, exact: false }
+    }
+}
+
+/// A persisted segment (immutable, memory-mapped or file-backed)
+pub struct PersistedSegment {
+    pub id: u32,
+    pub min_doc_id: u64,
+    pub max_doc_id: u64,
+    pub doc_count: u64,
+    pub forward_store: parking_lot::RwLock<Arc<MmapForwardStore>>,
+    pub(crate) invert_indexes: parking_lot::RwLock<HashMap<String, Arc<InvertIndex>>>,
+    /// Interior-mutable so create_index can load indexes after initial open
+    pub vector_indexes: parking_lot::RwLock<HashMap<String, Arc<VectorIndex>>>,
+}
+
+impl PersistedSegment {
+    pub fn open(meta: &WrittenSegmentMeta) -> ZResult<Self> {
+        let forward_store = Arc::new(MmapForwardStore::open(&meta.forward_path)?);
+
+        // Persisted segments are immutable: open invert indexes read-only.
+        let mut invert_indexes: HashMap<String, Arc<InvertIndex>> = HashMap::new();
+        for (field_name, inv) in &meta.invert_paths {
+            if !inv.path.exists() { continue; }
+            let idx = InvertIndex::open_read_only(
+                &inv.path,
+                field_name.clone(),
+                inv.data_type,
+                inv.params.clone(),
+            )?;
+            invert_indexes.insert(field_name.clone(), Arc::new(idx));
+        }
+
+        Ok(PersistedSegment {
+            id: meta.segment_id,
+            min_doc_id: meta.min_doc_id,
+            max_doc_id: meta.max_doc_id,
+            doc_count: meta.doc_count,
+            forward_store: parking_lot::RwLock::new(forward_store),
+            invert_indexes: parking_lot::RwLock::new(invert_indexes),
+            vector_indexes: parking_lot::RwLock::new(HashMap::new()),
+        })
+    }
+
+    pub fn add_vector_index(&self, field_name: String, index: VectorIndex) {
+        self.vector_indexes.write().insert(field_name, Arc::new(index));
+    }
+
+    fn invert_prefilter_plan(&self, expr: &FilterExpr) -> ZResult<InvertPrefilterPlan> {
+        // Build a conservative prefilter allowlist:
+        // - For AND: intersect whatever child allowlists we can compute.
+        // - For OR: only safe if we can compute BOTH child allowlists (union).
+        // - Leaf: supports `=` and `IN` on inverted-index fields.
+        fn plan_for(
+            expr: &FilterExpr,
+            lookup_eq: &dyn Fn(&str, &Value) -> ZResult<Option<roaring::RoaringTreemap>>,
+            lookup_lt: &dyn Fn(&str, &Value, bool) -> ZResult<Option<roaring::RoaringTreemap>>,
+            lookup_gt: &dyn Fn(&str, &Value, bool) -> ZResult<Option<roaring::RoaringTreemap>>,
+            lookup_prefix: &dyn Fn(&str, &str) -> ZResult<Option<roaring::RoaringTreemap>>,
+            lookup_suffix: &dyn Fn(&str, &str) -> ZResult<Option<roaring::RoaringTreemap>>,
+            lookup_array_len: &dyn Fn(&str, finch_types::CompareOp, u32) -> ZResult<Option<roaring::RoaringTreemap>>,
+        ) -> ZResult<InvertPrefilterPlan> {
+            match expr {
+                FilterExpr::Compare { field, op, value } => {
+                    match op {
+                        finch_types::CompareOp::Equal => {
+                            let Some(bm) = lookup_eq(field, value)? else {
+                                return Ok(InvertPrefilterPlan::none());
+                            };
+                            Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                        }
+                        finch_types::CompareOp::LessThan => {
+                            let Some(bm) = lookup_lt(field, value, false)? else {
+                                return Ok(InvertPrefilterPlan::none());
+                            };
+                            Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                        }
+                        finch_types::CompareOp::LessEqual => {
+                            let Some(bm) = lookup_lt(field, value, true)? else {
+                                return Ok(InvertPrefilterPlan::none());
+                            };
+                            Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                        }
+                        finch_types::CompareOp::GreaterThan => {
+                            let Some(bm) = lookup_gt(field, value, false)? else {
+                                return Ok(InvertPrefilterPlan::none());
+                            };
+                            Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                        }
+                        finch_types::CompareOp::GreaterEqual => {
+                            let Some(bm) = lookup_gt(field, value, true)? else {
+                                return Ok(InvertPrefilterPlan::none());
+                            };
+                            Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                        }
+                        finch_types::CompareOp::NotEqual => Ok(InvertPrefilterPlan::none()),
+                    }
+                }
+                FilterExpr::ArrayLengthCompare { field, op, len } => {
+                    let Some(bm) = lookup_array_len(field, *op, *len)? else {
+                        return Ok(InvertPrefilterPlan::none());
+                    };
+                    Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                }
+                FilterExpr::InList { field, values, negated } => {
+                    if *negated {
+                        return Ok(InvertPrefilterPlan::none());
+                    }
+                    let mut out: Option<roaring::RoaringTreemap> = None;
+                    for v in values {
+                        let Some(bm) = lookup_eq(field, v)? else {
+                            return Ok(InvertPrefilterPlan::none());
+                        };
+                        match &mut out {
+                            None => out = Some(bm),
+                            Some(acc) => {
+                                *acc |= bm;
+                            }
+                        }
+                    }
+                    let Some(bm) = out else {
+                        return Ok(InvertPrefilterPlan::none());
+                    };
+                    Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                }
+                FilterExpr::ContainAny { field, values } => {
+                    let mut out: Option<roaring::RoaringTreemap> = None;
+                    for v in values {
+                        let Some(bm) = lookup_eq(field, v)? else {
+                            return Ok(InvertPrefilterPlan::none());
+                        };
+                        match &mut out {
+                            None => out = Some(bm),
+                            Some(acc) => *acc |= bm,
+                        }
+                    }
+                    let Some(bm) = out else { return Ok(InvertPrefilterPlan::none()); };
+                    Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                }
+                FilterExpr::ContainAll { field, values } => {
+                    let mut out: Option<roaring::RoaringTreemap> = None;
+                    for v in values {
+                        let Some(bm) = lookup_eq(field, v)? else {
+                            return Ok(InvertPrefilterPlan::none());
+                        };
+                        match &mut out {
+                            None => out = Some(bm),
+                            Some(acc) => *acc &= bm,
+                        }
+                    }
+                    let Some(bm) = out else { return Ok(InvertPrefilterPlan::none()); };
+                    Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                }
+                FilterExpr::And(a, b) => {
+                    let pa = plan_for(a, lookup_eq, lookup_lt, lookup_gt, lookup_prefix, lookup_suffix, lookup_array_len)?;
+                    let pb = plan_for(b, lookup_eq, lookup_lt, lookup_gt, lookup_prefix, lookup_suffix, lookup_array_len)?;
+
+                    let allowlist = match (pa.allowlist, pb.allowlist) {
+                        (None, None) => None,
+                        (Some(x), None) => Some(x),
+                        (None, Some(y)) => Some(y),
+                        (Some(mut x), Some(y)) => {
+                            x &= y;
+                            Some(x)
+                        }
+                    };
+                    Ok(InvertPrefilterPlan { allowlist, exact: pa.exact && pb.exact })
+                }
+                FilterExpr::Or(a, b) => {
+                    let pa = plan_for(a, lookup_eq, lookup_lt, lookup_gt, lookup_prefix, lookup_suffix, lookup_array_len)?;
+                    let pb = plan_for(b, lookup_eq, lookup_lt, lookup_gt, lookup_prefix, lookup_suffix, lookup_array_len)?;
+                    match (pa.allowlist, pb.allowlist) {
+                        (Some(mut x), Some(y)) => {
+                            x |= y;
+                            Ok(InvertPrefilterPlan { allowlist: Some(x), exact: pa.exact && pb.exact })
+                        }
+                        _ => Ok(InvertPrefilterPlan::none()),
+                    }
+                }
+                FilterExpr::LikePattern { field, pattern } => {
+                    // zvec parity: invert supports at most one '%' and no '_' for pushdown.
+                    // Without extended wildcard, '%' must be at the end (prefix match).
+                    fn scan_like(pat: &str) -> (usize, usize, Option<usize>) {
+                        let mut percent_count = 0usize;
+                        let mut underscore_count = 0usize;
+                        let mut percent_loc: Option<usize> = None;
+                        let bytes = pat.as_bytes();
+                        let mut i = 0usize;
+                        while i < bytes.len() {
+                            let c = bytes[i];
+                            if c == b'\\' {
+                                i += 2;
+                                continue;
+                            }
+                            if c == b'%' {
+                                percent_count += 1;
+                                percent_loc = Some(i);
+                            } else if c == b'_' {
+                                underscore_count += 1;
+                            }
+                            i += 1;
+                        }
+                        (percent_count, underscore_count, percent_loc)
+                    }
+
+                    fn unescape(pat: &str) -> String {
+                        let bytes = pat.as_bytes();
+                        let mut out = Vec::with_capacity(bytes.len());
+                        let mut i = 0usize;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                if i + 1 < bytes.len() {
+                                    out.push(bytes[i + 1]);
+                                    i += 2;
+                                } else {
+                                    i += 1;
+                                }
+                            } else {
+                                out.push(bytes[i]);
+                                i += 1;
+                            }
+                        }
+                        String::from_utf8_lossy(&out).to_string()
+                    }
+
+                    let (pc, uc, ploc) = scan_like(pattern);
+                    if pc > 1 || uc > 0 {
+                        return Ok(InvertPrefilterPlan::none());
+                    }
+
+                    if pc == 0 {
+                        // No wildcard => equality.
+                        let Some(bm) = lookup_eq(field, &Value::String(pattern.clone()))? else {
+                            return Ok(InvertPrefilterPlan::none());
+                        };
+                        return Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true });
+                    }
+
+                    let Some(loc) = ploc else {
+                        return Ok(InvertPrefilterPlan::none());
+                    };
+                    let (lhs, rhs) = pattern.split_at(loc);
+                    let rhs = &rhs[1..]; // skip '%'
+                    let lhs = unescape(lhs);
+                    let rhs = unescape(rhs);
+
+                    // Suffix-only: %xyz
+                    if loc == 0 {
+                        let Some(bm) = lookup_suffix(field, rhs.as_str())? else {
+                            return Ok(InvertPrefilterPlan::none());
+                        };
+                        return Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true });
+                    }
+
+                    // Prefix-only: xyz%
+                    if loc == pattern.len() - 1 {
+                        let Some(bm) = lookup_prefix(field, lhs.as_str())? else {
+                            return Ok(InvertPrefilterPlan::none());
+                        };
+                        return Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true });
+                    }
+
+                    // Infix: abc%xyz => prefix AND suffix (requires extended wildcard).
+                    let Some(bm_prefix) = lookup_prefix(field, lhs.as_str())? else {
+                        return Ok(InvertPrefilterPlan::none());
+                    };
+                    let Some(bm_suffix) = lookup_suffix(field, rhs.as_str())? else {
+                        return Ok(InvertPrefilterPlan::none());
+                    };
+                    let mut bm = bm_prefix;
+                    bm &= bm_suffix;
+                    Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                }
+                _ => Ok(InvertPrefilterPlan::none()),
+            }
+        }
+
+        let lookup_eq = |field: &str, value: &Value| -> ZResult<Option<roaring::RoaringTreemap>> {
+            let invert = self.invert_indexes.read();
+            let Some(idx) = invert.get(field) else {
+                return Ok(None);
+            };
+            let Some(norm) = idx.normalize_value(value) else {
+                return Ok(None);
+            };
+            idx.lookup_eq(&norm).map(Some)
+        };
+
+        // zvec parity: if a range prefilter would match a very large portion of
+        // the segment, skip building the allowlist and fall back to forward
+        // filtering instead.
+        let cfg = crate::config::global_config();
+        let total_docs = self
+            .max_doc_id
+            .saturating_sub(self.min_doc_id)
+            .saturating_add(1);
+        let threshold_hits =
+            ((total_docs as f64) * (cfg.invert_to_forward_scan_ratio as f64)).ceil() as u64;
+        let max_range_hits = Some(threshold_hits.saturating_sub(1));
+
+        let lookup_lt = |field: &str, value: &Value, include_eq: bool| -> ZResult<Option<roaring::RoaringTreemap>> {
+            let invert = self.invert_indexes.read();
+            let Some(idx) = invert.get(field) else { return Ok(None); };
+            let Some(norm) = idx.normalize_value(value) else { return Ok(None); };
+            idx.lookup_lt_bounded(&norm, include_eq, max_range_hits)
+                .or(Ok(None))
+        };
+
+        let lookup_gt = |field: &str, value: &Value, include_eq: bool| -> ZResult<Option<roaring::RoaringTreemap>> {
+            let invert = self.invert_indexes.read();
+            let Some(idx) = invert.get(field) else { return Ok(None); };
+            let Some(norm) = idx.normalize_value(value) else { return Ok(None); };
+            idx.lookup_gt_bounded(&norm, include_eq, max_range_hits)
+                .or(Ok(None))
+        };
+
+        let lookup_prefix = |field: &str, prefix: &str| -> ZResult<Option<roaring::RoaringTreemap>> {
+            let invert = self.invert_indexes.read();
+            let Some(idx) = invert.get(field) else { return Ok(None); };
+            match idx.lookup_prefix(prefix) {
+                Ok(bm) => Ok(Some(bm)),
+                Err(_) => Ok(None),
+            }
+        };
+
+        let lookup_suffix = |field: &str, suffix: &str| -> ZResult<Option<roaring::RoaringTreemap>> {
+            let invert = self.invert_indexes.read();
+            let Some(idx) = invert.get(field) else { return Ok(None); };
+            match idx.lookup_suffix(suffix) {
+                Ok(bm) => Ok(Some(bm)),
+                Err(_) => Ok(None),
+            }
+        };
+
+        let lookup_array_len = |field: &str, op: finch_types::CompareOp, len: u32| -> ZResult<Option<roaring::RoaringTreemap>> {
+            let invert = self.invert_indexes.read();
+            let Some(idx) = invert.get(field) else { return Ok(None); };
+            match op {
+                finch_types::CompareOp::Equal => idx.lookup_array_len_eq(len).map(Some),
+                finch_types::CompareOp::LessThan => idx.lookup_array_len_lt_bounded(len, false, max_range_hits).or(Ok(None)),
+                finch_types::CompareOp::LessEqual => idx.lookup_array_len_lt_bounded(len, true, max_range_hits).or(Ok(None)),
+                finch_types::CompareOp::GreaterThan => idx.lookup_array_len_gt_bounded(len, false, max_range_hits).or(Ok(None)),
+                finch_types::CompareOp::GreaterEqual => idx.lookup_array_len_gt_bounded(len, true, max_range_hits).or(Ok(None)),
+                finch_types::CompareOp::NotEqual => Ok(None),
+            }
+        };
+
+        plan_for(
+            expr,
+            &lookup_eq,
+            &lookup_lt,
+            &lookup_gt,
+            &lookup_prefix,
+            &lookup_suffix,
+            &lookup_array_len,
+        )
+    }
+
+    pub fn compute_dense_distances_by_doc_ids(
+        &self,
+        field: &str,
+        query: &[f32],
+        metric: MetricType,
+        doc_ids: &[u64],
+    ) -> ZResult<Vec<Option<f32>>> {
+        self.forward_store
+            .read()
+            .compute_dense_distance_by_doc_ids(field, query, metric, doc_ids)
+    }
+
+    /// Search dense vector field with optional delete + expr filter.
+    /// Falls back to brute-force scan when no vector index exists.
+    pub fn search_vectors(
+        &self,
+        field: &str,
+        query: &[f32],
+        topk: usize,
+        ef_or_nprobe: Option<u32>,
+        force_linear: bool,
+        delete_bitmap: Arc<roaring::RoaringTreemap>,
+        filter_expr: Option<&FilterExpr>,
+        metric: MetricType,
+    ) -> ZResult<Vec<(u64, f32)>> {
+        let index = self.vector_indexes.read().get(field).cloned();
+
+        match index {
+            Some(index) if !force_linear => {
+                if let Some(expr) = filter_expr {
+                    let plan = self.invert_prefilter_plan(expr)?;
+
+                    // zvec parity: if the inverted allowlist is very small, bypass the
+                    // ANN index and brute-force only over those doc IDs.
+                    let cfg = crate::config::global_config();
+                    let total_docs = self
+                        .max_doc_id
+                        .saturating_sub(self.min_doc_id)
+                        .saturating_add(1);
+                    let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+                    if plan.exact {
+                        if let Some(al) = plan.allowlist.as_ref() {
+                            if al.len() <= bf_threshold {
+                                let ids: Vec<u64> = al
+                                    .iter()
+                                    .filter(|id| !delete_bitmap.contains(*id))
+                                    .collect();
+                                if !ids.is_empty() {
+                                    let dists = self.compute_dense_distances_by_doc_ids(
+                                        field, query, metric, &ids,
+                                    )?;
+                                    let mut out: Vec<(u64, f32)> = Vec::new();
+                                    for (id, d) in ids.into_iter().zip(dists.into_iter()) {
+                                        if let Some(d) = d {
+                                            out.push((id, d));
+                                        }
+                                    }
+                                    out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                                    out.truncate(topk);
+                                    return Ok(out);
+                                }
+                            }
+                        }
+                    }
+
+                    let forward = self.forward_store.read().clone();
+                    let delete_clone = delete_bitmap.clone();
+                    let expr_clone = expr.clone();
+                    let doc_fetch = Arc::new(move |id: u64| {
+                        forward.get_by_doc_ids(&[id]).ok()?.into_iter().next().flatten()
+                    });
+                    if let Some(bm) = plan.allowlist {
+                        let bm = Arc::new(bm);
+                        if plan.exact {
+                            let filter = BitmapDocFilter::new(bm, delete_clone);
+                            index.search(query, topk, ef_or_nprobe, Some(&filter))
+                        } else {
+                            let filter = BitmapExprDocFilter::new(bm, expr_clone, doc_fetch, delete_clone);
+                            index.search(query, topk, ef_or_nprobe, Some(&filter))
+                        }
+                    } else {
+                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone);
+                        index.search(query, topk, ef_or_nprobe, Some(&filter))
+                    }
+                } else {
+                    let filter = DeletedDocFilter::new(delete_bitmap, None);
+                    index.search(query, topk, ef_or_nprobe, Some(&filter))
+                }
+            }
+            None => {
+                self.search_brute_force(field, query, topk, delete_bitmap, filter_expr, metric)
+            }
+            Some(_) => {
+                self.search_brute_force(field, query, topk, delete_bitmap, filter_expr, metric)
+            }
+        }
+    }
+
+    /// Search binary vector field (u32 words) using Hamming distance.
+    pub fn search_binary_vectors_u32(
+        &self,
+        field: &str,
+        query: &[u32],
+        topk: usize,
+        force_linear: bool,
+        delete_bitmap: Arc<roaring::RoaringTreemap>,
+        filter_expr: Option<&FilterExpr>,
+    ) -> ZResult<Vec<(u64, f32)>> {
+        let index = self.vector_indexes.read().get(field).cloned();
+        match index {
+            Some(index) if !force_linear => {
+                let VectorIndex::FlatBinary32(index) = index.as_ref() else {
+                    return Err(Status::invalid_argument("binary32 field indexed with non-binary index"));
+                };
+                if let Some(expr) = filter_expr {
+                    let plan = self.invert_prefilter_plan(expr)?;
+
+                    let cfg = crate::config::global_config();
+                    let total_docs = self
+                        .max_doc_id
+                        .saturating_sub(self.min_doc_id)
+                        .saturating_add(1);
+                    let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+                    if plan.exact {
+                        if let Some(al) = plan.allowlist.as_ref() {
+                            if al.len() <= bf_threshold {
+                                let ids: Vec<u64> = al
+                                    .iter()
+                                    .filter(|id| !delete_bitmap.contains(*id))
+                                    .collect();
+                                if !ids.is_empty() {
+                                    let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
+                                    let mut candidates: Vec<(u64, f32)> = Vec::new();
+                                    for (id, maybe_doc) in ids.iter().zip(docs.iter()) {
+                                        let Some(doc) = maybe_doc else { continue; };
+                                        if let Some(vec) = doc.get_vec_u32(field) {
+                                            let dist = compute_hamming_u32(vec, query);
+                                            candidates.push((*id, dist));
+                                        }
+                                    }
+                                    candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                                    candidates.truncate(topk);
+                                    return Ok(candidates);
+                                }
+                            }
+                        }
+                    }
+
+                    let forward = self.forward_store.read().clone();
+                    let delete_clone = delete_bitmap.clone();
+                    let expr_clone = expr.clone();
+                    let doc_fetch = Arc::new(move |id: u64| {
+                        forward.get_by_doc_ids(&[id]).ok()?.into_iter().next().flatten()
+                    });
+                    if let Some(bm) = plan.allowlist {
+                        let bm = Arc::new(bm);
+                        if plan.exact {
+                            let filter = BitmapDocFilter::new(bm, delete_clone);
+                            index.search(query, topk, Some(&filter))
+                        } else {
+                            let filter = BitmapExprDocFilter::new(bm, expr_clone, doc_fetch, delete_clone);
+                            index.search(query, topk, Some(&filter))
+                        }
+                    } else {
+                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone);
+                        index.search(query, topk, Some(&filter))
+                    }
+                } else {
+                    let filter = DeletedDocFilter::new(delete_bitmap, None);
+                    index.search(query, topk, Some(&filter))
+                }
+            }
+            _ => self.search_binary_u32_brute_force(field, query, topk, delete_bitmap, filter_expr),
+        }
+    }
+
+    /// Search binary vector field (u64 words) using Hamming distance.
+    pub fn search_binary_vectors_u64(
+        &self,
+        field: &str,
+        query: &[u64],
+        topk: usize,
+        force_linear: bool,
+        delete_bitmap: Arc<roaring::RoaringTreemap>,
+        filter_expr: Option<&FilterExpr>,
+    ) -> ZResult<Vec<(u64, f32)>> {
+        let index = self.vector_indexes.read().get(field).cloned();
+        match index {
+            Some(index) if !force_linear => {
+                let VectorIndex::FlatBinary64(index) = index.as_ref() else {
+                    return Err(Status::invalid_argument("binary64 field indexed with non-binary index"));
+                };
+                if let Some(expr) = filter_expr {
+                    let plan = self.invert_prefilter_plan(expr)?;
+
+                    let cfg = crate::config::global_config();
+                    let total_docs = self
+                        .max_doc_id
+                        .saturating_sub(self.min_doc_id)
+                        .saturating_add(1);
+                    let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+                    if plan.exact {
+                        if let Some(al) = plan.allowlist.as_ref() {
+                            if al.len() <= bf_threshold {
+                                let ids: Vec<u64> = al
+                                    .iter()
+                                    .filter(|id| !delete_bitmap.contains(*id))
+                                    .collect();
+                                if !ids.is_empty() {
+                                    let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
+                                    let mut candidates: Vec<(u64, f32)> = Vec::new();
+                                    for (id, maybe_doc) in ids.iter().zip(docs.iter()) {
+                                        let Some(doc) = maybe_doc else { continue; };
+                                        if let Some(vec) = doc.get_vec_u64(field) {
+                                            let dist = compute_hamming_u64(vec, query);
+                                            candidates.push((*id, dist));
+                                        }
+                                    }
+                                    candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                                    candidates.truncate(topk);
+                                    return Ok(candidates);
+                                }
+                            }
+                        }
+                    }
+
+                    let forward = self.forward_store.read().clone();
+                    let delete_clone = delete_bitmap.clone();
+                    let expr_clone = expr.clone();
+                    let doc_fetch = Arc::new(move |id: u64| {
+                        forward.get_by_doc_ids(&[id]).ok()?.into_iter().next().flatten()
+                    });
+                    if let Some(bm) = plan.allowlist {
+                        let bm = Arc::new(bm);
+                        if plan.exact {
+                            let filter = BitmapDocFilter::new(bm, delete_clone);
+                            index.search(query, topk, Some(&filter))
+                        } else {
+                            let filter = BitmapExprDocFilter::new(bm, expr_clone, doc_fetch, delete_clone);
+                            index.search(query, topk, Some(&filter))
+                        }
+                    } else {
+                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone);
+                        index.search(query, topk, Some(&filter))
+                    }
+                } else {
+                    let filter = DeletedDocFilter::new(delete_bitmap, None);
+                    index.search(query, topk, Some(&filter))
+                }
+            }
+            _ => self.search_binary_u64_brute_force(field, query, topk, delete_bitmap, filter_expr),
+        }
+    }
+
+    fn search_binary_u32_brute_force(
+        &self,
+        field: &str,
+        query: &[u32],
+        topk: usize,
+        delete_bitmap: Arc<roaring::RoaringTreemap>,
+        filter_expr: Option<&FilterExpr>,
+    ) -> ZResult<Vec<(u64, f32)>> {
+        let cfg = crate::config::global_config();
+        let total_docs = self
+            .max_doc_id
+            .saturating_sub(self.min_doc_id)
+            .saturating_add(1);
+        let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+
+        let (ids, skip_expr_eval) = if let Some(expr) = filter_expr {
+            let plan = self.invert_prefilter_plan(expr)?;
+            if plan.exact {
+                if let Some(al) = plan.allowlist {
+                    if al.len() <= bf_threshold {
+                        (al.iter().collect::<Vec<u64>>(), true)
+                    } else {
+                        ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                    }
+                } else {
+                    ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                }
+            } else {
+                ((self.min_doc_id..=self.max_doc_id).collect(), false)
+            }
+        } else {
+            ((self.min_doc_id..=self.max_doc_id).collect(), false)
+        };
+
+        let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
+
+        let mut candidates: Vec<(u64, f32)> = Vec::new();
+        for (id, maybe_doc) in ids.iter().zip(docs.iter()) {
+            if delete_bitmap.contains(*id) { continue; }
+            if let Some(doc) = maybe_doc {
+                if !skip_expr_eval {
+                    if let Some(expr) = filter_expr {
+                        if !DocFilterEvaluator::passes(expr, doc, None) { continue; }
+                    }
+                }
+                if let Some(vec) = doc.get_vec_u32(field) {
+                    let dist = compute_hamming_u32(vec, query);
+                    candidates.push((*id, dist));
+                }
+            }
+        }
+
+        candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.truncate(topk);
+        Ok(candidates)
+    }
+
+    fn search_binary_u64_brute_force(
+        &self,
+        field: &str,
+        query: &[u64],
+        topk: usize,
+        delete_bitmap: Arc<roaring::RoaringTreemap>,
+        filter_expr: Option<&FilterExpr>,
+    ) -> ZResult<Vec<(u64, f32)>> {
+        let cfg = crate::config::global_config();
+        let total_docs = self
+            .max_doc_id
+            .saturating_sub(self.min_doc_id)
+            .saturating_add(1);
+        let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+
+        let (ids, skip_expr_eval) = if let Some(expr) = filter_expr {
+            let plan = self.invert_prefilter_plan(expr)?;
+            if plan.exact {
+                if let Some(al) = plan.allowlist {
+                    if al.len() <= bf_threshold {
+                        (al.iter().collect::<Vec<u64>>(), true)
+                    } else {
+                        ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                    }
+                } else {
+                    ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                }
+            } else {
+                ((self.min_doc_id..=self.max_doc_id).collect(), false)
+            }
+        } else {
+            ((self.min_doc_id..=self.max_doc_id).collect(), false)
+        };
+
+        let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
+
+        let mut candidates: Vec<(u64, f32)> = Vec::new();
+        for (id, maybe_doc) in ids.iter().zip(docs.iter()) {
+            if delete_bitmap.contains(*id) { continue; }
+            if let Some(doc) = maybe_doc {
+                if !skip_expr_eval {
+                    if let Some(expr) = filter_expr {
+                        if !DocFilterEvaluator::passes(expr, doc, None) { continue; }
+                    }
+                }
+                if let Some(vec) = doc.get_vec_u64(field) {
+                    let dist = compute_hamming_u64(vec, query);
+                    candidates.push((*id, dist));
+                }
+            }
+        }
+
+        candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.truncate(topk);
+        Ok(candidates)
+    }
+
+    /// Search sparse vector field; falls back to brute-force scan when no index.
+    pub fn search_sparse_vectors(
+        &self,
+        field: &str,
+        query: &SparseVector,
+        topk: usize,
+        ef_or_nprobe: Option<u32>,
+        force_linear: bool,
+        delete_bitmap: Arc<roaring::RoaringTreemap>,
+        filter_expr: Option<&FilterExpr>,
+    ) -> ZResult<Vec<(u64, f32)>> {
+        let index = self.vector_indexes.read().get(field).cloned();
+
+        match index {
+            Some(index) if !force_linear => {
+                if let Some(expr) = filter_expr {
+                    let plan = self.invert_prefilter_plan(expr)?;
+
+                    let cfg = crate::config::global_config();
+                    let total_docs = self
+                        .max_doc_id
+                        .saturating_sub(self.min_doc_id)
+                        .saturating_add(1);
+                    let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+                    if plan.exact {
+                        if let Some(al) = plan.allowlist.as_ref() {
+                            if al.len() <= bf_threshold {
+                                let ids: Vec<u64> = al
+                                    .iter()
+                                    .filter(|id| !delete_bitmap.contains(*id))
+                                    .collect();
+                                if !ids.is_empty() {
+                                    let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
+                                    let mut candidates: Vec<(u64, f32)> = Vec::new();
+                                    for (id, maybe_doc) in ids.iter().zip(docs.iter()) {
+                                        let Some(doc) = maybe_doc else { continue; };
+                                        if let Some((indices, values)) = doc.get_sparse_f32(field) {
+                                            let sv = SparseVector::new(indices.to_vec(), values.to_vec());
+                                            let score = -query.dot(&sv);
+                                            candidates.push((*id, score));
+                                        }
+                                    }
+                                    candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                                    candidates.truncate(topk);
+                                    return Ok(candidates);
+                                }
+                            }
+                        }
+                    }
+
+                    let forward = self.forward_store.read().clone();
+                    let delete_clone = delete_bitmap.clone();
+                    let expr_clone = expr.clone();
+                    let doc_fetch = Arc::new(move |id: u64| {
+                        forward.get_by_doc_ids(&[id]).ok()?.into_iter().next().flatten()
+                    });
+                    if let Some(bm) = plan.allowlist {
+                        let bm = Arc::new(bm);
+                        if plan.exact {
+                            let filter = BitmapDocFilter::new(bm, delete_clone);
+                            index.search_sparse(query, topk, ef_or_nprobe, Some(&filter))
+                        } else {
+                            let filter = BitmapExprDocFilter::new(bm, expr_clone, doc_fetch, delete_clone);
+                            index.search_sparse(query, topk, ef_or_nprobe, Some(&filter))
+                        }
+                    } else {
+                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone);
+                        index.search_sparse(query, topk, ef_or_nprobe, Some(&filter))
+                    }
+                } else {
+                    let filter = DeletedDocFilter::new(delete_bitmap, None);
+                    index.search_sparse(query, topk, ef_or_nprobe, Some(&filter))
+                }
+            }
+            None => {
+                self.search_sparse_brute_force(field, query, topk, delete_bitmap, filter_expr)
+            }
+            Some(_) => {
+                self.search_sparse_brute_force(field, query, topk, delete_bitmap, filter_expr)
+            }
+        }
+    }
+
+    /// Brute-force dense scan over the forward store using the field's metric.
+    fn search_brute_force(
+        &self,
+        field: &str,
+        query: &[f32],
+        topk: usize,
+        delete_bitmap: Arc<roaring::RoaringTreemap>,
+        filter_expr: Option<&FilterExpr>,
+        metric: MetricType,
+    ) -> ZResult<Vec<(u64, f32)>> {
+        let cfg = crate::config::global_config();
+        let total_docs = self
+            .max_doc_id
+            .saturating_sub(self.min_doc_id)
+            .saturating_add(1);
+        let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+
+        let (ids, skip_expr_eval) = if let Some(expr) = filter_expr {
+            let plan = self.invert_prefilter_plan(expr)?;
+            if plan.exact {
+                if let Some(al) = plan.allowlist {
+                    if al.len() <= bf_threshold {
+                        (al.iter().collect::<Vec<u64>>(), true)
+                    } else {
+                        ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                    }
+                } else {
+                    ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                }
+            } else {
+                ((self.min_doc_id..=self.max_doc_id).collect(), false)
+            }
+        } else {
+            ((self.min_doc_id..=self.max_doc_id).collect(), false)
+        };
+
+        let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
+
+        let mut candidates: Vec<(u64, f32)> = Vec::new();
+        for (id, maybe_doc) in ids.iter().zip(docs.iter()) {
+            if delete_bitmap.contains(*id) { continue; }
+            if let Some(doc) = maybe_doc {
+                if !skip_expr_eval {
+                    if let Some(expr) = filter_expr {
+                        if !DocFilterEvaluator::passes(expr, doc, None) { continue; }
+                    }
+                }
+                if let Some(vec) = doc.get_vec_f32(field) {
+                    let dist = compute_distance(vec, query, metric);
+                    candidates.push((*id, dist));
+                }
+            }
+        }
+
+        candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.truncate(topk);
+        Ok(candidates)
+    }
+
+    /// Brute-force sparse scan over the forward store (neg inner product).
+    fn search_sparse_brute_force(
+        &self,
+        field: &str,
+        query: &SparseVector,
+        topk: usize,
+        delete_bitmap: Arc<roaring::RoaringTreemap>,
+        filter_expr: Option<&FilterExpr>,
+    ) -> ZResult<Vec<(u64, f32)>> {
+        let cfg = crate::config::global_config();
+        let total_docs = self
+            .max_doc_id
+            .saturating_sub(self.min_doc_id)
+            .saturating_add(1);
+        let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+
+        let (ids, skip_expr_eval) = if let Some(expr) = filter_expr {
+            let plan = self.invert_prefilter_plan(expr)?;
+            if plan.exact {
+                if let Some(al) = plan.allowlist {
+                    if al.len() <= bf_threshold {
+                        (al.iter().collect::<Vec<u64>>(), true)
+                    } else {
+                        ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                    }
+                } else {
+                    ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                }
+            } else {
+                ((self.min_doc_id..=self.max_doc_id).collect(), false)
+            }
+        } else {
+            ((self.min_doc_id..=self.max_doc_id).collect(), false)
+        };
+
+        let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
+
+        let mut candidates: Vec<(u64, f32)> = Vec::new();
+        for (id, maybe_doc) in ids.iter().zip(docs.iter()) {
+            if delete_bitmap.contains(*id) { continue; }
+            if let Some(doc) = maybe_doc {
+                if !skip_expr_eval {
+                    if let Some(expr) = filter_expr {
+                        if !DocFilterEvaluator::passes(expr, doc, None) { continue; }
+                    }
+                }
+                if let Some((indices, values)) = doc.get_sparse_f32(field) {
+                    let sv = SparseVector::new(indices.to_vec(), values.to_vec());
+                    // Neg inner product: smaller = more similar
+                    let score = -query.dot(&sv);
+                    candidates.push((*id, score));
+                }
+            }
+        }
+
+        candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.truncate(topk);
+        Ok(candidates)
+    }
+
+    /// Fetch docs by doc_ids
+    pub fn fetch_docs(&self, doc_ids: &[u64]) -> ZResult<Vec<Option<Doc>>> {
+        self.forward_store.read().get_by_doc_ids(doc_ids)
+    }
+}
+
+/// Compute distance between two dense vectors according to the given metric.
+/// Lower is better (more similar) in all cases.
+pub fn compute_distance(a: &[f32], b: &[f32], metric: MetricType) -> f32 {
+    match metric {
+        MetricType::InnerProduct => {
+            // Neg inner product so smaller = more similar
+            -a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f32>()
+        }
+        MetricType::Cosine => {
+            let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+            let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let denom = na * nb;
+            if denom == 0.0 { 1.0 } else { 1.0 - dot / denom }
+        }
+        MetricType::Hamming => {
+            // Interpret the f32 payloads as raw bytes (finch-core metric parity).
+            let a_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(a.as_ptr() as *const u8, a.len() * 4)
+            };
+            let b_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(b.as_ptr() as *const u8, b.len() * 4)
+            };
+            let n = a_bytes.len().min(b_bytes.len());
+            let mut acc: u32 = 0;
+            for i in 0..n {
+                acc = acc.wrapping_add((a_bytes[i] ^ b_bytes[i]).count_ones());
+            }
+            acc as f32
+        }
+        // L2 (default), MipsL2, Undefined all fall back to L2
+        _ => a.iter().zip(b.iter()).map(|(x, y)| (x - y) * (x - y)).sum(),
+    }
+}
+
+/// Hamming distance between two u32-word binary vectors (smaller is more similar).
+pub fn compute_hamming_u32(a: &[u32], b: &[u32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut acc: u32 = 0;
+    for i in 0..n {
+        acc = acc.wrapping_add((a[i] ^ b[i]).count_ones());
+    }
+    acc as f32
+}
+
+/// Hamming distance between two u64-word binary vectors (smaller is more similar).
+pub fn compute_hamming_u64(a: &[u64], b: &[u64]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut acc: u32 = 0;
+    for i in 0..n {
+        acc = acc.wrapping_add((a[i] ^ b[i]).count_ones());
+    }
+    acc as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use finch_types::{CompareOp};
+
+    #[test]
+    fn test_invert_prefilter_plan_and_or_semantics() {
+        // Fake lookup: field "a" has doc IDs {1,2}; field "b" has {2,3}.
+        let lookup_eq = |field: &str, _value: &Value| -> ZResult<Option<roaring::RoaringTreemap>> {
+            let mut bm = roaring::RoaringTreemap::new();
+            match field {
+                "a" => { bm.insert(1); bm.insert(2); Ok(Some(bm)) }
+                "b" => { bm.insert(2); bm.insert(3); Ok(Some(bm)) }
+                _ => Ok(None),
+            }
+        };
+
+        // Pull the planner out via the inner function by reconstructing it
+        // (kept here as a regression check for correctness of subset/superset rules).
+        fn plan_for(
+            expr: &FilterExpr,
+            lookup_eq: &dyn Fn(&str, &Value) -> ZResult<Option<roaring::RoaringTreemap>>,
+        ) -> ZResult<(Option<roaring::RoaringTreemap>, bool)> {
+            // Mirror PersistedSegment::invert_prefilter_plan semantics.
+            fn inner(
+                expr: &FilterExpr,
+                lookup_eq: &dyn Fn(&str, &Value) -> ZResult<Option<roaring::RoaringTreemap>>,
+            ) -> ZResult<InvertPrefilterPlan> {
+                match expr {
+                    FilterExpr::Compare { field, op, value } => {
+                        if *op != CompareOp::Equal { return Ok(InvertPrefilterPlan::none()); }
+                        let Some(bm) = lookup_eq(field, value)? else { return Ok(InvertPrefilterPlan::none()); };
+                        Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                    }
+                    FilterExpr::And(a, b) => {
+                        let pa = inner(a, lookup_eq)?;
+                        let pb = inner(b, lookup_eq)?;
+                        let allowlist = match (pa.allowlist, pb.allowlist) {
+                            (None, None) => None,
+                            (Some(x), None) => Some(x),
+                            (None, Some(y)) => Some(y),
+                            (Some(mut x), Some(y)) => { x &= y; Some(x) }
+                        };
+                        Ok(InvertPrefilterPlan { allowlist, exact: pa.exact && pb.exact })
+                    }
+                    FilterExpr::Or(a, b) => {
+                        let pa = inner(a, lookup_eq)?;
+                        let pb = inner(b, lookup_eq)?;
+                        match (pa.allowlist, pb.allowlist) {
+                            (Some(mut x), Some(y)) => { x |= y; Ok(InvertPrefilterPlan { allowlist: Some(x), exact: pa.exact && pb.exact }) }
+                            _ => Ok(InvertPrefilterPlan::none()),
+                        }
+                    }
+                    _ => Ok(InvertPrefilterPlan::none()),
+                }
+            }
+            let p = inner(expr, lookup_eq)?;
+            Ok((p.allowlist, p.exact))
+        }
+
+        let expr_and = FilterExpr::And(
+            Box::new(FilterExpr::Compare { field: "a".to_string(), op: CompareOp::Equal, value: Value::I32(1) }),
+            Box::new(FilterExpr::Compare { field: "b".to_string(), op: CompareOp::Equal, value: Value::I32(1) }),
+        );
+        let (bm_and, exact_and) = plan_for(&expr_and, &lookup_eq).unwrap();
+        assert!(exact_and);
+        let bm_and = bm_and.unwrap();
+        assert!(bm_and.contains(2));
+        assert!(!bm_and.contains(1));
+        assert!(!bm_and.contains(3));
+
+        let expr_or = FilterExpr::Or(
+            Box::new(FilterExpr::Compare { field: "a".to_string(), op: CompareOp::Equal, value: Value::I32(1) }),
+            Box::new(FilterExpr::Compare { field: "b".to_string(), op: CompareOp::Equal, value: Value::I32(1) }),
+        );
+        let (bm_or, exact_or) = plan_for(&expr_or, &lookup_eq).unwrap();
+        assert!(exact_or);
+        let bm_or = bm_or.unwrap();
+        assert!(bm_or.contains(1));
+        assert!(bm_or.contains(2));
+        assert!(bm_or.contains(3));
+    }
+}

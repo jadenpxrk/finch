@@ -1,0 +1,191 @@
+export interface HnswIndexParams {
+  metric: number
+  m: number
+  efConstruction: number
+  quantize: number
+}
+
+export interface IvfIndexParams {
+  metric: number
+  nList: number
+  nIters: number
+  quantize: number
+}
+
+export interface FlatIndexParams {
+  metric: number
+  quantize: number
+}
+
+export interface InvertIndexParams {
+  enableRangeOptimization?: boolean
+}
+
+export interface FieldSchemaOptions {
+  name: string
+  dataType: number
+  nullable?: boolean
+  dimension?: number
+  hnswIndex?: HnswIndexParams
+  ivfIndex?: IvfIndexParams
+  flatIndex?: FlatIndexParams
+  invertIndex?: InvertIndexParams
+}
+
+export interface CollectionSchemaOptions {
+  name: string
+  fields: FieldSchemaOptions[]
+  maxDocCountPerSegment?: number
+}
+
+export interface DocObject {
+  pk: string
+  score?: number
+  fields: Record<string, any>
+}
+
+export interface VectorQueryOptions {
+  fieldName: string
+  queryVector: number[]
+  /**
+   * Binary32 query vector (Hamming). When provided (non-empty), it takes
+   * precedence over `queryVector`.
+   */
+  queryVectorU32?: number[]
+  /**
+   * Binary64 query vector (Hamming), encoded as decimal strings to avoid JS
+   * number precision loss. When provided (non-empty), it takes precedence over
+   * `queryVector`.
+   */
+  queryVectorU64?: string[]
+  topk: number
+  filter?: string
+  ef?: number
+  nProbe?: number
+  concurrency?: number
+  bfPks?: string[]
+  radius?: number
+  isLinear?: boolean
+  useRefiner?: boolean
+  refinerK?: number
+  refinerScaleFactor?: number
+  sparseIndices?: number[]
+  sparseValues?: number[]
+  includeVector?: boolean
+  includeDocId?: boolean
+  outputFields?: string[]
+}
+
+export interface GroupResultObject {
+  groupValue: any
+  docs: DocObject[]
+}
+
+export declare class Collection {
+  insert(docs: DocObject[]): boolean[]
+  upsert(docs: DocObject[]): boolean[]
+  update(docs: DocObject[]): boolean[]
+  delete(pks: string[]): boolean[]
+  deleteByFilter(filter: string): boolean
+  query(opts: VectorQueryOptions): DocObject[]
+  fetch(pks: string[]): Record<string, DocObject>
+  statsInfo(): any
+  groupByQuery(
+    opts: VectorQueryOptions,
+    groupByField: string,
+    groupCount: number,
+    groupTopk: number
+  ): GroupResultObject[]
+  createIndex(
+    field: string,
+    fieldOpts: FieldSchemaOptions,
+    rebuild?: boolean,
+    concurrency?: number
+  ): void
+  dropIndex(field: string): void
+  addColumn(
+    fieldOpts: FieldSchemaOptions,
+    rebuildIndex?: boolean,
+    concurrency?: number,
+    expression?: string
+  ): void
+  dropColumn(field: string): void
+  alterColumn(
+    field: string,
+    renameTo?: string,
+    rebuildIndex?: boolean,
+    concurrency?: number
+  ): void
+  optimize(maxSegments?: number, concurrency?: number): void
+	flush(): void
+	stats(): Record<string, number>
+	schemaInfo(): any
+	path(): string
+	options(): any
+	destroy(): void
+}
+
+export declare function createAndOpen(
+  path: string,
+  schema: CollectionSchemaOptions,
+  readOnly?: boolean,
+  enableMmap?: boolean,
+  maxBufferSize?: number
+): Collection
+
+export declare function open(
+  path: string,
+  readOnly?: boolean,
+  enableMmap?: boolean,
+  maxBufferSize?: number
+): Collection
+
+export interface GlobalConfigOptions {
+  memoryLimitBytes?: number
+  /** 0=Debug, 1=Info, 2=Warn, 3=Error, 4=Fatal */
+  logLevel?: number
+  logToFile?: boolean
+  logDir?: string
+  logBasename?: string
+  logFileSizeMb?: number
+  logOverdueDays?: number
+  queryThreadCount?: number
+  walFlushEveryDocs?: number
+  walFsyncEveryDocs?: number
+  invertToForwardScanRatio?: number
+  bruteForceByKeysRatio?: number
+  optimizeThreadCount?: number
+}
+
+export declare function initGlobalConfig(opts?: GlobalConfigOptions): void
+
+export declare enum MetricType {
+  Undefined = 0,
+  L2 = 1,
+  InnerProduct = 2,
+  Cosine = 3,
+  MipsL2 = 4,
+  Hamming = 5,
+}
+
+export declare enum DataType {
+  Undefined = 0,
+  Binary = 1,
+  String = 2,
+  Bool = 3,
+  Int32 = 4,
+  Int64 = 5,
+  Uint32 = 6,
+  Uint64 = 7,
+  Float32 = 8,
+  Float64 = 9,
+  VectorFp32 = 23,
+  SparseFp32 = 31,
+}
+
+export declare enum QuantizeType {
+  Undefined = 0,
+  Fp16 = 1,
+  Int8 = 2,
+  Int4 = 3,
+}
