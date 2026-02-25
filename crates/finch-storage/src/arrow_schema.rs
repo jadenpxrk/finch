@@ -1,6 +1,6 @@
 //! Conversion between CollectionSchema and Arrow Schema
 
-use arrow::datatypes::{DataType as ArrowDataType, Field, Schema, TimeUnit};
+use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use finch_types::{CollectionSchema, DataType};
 use std::sync::Arc;
 

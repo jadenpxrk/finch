@@ -12,6 +12,8 @@ finch-types.workspace = true
 finch-db.workspace = true
 pyo3.workspace = true
 thiserror.workspace = true
+half.workspace = true
 
 [features]
+default = ["extension-module"]
 extension-module = ["pyo3/extension-module"]

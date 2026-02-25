@@ -2,16 +2,14 @@
 
 use std::cell::RefCell;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
-use parking_lot::Mutex;
 use rand::Rng;
 use finch_types::{HnswIndexParams, QuantizeType, Status, ZResult};
 use crate::metric::{make_metric, Metric};
 use crate::quantizer::{bytes_per_vector, distance_to_quantized, quantize_append, quantize_type_from_u32};
 use super::{DocFilter, TopkHeap};
 use super::flat::{segment_array_f32, segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes, StorageReader, StorageWriter};
-use std::io::{Cursor, Write as IoWrite};
+use std::io::Cursor;
 
 // Segment names
 const SEG_KEYS: &str = "HNSW_KEYS";
@@ -93,19 +91,18 @@ thread_local! {
 pub struct HnswBuilder {
     params: HnswIndexParams,
     dim: usize,
+    heuristic_dim: usize,
     // Flat row-major vector storage: node_id -> vectors[(node_id*dim)..((node_id+1)*dim)]
-    vectors: parking_lot::RwLock<Vec<f32>>,
-    keys: parking_lot::RwLock<Vec<u64>>,
-    levels: parking_lot::RwLock<Vec<u32>>,
+    vectors: Vec<f32>,
+    keys: Vec<u64>,
+    levels: Vec<u32>,
     // L0: flat [count × (2*m)]
-    l0_neighbors: parking_lot::RwLock<Vec<u32>>,
+    l0_neighbors: Vec<u32>,
     // Upper levels (level>=1): sparse-per-level chunks, aligned by node_id via offsets.
     // lv_idx = level-1. Each present node has exactly `m` neighbors in `neighbors` (filled with u32::MAX).
-    upper_neighbors: parking_lot::RwLock<Vec<UpperLevelNeighbors>>,
-    entry_point: AtomicU32,
-    max_level: AtomicUsize,
-    // Fine-grained per-node locking
-    node_locks: Vec<Mutex<()>>,
+    upper_neighbors: Vec<UpperLevelNeighbors>,
+    entry_point: u32,
+    max_level: usize,
     metric: Box<dyn Metric>,
 }
 
@@ -119,22 +116,27 @@ struct UpperLevelNeighbors {
 impl HnswBuilder {
     pub fn new(dim: usize, params: HnswIndexParams) -> Self {
         let metric = make_metric(params.metric);
-        // 256 lock buckets
-        let mut locks = Vec::with_capacity(256);
-        for _ in 0..256 {
-            locks.push(Mutex::new(()));
-        }
+        let heuristic_dim = std::env::var("FINCH_HNSW_HEURISTIC_DIM")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| dim.min(128))
+            .min(dim);
         HnswBuilder {
             params,
             dim,
-            vectors: parking_lot::RwLock::new(Vec::new()),
-            keys: parking_lot::RwLock::new(Vec::new()),
-            levels: parking_lot::RwLock::new(Vec::new()),
-            l0_neighbors: parking_lot::RwLock::new(Vec::new()),
-            upper_neighbors: parking_lot::RwLock::new(Vec::new()),
-            entry_point: AtomicU32::new(u32::MAX),
-            max_level: AtomicUsize::new(0),
-            node_locks: locks,
+            // Heuristic neighbor selection can be very expensive at high dims
+            // (it requires many distance computations between candidates).
+            // Use a prefix of dimensions to approximate those pairwise distances.
+            // This preserves exact search-time distances while dramatically
+            // reducing build cost for large embeddings.
+            heuristic_dim,
+            vectors: Vec::new(),
+            keys: Vec::new(),
+            levels: Vec::new(),
+            l0_neighbors: Vec::new(),
+            upper_neighbors: Vec::new(),
+            entry_point: u32::MAX,
+            max_level: 0,
             metric,
         }
     }
@@ -150,17 +152,23 @@ impl HnswBuilder {
         level
     }
 
-    fn node_lock(&self, node_id: u32) -> &Mutex<()> {
-        &self.node_locks[(node_id as usize) % 256]
-    }
-
     #[inline]
     fn vec_slice<'a>(&self, vectors: &'a [f32], node_id: u32) -> &'a [f32] {
         let start = (node_id as usize) * self.dim;
         &vectors[start..start + self.dim]
     }
 
-    pub fn add(&self, key: u64, vector: &[f32]) -> ZResult<()> {
+    #[inline]
+    fn heuristic_distance(&self, a: &[f32], b: &[f32]) -> f32 {
+        let d = self.heuristic_dim;
+        if d == self.dim {
+            self.metric.distance(a, b)
+        } else {
+            self.metric.distance(&a[..d], &b[..d])
+        }
+    }
+
+    pub fn add(&mut self, key: u64, vector: &[f32]) -> ZResult<()> {
         if vector.len() != self.dim {
             return Err(Status::invalid_argument(format!(
                 "dim mismatch: expected {}, got {}", self.dim, vector.len()
@@ -168,71 +176,50 @@ impl HnswBuilder {
         }
 
         let level = self.random_level();
-        let node_id = {
-            let mut vecs = self.vectors.write();
-            let id = (vecs.len() / self.dim) as u32;
-            vecs.extend_from_slice(vector);
-            drop(vecs);
+        let node_id = (self.vectors.len() / self.dim) as u32;
 
-            let mut keys = self.keys.write();
-            keys.push(key);
-            drop(keys);
+        self.vectors.extend_from_slice(vector);
+        self.keys.push(key);
+        self.levels.push(level as u32);
 
-            let mut levels = self.levels.write();
-            levels.push(level as u32);
-            drop(levels);
+        // Initialize L0 neighbors (2*m slots, initialized to u32::MAX = invalid)
+        let l0_m = self.params.m * 2;
+        self.l0_neighbors
+            .resize(self.l0_neighbors.len() + l0_m, u32::MAX);
 
-            // Initialize L0 neighbors (2*m slots, initialized to u32::MAX = invalid)
-            let l0_m = self.params.m * 2;
-            {
-                let mut l0 = self.l0_neighbors.write();
-                let new_len = l0.len() + l0_m;
-                l0.resize(new_len, u32::MAX);
-            }
+        // Initialize upper-level neighbors
+        while self.upper_neighbors.len() < level {
+            self.upper_neighbors.push(UpperLevelNeighbors {
+                offsets: vec![u32::MAX; node_id as usize],
+                neighbors: Vec::new(),
+            });
+        }
+        for lv in 0..self.upper_neighbors.len() {
+            self.upper_neighbors[lv].offsets.push(u32::MAX);
+        }
+        for lv in 0..level {
+            let off = self.upper_neighbors[lv].neighbors.len() as u32;
+            let new_len = self.upper_neighbors[lv].neighbors.len() + self.params.m;
+            self.upper_neighbors[lv].neighbors.resize(new_len, u32::MAX);
+            self.upper_neighbors[lv].offsets[node_id as usize] = off;
+        }
 
-            // Initialize upper-level neighbors
-            {
-                let mut upper = self.upper_neighbors.write();
-                // Ensure we have enough upper levels (for level 1..=node_level).
-                while upper.len() < level {
-                    upper.push(UpperLevelNeighbors {
-                        offsets: vec![u32::MAX; id as usize],
-                        neighbors: Vec::new(),
-                    });
-                }
-
-                // Add this node placeholder to all existing upper levels.
-                for lv in 0..upper.len() {
-                    upper[lv].offsets.push(u32::MAX);
-                }
-
-                // Allocate fixed-size neighbor chunk for levels this node participates in.
-                for lv in 0..level {
-                    let off = upper[lv].neighbors.len() as u32;
-                    let new_len = upper[lv].neighbors.len() + self.params.m;
-                    upper[lv].neighbors.resize(new_len, u32::MAX);
-                    upper[lv].offsets[id as usize] = off;
-                }
-                id
-            }
-        };
-
-        let entry = self.entry_point.load(Ordering::Relaxed);
+        let entry = self.entry_point;
         if entry == u32::MAX {
             // First node
-            self.entry_point.store(node_id, Ordering::Relaxed);
-            self.max_level.store(level, Ordering::Relaxed);
+            self.entry_point = node_id;
+            self.max_level = level;
             return Ok(());
         }
 
-        let current_max_level = self.max_level.load(Ordering::Relaxed);
+        let current_max_level = self.max_level;
 
         // Phase 1: Greedy descent from max_level to level+1
         let mut ep = entry;
         {
-            let vecs = self.vectors.read();
-            let upper = self.upper_neighbors.read();
-            let mut ep_dist = self.metric.distance(vector, self.vec_slice(&vecs, ep));
+            let vecs = &self.vectors;
+            let upper = &self.upper_neighbors;
+            let mut ep_dist = self.metric.distance(vector, self.vec_slice(vecs, ep));
 
             for lv in (level + 1..=current_max_level).rev() {
                 let mut changed = true;
@@ -252,7 +239,7 @@ impl HnswBuilder {
                     };
                     for &nb in neighbors {
                         if nb == u32::MAX { continue; }
-                        let d = self.metric.distance(vector, self.vec_slice(&vecs, nb));
+                        let d = self.metric.distance(vector, self.vec_slice(vecs, nb));
                         if d < ep_dist {
                             ep_dist = d;
                             ep = nb;
@@ -280,7 +267,6 @@ impl HnswBuilder {
             for &nb in &selected {
                 if nb == u32::MAX { continue; }
                 let max_m = if lv == 0 { m * 2 } else { m };
-                let _guard = self.node_lock(nb).lock();
                 self.add_backlink(nb, lv, new_node, max_m);
             }
 
@@ -291,18 +277,18 @@ impl HnswBuilder {
 
         // Update entry point if new node has higher level
         if level > current_max_level {
-            self.entry_point.store(node_id, Ordering::Relaxed);
-            self.max_level.store(level, Ordering::Relaxed);
+            self.entry_point = node_id;
+            self.max_level = level;
         }
 
         Ok(())
     }
 
     fn beam_search(&self, query: &[f32], entry: u32, ef: usize, level: usize) -> Vec<(f32, u32)> {
-        let vectors = self.vectors.read();
-        let l0 = self.l0_neighbors.read();
-        let upper = self.upper_neighbors.read();
-        let entry_dist = self.metric.distance(query, self.vec_slice(&vectors, entry));
+        let vectors = &self.vectors;
+        let l0 = &self.l0_neighbors;
+        let upper = &self.upper_neighbors;
+        let entry_dist = self.metric.distance(query, self.vec_slice(vectors, entry));
         let count = vectors.len() / self.dim;
         let l0_m = self.params.m * 2;
 
@@ -346,7 +332,7 @@ impl HnswBuilder {
                         continue;
                     }
                     visited.insert(nb);
-                    let nb_dist = self.metric.distance(query, self.vec_slice(&vectors, nb));
+                    let nb_dist = self.metric.distance(query, self.vec_slice(vectors, nb));
 
                     let worst = results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                     if nb_dist < worst || results.len() < ef {
@@ -365,6 +351,7 @@ impl HnswBuilder {
         })
     }
 
+    #[allow(dead_code)]
     fn select_neighbors_heuristic<F>(
         candidates: &[(f32, u32)],
         m: usize,
@@ -402,147 +389,173 @@ impl HnswBuilder {
     }
 
     fn select_neighbors(&self, candidates: &[(f32, u32)], m: usize, query: &[f32], _level: usize) -> Vec<u32> {
-        let vecs = self.vectors.read();
-        Self::select_neighbors_heuristic(candidates, m, |a, b| {
-            let va = self.vec_slice(&vecs, a);
-            let vb = self.vec_slice(&vecs, b);
-            self.metric.distance(va, vb)
-        })
+        // See comment on `heuristic_dim`: use approximate distances for the
+        // heuristic's pairwise comparisons, and also compute dist-to-query
+        // using the same approximation so the shadowing condition remains
+        // comparable.
+        let vecs = &self.vectors;
+        let mut selected: Vec<u32> = Vec::with_capacity(m);
+        for &(_, cand) in candidates.iter() {
+            if cand == u32::MAX {
+                continue;
+            }
+            let cand_vec = self.vec_slice(vecs, cand);
+            let dist_to_query = self.heuristic_distance(cand_vec, query);
+
+            let mut ok = true;
+            for &s in selected.iter() {
+                let s_vec = self.vec_slice(vecs, s);
+                let d = self.heuristic_distance(cand_vec, s_vec);
+                if d < dist_to_query {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                selected.push(cand);
+                if selected.len() >= m {
+                    break;
+                }
+            }
+        }
+        selected
     }
 
     /// Add a backlink to `node` at `level`, pruning to `max_m` when full.
-    /// Caller must hold `node_lock(node)` to serialize concurrent updates.
-    fn add_backlink(&self, node: u32, level: usize, new_node: u32, max_m: usize) {
+    fn add_backlink(&mut self, node: u32, level: usize, new_node: u32, max_m: usize) {
         if level == 0 {
-            let mut candidates = {
-                let mut l0 = self.l0_neighbors.write();
-                let l0_m = self.params.m * 2;
-                let start = (node as usize) * l0_m;
-                let slot = &mut l0[start..start + l0_m];
+            let l0_m = self.params.m * 2;
+            let start = (node as usize) * l0_m;
+            if self.l0_neighbors[start..start + l0_m]
+                .iter()
+                .any(|&x| x == new_node)
+            {
+                return;
+            }
+            if let Some(pos) = self.l0_neighbors[start..start + l0_m]
+                .iter()
+                .position(|&x| x == u32::MAX)
+            {
+                self.l0_neighbors[start + pos] = new_node;
+                return;
+            }
 
-                if slot.iter().any(|&x| x == new_node) {
-                    return;
-                }
-                if let Some(pos) = slot.iter().position(|&x| x == u32::MAX) {
-                    slot[pos] = new_node;
-                    return;
-                }
-
-                let mut cands = Vec::with_capacity(max_m + 1);
+            let candidates: Vec<u32> = {
+                let slot = &self.l0_neighbors[start..start + l0_m];
+                let mut out = Vec::with_capacity(max_m + 1);
                 for &nb in slot.iter().take(max_m) {
                     if nb != u32::MAX {
-                        cands.push(nb);
+                        out.push(nb);
                     }
                 }
-                cands.push(new_node);
-                cands
+                out.push(new_node);
+                out
             };
 
             let selected = {
-                let vecs = self.vectors.read();
-                let node_vec = self.vec_slice(&vecs, node);
+                let vecs = &self.vectors;
+                let node_vec = self.vec_slice(vecs, node);
                 let mut scored: Vec<(f32, u32)> = candidates
                     .iter()
-                    .map(|&nb| (self.metric.distance(node_vec, self.vec_slice(&vecs, nb)), nb))
+                    .map(|&nb| (self.heuristic_distance(node_vec, self.vec_slice(vecs, nb)), nb))
                     .collect();
                 scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
                 self.select_neighbors(&scored, max_m, node_vec, level)
             };
 
-            let mut l0 = self.l0_neighbors.write();
-            let l0_m = self.params.m * 2;
-            let start = (node as usize) * l0_m;
-            let slot = &mut l0[start..start + l0_m];
-            slot.iter_mut().for_each(|x| *x = u32::MAX);
-            for (i, &nb) in selected.iter().enumerate().take(max_m) {
-                slot[i] = nb;
+            {
+                let slot = &mut self.l0_neighbors[start..start + l0_m];
+                slot.fill(u32::MAX);
+                for (i, &nb) in selected.iter().enumerate().take(max_m) {
+                    slot[i] = nb;
+                }
             }
             return;
         }
 
         let lv_idx = level - 1;
-        let mut candidates = {
-            let mut upper = self.upper_neighbors.write();
-            if lv_idx >= upper.len() || (node as usize) >= upper[lv_idx].offsets.len() {
-                return;
-            }
-            let off = upper[lv_idx].offsets[node as usize];
-            if off == u32::MAX {
-                return;
-            }
-            let off = off as usize;
-            let m = self.params.m;
-            let slot = &mut upper[lv_idx].neighbors[off..off + m];
+        let m = self.params.m;
+        if lv_idx >= self.upper_neighbors.len()
+            || (node as usize) >= self.upper_neighbors[lv_idx].offsets.len()
+        {
+            return;
+        }
+        let off = self.upper_neighbors[lv_idx].offsets[node as usize];
+        if off == u32::MAX {
+            return;
+        }
+        let off = off as usize;
+        let slot_range = off..off + m;
 
-            if slot.iter().any(|&x| x == new_node) {
-                return;
-            }
-            if let Some(pos) = slot.iter().position(|&x| x == u32::MAX) {
-                slot[pos] = new_node;
-                return;
-            }
+        if self.upper_neighbors[lv_idx].neighbors[slot_range.clone()]
+            .iter()
+            .any(|&x| x == new_node)
+        {
+            return;
+        }
+        if let Some(pos) = self.upper_neighbors[lv_idx].neighbors[slot_range.clone()]
+            .iter()
+            .position(|&x| x == u32::MAX)
+        {
+            self.upper_neighbors[lv_idx].neighbors[slot_range.start + pos] = new_node;
+            return;
+        }
 
-            let mut cands = Vec::with_capacity(max_m + 1);
+        let candidates: Vec<u32> = {
+            let slot = &self.upper_neighbors[lv_idx].neighbors[slot_range.clone()];
+            let mut out = Vec::with_capacity(max_m + 1);
             for &nb in slot.iter().take(max_m) {
                 if nb != u32::MAX {
-                    cands.push(nb);
+                    out.push(nb);
                 }
             }
-            cands.push(new_node);
-            cands
+            out.push(new_node);
+            out
         };
 
         let selected = {
-            let vecs = self.vectors.read();
-            let node_vec = self.vec_slice(&vecs, node);
+            let vecs = &self.vectors;
+            let node_vec = self.vec_slice(vecs, node);
             let mut scored: Vec<(f32, u32)> = candidates
                 .iter()
-                .map(|&nb| (self.metric.distance(node_vec, self.vec_slice(&vecs, nb)), nb))
+                .map(|&nb| (self.heuristic_distance(node_vec, self.vec_slice(vecs, nb)), nb))
                 .collect();
             scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
             self.select_neighbors(&scored, max_m, node_vec, level)
         };
 
-        let mut upper = self.upper_neighbors.write();
-        if lv_idx >= upper.len() || (node as usize) >= upper[lv_idx].offsets.len() {
-            return;
-        }
-        let off = upper[lv_idx].offsets[node as usize];
-        if off == u32::MAX {
-            return;
-        }
-        let off = off as usize;
-        let m = self.params.m;
-        let slot = &mut upper[lv_idx].neighbors[off..off + m];
-        slot.iter_mut().for_each(|x| *x = u32::MAX);
-        for (i, &nb) in selected.iter().enumerate().take(m.min(max_m)) {
-            slot[i] = nb;
+        {
+            let slot = &mut self.upper_neighbors[lv_idx].neighbors[slot_range];
+            slot.fill(u32::MAX);
+            for (i, &nb) in selected.iter().enumerate().take(m.min(max_m)) {
+                slot[i] = nb;
+            }
         }
     }
 
-    fn set_neighbors(&self, node: u32, level: usize, neighbors: &[u32]) {
+    fn set_neighbors(&mut self, node: u32, level: usize, neighbors: &[u32]) {
         if level == 0 {
-            let mut l0 = self.l0_neighbors.write();
             let max_m = self.params.m * 2;
             let start = (node as usize) * max_m;
-            let slot = &mut l0[start..start + max_m];
+            let slot = &mut self.l0_neighbors[start..start + max_m];
             slot.iter_mut().for_each(|x| *x = u32::MAX);
             for (i, &nb) in neighbors.iter().enumerate().take(max_m) {
                 slot[i] = nb;
             }
         } else {
-            let mut upper = self.upper_neighbors.write();
             let lv_idx = level - 1;
-            if lv_idx >= upper.len() || (node as usize) >= upper[lv_idx].offsets.len() {
+            if lv_idx >= self.upper_neighbors.len()
+                || (node as usize) >= self.upper_neighbors[lv_idx].offsets.len()
+            {
                 return;
             }
-            let off = upper[lv_idx].offsets[node as usize];
+            let off = self.upper_neighbors[lv_idx].offsets[node as usize];
             if off == u32::MAX {
                 return;
             }
             let off = off as usize;
             let m = self.params.m;
-            let slot = &mut upper[lv_idx].neighbors[off..off + m];
+            let slot = &mut self.upper_neighbors[lv_idx].neighbors[off..off + m];
             slot.iter_mut().for_each(|x| *x = u32::MAX);
             for (i, &nb) in neighbors.iter().enumerate().take(m) {
                 slot[i] = nb;
@@ -551,11 +564,11 @@ impl HnswBuilder {
     }
 
     pub fn dump(&self, storage: &mut dyn StorageWriter) -> ZResult<()> {
-        let keys = self.keys.read();
-        let vectors = self.vectors.read();
-        let levels = self.levels.read();
-        let l0 = self.l0_neighbors.read();
-        let upper = self.upper_neighbors.read();
+        let keys = &self.keys;
+        let vectors = &self.vectors;
+        let levels = &self.levels;
+        let l0 = &self.l0_neighbors;
+        let upper = &self.upper_neighbors;
 
         let n = keys.len();
 
@@ -590,7 +603,7 @@ impl HnswBuilder {
         storage.write_segment(SEG_L0_NEIGHBORS, &l0_buf)?;
 
         // Write upper neighbors (variable length per level)
-        let max_level = self.max_level.load(Ordering::Relaxed);
+        let max_level = self.max_level;
         let mut upper_buf: Vec<u8> = Vec::new();
         upper_buf.write_u32::<LittleEndian>(max_level as u32).unwrap();
         for lv_idx in 0..upper.len() {
@@ -611,7 +624,7 @@ impl HnswBuilder {
         storage.write_segment(SEG_UPPER_NEIGHBORS, &upper_buf)?;
 
         // Write meta
-        let ep = self.entry_point.load(Ordering::Relaxed);
+        let ep = self.entry_point;
         let mut meta_buf = Vec::new();
         meta_buf.write_u64::<LittleEndian>(n as u64).unwrap();
         meta_buf.write_u64::<LittleEndian>(self.dim as u64).unwrap();
@@ -946,7 +959,7 @@ mod tests {
     fn test_hnsw_build_search() {
         let params = HnswIndexParams::new(MetricType::L2);
         let dim = 4;
-        let builder = HnswBuilder::new(dim, params.clone());
+        let mut builder = HnswBuilder::new(dim, params.clone());
 
         builder.add(1, &[1.0, 0.0, 0.0, 0.0]).unwrap();
         builder.add(2, &[0.0, 1.0, 0.0, 0.0]).unwrap();
@@ -968,7 +981,7 @@ mod tests {
     fn test_hnsw_build_search_quantized_fp16() {
         let params = HnswIndexParams::new(MetricType::L2).with_quantize(QuantizeType::Fp16);
         let dim = 4;
-        let builder = HnswBuilder::new(dim, params.clone());
+        let mut builder = HnswBuilder::new(dim, params.clone());
 
         builder.add(1, &[1.0, 0.0, 0.0, 0.0]).unwrap();
         builder.add(2, &[0.0, 1.0, 0.0, 0.0]).unwrap();
@@ -993,7 +1006,7 @@ mod tests {
         params.scaling_factor = 2;
 
         let dim = 8;
-        let builder = HnswBuilder::new(dim, params);
+        let mut builder = HnswBuilder::new(dim, params);
 
         for i in 0..256u64 {
             let mut v = vec![0.0f32; dim];
@@ -1001,9 +1014,9 @@ mod tests {
             builder.add(i, &v).unwrap();
         }
 
-        let node_count = builder.keys.read().len();
-        let levels = builder.levels.read();
-        let upper = builder.upper_neighbors.read();
+        let node_count = builder.keys.len();
+        let levels = &builder.levels;
+        let upper = &builder.upper_neighbors;
 
         for level_nodes in upper.iter() {
             assert_eq!(

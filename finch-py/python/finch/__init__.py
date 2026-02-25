@@ -1,40 +1,149 @@
-"""
-finch: Python bindings for the finch Rust vector database.
-"""
-from ._finch import (
-    # Collection
-    PyCollection as Collection,
-    create_and_open,
-    open,
-    # Schema
-    PyCollectionSchema as CollectionSchema,
-    PyFieldSchema as FieldSchema,
-    # Index params
-    PyHnswIndexParam as HnswIndexParam,
-    PyIvfIndexParam as IvfIndexParam,
-    PyFlatIndexParam as FlatIndexParam,
-    PyInvertIndexParam as InvertIndexParam,
-    # Query
-    PyVectorQuery as VectorQuery,
-    PyQueryParam as QueryParam,
-    PyCollectionOption as CollectionOption,
-    # Doc
-    PyDoc as Doc,
-    # Types
-    PyDataType as DataType,
-    PyMetricType as MetricType,
-    PyQuantizeType as QuantizeType,
+from __future__ import annotations
+
+from . import model as model
+from . import typing as typing
+from . import extension as extension
+from . import common as common
+from . import tool as tool
+from .model import schema as schema
+
+# —— Extensions (zvec-style API surface) ——
+from .extension import (
+    ReRanker,
+    RrfReRanker,
+    WeightedReRanker,
+    DenseEmbeddingFunction,
+    SparseEmbeddingFunction,
+    OpenAIFunctionBase,
+    QwenFunctionBase,
+    SentenceTransformerFunctionBase,
+    OpenAIDenseEmbedding,
+    QwenDenseEmbedding,
+    QwenSparseEmbedding,
+    DefaultLocalDenseEmbedding,
+    DefaultLocalSparseEmbedding,
+    BM25EmbeddingFunction,
+    DefaultLocalReRanker,
+    QwenReRanker,
 )
 
-# Compatibility aliases.
-IVFIndexParam = IvfIndexParam
+# —— Typing ——
+from .typing import (
+    DataType,
+    IndexType,
+    MetricType,
+    QuantizeType,
+    Status,
+    StatusCode,
+)
+from .typing.enum import LogLevel, LogType
+
+# —— Core data structures ——
+from .model.collection import Collection
+from .model.doc import Doc
+
+# —— Query & index parameters ——
+from .model import param as param
+from .model.param import (
+    AddColumnOption,
+    AlterColumnOption,
+    CollectionOption,
+    FlatIndexParam,
+    HnswIndexParam,
+    HnswQueryParam,
+    IndexOption,
+    InvertIndexParam,
+    IvfIndexParam,
+    IVFIndexParam,
+    IVFQueryParam,
+    OptimizeOption,
+    QueryParam,
+)
+from .model.param.vector_query import VectorQuery
+
+# —— Schema & field definitions ——
+from .model.schema import CollectionSchema, CollectionStats, FieldSchema, VectorSchema
+
+# —— tools ——
+from .tool import require_module
+
+# —— lifecycle ——
+from .finch import create_and_open, init, open
 
 __all__ = [
-    "Collection", "create_and_open", "open",
-    "CollectionSchema", "FieldSchema",
-    "IVFIndexParam",
-    "HnswIndexParam", "IvfIndexParam", "FlatIndexParam", "InvertIndexParam",
-    "VectorQuery", "QueryParam", "CollectionOption",
+    # Finch functions
+    "create_and_open",
+    "init",
+    "open",
+    # Core classes
+    "Collection",
     "Doc",
-    "DataType", "MetricType", "QuantizeType",
+    # Schema
+    "CollectionSchema",
+    "FieldSchema",
+    "VectorSchema",
+    "CollectionStats",
+    # Parameters
+    "VectorQuery",
+    "InvertIndexParam",
+    "HnswIndexParam",
+    "FlatIndexParam",
+    "IVFIndexParam",
+    "IvfIndexParam",
+    "CollectionOption",
+    "IndexOption",
+    "OptimizeOption",
+    "AddColumnOption",
+    "AlterColumnOption",
+    "HnswQueryParam",
+    "IVFQueryParam",
+    "QueryParam",
+    # Typing
+    "DataType",
+    "MetricType",
+    "QuantizeType",
+    "IndexType",
+    "LogLevel",
+    "LogType",
+    "Status",
+    "StatusCode",
+    # Tools
+    "require_module",
+    # Modules
+    "model",
+    "param",
+    "schema",
+    "typing",
+    "extension",
+    "common",
+    "tool",
+    # Extensions
+    "DenseEmbeddingFunction",
+    "SparseEmbeddingFunction",
+    "QwenFunctionBase",
+    "OpenAIFunctionBase",
+    "SentenceTransformerFunctionBase",
+    "ReRanker",
+    "DefaultLocalDenseEmbedding",
+    "DefaultLocalSparseEmbedding",
+    "BM25EmbeddingFunction",
+    "OpenAIDenseEmbedding",
+    "QwenDenseEmbedding",
+    "QwenSparseEmbedding",
+    "RrfReRanker",
+    "WeightedReRanker",
+    "DefaultLocalReRanker",
+    "QwenReRanker",
 ]
+
+# Version handling (zvec-style)
+__version__: str
+try:
+    from importlib.metadata import version
+except Exception:  # pragma: no cover
+    version = None  # type: ignore[assignment]
+
+try:
+    __version__ = "unknown" if version is None else version("finch")
+except Exception:  # pragma: no cover
+    __version__ = "unknown"

@@ -66,6 +66,6 @@ pub mod neon {
             norm_b += b[i] * b[i];
         }
         let denom = (norm_a * norm_b).sqrt();
-        if denom < 1e-10 { 1.0 } else { 1.0 - (dot / denom) }
+        if denom < 1e-10 { 0.0 } else { 1.0 - (dot / denom) }
     }
 }

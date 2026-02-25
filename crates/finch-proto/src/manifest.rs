@@ -278,8 +278,15 @@ fn to_pb_field_index(index: &FieldIndexParams) -> pb::IndexParams {
     pb::IndexParams { params }
 }
 
-fn from_pb_field_index(index: pb::IndexParams) -> Option<FieldIndexParams> {
+fn is_sparse_vector_data_type(dt: u32) -> bool {
+    // Keep this local to avoid pulling finch-types into the manifest codec layer.
+    // proto/manifest.proto: DT_SPARSE_VECTOR_FP16 = 30, DT_SPARSE_VECTOR_FP32 = 31
+    matches!(dt, 30 | 31)
+}
+
+fn from_pb_field_index(index: pb::IndexParams, field_data_type: u32) -> Option<FieldIndexParams> {
     let params = index.params?;
+    let is_sparse = is_sparse_vector_data_type(field_data_type);
     match params {
         pb::index_params::Params::Invert(p) => Some(FieldIndexParams::Invert(InvertIndexParams {
             enable_range_optimization: p.enable_range_optimization,
@@ -287,21 +294,31 @@ fn from_pb_field_index(index: pb::IndexParams) -> Option<FieldIndexParams> {
         })),
         pb::index_params::Params::Hnsw(p) => {
             let (metric, quantize) = from_pb_base(p.base);
-            Some(FieldIndexParams::Hnsw(HnswIndexParams {
+            let v = HnswIndexParams {
                 m: i32_to_u32_nonneg(p.m),
                 ef_construction: i32_to_u32_nonneg(p.ef_construction),
                 scaling_factor: 50,
                 metric,
                 quantize,
-            }))
+            };
+            Some(if is_sparse {
+                FieldIndexParams::HnswSparse(v)
+            } else {
+                FieldIndexParams::Hnsw(v)
+            })
         }
         pb::index_params::Params::Flat(p) => {
             let (metric, quantize) = from_pb_base(p.base);
-            Some(FieldIndexParams::Flat(FlatIndexParams {
+            let v = FlatIndexParams {
                 metric,
                 quantize,
                 column_major: false,
-            }))
+            };
+            Some(if is_sparse {
+                FieldIndexParams::FlatSparse(v)
+            } else {
+                FieldIndexParams::Flat(v)
+            })
         }
         pb::index_params::Params::Ivf(p) => {
             let (metric, quantize) = from_pb_base(p.base);
@@ -340,12 +357,15 @@ fn from_pb_collection_schema(schema: pb::CollectionSchema) -> CollectionSchema {
         fields: schema
             .fields
             .into_iter()
-            .map(|f| FieldSchema {
-                name: f.name,
-                data_type: i32_to_u32_nonneg(f.data_type),
-                nullable: f.nullable,
-                dimension: f.dimension,
-                index_params: f.index_params.and_then(from_pb_field_index),
+            .map(|f| {
+                let dt = i32_to_u32_nonneg(f.data_type);
+                FieldSchema {
+                    name: f.name,
+                    data_type: dt,
+                    nullable: f.nullable,
+                    dimension: f.dimension,
+                    index_params: f.index_params.and_then(|ip| from_pb_field_index(ip, dt)),
+                }
             })
             .collect(),
         max_doc_count_per_segment: schema.max_doc_count_per_segment,

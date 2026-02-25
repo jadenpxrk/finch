@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::fs;
 use finch_types::{
-    CollectionSchema, DataType, Doc, IndexParams, InvertIndexParams, MetricType, Operator,
+    CollectionSchema, DataType, Doc, InvertIndexParams, MetricType,
     QuantizeType, Status, Value, ZResult,
 };
 use finch_storage::MemoryForwardStore;
@@ -593,6 +593,9 @@ impl WritingSegment {
         // `dump()`'s `invert_paths` layout: `seg_{id}/{field}_invert`.
         let seg_path = invert_base_path.join(format!("seg_{}", id));
         fs::create_dir_all(&seg_path).map_err(|e| Status::io_error(e.to_string()))?;
+        // Best-effort crash safety: persist the segment directory entry.
+        sync_dir_best_effort(&seg_path);
+        sync_dir_best_effort(invert_base_path);
 
         for field in schema.inverted_index_fields() {
             let Some(finch_types::IndexParams::Invert(params)) = field.index_params.as_ref() else {
@@ -622,15 +625,47 @@ impl WritingSegment {
 
     pub fn insert(&mut self, doc_id: u64, mut doc: Doc) -> ZResult<()> {
         doc.doc_id = doc_id;
+
+        // zvec parity / WAL idempotency: if the same doc_id is replayed, make
+        // the insert effectively idempotent by removing prior index entries.
+        let old_doc: Option<Doc> = {
+            let pos_guard = self.doc_positions.read();
+            match pos_guard.get(&doc_id).copied() {
+                None => None,
+                Some(pos) => {
+                    let docs_guard = self.docs.read();
+                    docs_guard.get(pos).map(|(_, d)| d.clone())
+                }
+            }
+        };
+
+        if let Some(old) = &old_doc {
+            for (field_name, idx) in &self.invert_indexes {
+                match old.fields.get(field_name) {
+                    Some(v) if !v.is_null() => {
+                        let _ = idx.delete(old.doc_id, v);
+                        let _ = idx.delete_nonnull_marker(old.doc_id);
+                    }
+                    _ => {
+                        let _ = idx.delete_null_marker(old.doc_id);
+                    }
+                }
+            }
+        }
+
         self.forward_store.insert(doc_id, &doc)?;
 
         // Update invert indexes
         for (field_name, idx) in &self.invert_indexes {
-            if let Some(val) = doc.fields.get(field_name) {
-                if !val.is_null() {
+            match doc.fields.get(field_name) {
+                Some(val) if !val.is_null() => {
+                    idx.insert_nonnull_marker(doc_id)?;
                     idx.insert(doc_id, val)?;
                 }
-            }
+                _ => {
+                    idx.insert_null_marker(doc_id)?;
+                }
+            };
         }
 
         // Update in-memory vector indexes (zvec parity: writing segment uses flat vector stores).
@@ -684,9 +719,13 @@ impl WritingSegment {
         // Remove old invert index entries
         if let Some(old) = old_doc {
             for (field_name, idx) in &self.invert_indexes {
-                if let Some(val) = old.fields.get(field_name) {
-                    if !val.is_null() {
+                match old.fields.get(field_name) {
+                    Some(val) if !val.is_null() => {
                         let _ = idx.delete(old.doc_id, val);
+                        let _ = idx.delete_nonnull_marker(old.doc_id);
+                    }
+                    _ => {
+                        let _ = idx.delete_null_marker(old.doc_id);
                     }
                 }
             }
@@ -732,6 +771,87 @@ impl WritingSegment {
         }).collect()
     }
 
+    /// Scan doc_ids in the writing segment that match `filter` (or all docs if `filter` is None),
+    /// returning at most `limit` doc_ids in doc_id order.
+    pub fn scan_filter_ids_limit(
+        &self,
+        filter: Option<&FilterExpr>,
+        deleted: &roaring::RoaringTreemap,
+        limit: usize,
+    ) -> Vec<u64> {
+        if limit == 0 {
+            return Vec::new();
+        }
+
+        let Some(expr) = filter else {
+            let mut out: Vec<u64> = Vec::new();
+            let docs = self.docs.read();
+            for (doc_id, _) in docs.iter() {
+                if deleted.contains(*doc_id) {
+                    continue;
+                }
+                out.push(*doc_id);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            return out;
+        };
+
+        let plan = self.invert_prefilter_plan(expr).unwrap_or_else(|_| InvertPrefilterPlan::none());
+        let allowlist = plan.allowlist;
+        let exact = plan.exact;
+        let needs_eval = !exact;
+
+        let docs_guard = self.docs.read();
+        let pos_guard = self.doc_positions.read();
+
+        let mut out: Vec<u64> = Vec::new();
+
+        if let Some(al) = allowlist.as_ref() {
+            for doc_id in al.iter() {
+                if deleted.contains(doc_id) {
+                    continue;
+                }
+                if !needs_eval {
+                    out.push(doc_id);
+                    if out.len() >= limit {
+                        break;
+                    }
+                    continue;
+                }
+                let Some(pos) = pos_guard.get(&doc_id).copied() else {
+                    continue;
+                };
+                let Some((_, doc)) = docs_guard.get(pos) else {
+                    continue;
+                };
+                if DocFilterEvaluator::passes(expr, doc, Some(deleted)) {
+                    out.push(doc_id);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            return out;
+        }
+
+        // No allowlist — fall back to full scan.
+        for (doc_id, doc) in docs_guard.iter() {
+            if deleted.contains(*doc_id) {
+                continue;
+            }
+            if DocFilterEvaluator::passes(expr, doc, Some(deleted)) {
+                out.push(*doc_id);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        out
+    }
+
     /// Get a doc by doc_id
     pub fn get_doc(&self, doc_id: u64) -> Option<Doc> {
         let pos = self.doc_positions.read().get(&doc_id).copied()?;
@@ -752,8 +872,24 @@ impl WritingSegment {
             lookup_prefix: &dyn Fn(&str, &str) -> ZResult<Option<roaring::RoaringTreemap>>,
             lookup_suffix: &dyn Fn(&str, &str) -> ZResult<Option<roaring::RoaringTreemap>>,
             lookup_array_len: &dyn Fn(&str, finch_types::CompareOp, u32) -> ZResult<Option<roaring::RoaringTreemap>>,
+            lookup_is_null: &dyn Fn(&str) -> ZResult<Option<roaring::RoaringTreemap>>,
+            lookup_is_not_null: &dyn Fn(&str) -> ZResult<Option<roaring::RoaringTreemap>>,
         ) -> ZResult<InvertPrefilterPlan> {
             match expr {
+                FilterExpr::AlwaysTrue => Ok(InvertPrefilterPlan { allowlist: None, exact: true }),
+                FilterExpr::AlwaysFalse => Ok(InvertPrefilterPlan { allowlist: Some(roaring::RoaringTreemap::new()), exact: true }),
+                FilterExpr::IsNull(field) => {
+                    let Some(bm) = lookup_is_null(field)? else {
+                        return Ok(InvertPrefilterPlan::none());
+                    };
+                    Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                }
+                FilterExpr::IsNotNull(field) => {
+                    let Some(bm) = lookup_is_not_null(field)? else {
+                        return Ok(InvertPrefilterPlan::none());
+                    };
+                    Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                }
                 FilterExpr::Compare { field, op, value } => {
                     match op {
                         finch_types::CompareOp::Equal => {
@@ -791,6 +927,18 @@ impl WritingSegment {
                 }
                 FilterExpr::ArrayLengthCompare { field, op, len } => {
                     let Some(bm) = lookup_array_len(field, *op, *len)? else {
+                        return Ok(InvertPrefilterPlan::none());
+                    };
+                    Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                }
+                FilterExpr::HasPrefix { field, prefix } => {
+                    let Some(bm) = lookup_prefix(field, prefix.as_str())? else {
+                        return Ok(InvertPrefilterPlan::none());
+                    };
+                    Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                }
+                FilterExpr::HasSuffix { field, suffix } => {
+                    let Some(bm) = lookup_suffix(field, suffix.as_str())? else {
                         return Ok(InvertPrefilterPlan::none());
                     };
                     Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
@@ -845,8 +993,28 @@ impl WritingSegment {
                     Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
                 }
                 FilterExpr::And(a, b) => {
-                    let pa = plan_for(a, lookup_eq, lookup_lt, lookup_gt, lookup_prefix, lookup_suffix, lookup_array_len)?;
-                    let pb = plan_for(b, lookup_eq, lookup_lt, lookup_gt, lookup_prefix, lookup_suffix, lookup_array_len)?;
+                    let pa = plan_for(
+                        a,
+                        lookup_eq,
+                        lookup_lt,
+                        lookup_gt,
+                        lookup_prefix,
+                        lookup_suffix,
+                        lookup_array_len,
+                        lookup_is_null,
+                        lookup_is_not_null,
+                    )?;
+                    let pb = plan_for(
+                        b,
+                        lookup_eq,
+                        lookup_lt,
+                        lookup_gt,
+                        lookup_prefix,
+                        lookup_suffix,
+                        lookup_array_len,
+                        lookup_is_null,
+                        lookup_is_not_null,
+                    )?;
 
                     let allowlist = match (pa.allowlist, pb.allowlist) {
                         (None, None) => None,
@@ -860,8 +1028,28 @@ impl WritingSegment {
                     Ok(InvertPrefilterPlan { allowlist, exact: pa.exact && pb.exact })
                 }
                 FilterExpr::Or(a, b) => {
-                    let pa = plan_for(a, lookup_eq, lookup_lt, lookup_gt, lookup_prefix, lookup_suffix, lookup_array_len)?;
-                    let pb = plan_for(b, lookup_eq, lookup_lt, lookup_gt, lookup_prefix, lookup_suffix, lookup_array_len)?;
+                    let pa = plan_for(
+                        a,
+                        lookup_eq,
+                        lookup_lt,
+                        lookup_gt,
+                        lookup_prefix,
+                        lookup_suffix,
+                        lookup_array_len,
+                        lookup_is_null,
+                        lookup_is_not_null,
+                    )?;
+                    let pb = plan_for(
+                        b,
+                        lookup_eq,
+                        lookup_lt,
+                        lookup_gt,
+                        lookup_prefix,
+                        lookup_suffix,
+                        lookup_array_len,
+                        lookup_is_null,
+                        lookup_is_not_null,
+                    )?;
                     match (pa.allowlist, pb.allowlist) {
                         (Some(mut x), Some(y)) => {
                             x |= y;
@@ -921,7 +1109,8 @@ impl WritingSegment {
                     }
 
                     if pc == 0 {
-                        let Some(bm) = lookup_eq(field, &Value::String(pattern.clone()))? else {
+                        let unescaped = unescape(pattern);
+                        let Some(bm) = lookup_eq(field, &Value::String(unescaped))? else {
                             return Ok(InvertPrefilterPlan::none());
                         };
                         return Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true });
@@ -1022,6 +1211,16 @@ impl WritingSegment {
             }
         };
 
+        let lookup_is_null = |field: &str| -> ZResult<Option<roaring::RoaringTreemap>> {
+            let Some(idx) = self.invert_indexes.get(field) else { return Ok(None); };
+            idx.lookup_is_null().map(Some)
+        };
+
+        let lookup_is_not_null = |field: &str| -> ZResult<Option<roaring::RoaringTreemap>> {
+            let Some(idx) = self.invert_indexes.get(field) else { return Ok(None); };
+            idx.lookup_is_not_null().map(Some)
+        };
+
         plan_for(
             expr,
             &lookup_eq,
@@ -1030,6 +1229,8 @@ impl WritingSegment {
             &lookup_prefix,
             &lookup_suffix,
             &lookup_array_len,
+            &lookup_is_null,
+            &lookup_is_not_null,
         )
     }
 
@@ -1281,6 +1482,9 @@ impl WritingSegment {
     pub fn dump(&self, base_path: &Path) -> ZResult<WrittenSegmentMeta> {
         let seg_path = base_path.join(format!("seg_{}", self.id));
         std::fs::create_dir_all(&seg_path).map_err(|e| Status::io_error(e.to_string()))?;
+        // Best-effort crash safety: persist the segment directory entry.
+        sync_dir_best_effort(&seg_path);
+        sync_dir_best_effort(base_path);
 
         let forward_path = seg_path.join("forward.arrow");
         self.forward_store.dump_to_ipc(&forward_path)?;
@@ -1310,6 +1514,89 @@ impl WritingSegment {
             invert_paths,
         })
     }
+
+    /// Drop (close) all RocksDB-backed invert index handles for this writing segment.
+    ///
+    /// This is used during flush/DDL paths to avoid having multiple writable
+    /// RocksDB instances open concurrently (which can fail under sandboxed
+    /// environments with strict file-lock limits).
+    pub(crate) fn drop_invert_indexes(&mut self) {
+        self.invert_indexes.clear();
+    }
+
+    /// Re-open invert indexes for this writing segment from the on-disk layout.
+    ///
+    /// Only used as a best-effort rollback if a flush/DDL operation fails after
+    /// dropping invert index handles.
+    pub(crate) fn reopen_invert_indexes(&mut self, invert_base_path: &Path) -> ZResult<()> {
+        if !self.invert_indexes.is_empty() {
+            return Ok(());
+        }
+
+        let seg_path = invert_base_path.join(format!("seg_{}", self.id));
+        fs::create_dir_all(&seg_path).map_err(|e| Status::io_error(e.to_string()))?;
+        sync_dir_best_effort(&seg_path);
+        sync_dir_best_effort(invert_base_path);
+
+        for field in self.schema.inverted_index_fields() {
+            let Some(finch_types::IndexParams::Invert(params)) = field.index_params.as_ref() else {
+                continue;
+            };
+            let path = seg_path.join(format!("{}_invert", field.name));
+            let idx = InvertIndex::open(&path, field.name.clone(), field.data_type, params.clone())?;
+            self.invert_indexes.insert(field.name.clone(), idx);
+        }
+        Ok(())
+    }
+
+    /// Apply a new schema to this writing segment without re-opening invert index DBs.
+    ///
+    /// This is primarily used when schema changes only affect vector index params
+    /// (e.g. switching metric/quantize/index family). Writing segments always use
+    /// in-memory flat searchers, but they must use the *current* metric/quantize
+    /// settings to match persisted/indexed behavior.
+    pub(crate) fn apply_schema_update(&mut self, schema: CollectionSchema) -> ZResult<()> {
+        self.schema = schema.clone();
+
+        let (mut dense, mut b32, mut b64, mut sparse) = Self::init_vector_indexes(&schema)?;
+
+        // Rebuild in-memory vector stores from buffered docs to keep results
+        // consistent if the writing segment is non-empty.
+        let docs = self.docs.read();
+        for (doc_id, doc) in docs.iter() {
+            for (field, idx) in dense.iter_mut() {
+                if let Some(v) = doc.get_vec_f32(field) {
+                    let _ = idx.add(*doc_id, v);
+                }
+            }
+            for (field, idx) in b32.iter_mut() {
+                if let Some(v) = doc.get_vec_u32(field) {
+                    let _ = idx.add(*doc_id, v);
+                }
+            }
+            for (field, idx) in b64.iter_mut() {
+                if let Some(v) = doc.get_vec_u64(field) {
+                    let _ = idx.add(*doc_id, v);
+                }
+            }
+            for (field, idx) in sparse.iter_mut() {
+                if let Some((indices, values)) = doc.get_sparse_f32(field) {
+                    let sv = SparseVector::new(indices.to_vec(), values.to_vec());
+                    let _ = idx.add(*doc_id, &sv);
+                }
+            }
+        }
+
+        self.dense_indexes = dense;
+        self.binary32_indexes = b32;
+        self.binary64_indexes = b64;
+        self.sparse_indexes = sparse;
+        Ok(())
+    }
+}
+
+fn sync_dir_best_effort(path: &Path) {
+    let _ = std::fs::File::open(path).and_then(|d| d.sync_all());
 }
 
 #[cfg(test)]

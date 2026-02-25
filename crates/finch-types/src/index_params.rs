@@ -120,7 +120,8 @@ pub struct InvertIndexParams {
 impl Default for InvertIndexParams {
     fn default() -> Self {
         InvertIndexParams {
-            enable_range_optimization: true,
+            // zvec defaults: range optimization disabled unless requested.
+            enable_range_optimization: false,
             enable_extended_wildcard: false,
         }
     }

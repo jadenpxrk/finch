@@ -2,12 +2,14 @@
 
 use std::path::Path;
 use std::fs;
+use std::path::PathBuf;
 use rocksdb::{DB, Options, checkpoint::Checkpoint};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use finch_types::{Status, ZResult};
 
 pub struct RocksDbIdMap {
     db: DB,
+    path: PathBuf,
 }
 
 impl RocksDbIdMap {
@@ -16,14 +18,18 @@ impl RocksDbIdMap {
         opts.create_if_missing(true);
         opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
         let db = DB::open(&opts, path).map_err(|e| Status::io_error(e.to_string()))?;
-        Ok(RocksDbIdMap { db })
+        Ok(RocksDbIdMap { db, path: path.to_path_buf() })
     }
 
     pub fn open_read_only(path: &Path) -> ZResult<Self> {
         let mut opts = Options::default();
         let db = DB::open_for_read_only(&opts, path, false)
             .map_err(|e| Status::io_error(e.to_string()))?;
-        Ok(RocksDbIdMap { db })
+        Ok(RocksDbIdMap { db, path: path.to_path_buf() })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn insert(&self, pk: &str, doc_id: u64) -> ZResult<()> {

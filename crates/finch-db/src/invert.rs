@@ -8,6 +8,8 @@ use finch_types::{DataType, InvertIndexParams, Status, Value, ZResult};
 const NS_TERMS: u8 = 1;
 const NS_REVERSED_TERMS: u8 = 2;
 const NS_ARRAY_LEN: u8 = 3;
+const NS_NULL: u8 = 4;
+const NS_NONNULL: u8 = 5;
 const VALUE_DELIM: u8 = 0;
 
 fn array_element_type(dt: DataType) -> Option<DataType> {
@@ -149,6 +151,13 @@ fn encode_full_key(field: &str, namespace: u8, dt: DataType, value: &Value, doc_
     Some(key)
 }
 
+fn encode_marker_key(field: &str, namespace: u8, doc_id: u64) -> Vec<u8> {
+    let mut key = encode_header(field, namespace);
+    key.push(VALUE_DELIM);
+    key.extend_from_slice(&doc_id.to_be_bytes());
+    key
+}
+
 fn namespace_prefix(field: &str, namespace: u8) -> Vec<u8> {
     encode_header(field, namespace)
 }
@@ -224,6 +233,28 @@ impl InvertIndex {
         } else {
             self.delete_scalar(doc_id, value)
         }
+    }
+
+    pub fn insert_null_marker(&self, doc_id: u64) -> ZResult<()> {
+        let key = encode_marker_key(&self.field_name, NS_NULL, doc_id);
+        self.db.put(&key, b"").map_err(|e| Status::io_error(e.to_string()))
+    }
+
+    pub fn delete_null_marker(&self, doc_id: u64) -> ZResult<()> {
+        let key = encode_marker_key(&self.field_name, NS_NULL, doc_id);
+        let _ = self.db.delete(&key);
+        Ok(())
+    }
+
+    pub fn insert_nonnull_marker(&self, doc_id: u64) -> ZResult<()> {
+        let key = encode_marker_key(&self.field_name, NS_NONNULL, doc_id);
+        self.db.put(&key, b"").map_err(|e| Status::io_error(e.to_string()))
+    }
+
+    pub fn delete_nonnull_marker(&self, doc_id: u64) -> ZResult<()> {
+        let key = encode_marker_key(&self.field_name, NS_NONNULL, doc_id);
+        let _ = self.db.delete(&key);
+        Ok(())
     }
 
     fn insert_scalar(&self, doc_id: u64, value: &Value) -> ZResult<()> {
@@ -470,6 +501,40 @@ impl InvertIndex {
             let doc_id = u64::from_be_bytes(doc_id_bytes);
             bitmap.insert(doc_id);
         }
+        Ok(bitmap)
+    }
+
+    pub fn lookup_is_null(&self) -> ZResult<RoaringTreemap> {
+        self.lookup_marker(NS_NULL)
+    }
+
+    pub fn lookup_is_not_null(&self) -> ZResult<RoaringTreemap> {
+        self.lookup_marker(NS_NONNULL)
+    }
+
+    fn lookup_marker(&self, namespace: u8) -> ZResult<RoaringTreemap> {
+        let mut prefix = encode_header(&self.field_name, namespace);
+        prefix.push(VALUE_DELIM);
+        let mut bitmap = RoaringTreemap::new();
+
+        let iter = self
+            .db
+            .iterator(rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward));
+        for item in iter {
+            let (k, _) = item.map_err(|e| Status::io_error(e.to_string()))?;
+            if !k.starts_with(&prefix) {
+                break;
+            }
+            if k.len() < prefix.len() + 8 {
+                continue;
+            }
+            let Ok(doc_id_bytes): Result<[u8; 8], _> = k[k.len() - 8..].try_into() else {
+                continue;
+            };
+            let doc_id = u64::from_be_bytes(doc_id_bytes);
+            bitmap.insert(doc_id);
+        }
+
         Ok(bitmap)
     }
 
@@ -997,7 +1062,10 @@ mod tests {
             &path,
             "n".to_string(),
             DataType::Int32,
-            InvertIndexParams::default(),
+            InvertIndexParams {
+                enable_range_optimization: true,
+                enable_extended_wildcard: false,
+            },
         )
         .unwrap();
 
@@ -1069,7 +1137,10 @@ mod tests {
             &path,
             "xs".to_string(),
             DataType::ArrayInt32,
-            InvertIndexParams::default(),
+            InvertIndexParams {
+                enable_range_optimization: true,
+                enable_extended_wildcard: false,
+            },
         )
         .unwrap();
 

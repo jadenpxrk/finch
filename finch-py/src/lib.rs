@@ -1,31 +1,47 @@
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
 
 mod types;
 mod schema;
 mod doc;
 mod collection;
+mod stats;
 
 use types::*;
 use schema::*;
 use doc::*;
 use collection::*;
+use stats::*;
 
 /// finch Python bindings module
 #[pymodule]
 fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Allow importing `finch._finch.*` submodules (zvec-style layout) by
+    // marking this extension module as a package.
+    m.add("__path__", PyList::empty_bound(m.py()))?;
+
+    let parent_name: String = m.getattr("__name__")?.extract()?;
+
     // Type enums — added both to main module and typing submodule
     m.add_class::<PyDataType>()?;
     m.add_class::<PyIndexType>()?;
     m.add_class::<PyMetricType>()?;
     m.add_class::<PyQuantizeType>()?;
     m.add_class::<PyStatusCode>()?;
+    m.add_class::<PyLogType>()?;
+    m.add_class::<PyLogLevel>()?;
+    m.add_class::<PyStatus>()?;
 
-    let typing = PyModule::new_bound(m.py(), "typing")?;
+    let typing_name = format!("{parent_name}.typing");
+    let typing = PyModule::new_bound(m.py(), &typing_name)?;
     typing.add_class::<PyDataType>()?;
     typing.add_class::<PyIndexType>()?;
     typing.add_class::<PyMetricType>()?;
     typing.add_class::<PyQuantizeType>()?;
     typing.add_class::<PyStatusCode>()?;
+    typing.add_class::<PyLogType>()?;
+    typing.add_class::<PyLogLevel>()?;
+    typing.add_class::<PyStatus>()?;
     m.add_submodule(&typing)?;
 
     // Schema types
@@ -38,26 +54,56 @@ fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFlatIndexParam>()?;
     m.add_class::<PyInvertIndexParam>()?;
 
+    // Option objects (zvec-ish parity)
+    m.add_class::<PyIndexOption>()?;
+    m.add_class::<PyOptimizeOption>()?;
+    m.add_class::<PyAddColumnOption>()?;
+    m.add_class::<PyAlterColumnOption>()?;
+
     // Query params
     m.add_class::<PyQueryParam>()?;
     m.add_class::<PyCollectionOption>()?;
 
     // Doc
     m.add_class::<PyDoc>()?;
+    // zvec-style alias: `_Doc`
+    m.add("_Doc", m.getattr("PyDoc")?)?;
     m.add_class::<PyVectorQuery>()?;
+    // zvec-style alias: `_VectorQuery`
+    m.add("_VectorQuery", m.getattr("PyVectorQuery")?)?;
     m.add_class::<PyGroupResult>()?;
+
+    // zvec-style param submodule: `_zvec.param._VectorQuery` equivalent
+    let param_name = format!("{parent_name}.param");
+    let param = PyModule::new_bound(m.py(), &param_name)?;
+    param.add_class::<PyVectorQuery>()?;
+    param.add("_VectorQuery", param.getattr("PyVectorQuery")?)?;
+    param.add_class::<PyQueryParam>()?;
+    m.add_submodule(&param)?;
+
+    // Ensure submodules are importable via `import finch._finch.param` etc.
+    let sys = PyModule::import_bound(m.py(), "sys")?;
+    let modules_any = sys.getattr("modules")?;
+    let modules = modules_any.downcast::<PyDict>()?;
+    modules.set_item(typing_name, &typing)?;
+    modules.set_item(param_name, &param)?;
 
     // Collection
     m.add_class::<PyCollection>()?;
     m.add_function(wrap_pyfunction!(create_and_open, m)?)?;
     m.add_function(wrap_pyfunction!(open_collection, m)?)?;
     m.add_function(wrap_pyfunction!(init_global_config, m)?)?;
+    m.add_function(wrap_pyfunction!(init, m)?)?;
+
+    // Stats (zvec-ish parity)
+    m.add_class::<PyCollectionStats>()?;
 
     Ok(())
 }
 
 /// Create and open a new collection
 #[pyfunction(name = "create_and_open")]
+#[pyo3(signature = (path, schema, options=None))]
 fn create_and_open(
     path: &str,
     schema: &PyCollectionSchema,
@@ -68,11 +114,12 @@ fn create_and_open(
 
 /// Open an existing collection
 #[pyfunction(name = "open")]
+#[pyo3(signature = (path, option))]
 fn open_collection(
     path: &str,
-    options: Option<&PyCollectionOption>,
+    option: &PyCollectionOption,
 ) -> PyResult<PyCollection> {
-    collection::open_impl(path, options)
+    collection::open_impl(path, option)
 }
 
 /// Initialize Finch global config (zvec parity). This is best called once
@@ -132,6 +179,86 @@ fn init_global_config(
     if let Some(v) = invert_to_forward_scan_ratio { cfg.invert_to_forward_scan_ratio = v; }
     if let Some(v) = brute_force_by_keys_ratio { cfg.brute_force_by_keys_ratio = v; }
     if let Some(v) = optimize_thread_count { cfg.optimize_thread_count = v; }
+
+    finch_db::initialize_global_config(cfg)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+/// zvec-compat `init(...)` API (best-effort mapping to Finch global config).
+#[pyfunction(name = "init")]
+#[pyo3(signature = (
+    log_type=None,
+    log_level=None,
+    log_dir=None,
+    log_basename=None,
+    log_file_size=None,
+    log_overdue_days=None,
+    query_threads=None,
+    optimize_threads=None,
+    invert_to_forward_scan_ratio=None,
+    brute_force_by_keys_ratio=None,
+    memory_limit_mb=None,
+    wal_flush_every_docs=None,
+    wal_fsync_every_docs=None
+))]
+fn init(
+    log_type: Option<PyLogType>,
+    log_level: Option<PyLogLevel>,
+    log_dir: Option<String>,
+    log_basename: Option<String>,
+    log_file_size: Option<u32>,
+    log_overdue_days: Option<u32>,
+    query_threads: Option<u32>,
+    optimize_threads: Option<u32>,
+    invert_to_forward_scan_ratio: Option<f32>,
+    brute_force_by_keys_ratio: Option<f32>,
+    memory_limit_mb: Option<u64>,
+    wal_flush_every_docs: Option<u32>,
+    wal_fsync_every_docs: Option<u32>,
+) -> PyResult<()> {
+    use pyo3::exceptions::PyRuntimeError;
+
+    let mut cfg = finch_types::GlobalConfigData::default();
+
+    if let Some(v) = log_type {
+        cfg.log_to_file = matches!(v, PyLogType::File);
+    }
+    if let Some(v) = log_level {
+        cfg.log_level = v.into();
+    }
+    if let Some(v) = log_dir {
+        cfg.log_dir = v;
+    }
+    if let Some(v) = log_basename {
+        cfg.log_basename = v;
+    }
+    if let Some(v) = log_file_size {
+        cfg.log_file_size_mb = v;
+    }
+    if let Some(v) = log_overdue_days {
+        cfg.log_overdue_days = v;
+    }
+    if let Some(v) = query_threads {
+        cfg.query_thread_count = v;
+    }
+    if let Some(v) = optimize_threads {
+        cfg.optimize_thread_count = v;
+    }
+    if let Some(v) = invert_to_forward_scan_ratio {
+        cfg.invert_to_forward_scan_ratio = v;
+    }
+    if let Some(v) = brute_force_by_keys_ratio {
+        cfg.brute_force_by_keys_ratio = v;
+    }
+    if let Some(v) = memory_limit_mb {
+        cfg.memory_limit_bytes = v.saturating_mul(1024 * 1024);
+    }
+    if let Some(v) = wal_flush_every_docs {
+        cfg.wal_flush_every_docs = v;
+    }
+    if let Some(v) = wal_fsync_every_docs {
+        cfg.wal_fsync_every_docs = v;
+    }
 
     finch_db::initialize_global_config(cfg)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))

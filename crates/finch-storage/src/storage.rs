@@ -27,11 +27,21 @@ impl FileStorage {
     pub fn new(base_path: impl AsRef<Path>) -> ZResult<Self> {
         let path = base_path.as_ref().to_path_buf();
         fs::create_dir_all(&path).map_err(|e| Status::io_error(e.to_string()))?;
+        // Best-effort crash safety for directory creation: sync the new dir
+        // and its parent (where the directory entry lives).
+        Self::sync_dir_best_effort(&path);
+        if let Some(parent) = path.parent() {
+            Self::sync_dir_best_effort(parent);
+        }
         Ok(FileStorage { base_path: path })
     }
 
     fn segment_path(&self, segment_id: &str) -> PathBuf {
         self.base_path.join(segment_id)
+    }
+
+    fn sync_dir_best_effort(path: &Path) {
+        let _ = fs::File::open(path).and_then(|d| d.sync_all());
     }
 }
 
@@ -49,7 +59,16 @@ impl StorageSegment for FileStorage {
 
     fn write(&mut self, segment_id: &str, data: &[u8]) -> ZResult<()> {
         let path = self.segment_path(segment_id);
-        fs::write(&path, data).map_err(|e| Status::io_error(e.to_string()))
+        let tmp_path = self.segment_path(&format!("{}.tmp", segment_id));
+        fs::write(&tmp_path, data).map_err(|e| Status::io_error(e.to_string()))?;
+
+        // Crash safety: sync file, then rename, then sync directory.
+        if let Ok(f) = fs::File::open(&tmp_path) {
+            let _ = f.sync_all();
+        }
+        fs::rename(&tmp_path, &path).map_err(|e| Status::io_error(e.to_string()))?;
+        Self::sync_dir_best_effort(&self.base_path);
+        Ok(())
     }
 
     fn append(&mut self, segment_id: &str, data: &[u8]) -> ZResult<()> {
@@ -77,6 +96,7 @@ impl StorageSegment for FileStorage {
         let path = self.segment_path(segment_id);
         if path.exists() {
             fs::remove_file(&path).map_err(|e| Status::io_error(e.to_string()))?;
+            Self::sync_dir_best_effort(&self.base_path);
         }
         Ok(())
     }

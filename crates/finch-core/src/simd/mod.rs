@@ -26,6 +26,7 @@ pub fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
     {
         return unsafe { aarch64::neon::l2_f32(a, b) };
     }
+    #[cfg(not(target_arch = "aarch64"))]
     scalar::l2_f32_scalar(a, b)
 }
 
@@ -45,6 +46,7 @@ pub fn ip_f32(a: &[f32], b: &[f32]) -> f32 {
     {
         return unsafe { aarch64::neon::ip_f32(a, b) };
     }
+    #[cfg(not(target_arch = "aarch64"))]
     scalar::ip_f32_scalar(a, b)
 }
 
@@ -64,6 +66,7 @@ pub fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
     {
         return unsafe { aarch64::neon::cosine_f32(a, b) };
     }
+    #[cfg(not(target_arch = "aarch64"))]
     scalar::cosine_f32_scalar(a, b)
 }
 

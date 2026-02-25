@@ -16,7 +16,7 @@ impl DocFilterEvaluator {
                 return false;
             }
         }
-        eval_expr(filter, doc)
+        eval_expr(filter, doc).is_true()
     }
 
     /// Evaluate a filter against a bitmap of candidates (within-segment u32 doc_ids)
@@ -36,7 +36,7 @@ impl DocFilterEvaluator {
             }
 
             if let Some(doc) = doc_fetch(doc_id_u64) {
-                if eval_expr(filter, &doc) {
+                if eval_expr(filter, &doc).is_true() {
                     result.insert(doc_id);
                 }
             }
@@ -45,29 +45,86 @@ impl DocFilterEvaluator {
     }
 }
 
-fn eval_expr(filter: &FilterExpr, doc: &Doc) -> bool {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Truth {
+    True,
+    False,
+    Unknown,
+}
+
+impl Truth {
+    fn is_true(self) -> bool {
+        matches!(self, Truth::True)
+    }
+}
+
+fn truth_not(v: Truth) -> Truth {
+    match v {
+        Truth::True => Truth::False,
+        Truth::False => Truth::True,
+        Truth::Unknown => Truth::Unknown,
+    }
+}
+
+fn truth_and(a: Truth, b: Truth) -> Truth {
+    match (a, b) {
+        (Truth::False, _) | (_, Truth::False) => Truth::False,
+        (Truth::True, Truth::True) => Truth::True,
+        _ => Truth::Unknown,
+    }
+}
+
+fn truth_or(a: Truth, b: Truth) -> Truth {
+    match (a, b) {
+        (Truth::True, _) | (_, Truth::True) => Truth::True,
+        (Truth::False, Truth::False) => Truth::False,
+        _ => Truth::Unknown,
+    }
+}
+
+// SQL-ish 3-valued logic (zvec parity for NULL handling):
+// - predicates on NULL/missing values evaluate to Unknown
+// - Unknown is treated as non-matching at the top level
+// - NOT Unknown stays Unknown
+fn eval_expr(filter: &FilterExpr, doc: &Doc) -> Truth {
     match filter {
-        FilterExpr::AlwaysTrue => true,
+        FilterExpr::AlwaysTrue => Truth::True,
+        FilterExpr::AlwaysFalse => Truth::False,
         FilterExpr::Compare { field, op, value } => {
             let doc_val = doc.fields.get(field);
             match doc_val {
-                None | Some(Value::Null) => false,
-                Some(v) => compare_values(v, op, value),
+                None | Some(Value::Null) => Truth::Unknown,
+                Some(_) if value.is_null() => Truth::Unknown,
+                Some(v) => {
+                    if compare_values(v, op, value) {
+                        Truth::True
+                    } else {
+                        Truth::False
+                    }
+                }
             }
         }
-        FilterExpr::And(a, b) => eval_expr(a, doc) && eval_expr(b, doc),
-        FilterExpr::Or(a, b) => eval_expr(a, doc) || eval_expr(b, doc),
-        FilterExpr::Not(inner) => !eval_expr(inner, doc),
+        FilterExpr::And(a, b) => truth_and(eval_expr(a, doc), eval_expr(b, doc)),
+        FilterExpr::Or(a, b) => truth_or(eval_expr(a, doc), eval_expr(b, doc)),
+        FilterExpr::Not(inner) => truth_not(eval_expr(inner, doc)),
         FilterExpr::IsNull(field) => {
-            doc.fields.get(field).map(|v| v.is_null()).unwrap_or(true)
+            if doc.fields.get(field).map(|v| v.is_null()).unwrap_or(true) {
+                Truth::True
+            } else {
+                Truth::False
+            }
         }
         FilterExpr::IsNotNull(field) => {
-            doc.fields.get(field).map(|v| !v.is_null()).unwrap_or(false)
+            if doc.fields.get(field).map(|v| !v.is_null()).unwrap_or(false) {
+                Truth::True
+            } else {
+                Truth::False
+            }
         }
         FilterExpr::ArrayLengthCompare { field, op, len } => {
-            let Some(v) = doc.fields.get(field) else { return false; };
+            let Some(v) = doc.fields.get(field) else { return Truth::Unknown; };
             if v.is_null() {
-                return false;
+                return Truth::Unknown;
             }
             let actual_len: Option<u32> = match v {
                 Value::ArrayBinary(items) => Some(items.len() as u32),
@@ -81,50 +138,98 @@ fn eval_expr(filter: &FilterExpr, doc: &Doc) -> bool {
                 Value::ArrayF64(items) => Some(items.len() as u32),
                 _ => None,
             };
-            let Some(actual) = actual_len else { return false; };
-            compare_f64(actual as f64, op, *len as f64)
+            let Some(actual) = actual_len else { return Truth::False; };
+            if compare_f64(actual as f64, op, *len as f64) {
+                Truth::True
+            } else {
+                Truth::False
+            }
         }
         FilterExpr::InList { field, values, negated } => {
-            let Some(doc_val) = doc.fields.get(field) else { return false; };
+            let Some(doc_val) = doc.fields.get(field) else { return Truth::Unknown; };
             if doc_val.is_null() {
-                return false;
+                return Truth::Unknown;
             }
-            let is_in = values
-                .iter()
-                .any(|v| compare_values(doc_val, &CompareOp::Equal, v));
-            if *negated { !is_in } else { is_in }
+            let mut has_null = false;
+            for v in values {
+                if v.is_null() {
+                    has_null = true;
+                    continue;
+                }
+                if compare_values(doc_val, &CompareOp::Equal, v) {
+                    return if *negated { Truth::False } else { Truth::True };
+                }
+            }
+
+            let base = if has_null { Truth::Unknown } else { Truth::False };
+            if *negated { truth_not(base) } else { base }
         }
         FilterExpr::HasPrefix { field, prefix } => {
-            doc.fields.get(field)
-                .and_then(|v| v.as_str())
+            let Some(v) = doc.fields.get(field) else { return Truth::Unknown; };
+            if v.is_null() {
+                return Truth::Unknown;
+            }
+            if v.as_str()
                 .map(|s| s.starts_with(prefix.as_str()))
                 .unwrap_or(false)
+            {
+                Truth::True
+            } else {
+                Truth::False
+            }
         }
         FilterExpr::HasSuffix { field, suffix } => {
-            doc.fields.get(field)
-                .and_then(|v| v.as_str())
+            let Some(v) = doc.fields.get(field) else { return Truth::Unknown; };
+            if v.is_null() {
+                return Truth::Unknown;
+            }
+            if v.as_str()
                 .map(|s| s.ends_with(suffix.as_str()))
                 .unwrap_or(false)
+            {
+                Truth::True
+            } else {
+                Truth::False
+            }
         }
         FilterExpr::LikePattern { field, pattern } => {
-            doc.fields
-                .get(field)
-                .and_then(|v| v.as_str())
+            let Some(v) = doc.fields.get(field) else { return Truth::Unknown; };
+            if v.is_null() {
+                return Truth::Unknown;
+            }
+            if v.as_str()
                 .map(|s| sql_like_match(s, pattern))
                 .unwrap_or(false)
+            {
+                Truth::True
+            } else {
+                Truth::False
+            }
         }
         FilterExpr::ContainAll { field, values } => {
             let doc_val = doc.fields.get(field);
             match doc_val {
-                Some(v) => values.iter().all(|needle| array_contains(v, needle)),
-                None => false,
+                None | Some(Value::Null) => Truth::Unknown,
+                Some(v) => {
+                    if values.iter().all(|needle| array_contains(v, needle)) {
+                        Truth::True
+                    } else {
+                        Truth::False
+                    }
+                }
             }
         }
         FilterExpr::ContainAny { field, values } => {
             let doc_val = doc.fields.get(field);
             match doc_val {
-                Some(v) => values.iter().any(|needle| array_contains(v, needle)),
-                None => false,
+                None | Some(Value::Null) => Truth::Unknown,
+                Some(v) => {
+                    if values.iter().any(|needle| array_contains(v, needle)) {
+                        Truth::True
+                    } else {
+                        Truth::False
+                    }
+                }
             }
         }
     }
@@ -167,6 +272,7 @@ fn array_contains(array: &Value, needle: &Value) -> bool {
 }
 
 fn sql_like_match(text: &str, pattern: &str) -> bool {
+    // zvec parity: support `\` escaping for `%` and `_` (and any next char).
     let t: Vec<char> = text.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
     let m = t.len();
@@ -174,19 +280,46 @@ fn sql_like_match(text: &str, pattern: &str) -> bool {
 
     let mut dp = vec![vec![false; n + 1]; m + 1];
     dp[0][0] = true;
-    for j in 1..=n {
-        if p[j - 1] == '%' {
-            dp[0][j] = dp[0][j - 1];
-        }
-    }
 
-    for i in 1..=m {
-        for j in 1..=n {
-            let pj = p[j - 1];
-            if pj == '%' {
-                dp[i][j] = dp[i][j - 1] || dp[i - 1][j];
-            } else if pj == '_' || pj == t[i - 1] {
-                dp[i][j] = dp[i - 1][j - 1];
+    for i in 0..=m {
+        for j in 0..=n {
+            if !dp[i][j] || j == n {
+                continue;
+            }
+
+            let pj = p[j];
+            match pj {
+                '%' => {
+                    // Match empty.
+                    dp[i][j + 1] = true;
+                    // Match one char.
+                    if i < m {
+                        dp[i + 1][j] = true;
+                    }
+                }
+                '_' => {
+                    if i < m {
+                        dp[i + 1][j + 1] = true;
+                    }
+                }
+                '\\' => {
+                    if j + 1 < n {
+                        let lit = p[j + 1];
+                        if i < m && t[i] == lit {
+                            dp[i + 1][j + 2] = true;
+                        }
+                    } else {
+                        // Trailing '\' — treat as matching literal '\' if present.
+                        if i < m && t[i] == '\\' {
+                            dp[i + 1][j + 1] = true;
+                        }
+                    }
+                }
+                lit => {
+                    if i < m && t[i] == lit {
+                        dp[i + 1][j + 1] = true;
+                    }
+                }
             }
         }
     }
@@ -250,5 +383,31 @@ fn to_f64(v: &Value) -> Option<f64> {
         Value::F16(x) => Some(x.to_f32() as f64),
         Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqlengine::parser::parse_filter;
+
+    #[test]
+    fn test_like_escape_semantics_match_zvec() {
+        let mut doc = Doc::new("a");
+        doc.doc_id = 1;
+        doc.fields.insert("name".to_string(), Value::String("user-%22".to_string()));
+        doc.fields.insert("name2".to_string(), Value::String("user-_22".to_string()));
+
+        // Escaped '%' matches literal '%'.
+        let expr = parse_filter("name LIKE 'user-\\%22'").unwrap();
+        assert!(DocFilterEvaluator::passes(&expr, &doc, None));
+
+        // Escaped '_' matches literal '_'.
+        let expr = parse_filter("name2 LIKE 'user-\\_22'").unwrap();
+        assert!(DocFilterEvaluator::passes(&expr, &doc, None));
+
+        // Unescaped '_' matches any single character.
+        let expr = parse_filter("name LIKE 'user-_22'").unwrap();
+        assert!(DocFilterEvaluator::passes(&expr, &doc, None));
     }
 }

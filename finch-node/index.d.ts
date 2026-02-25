@@ -2,6 +2,7 @@ export interface HnswIndexParams {
   metric: number
   m: number
   efConstruction: number
+  scalingFactor?: number
   quantize: number
 }
 
@@ -9,6 +10,7 @@ export interface IvfIndexParams {
   metric: number
   nList: number
   nIters: number
+  useSoar?: boolean
   quantize: number
 }
 
@@ -19,6 +21,7 @@ export interface FlatIndexParams {
 
 export interface InvertIndexParams {
   enableRangeOptimization?: boolean
+  enableExtendedWildcard?: boolean
 }
 
 export interface FieldSchemaOptions {
@@ -179,8 +182,36 @@ export declare enum DataType {
   Uint64 = 7,
   Float32 = 8,
   Float64 = 9,
+  Int8 = 100,
+  Int16 = 101,
+  Uint8 = 102,
+  Uint16 = 103,
+  Float16 = 104,
+  Bytes = 105,
+  VectorBinary32 = 20,
+  VectorBinary64 = 21,
+  VectorFp16 = 22,
   VectorFp32 = 23,
+  VectorFp64 = 24,
+  VectorInt4 = 25,
+  VectorInt8 = 26,
+  VectorInt16 = 27,
+  VectorBool = 120,
+  VectorInt32 = 121,
+  VectorInt64 = 122,
+  VectorUint32 = 123,
+  VectorUint64 = 124,
+  SparseFp16 = 30,
   SparseFp32 = 31,
+  ArrayBinary = 40,
+  ArrayString = 41,
+  ArrayBool = 42,
+  ArrayInt32 = 43,
+  ArrayInt64 = 44,
+  ArrayUint32 = 45,
+  ArrayUint64 = 46,
+  ArrayFp32 = 47,
+  ArrayFp64 = 48,
 }
 
 export declare enum QuantizeType {

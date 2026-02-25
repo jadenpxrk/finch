@@ -629,6 +629,7 @@ version = "0.1.0"
 dependencies = [
  "finch-db",
  "finch-types",
+ "half",
  "pyo3",
  "thiserror",
 ]

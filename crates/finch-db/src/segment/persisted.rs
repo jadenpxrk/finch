@@ -1,9 +1,9 @@
 //! Persisted (read-only, memory-mapped) segment
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use finch_types::{DataType, Doc, IndexParams, MetricType, Status, Value, ZResult};
+use finch_types::{Doc, MetricType, Status, Value, ZResult};
 use parking_lot::Mutex;
 use finch_storage::MmapForwardStore;
 use finch_core::algorithm::flat::{
@@ -276,8 +276,161 @@ impl PersistedSegment {
         })
     }
 
+    /// Open a persisted segment without opening any invert indexes.
+    ///
+    /// This is used during flush/index-build paths to avoid attempting to open
+    /// RocksDB-backed invert indexes while the same segment is still the active
+    /// writing segment (RocksDB file locks would conflict).
+    pub fn open_forward_only(meta: &WrittenSegmentMeta) -> ZResult<Self> {
+        let forward_store = Arc::new(MmapForwardStore::open(&meta.forward_path)?);
+        Ok(PersistedSegment {
+            id: meta.segment_id,
+            min_doc_id: meta.min_doc_id,
+            max_doc_id: meta.max_doc_id,
+            doc_count: meta.doc_count,
+            forward_store: parking_lot::RwLock::new(forward_store),
+            invert_indexes: parking_lot::RwLock::new(HashMap::new()),
+            vector_indexes: parking_lot::RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Populate invert indexes from `meta` (read-only).
+    pub fn load_invert_indexes(&self, meta: &WrittenSegmentMeta) -> ZResult<()> {
+        let mut invert_indexes: HashMap<String, Arc<InvertIndex>> = HashMap::new();
+        for (field_name, inv) in &meta.invert_paths {
+            if !inv.path.exists() {
+                continue;
+            }
+            let idx = InvertIndex::open_read_only(
+                &inv.path,
+                field_name.clone(),
+                inv.data_type,
+                inv.params.clone(),
+            )?;
+            invert_indexes.insert(field_name.clone(), Arc::new(idx));
+        }
+        *self.invert_indexes.write() = invert_indexes;
+        Ok(())
+    }
+
     pub fn add_vector_index(&self, field_name: String, index: VectorIndex) {
         self.vector_indexes.write().insert(field_name, Arc::new(index));
+    }
+
+    /// Return up to `limit` doc_ids (ascending) that match `filter` (or all docs if `filter` is None).
+    ///
+    /// This uses the inverted-index prefilter allowlist when available to avoid full forward scans.
+    pub fn scan_filter_ids_limit(
+        &self,
+        filter: Option<&FilterExpr>,
+        deleted: &roaring::RoaringTreemap,
+        limit: usize,
+    ) -> ZResult<Vec<u64>> {
+        const FETCH_BATCH: usize = 512;
+
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let (allowlist, exact) = match filter {
+            None => (None, true),
+            Some(expr) => {
+                let plan = self.invert_prefilter_plan(expr)?;
+                (plan.allowlist, plan.exact)
+            }
+        };
+
+        let mut out: Vec<u64> = Vec::new();
+
+        // Exact allowlist: no forward fetch needed.
+        if exact {
+            if let Some(al) = allowlist.as_ref() {
+                for doc_id in al.iter() {
+                    if deleted.contains(doc_id) {
+                        continue;
+                    }
+                    out.push(doc_id);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+                return Ok(out);
+            }
+
+            // No allowlist: walk forward store doc_ids (do not assume contiguous ranges).
+            for doc_id in self.forward_store.read().all_doc_ids() {
+                if deleted.contains(doc_id) {
+                    continue;
+                }
+                out.push(doc_id);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
+        // Non-exact allowlist: fetch + evaluate only those candidates.
+        let mut batch_ids: Vec<u64> = Vec::with_capacity(FETCH_BATCH);
+
+        let mut flush_batch = |ids: &mut Vec<u64>, out: &mut Vec<u64>| -> ZResult<()> {
+            if ids.is_empty() || out.len() >= limit {
+                ids.clear();
+                return Ok(());
+            }
+            let docs = self.fetch_docs(ids)?;
+            for (doc_id, maybe_doc) in ids.iter().zip(docs.iter()) {
+                if out.len() >= limit {
+                    break;
+                }
+                if deleted.contains(*doc_id) {
+                    continue;
+                }
+                let Some(doc) = maybe_doc else { continue; };
+                if let Some(expr) = filter {
+                    if !DocFilterEvaluator::passes(expr, doc, Some(deleted)) {
+                        continue;
+                    }
+                }
+                out.push(*doc_id);
+            }
+            ids.clear();
+            Ok(())
+        };
+
+        if let Some(al) = allowlist.as_ref() {
+            for doc_id in al.iter() {
+                if deleted.contains(doc_id) {
+                    continue;
+                }
+                batch_ids.push(doc_id);
+                if batch_ids.len() >= FETCH_BATCH {
+                    flush_batch(&mut batch_ids, &mut out)?;
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            flush_batch(&mut batch_ids, &mut out)?;
+            return Ok(out);
+        }
+
+        // No allowlist: scan forward store doc_ids in batches (do not assume contiguous ranges).
+        for doc_id in self.forward_store.read().all_doc_ids() {
+            if deleted.contains(doc_id) {
+                continue;
+            }
+            batch_ids.push(doc_id);
+            if batch_ids.len() >= FETCH_BATCH {
+                flush_batch(&mut batch_ids, &mut out)?;
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        flush_batch(&mut batch_ids, &mut out)?;
+
+        Ok(out)
     }
 
     fn invert_prefilter_plan(&self, expr: &FilterExpr) -> ZResult<InvertPrefilterPlan> {
@@ -293,8 +446,24 @@ impl PersistedSegment {
             lookup_prefix: &dyn Fn(&str, &str) -> ZResult<Option<roaring::RoaringTreemap>>,
             lookup_suffix: &dyn Fn(&str, &str) -> ZResult<Option<roaring::RoaringTreemap>>,
             lookup_array_len: &dyn Fn(&str, finch_types::CompareOp, u32) -> ZResult<Option<roaring::RoaringTreemap>>,
+            lookup_is_null: &dyn Fn(&str) -> ZResult<Option<roaring::RoaringTreemap>>,
+            lookup_is_not_null: &dyn Fn(&str) -> ZResult<Option<roaring::RoaringTreemap>>,
         ) -> ZResult<InvertPrefilterPlan> {
             match expr {
+                FilterExpr::AlwaysTrue => Ok(InvertPrefilterPlan { allowlist: None, exact: true }),
+                FilterExpr::AlwaysFalse => Ok(InvertPrefilterPlan { allowlist: Some(roaring::RoaringTreemap::new()), exact: true }),
+                FilterExpr::IsNull(field) => {
+                    let Some(bm) = lookup_is_null(field)? else {
+                        return Ok(InvertPrefilterPlan::none());
+                    };
+                    Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                }
+                FilterExpr::IsNotNull(field) => {
+                    let Some(bm) = lookup_is_not_null(field)? else {
+                        return Ok(InvertPrefilterPlan::none());
+                    };
+                    Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                }
                 FilterExpr::Compare { field, op, value } => {
                     match op {
                         finch_types::CompareOp::Equal => {
@@ -332,6 +501,18 @@ impl PersistedSegment {
                 }
                 FilterExpr::ArrayLengthCompare { field, op, len } => {
                     let Some(bm) = lookup_array_len(field, *op, *len)? else {
+                        return Ok(InvertPrefilterPlan::none());
+                    };
+                    Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                }
+                FilterExpr::HasPrefix { field, prefix } => {
+                    let Some(bm) = lookup_prefix(field, prefix.as_str())? else {
+                        return Ok(InvertPrefilterPlan::none());
+                    };
+                    Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
+                }
+                FilterExpr::HasSuffix { field, suffix } => {
+                    let Some(bm) = lookup_suffix(field, suffix.as_str())? else {
                         return Ok(InvertPrefilterPlan::none());
                     };
                     Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
@@ -386,8 +567,28 @@ impl PersistedSegment {
                     Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true })
                 }
                 FilterExpr::And(a, b) => {
-                    let pa = plan_for(a, lookup_eq, lookup_lt, lookup_gt, lookup_prefix, lookup_suffix, lookup_array_len)?;
-                    let pb = plan_for(b, lookup_eq, lookup_lt, lookup_gt, lookup_prefix, lookup_suffix, lookup_array_len)?;
+                    let pa = plan_for(
+                        a,
+                        lookup_eq,
+                        lookup_lt,
+                        lookup_gt,
+                        lookup_prefix,
+                        lookup_suffix,
+                        lookup_array_len,
+                        lookup_is_null,
+                        lookup_is_not_null,
+                    )?;
+                    let pb = plan_for(
+                        b,
+                        lookup_eq,
+                        lookup_lt,
+                        lookup_gt,
+                        lookup_prefix,
+                        lookup_suffix,
+                        lookup_array_len,
+                        lookup_is_null,
+                        lookup_is_not_null,
+                    )?;
 
                     let allowlist = match (pa.allowlist, pb.allowlist) {
                         (None, None) => None,
@@ -401,8 +602,28 @@ impl PersistedSegment {
                     Ok(InvertPrefilterPlan { allowlist, exact: pa.exact && pb.exact })
                 }
                 FilterExpr::Or(a, b) => {
-                    let pa = plan_for(a, lookup_eq, lookup_lt, lookup_gt, lookup_prefix, lookup_suffix, lookup_array_len)?;
-                    let pb = plan_for(b, lookup_eq, lookup_lt, lookup_gt, lookup_prefix, lookup_suffix, lookup_array_len)?;
+                    let pa = plan_for(
+                        a,
+                        lookup_eq,
+                        lookup_lt,
+                        lookup_gt,
+                        lookup_prefix,
+                        lookup_suffix,
+                        lookup_array_len,
+                        lookup_is_null,
+                        lookup_is_not_null,
+                    )?;
+                    let pb = plan_for(
+                        b,
+                        lookup_eq,
+                        lookup_lt,
+                        lookup_gt,
+                        lookup_prefix,
+                        lookup_suffix,
+                        lookup_array_len,
+                        lookup_is_null,
+                        lookup_is_not_null,
+                    )?;
                     match (pa.allowlist, pb.allowlist) {
                         (Some(mut x), Some(y)) => {
                             x |= y;
@@ -464,7 +685,8 @@ impl PersistedSegment {
 
                     if pc == 0 {
                         // No wildcard => equality.
-                        let Some(bm) = lookup_eq(field, &Value::String(pattern.clone()))? else {
+                        let unescaped = unescape(pattern);
+                        let Some(bm) = lookup_eq(field, &Value::String(unescaped))? else {
                             return Ok(InvertPrefilterPlan::none());
                         };
                         return Ok(InvertPrefilterPlan { allowlist: Some(bm), exact: true });
@@ -579,6 +801,18 @@ impl PersistedSegment {
             }
         };
 
+        let lookup_is_null = |field: &str| -> ZResult<Option<roaring::RoaringTreemap>> {
+            let invert = self.invert_indexes.read();
+            let Some(idx) = invert.get(field) else { return Ok(None); };
+            idx.lookup_is_null().map(Some)
+        };
+
+        let lookup_is_not_null = |field: &str| -> ZResult<Option<roaring::RoaringTreemap>> {
+            let invert = self.invert_indexes.read();
+            let Some(idx) = invert.get(field) else { return Ok(None); };
+            idx.lookup_is_not_null().map(Some)
+        };
+
         plan_for(
             expr,
             &lookup_eq,
@@ -587,6 +821,8 @@ impl PersistedSegment {
             &lookup_prefix,
             &lookup_suffix,
             &lookup_array_len,
+            &lookup_is_null,
+            &lookup_is_not_null,
         )
     }
 
@@ -853,11 +1089,8 @@ impl PersistedSegment {
         filter_expr: Option<&FilterExpr>,
     ) -> ZResult<Vec<(u64, f32)>> {
         let cfg = crate::config::global_config();
-        let total_docs = self
-            .max_doc_id
-            .saturating_sub(self.min_doc_id)
-            .saturating_add(1);
-        let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+        let bf_threshold = (self.doc_count as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+        let all_doc_ids = self.forward_store.read().all_doc_ids();
 
         let (ids, skip_expr_eval) = if let Some(expr) = filter_expr {
             let plan = self.invert_prefilter_plan(expr)?;
@@ -866,16 +1099,16 @@ impl PersistedSegment {
                     if al.len() <= bf_threshold {
                         (al.iter().collect::<Vec<u64>>(), true)
                     } else {
-                        ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                        (all_doc_ids, false)
                     }
                 } else {
-                    ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                    (all_doc_ids, false)
                 }
             } else {
-                ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                (all_doc_ids, false)
             }
         } else {
-            ((self.min_doc_id..=self.max_doc_id).collect(), false)
+            (all_doc_ids, false)
         };
 
         let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
@@ -910,11 +1143,8 @@ impl PersistedSegment {
         filter_expr: Option<&FilterExpr>,
     ) -> ZResult<Vec<(u64, f32)>> {
         let cfg = crate::config::global_config();
-        let total_docs = self
-            .max_doc_id
-            .saturating_sub(self.min_doc_id)
-            .saturating_add(1);
-        let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+        let bf_threshold = (self.doc_count as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+        let all_doc_ids = self.forward_store.read().all_doc_ids();
 
         let (ids, skip_expr_eval) = if let Some(expr) = filter_expr {
             let plan = self.invert_prefilter_plan(expr)?;
@@ -923,16 +1153,16 @@ impl PersistedSegment {
                     if al.len() <= bf_threshold {
                         (al.iter().collect::<Vec<u64>>(), true)
                     } else {
-                        ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                        (all_doc_ids, false)
                     }
                 } else {
-                    ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                    (all_doc_ids, false)
                 }
             } else {
-                ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                (all_doc_ids, false)
             }
         } else {
-            ((self.min_doc_id..=self.max_doc_id).collect(), false)
+            (all_doc_ids, false)
         };
 
         let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
@@ -977,11 +1207,7 @@ impl PersistedSegment {
                     let plan = self.invert_prefilter_plan(expr)?;
 
                     let cfg = crate::config::global_config();
-                    let total_docs = self
-                        .max_doc_id
-                        .saturating_sub(self.min_doc_id)
-                        .saturating_add(1);
-                    let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+                    let bf_threshold = (self.doc_count as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
                     if plan.exact {
                         if let Some(al) = plan.allowlist.as_ref() {
                             if al.len() <= bf_threshold {
@@ -1052,11 +1278,8 @@ impl PersistedSegment {
         metric: MetricType,
     ) -> ZResult<Vec<(u64, f32)>> {
         let cfg = crate::config::global_config();
-        let total_docs = self
-            .max_doc_id
-            .saturating_sub(self.min_doc_id)
-            .saturating_add(1);
-        let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+        let bf_threshold = (self.doc_count as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+        let all_doc_ids = self.forward_store.read().all_doc_ids();
 
         let (ids, skip_expr_eval) = if let Some(expr) = filter_expr {
             let plan = self.invert_prefilter_plan(expr)?;
@@ -1065,16 +1288,16 @@ impl PersistedSegment {
                     if al.len() <= bf_threshold {
                         (al.iter().collect::<Vec<u64>>(), true)
                     } else {
-                        ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                        (all_doc_ids, false)
                     }
                 } else {
-                    ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                    (all_doc_ids, false)
                 }
             } else {
-                ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                (all_doc_ids, false)
             }
         } else {
-            ((self.min_doc_id..=self.max_doc_id).collect(), false)
+            (all_doc_ids, false)
         };
 
         let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
@@ -1110,11 +1333,8 @@ impl PersistedSegment {
         filter_expr: Option<&FilterExpr>,
     ) -> ZResult<Vec<(u64, f32)>> {
         let cfg = crate::config::global_config();
-        let total_docs = self
-            .max_doc_id
-            .saturating_sub(self.min_doc_id)
-            .saturating_add(1);
-        let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+        let bf_threshold = (self.doc_count as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+        let all_doc_ids = self.forward_store.read().all_doc_ids();
 
         let (ids, skip_expr_eval) = if let Some(expr) = filter_expr {
             let plan = self.invert_prefilter_plan(expr)?;
@@ -1123,16 +1343,16 @@ impl PersistedSegment {
                     if al.len() <= bf_threshold {
                         (al.iter().collect::<Vec<u64>>(), true)
                     } else {
-                        ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                        (all_doc_ids, false)
                     }
                 } else {
-                    ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                    (all_doc_ids, false)
                 }
             } else {
-                ((self.min_doc_id..=self.max_doc_id).collect(), false)
+                (all_doc_ids, false)
             }
         } else {
-            ((self.min_doc_id..=self.max_doc_id).collect(), false)
+            (all_doc_ids, false)
         };
 
         let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
@@ -1179,7 +1399,7 @@ pub fn compute_distance(a: &[f32], b: &[f32], metric: MetricType) -> f32 {
             let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
             let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
             let denom = na * nb;
-            if denom == 0.0 { 1.0 } else { 1.0 - dot / denom }
+            if denom == 0.0 { 0.0 } else { 1.0 - dot / denom }
         }
         MetricType::Hamming => {
             // Interpret the f32 payloads as raw bytes (finch-core metric parity).

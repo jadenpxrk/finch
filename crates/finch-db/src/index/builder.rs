@@ -1,16 +1,18 @@
 //! Vector index builder: reads docs from a segment and builds index on disk
 
 use std::path::Path;
-use finch_types::{IndexParams, Status, Value, ZResult};
+use finch_types::{IndexParams, Status, ZResult};
 use finch_core::{
     FlatBinary32Builder, FlatBinary32Searcher, FlatBinary64Builder, FlatBinary64Searcher, FlatBuilder,
     FlatSearcher, FlatSparseBuilder, FlatSparseSearcher, HnswBuilder, HnswSearcher, HnswSparseBuilder,
     IvfBuilder, IvfSearcher, SparseVector,
 };
-use finch_core::algorithm::flat::{StorageReader as CoreStorageReader, StorageWriter as CoreStorageWriter, MemoryStorage};
+use finch_core::algorithm::flat::{StorageReader as CoreStorageReader, StorageWriter as CoreStorageWriter};
 use finch_storage::FileStorage;
 use crate::segment::writing::WritingSegment;
 use crate::segment::persisted::{PersistedSegment, VectorIndex, FileStorageReader};
+
+use finch_storage::forward::decode_sparse_f32;
 
 /// A StorageWriter that delegates to FileStorage
 pub struct FileStorageWriter {
@@ -53,13 +55,327 @@ impl IndexBuilder {
         params: &IndexParams,
         output_path: &Path,
     ) -> ZResult<()> {
-        // Collect doc_ids, then fetch vectors
-        let all_ids: Vec<u64> = (seg.min_doc_id..=seg.max_doc_id).collect();
-        let docs = seg.fetch_docs(&all_ids)?;
-        let pairs: Vec<(u64, finch_types::Doc)> = all_ids.into_iter().zip(docs.into_iter())
-            .filter_map(|(id, maybe_doc)| maybe_doc.map(|d| (id, d)))
-            .collect();
-        Self::build_from_docs(&pairs, field, params, output_path)
+        std::fs::create_dir_all(output_path).map_err(|e| Status::io_error(e.to_string()))?;
+        let mut writer = FileStorageWriter::new(output_path)?;
+
+        let forward = seg.forward_store.read();
+
+        let col_dense = format!("__vec__{}", field);
+        let col_b32 = format!("__bvec32__{}", field);
+        let col_b64 = format!("__bvec64__{}", field);
+        let col_sparse = format!("__svec__{}", field);
+
+        if seg.doc_count == 0 {
+            return Err(Status::invalid_argument(
+                "persisted segment has no docs (cannot build index)",
+            ));
+        }
+
+        let kind = if forward.has_column(&col_b32) {
+            "b32"
+        } else if forward.has_column(&col_b64) {
+            "b64"
+        } else if forward.has_column(&col_sparse) {
+            "sparse"
+        } else if forward.has_column(&col_dense) {
+            "dense"
+        } else {
+            return Err(Status::invalid_argument(format!(
+                "no vector column found for field '{}'",
+                field
+            )));
+        };
+
+        match params {
+            IndexParams::Flat(flat_params) => {
+                match kind {
+                "b32" => {
+                    let mut builder: Option<FlatBinary32Builder> = None;
+                    let mut scratch: Vec<u32> = Vec::new();
+                    forward.scan_large_binary_column_rows(&col_b32, |doc_id, bytes| {
+                        let Some(bytes) = bytes else { return Ok(()); };
+                        let dim = bytes.len() / 4;
+                        if dim == 0 || bytes.len() % 4 != 0 {
+                            return Ok(());
+                        }
+                        if builder.is_none() {
+                            builder = Some(FlatBinary32Builder::new(dim, flat_params.clone()));
+                            scratch = vec![0u32; dim];
+                        }
+                        let b = builder.as_mut().unwrap();
+
+                        if cfg!(target_endian = "little")
+                            && (bytes.as_ptr() as usize) % std::mem::align_of::<u32>() == 0
+                        {
+                            // SAFETY: alignment checked; length is multiple of 4; buffer lives with batch.
+                            let v = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u32, dim) };
+                            b.add(doc_id, v)?;
+                        } else {
+                            for i in 0..dim {
+                                let off = i * 4;
+                                scratch[i] = u32::from_le_bytes([
+                                    bytes[off],
+                                    bytes[off + 1],
+                                    bytes[off + 2],
+                                    bytes[off + 3],
+                                ]);
+                            }
+                            b.add(doc_id, &scratch)?;
+                        }
+                        Ok(())
+                    })?;
+                    let b = builder.ok_or_else(|| {
+                        Status::invalid_argument(format!("no vectors found for field '{}'", field))
+                    })?;
+                    b.dump(&mut writer)?;
+                    Ok(())
+                }
+                "b64" => {
+                    let mut builder: Option<FlatBinary64Builder> = None;
+                    let mut scratch: Vec<u64> = Vec::new();
+                    forward.scan_large_binary_column_rows(&col_b64, |doc_id, bytes| {
+                        let Some(bytes) = bytes else { return Ok(()); };
+                        let dim = bytes.len() / 8;
+                        if dim == 0 || bytes.len() % 8 != 0 {
+                            return Ok(());
+                        }
+                        if builder.is_none() {
+                            builder = Some(FlatBinary64Builder::new(dim, flat_params.clone()));
+                            scratch = vec![0u64; dim];
+                        }
+                        let b = builder.as_mut().unwrap();
+
+                        if cfg!(target_endian = "little")
+                            && (bytes.as_ptr() as usize) % std::mem::align_of::<u64>() == 0
+                        {
+                            // SAFETY: alignment checked; length is multiple of 8; buffer lives with batch.
+                            let v = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u64, dim) };
+                            b.add(doc_id, v)?;
+                        } else {
+                            for i in 0..dim {
+                                let off = i * 8;
+                                scratch[i] = u64::from_le_bytes([
+                                    bytes[off],
+                                    bytes[off + 1],
+                                    bytes[off + 2],
+                                    bytes[off + 3],
+                                    bytes[off + 4],
+                                    bytes[off + 5],
+                                    bytes[off + 6],
+                                    bytes[off + 7],
+                                ]);
+                            }
+                            b.add(doc_id, &scratch)?;
+                        }
+                        Ok(())
+                    })?;
+                    let b = builder.ok_or_else(|| {
+                        Status::invalid_argument(format!("no vectors found for field '{}'", field))
+                    })?;
+                    b.dump(&mut writer)?;
+                    Ok(())
+                }
+                "sparse" => {
+                    let mut builder = FlatSparseBuilder::new_with_params(finch_types::FlatIndexParams {
+                        metric: flat_params.metric,
+                        quantize: flat_params.quantize,
+                        column_major: false,
+                    });
+                    forward.scan_large_binary_column_rows(&col_sparse, |doc_id, bytes| {
+                        let Some(bytes) = bytes else { return Ok(()); };
+                        let (indices, values) = decode_sparse_f32(bytes)?;
+                        if indices.is_empty() {
+                            // zvec parity: treat empty sparse vectors as NULL; skip for indexing.
+                            return Ok(());
+                        }
+                        let sv = SparseVector::new(indices, values);
+                        builder.add(doc_id, sv)?;
+                        Ok(())
+                    })?;
+                    builder.dump(&mut writer)?;
+                    Ok(())
+                }
+                _ => {
+                    let mut builder: Option<FlatBuilder> = None;
+                    let mut scratch: Vec<f32> = Vec::new();
+                    forward.scan_large_binary_column_rows(&col_dense, |doc_id, bytes| {
+                        let Some(bytes) = bytes else { return Ok(()); };
+                        if bytes.len() % 4 != 0 {
+                            return Ok(());
+                        }
+                        let dim = bytes.len() / 4;
+                        if dim == 0 {
+                            return Ok(());
+                        }
+                        if builder.is_none() {
+                            builder = Some(FlatBuilder::new(dim, flat_params.clone()));
+                            scratch = vec![0.0f32; dim];
+                        }
+                        let b = builder.as_mut().unwrap();
+
+                        if cfg!(target_endian = "little")
+                            && (bytes.as_ptr() as usize) % std::mem::align_of::<f32>() == 0
+                        {
+                            // SAFETY: alignment checked; length is multiple of 4; buffer lives with batch.
+                            let v = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, dim) };
+                            b.add(doc_id, v)?;
+                        } else {
+                            for i in 0..dim {
+                                let off = i * 4;
+                                scratch[i] = f32::from_le_bytes([
+                                    bytes[off],
+                                    bytes[off + 1],
+                                    bytes[off + 2],
+                                    bytes[off + 3],
+                                ]);
+                            }
+                            b.add(doc_id, &scratch)?;
+                        }
+                        Ok(())
+                    })?;
+                    let b = builder.ok_or_else(|| {
+                        Status::invalid_argument(format!("no vectors found for field '{}'", field))
+                    })?;
+                    b.dump(&mut writer)?;
+                    Ok(())
+                }
+                }
+            }
+            IndexParams::Hnsw(hnsw_params) => {
+                if kind != "dense" {
+                    return Err(Status::invalid_argument("HNSW index requires dense vectors"));
+                }
+                let mut builder: Option<HnswBuilder> = None;
+                let mut scratch: Vec<f32> = Vec::new();
+                forward.scan_large_binary_column_rows(&col_dense, |doc_id, bytes| {
+                    let Some(bytes) = bytes else { return Ok(()); };
+                    if bytes.len() % 4 != 0 {
+                        return Ok(());
+                    }
+                    let dim = bytes.len() / 4;
+                    if dim == 0 {
+                        return Ok(());
+                    }
+                    if builder.is_none() {
+                        builder = Some(HnswBuilder::new(dim, hnsw_params.clone()));
+                        scratch = vec![0.0f32; dim];
+                    }
+                    let b = builder.as_mut().unwrap();
+
+                    if cfg!(target_endian = "little")
+                        && (bytes.as_ptr() as usize) % std::mem::align_of::<f32>() == 0
+                    {
+                        // SAFETY: alignment checked; length is multiple of 4; buffer lives with batch.
+                        let v = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, dim) };
+                        b.add(doc_id, v)?;
+                    } else {
+                        for i in 0..dim {
+                            let off = i * 4;
+                            scratch[i] = f32::from_le_bytes([
+                                bytes[off],
+                                bytes[off + 1],
+                                bytes[off + 2],
+                                bytes[off + 3],
+                            ]);
+                        }
+                        b.add(doc_id, &scratch)?;
+                    }
+                    Ok(())
+                })?;
+                let b = builder.ok_or_else(|| Status::invalid_argument("no vectors found"))?;
+                b.dump(&mut writer)?;
+                Ok(())
+            }
+            IndexParams::Ivf(ivf_params) => {
+                if kind != "dense" {
+                    return Err(Status::invalid_argument("IVF index requires dense vectors"));
+                }
+                let mut builder: Option<IvfBuilder> = None;
+                let mut scratch: Vec<f32> = Vec::new();
+                forward.scan_large_binary_column_rows(&col_dense, |doc_id, bytes| {
+                    let Some(bytes) = bytes else { return Ok(()); };
+                    if bytes.len() % 4 != 0 {
+                        return Ok(());
+                    }
+                    let dim = bytes.len() / 4;
+                    if dim == 0 {
+                        return Ok(());
+                    }
+                    if builder.is_none() {
+                        builder = Some(IvfBuilder::new(dim, ivf_params.clone()));
+                        scratch = vec![0.0f32; dim];
+                    }
+                    let b = builder.as_mut().unwrap();
+
+                    if cfg!(target_endian = "little")
+                        && (bytes.as_ptr() as usize) % std::mem::align_of::<f32>() == 0
+                    {
+                        // SAFETY: alignment checked; length is multiple of 4; buffer lives with batch.
+                        let v = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, dim) };
+                        let keys = [doc_id];
+                        let vecs: [&[f32]; 1] = [v];
+                        b.add_batch(&keys, &vecs)?;
+                    } else {
+                        for i in 0..dim {
+                            let off = i * 4;
+                            scratch[i] = f32::from_le_bytes([
+                                bytes[off],
+                                bytes[off + 1],
+                                bytes[off + 2],
+                                bytes[off + 3],
+                            ]);
+                        }
+                        let keys = [doc_id];
+                        let vecs: [&[f32]; 1] = [&scratch];
+                        b.add_batch(&keys, &vecs)?;
+                    }
+                    Ok(())
+                })?;
+                let mut b = builder.ok_or_else(|| Status::invalid_argument("no vectors found"))?;
+                b.train()?;
+                b.dump(&mut writer)?;
+                Ok(())
+            }
+            IndexParams::FlatSparse(flat_params) => {
+                if kind != "sparse" {
+                    return Err(Status::invalid_argument("flat sparse index requires sparse vectors"));
+                }
+                let mut builder = FlatSparseBuilder::new_with_params(flat_params.clone());
+                forward.scan_large_binary_column_rows(&col_sparse, |doc_id, bytes| {
+                    let Some(bytes) = bytes else { return Ok(()); };
+                    let (indices, values) = decode_sparse_f32(bytes)?;
+                    if indices.is_empty() {
+                        return Ok(());
+                    }
+                    builder.add(doc_id, SparseVector::new(indices, values))?;
+                    Ok(())
+                })?;
+                builder.dump(&mut writer)?;
+                Ok(())
+            }
+            IndexParams::HnswSparse(hnsw_params) => {
+                if kind != "sparse" {
+                    return Err(Status::invalid_argument("HNSW sparse index requires sparse vectors"));
+                }
+                let builder = HnswSparseBuilder::new(hnsw_params.clone());
+                forward.scan_large_binary_column_rows(&col_sparse, |doc_id, bytes| {
+                    let Some(bytes) = bytes else { return Ok(()); };
+                    let (indices, values) = decode_sparse_f32(bytes)?;
+                    if indices.is_empty() {
+                        return Ok(());
+                    }
+                    builder.add(doc_id, SparseVector::new(indices, values))?;
+                    Ok(())
+                })?;
+                builder.dump(&mut writer)?;
+                Ok(())
+            }
+            IndexParams::Invert(_) => {
+                Err(Status::invalid_argument(
+                    "cannot build invert index from persisted vectors",
+                ))
+            }
+        }
     }
 
     fn build_from_docs(
@@ -110,7 +426,7 @@ impl IndexBuilder {
                     .find_map(|(_, doc)| doc.get_vec_f32(field).map(|v| v.len()))
                     .ok_or_else(|| Status::invalid_argument("no vectors found"))?;
 
-                let builder = HnswBuilder::new(dim, hnsw_params.clone());
+                let mut builder = HnswBuilder::new(dim, hnsw_params.clone());
                 for (key, doc) in docs {
                     if let Some(vec) = doc.get_vec_f32(field) {
                         builder.add(*key, vec)?;

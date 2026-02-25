@@ -106,7 +106,7 @@ Goal: close the highest-impact zvec vs finch parity gaps in strict sequence.
      - `VectorDBBench/vectordb_bench/backend/clients/finch/finch.py`
    - Validation:
      - `python -c "import finch; finch.IvfIndexParam(n_list=0,n_iters=10,use_soar=True)"` (imports)
-     - `pytest VectorDBBench/tests/test_finch_zvec_parity.py -q` (parity stays green)
+     - `python -m unittest tests.test_finch_zvec_parity -q` (skips if `zvec` resolves to Finch shim)
 
 7. [x] HNSW search perf: remove per-query `HashSet` visited (`P1`)
    - Scope:
@@ -151,7 +151,8 @@ Goal: close the highest-impact zvec vs finch parity gaps in strict sequence.
        - `is_linear`: force FLAT scan path even when an index exists.
        - `refiner_scale_factor`: when refiner is enabled and `refiner_k` is not set, map `refiner_k = ceil(topk * refiner_scale_factor)`; apply for IVF/FLAT (zvec notes HNSW has no scale_factor). See `zvec/src/db/index/column/vector_column/combined_vector_column_indexer.cc`.
    - Validation:
-     - Add focused unit/integration tests: radius filtering, linear override, refiner scale-factor mapping.
+     - Integration: `crates/finch-db/tests/integration_test.rs` covers radius filtering + linear override.
+     - Unit: `crates/finch-types/src/query.rs` covers `effective_refiner_k()` scale-factor mapping.
    - Implementation notes:
      - Implemented in finch (types + bindings + execution path); see items 4 and 13 for wiring and defaults.
    - Validation:
@@ -180,7 +181,7 @@ Goal: close the highest-impact zvec vs finch parity gaps in strict sequence.
        - IVF + IP: only `VectorFp32|VectorFp16`.
      - Quantize compatibility:
        - Dense `VectorFp32`: allows `Fp16|Int4|Int8` (zvec parity).
-       - Sparse quantize: currently rejected to avoid accepting an inert knob in finch sparse indexes (zvec allows `SparseFp32 -> Fp16`; finch sparse quantize execution parity is still TODO).
+       - Sparse quantize: supported for `SparseFp32 -> Fp16` (see item 26).
    - Touch points:
      - `crates/finch-types/src/schema.rs`
    - Validation:

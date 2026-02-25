@@ -1,0 +1,80 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      # Avoid binding builds in CI by default (pyo3/napi toolchain deps).
+      - name: Test core crates
+        run: cargo test -p finch-types -p finch-core -p finch-storage -p finch-db --all-targets
+
+  python-binding:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install maturin
+        run: python -m pip install --upgrade pip maturin
+
+      - name: Build/install finch Python extension
+        working-directory: finch-py
+        run: maturin develop -q
+
+      - name: Import finch
+        run: python -c "import finch; assert hasattr(finch, 'CollectionSchema')"
+
+      - name: Python smoke tests
+        run: python -m unittest discover -s finch-py/python/tests -p "test_*.py" -v
+
+  vectordbbench-conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install maturin
+        run: python -m pip install --upgrade pip maturin
+
+      - name: Build/install finch Python extension
+        working-directory: finch-py
+        run: maturin develop -q
+
+      - name: Install minimal VectorDBBench deps
+        run: python -m pip install "pydantic<2"
+
+      - name: VectorDBBench conformance (finch)
+        working-directory: VectorDBBench
+        run: python -m unittest tests.test_finch_zvec_conformance -v

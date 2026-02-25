@@ -46,14 +46,16 @@ pub fn init_logging() {
     }
 }
 
-/// Initialize global config (can only be set once; subsequent calls are ignored).
+/// Initialize global config (can only be set once; subsequent calls error).
 ///
 /// Note: `query_thread_count` is applied to Rayon via `build_global()`. This can
 /// only succeed if Rayon hasn't already been initialized in the process.
 pub fn initialize_global_config(config: GlobalConfigData) -> ZResult<()> {
     validate_global_config(&config)?;
 
-    let _ = GLOBAL_CONFIG.set(config);
+    if GLOBAL_CONFIG.set(config).is_err() {
+        return Err(Status::already_exists("finch global config is already initialized"));
+    }
     // Best-effort: initialize tracing based on the configured log settings.
     init_logging();
     ensure_rayon_initialized();

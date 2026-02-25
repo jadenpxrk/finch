@@ -70,7 +70,7 @@ pub mod avx2 {
             norm_b += b[i] * b[i];
         }
         let denom = (norm_a * norm_b).sqrt();
-        if denom < 1e-10 { 1.0 } else { 1.0 - (dot / denom) }
+        if denom < 1e-10 { 0.0 } else { 1.0 - (dot / denom) }
     }
 
     /// AVX2 batch L2 (row-major, m rows × dim cols)
@@ -177,7 +177,7 @@ pub mod sse4 {
             norm_b += b[i] * b[i];
         }
         let denom = (norm_a * norm_b).sqrt();
-        if denom < 1e-10 { 1.0 } else { 1.0 - (dot / denom) }
+        if denom < 1e-10 { 0.0 } else { 1.0 - (dot / denom) }
     }
 
     #[cfg(target_arch = "x86_64")]

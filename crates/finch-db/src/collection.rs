@@ -1,6 +1,6 @@
 //! Collection: the top-level database object
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -23,13 +23,95 @@ use crate::id_map::RocksDbIdMap;
 use crate::delete_store::DeleteStore;
 use crate::segment::writing::WritingSegment;
 use crate::segment::persisted::PersistedSegment;
+use crate::segment::WrittenSegmentMeta;
 use crate::segment::writing::InvertIndexMeta;
 use crate::version::{PersistedSegmentVersion, Version, VersionManager};
 use crate::index::IndexBuilder;
-use crate::sqlengine::parser::{parse_filter, validate_filter_expr};
+use crate::sqlengine::parser::{
+    FilterExpr, enforce_max_filter_terms, parse_filter, rewrite_for_zvec_parity, validate_filter_expr,
+};
 use crate::sqlengine::executor::DocFilterEvaluator;
 use crate::ddl_expr::{bind_expression, parse_expression, BoundExpr};
 use finch_storage::MmapForwardStore;
+
+// zvec parity: only rebuild (drop deleted docs) during optimize when the
+// delete ratio is large enough.
+const COMPACT_DELETE_RATIO_THRESHOLD: f64 = 0.3;
+
+fn bitmap_count_in_range_inclusive(bm: &roaring::RoaringTreemap, min: u64, max: u64) -> u64 {
+    if min > max {
+        return 0;
+    }
+    let hi = bm.rank(max);
+    let lo = if min == 0 { 0 } else { bm.rank(min - 1) };
+    hi.saturating_sub(lo)
+}
+
+fn is_contiguous_range(doc_count: u64, min_doc_id: u64, max_doc_id: u64) -> bool {
+    if doc_count == 0 {
+        return true;
+    }
+    if min_doc_id > max_doc_id {
+        return false;
+    }
+    doc_count == max_doc_id.saturating_sub(min_doc_id).saturating_add(1)
+}
+
+fn count_deleted_docs_in_segment(
+    meta: &PersistedSegmentVersion,
+    seg: &PersistedSegment,
+    delete_bitmap: &roaring::RoaringTreemap,
+) -> ZResult<u64> {
+    if delete_bitmap.is_empty() || meta.doc_count == 0 || meta.min_doc_id > meta.max_doc_id {
+        return Ok(0);
+    }
+
+    if is_contiguous_range(meta.doc_count, meta.min_doc_id, meta.max_doc_id) {
+        return Ok(bitmap_count_in_range_inclusive(
+            delete_bitmap,
+            meta.min_doc_id,
+            meta.max_doc_id,
+        ));
+    }
+
+    let forward = seg.forward_store.read();
+    let mut deleted: u64 = 0;
+    forward.scan_rows(|doc_id, _batch, _row| {
+        if delete_bitmap.contains(doc_id) {
+            deleted = deleted.saturating_add(1);
+        }
+        Ok(())
+    })?;
+    Ok(deleted)
+}
+
+fn ensure_orphan_segment_dir_removed(
+    base_path: &Path,
+    seg_id: u32,
+    reserved_segment_ids: &HashSet<u32>,
+) -> ZResult<()> {
+    if reserved_segment_ids.contains(&seg_id) {
+        return Err(Status::internal(format!(
+            "refusing to remove reserved segment directory seg_{}",
+            seg_id
+        )));
+    }
+
+    let seg_path = base_path.join(format!("seg_{}", seg_id));
+    if !seg_path.exists() {
+        return Ok(());
+    }
+
+    std::fs::remove_dir_all(&seg_path).map_err(|e| {
+        Status::io_error(format!(
+            "failed to remove existing orphan segment directory {}: {}",
+            seg_path.display(),
+            e
+        ))
+    })?;
+    let _ = fs::File::open(base_path).and_then(|d| d.sync_all());
+    Ok(())
+}
 
 // ── WAL ───────────────────────────────────────────────────────────────────────
 
@@ -144,6 +226,47 @@ fn legacy_wal_path(collection_path: &Path) -> PathBuf {
     collection_path.join("wal.log")
 }
 
+/// zvec parity: validate collection path characters to reject unexpected inputs early.
+///
+/// Mirrors zvec `COLLECTION_PATH_REGEX`:
+/// `^/?(?:[a-zA-Z0-9_.\\-]+/)*[a-zA-Z0-9_.\\-]+$`
+fn validate_collection_path(path: &Path) -> ZResult<()> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| Status::invalid_argument("collection path must be valid UTF-8"))?;
+    if s.is_empty() {
+        return Err(Status::invalid_argument("collection path cannot be empty"));
+    }
+
+    let trimmed = if s.starts_with('/') { &s[1..] } else { s };
+    if trimmed.is_empty() {
+        return Err(Status::invalid_argument(
+            "collection path must contain at least one path component",
+        ));
+    }
+
+    for part in trimmed.split('/') {
+        if part.is_empty() {
+            return Err(Status::invalid_argument(
+                "collection path cannot contain empty components",
+            ));
+        }
+        if !part
+            .as_bytes()
+            .iter()
+            .copied()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            return Err(Status::invalid_argument(format!(
+                "collection path contains invalid characters: {:?}",
+                path
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 // ── Collection ────────────────────────────────────────────────────────────────
 
 pub struct Collection {
@@ -169,6 +292,7 @@ impl Collection {
         options: CollectionOptions,
     ) -> ZResult<Arc<Self>> {
         crate::config::ensure_rayon_initialized();
+        validate_collection_path(path)?;
         if options.read_only {
             return Err(Status::invalid_argument("cannot create a collection in read-only mode"));
         }
@@ -179,6 +303,11 @@ impl Collection {
             return Err(Status::already_exists(format!("collection already exists at {:?}", path)));
         }
         fs::create_dir_all(path).map_err(|e| Status::io_error(e.to_string()))?;
+        // Best-effort durability: ensure the newly-created collection
+        // directory entry is flushed to its parent directory.
+        if let Some(parent) = path.parent() {
+            let _ = fs::File::open(parent).and_then(|d| d.sync_all());
+        }
 
         let lock_file = acquire_file_lock(path, false)?;
 
@@ -217,18 +346,30 @@ impl Collection {
     /// Open an existing collection at `path`
     pub fn open(path: &Path, options: CollectionOptions) -> ZResult<Arc<Self>> {
         crate::config::ensure_rayon_initialized();
+        validate_collection_path(path)?;
         if !path.exists() {
             return Err(Status::not_found(format!("collection not found at {:?}", path)));
         }
 
+        // zvec parity: allow switching `read_only` at open time, but `enable_mmap`
+        // is determined at collection creation time and persisted in the manifest.
         let lock_file = acquire_file_lock(path, options.read_only)?;
 
         let version_manager = VersionManager::load(path)?;
         let version = version_manager.current();
+        let mut options = options;
+        options.enable_mmap = version.enable_mmap;
 
         // Use the versioned id_map path recorded in the manifest.  Suffix 0
         // always maps to the legacy "id_map" directory for backward compat.
         let id_map_path = id_map_path_for_suffix(path, version.id_map_suffix);
+        let id_map_missing = !id_map_path.exists();
+        if id_map_missing && options.read_only {
+            return Err(Status::io_error(format!(
+                "id_map directory missing at {:?}",
+                id_map_path
+            )));
+        }
         let id_map = Arc::new(if options.read_only {
             RocksDbIdMap::open_read_only(&id_map_path)?
         } else {
@@ -246,8 +387,10 @@ impl Collection {
             let forward_path = seg_path.join("forward.arrow");
 
             if !forward_path.exists() {
-                tracing::warn!("segment {} forward store missing, skipping", seg_version.segment_id);
-                continue;
+                return Err(Status::io_error(format!(
+                    "segment {} forward store missing at {:?}",
+                    seg_version.segment_id, forward_path
+                )));
             }
 
             use crate::segment::writing::WrittenSegmentMeta;
@@ -259,16 +402,20 @@ impl Collection {
                     continue;
                 };
                 let p = seg_path.join(format!("{}_invert", field.name));
-                if p.exists() {
-                    invert_paths.insert(
-                        field.name.clone(),
-                        InvertIndexMeta {
-                            path: p,
-                            data_type: field.data_type,
-                            params: params.clone(),
-                        },
-                    );
+                if !p.exists() {
+                    return Err(Status::io_error(format!(
+                        "segment {} invert index missing for field {} at {:?}",
+                        seg_version.segment_id, field.name, p
+                    )));
                 }
+                invert_paths.insert(
+                    field.name.clone(),
+                    InvertIndexMeta {
+                        path: p,
+                        data_type: field.data_type,
+                        params: params.clone(),
+                    },
+                );
             }
             let meta = WrittenSegmentMeta {
                 segment_id: seg_version.segment_id,
@@ -287,12 +434,14 @@ impl Collection {
                 if let Some(field) = version.schema.get_field(field_name) {
                     if let Some(index_params) = &field.index_params {
                         let index_path = seg_path.join(format!("idx_{}", field_name));
-                        if index_path.exists() {
-                            match IndexBuilder::load_index(field_name, index_params, &index_path) {
-                                Ok(idx) => { seg.add_vector_index(field_name.clone(), idx); }
-                                Err(e) => tracing::warn!("failed to load index for {}: {}", field_name, e),
-                            }
+                        if !index_path.exists() {
+                            return Err(Status::io_error(format!(
+                                "segment {} vector index missing for {} at {:?}",
+                                seg_version.segment_id, field_name, index_path
+                            )));
                         }
+                        let idx = IndexBuilder::load_index(field_name, index_params, &index_path)?;
+                        seg.add_vector_index(field_name.clone(), idx);
                     }
                 }
             }
@@ -324,6 +473,15 @@ impl Collection {
 
             // Replay WAL for crash recovery in read-write mode.
             let wal_entries = Wal::replay(&wal_path)?;
+            if id_map_missing
+                && wal_entries.is_empty()
+                && !version.persisted_segments.is_empty()
+            {
+                return Err(Status::io_error(format!(
+                    "id_map directory missing at {:?} and WAL is empty; cannot recover",
+                    id_map_path
+                )));
+            }
             if !wal_entries.is_empty() {
                 tracing::info!("replaying {} WAL entries", wal_entries.len());
             }
@@ -368,10 +526,14 @@ impl Collection {
             if had_wal_deletes {
                 match delete_store.snapshot() {
                     Ok(new_suffix) => {
+                        let old_suffix = delete_store.path_suffix.saturating_sub(1);
                         let mut updated = (*version_manager.current()).clone();
                         updated.delete_suffix = new_suffix;
                         if let Err(e) = version_manager.flush(&updated) {
                             tracing::warn!("could not update manifest delete_suffix after WAL replay: {}", e);
+                        } else if old_suffix != new_suffix {
+                            let _ = std::fs::remove_file(path.join(format!("delete_{}.bitmap", old_suffix)));
+                            let _ = fs::File::open(path).and_then(|d| d.sync_all());
                         }
                     }
                     Err(e) => {
@@ -730,9 +892,14 @@ impl Collection {
         let new_suffix = delete_store.snapshot()?;
         drop(delete_store);
         let version = self.cur_version();
+        let old_suffix = version.delete_suffix;
         let mut new_version = (*version).clone();
         new_version.delete_suffix = new_suffix;
         self.version_manager.flush(&new_version)?;
+        if old_suffix != new_suffix {
+            let _ = std::fs::remove_file(self.path.join(format!("delete_{}.bitmap", old_suffix)));
+            let _ = fs::File::open(&self.path).and_then(|d| d.sync_all());
+        }
 
         Ok(results)
     }
@@ -741,6 +908,8 @@ impl Collection {
         self.check_not_readonly()?;
         let filter = parse_filter(filter_str)?;
         validate_filter_expr(&filter, &self.cur_version().schema)?;
+        let filter = rewrite_for_zvec_parity(filter);
+        enforce_max_filter_terms(&filter)?;
         let _guard = self.write_lock.lock();
         let mut delete_store = self.delete_store.write();
         let delete_bitmap = delete_store.bitmap().clone();
@@ -764,22 +933,22 @@ impl Collection {
         {
             let segs = self.persisted_segments.read();
             for seg in segs.iter() {
-                let ids: Vec<u64> = (seg.min_doc_id..=seg.max_doc_id).collect();
-                if let Ok(docs) = seg.fetch_docs(&ids) {
-                    for (doc_id, maybe_doc) in ids.iter().zip(docs.iter()) {
-                        if delete_bitmap.contains(*doc_id) {
-                            continue;
-                        }
-                        // If a doc_id exists in the writing segment, that version
-                        // is considered authoritative for filter evaluation.
-                        if writing_doc_ids.contains(*doc_id) {
-                            continue;
-                        }
-                        let Some(doc) = maybe_doc else { continue; };
-                        if DocFilterEvaluator::passes(&filter, doc, Some(&delete_bitmap)) {
-                            to_delete.entry(*doc_id).or_insert_with(|| doc.pk.clone());
-                        }
+                let ids = seg.scan_filter_ids_limit(Some(&filter), &delete_bitmap, usize::MAX)?;
+                if ids.is_empty() {
+                    continue;
+                }
+                let pks = seg.forward_store.read().get_pks_by_doc_ids(&ids)?;
+                for (doc_id, maybe_pk) in ids.iter().zip(pks.iter()) {
+                    if delete_bitmap.contains(*doc_id) {
+                        continue;
                     }
+                    // If a doc_id exists in the writing segment, that version
+                    // is considered authoritative for filter evaluation.
+                    if writing_doc_ids.contains(*doc_id) {
+                        continue;
+                    }
+                    let Some(pk) = maybe_pk else { continue; };
+                    to_delete.entry(*doc_id).or_insert_with(|| pk.clone());
                 }
             }
         }
@@ -809,9 +978,14 @@ impl Collection {
         let new_suffix = delete_store.snapshot()?;
         drop(delete_store);
         let version = self.cur_version();
+        let old_suffix = version.delete_suffix;
         let mut new_version = (*version).clone();
         new_version.delete_suffix = new_suffix;
         self.version_manager.flush(&new_version)?;
+        if old_suffix != new_suffix {
+            let _ = std::fs::remove_file(self.path.join(format!("delete_{}.bitmap", old_suffix)));
+            let _ = fs::File::open(&self.path).and_then(|d| d.sync_all());
+        }
 
         Ok(Status::ok())
     }
@@ -822,10 +996,13 @@ impl Collection {
         use crate::segment::persisted::compute_distance;
         use crate::segment::persisted::{compute_hamming_u32, compute_hamming_u64};
         use finch_core::algorithm::flat_sparse::SparseVector;
+        use half::f16;
 
         const MAX_QUERY_TOPK: usize = 1024;
         const MAX_OUTPUT_FIELDS: usize = 1024;
         const MAX_SPARSE_DIM: usize = 4096;
+
+        let mut query = query;
 
         if query.topk > MAX_QUERY_TOPK {
             return Err(Status::invalid_argument(format!(
@@ -847,10 +1024,18 @@ impl Collection {
         if let Some(expr) = filter_expr.as_ref() {
             validate_filter_expr(expr, &version.schema)?;
         }
+        let filter_expr = filter_expr.map(rewrite_for_zvec_parity);
+        if let Some(expr) = filter_expr.as_ref() {
+            enforce_max_filter_terms(expr)?;
+        }
         let delete_bitmap = Arc::new(self.delete_store.read().bitmap().clone());
 
         let topk = query.topk;
         let field = &query.field_name;
+        if field.trim().is_empty() {
+            return self.query_filter_only(query, filter_expr.as_ref(), delete_bitmap.as_ref());
+        }
+
         let ef_or_nprobe = query.query_params.ef.or(query.query_params.n_probe);
         let bf_pks = query.query_params.bf_pks.clone();
         let use_refiner_requested = query.query_params.use_refiner && bf_pks.is_none();
@@ -897,7 +1082,9 @@ impl Collection {
                 .index_params
                 .as_ref()
                 .and_then(|p| p.metric())
-                .unwrap_or(finch_types::MetricType::L2)
+                // zvec parity: when no index params exist (e.g. after drop_index),
+                // default to inner-product scoring.
+                .unwrap_or(finch_types::MetricType::InnerProduct)
         };
 
         // Refinement is only meaningful for indexed dense f32-family vectors.
@@ -953,6 +1140,17 @@ impl Collection {
                 return Err(Status::invalid_argument(
                     "query validate failed: dimension is invalid",
                 ));
+            }
+        }
+
+        // zvec parity: fp16 vector fields treat the query vector as fp16.
+        if field_schema.data_type == DataType::VectorFp16 {
+            for x in &mut query.query_vector {
+                *x = f16::from_f32(*x).to_f32();
+            }
+        } else if field_schema.data_type == DataType::SparseFp16 {
+            for x in &mut query.sparse_values {
+                *x = f16::from_f32(*x).to_f32();
             }
         }
 
@@ -1313,6 +1511,98 @@ impl Collection {
         Ok(output.into_iter().map(Arc::new).collect())
     }
 
+    fn query_filter_only(
+        &self,
+        query: VectorQuery,
+        filter_expr: Option<&FilterExpr>,
+        delete_bitmap: &roaring::RoaringTreemap,
+    ) -> ZResult<Vec<Arc<Doc>>> {
+        if !query.query_vector.is_empty()
+            || !query.query_vector_u32.is_empty()
+            || !query.query_vector_u64.is_empty()
+            || !query.sparse_indices.is_empty()
+            || !query.sparse_values.is_empty()
+        {
+            return Err(Status::invalid_argument(
+                "query validate failed: filter-only query must not include query vectors",
+            ));
+        }
+
+        if query.topk == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut matched_ids: Vec<u64> = Vec::new();
+
+        // Scan persisted segments first (older doc_ids), then the writing segment.
+        {
+            let segs = self.persisted_segments.read();
+            for seg in segs.iter() {
+                if matched_ids.len() >= query.topk {
+                    break;
+                }
+                let remain = query.topk - matched_ids.len();
+                let mut ids = seg.scan_filter_ids_limit(filter_expr, delete_bitmap, remain)?;
+                matched_ids.append(&mut ids);
+            }
+        }
+
+        if matched_ids.len() < query.topk {
+            let writing = self.writing_segment.lock();
+            let limit = query.topk - matched_ids.len();
+            let mut ids = writing.scan_filter_ids_limit(filter_expr, delete_bitmap, limit);
+            matched_ids.append(&mut ids);
+        }
+
+        matched_ids.sort_unstable();
+        matched_ids.dedup();
+        matched_ids.truncate(query.topk);
+
+        let wants_pk_only = query.output_fields.as_ref().is_some_and(|v| v.is_empty())
+            && !query.include_vector
+            && !query.include_doc_id;
+
+        let mut output: Vec<Doc> = Vec::with_capacity(matched_ids.len());
+        if wants_pk_only {
+            let pks = self.fetch_pks_by_ids(&matched_ids)?;
+            for doc_id in &matched_ids {
+                if let Some(pk) = pks.get(doc_id) {
+                    let mut doc = Doc::new(pk.clone());
+                    doc.doc_id = *doc_id;
+                    doc.score = 0.0;
+                    output.push(doc);
+                }
+            }
+        } else {
+            let mut fetched_docs = self.fetch_by_ids(&matched_ids)?;
+            for doc_id in &matched_ids {
+                if let Some(mut doc) = fetched_docs.remove(doc_id) {
+                    doc.score = 0.0;
+                    output.push(doc);
+                }
+            }
+        }
+
+        // ── Apply output controls ──────────────────────────────────────────
+        if !query.include_doc_id {
+            for doc in &mut output {
+                doc.doc_id = 0;
+            }
+        }
+        if !query.include_vector {
+            for doc in &mut output {
+                doc.fields.retain(|_, v| !v.is_vector());
+            }
+        }
+        if let Some(output_fields) = query.output_fields.as_ref() {
+            for doc in &mut output {
+                doc.fields.retain(|k, _| output_fields.contains(k));
+            }
+        }
+
+        Ok(output.into_iter().map(Arc::new).collect())
+    }
+
     /// Group-by vector query: returns groups of nearest neighbors, one group per distinct value
     pub fn group_by_query(&self, query: GroupByVectorQuery) -> ZResult<Vec<GroupResult>> {
         let group_by_field = query.group_by_field.clone();
@@ -1495,7 +1785,7 @@ impl Collection {
             IndexParams::Invert(inv_params) => {
                 let version = self.cur_version();
                 let field_schema = version.schema.get_field(field).ok_or_else(|| {
-                    Status::not_found(format!("field '{}' not found", field))
+                    Status::not_found(format!("column {} not found", field))
                 })?;
 
                 let jobs: Vec<(Arc<PersistedSegment>, PathBuf)> = segs
@@ -1526,10 +1816,20 @@ impl Collection {
                                 let docs = seg.fetch_docs(&doc_ids)?;
                                 for (doc_id, maybe_doc) in doc_ids.into_iter().zip(docs.into_iter()) {
                                     let Some(doc) = maybe_doc else { continue; };
-                                    let Some(val) = doc.fields.get(field) else { continue; };
-                                    if val.is_null() { continue; }
-                                    idx.insert(doc_id, val)?;
+                                    match doc.fields.get(field) {
+                                        Some(val) if !val.is_null() => {
+                                            idx.insert_nonnull_marker(doc_id)?;
+                                            idx.insert(doc_id, val)?;
+                                        }
+                                        _ => {
+                                            idx.insert_null_marker(doc_id)?;
+                                        }
+                                    }
                                 }
+
+                                // RocksDB holds an exclusive LOCK for writers; ensure the writer
+                                // handle is dropped before reopening read-only.
+                                drop(idx);
 
                                 // Swap a read-only handle into the segment.
                                 let ro = crate::invert::InvertIndex::open_read_only(
@@ -1559,10 +1859,18 @@ impl Collection {
                             let docs = seg.fetch_docs(&doc_ids)?;
                             for (doc_id, maybe_doc) in doc_ids.into_iter().zip(docs.into_iter()) {
                                 let Some(doc) = maybe_doc else { continue; };
-                                let Some(val) = doc.fields.get(field) else { continue; };
-                                if val.is_null() { continue; }
-                                idx.insert(doc_id, val)?;
+                                match doc.fields.get(field) {
+                                    Some(val) if !val.is_null() => {
+                                        idx.insert_nonnull_marker(doc_id)?;
+                                        idx.insert(doc_id, val)?;
+                                    }
+                                    _ => {
+                                        idx.insert_null_marker(doc_id)?;
+                                    }
+                                }
                             }
+
+                            drop(idx);
 
                             let ro = crate::invert::InvertIndex::open_read_only(
                                 idx_path,
@@ -1626,7 +1934,16 @@ impl Collection {
         self.version_manager.flush(&new_version)?;
 
         // Ensure the active writing segment uses the updated schema (zvec parity).
-        self.refresh_writing_segment_schema_locked(&new_version.schema)?;
+        // For vector index-param changes, avoid re-opening RocksDB-backed invert
+        // indexes (can conflict with existing handles) and only refresh the
+        // in-memory vector stores.
+        if is_invert {
+            self.refresh_writing_segment_schema_locked(&new_version.schema)?;
+        } else {
+            self.writing_segment
+                .lock()
+                .apply_schema_update(new_version.schema.clone())?;
+        }
         Ok(())
     }
 
@@ -1642,7 +1959,7 @@ impl Collection {
         let version = self.cur_version();
 
         let existing_field = version.schema.get_field(field)
-            .ok_or_else(|| Status::not_found(format!("field '{}' not found", field)))?;
+            .ok_or_else(|| Status::not_found(format!("column {} not found in schema", field)))?;
 
         // Skip rebuild if already indexed and caller did not request it.
         if !options.rebuild && existing_field.index_params.is_some() {
@@ -1663,7 +1980,7 @@ impl Collection {
         let version = self.cur_version();
 
         let existing_field = version.schema.get_field(field)
-            .ok_or_else(|| Status::not_found(format!("field '{}' not found", field)))?;
+            .ok_or_else(|| Status::not_found(format!("column {} not found in schema", field)))?;
 
         if existing_field.index_params.is_none() {
             return Ok(());
@@ -1673,6 +1990,9 @@ impl Collection {
 
         // Flush writing segment so all data is in persisted segments.
         self.flush_writing_segment_locked()?;
+        // IMPORTANT: refresh version after flush so we don't overwrite the
+        // manifest with stale persisted-segment metadata.
+        let version = self.cur_version();
 
         // Remove index files from each segment directory and from in-memory state.
         {
@@ -1705,7 +2025,13 @@ impl Collection {
         self.version_manager.flush(&new_version)?;
 
         // Ensure the active writing segment uses the updated schema (zvec parity).
-        self.refresh_writing_segment_schema_locked(&new_version.schema)?;
+        if is_invert {
+            self.refresh_writing_segment_schema_locked(&new_version.schema)?;
+        } else {
+            self.writing_segment
+                .lock()
+                .apply_schema_update(new_version.schema.clone())?;
+        }
 
         // For invert, also remove the old RocksDB directory after handles are closed.
         if is_invert {
@@ -1871,6 +2197,7 @@ impl Collection {
             expression: Option<&str>,
         ) -> ZResult<()> {
             let tmp_path = forward_path.with_extension("arrow.tmp");
+            let parent = forward_path.parent().unwrap_or_else(|| Path::new("."));
 
             let in_file = std::fs::File::open(forward_path)
                 .map_err(|e| Status::io_error(e.to_string()))?;
@@ -1925,8 +2252,19 @@ impl Collection {
 
             writer.finish().map_err(|e| Status::io_error(e.to_string()))?;
 
+            // Best-effort durability: sync file contents before rename, then sync dir.
+            if let Ok(f) = std::fs::File::open(&tmp_path) {
+                let _ = f.sync_all();
+            }
+
+            // Replace any existing file (Windows-compatible).
+            let _ = std::fs::remove_file(forward_path);
             std::fs::rename(&tmp_path, forward_path)
                 .map_err(|e| Status::io_error(e.to_string()))?;
+
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
             Ok(())
         }
 
@@ -1952,7 +2290,10 @@ impl Collection {
 
         let version = self.cur_version();
         if version.schema.has_field(&field.name) {
-            return Err(Status::already_exists(format!("field '{}' already exists", field.name)));
+            return Err(Status::already_exists(format!(
+                "column {} already exists",
+                field.name
+            )));
         }
 
         let mut new_schema = version.schema.clone();
@@ -2001,13 +2342,35 @@ impl Collection {
         let _guard = self.write_lock.lock();
         let version = self.cur_version();
 
-        if !version.schema.has_field(field_name) {
-            return Err(Status::not_found(format!("field '{}' not found", field_name)));
+        let Some(existing) = version.schema.get_field(field_name) else {
+            return Err(Status::not_found(format!("column {} not found", field_name)));
+        };
+
+        fn is_basic_numeric(dt: finch_types::DataType) -> bool {
+            matches!(
+                dt,
+                finch_types::DataType::Int32
+                    | finch_types::DataType::Int64
+                    | finch_types::DataType::Uint32
+                    | finch_types::DataType::Uint64
+                    | finch_types::DataType::Float32
+                    | finch_types::DataType::Float64
+            )
+        }
+
+        // zvec parity: DDL column operations are only supported for basic numeric scalar fields.
+        if !existing.data_type.is_scalar() || !is_basic_numeric(existing.data_type) {
+            return Err(Status::invalid_argument(
+                "drop_column is only supported for basic numeric scalar fields",
+            ));
         }
 
         // Ensure any buffered writes become durable under the old schema before
         // updating the schema (zvec parity).
         self.flush_writing_segment_locked()?;
+        // IMPORTANT: refresh version after flush so we don't overwrite the
+        // manifest with stale persisted-segment metadata.
+        let version = self.cur_version();
 
         let mut new_schema = version.schema.clone();
         new_schema.fields.retain(|f| f.name != field_name);
@@ -2022,11 +2385,12 @@ impl Collection {
         Ok(())
     }
 
-    /// Rename a field (optionally) and/or update its index params
+    /// Rename a field (optionally) and/or update its schema (basic numeric scalars only).
     pub fn alter_column(
         &self,
         field_name: &str,
         rename_to: Option<&str>,
+        field_schema: Option<FieldSchema>,
         options: AlterColumnOptions,
     ) -> ZResult<()> {
         self.check_not_readonly()?;
@@ -2036,43 +2400,549 @@ impl Collection {
         self.flush_writing_segment_locked()?;
         let version = self.cur_version();
 
-        if !version.schema.has_field(field_name) {
-            return Err(Status::not_found(format!("field '{}' not found", field_name)));
+        let Some(existing) = version.schema.get_field(field_name).cloned() else {
+            return Err(Status::not_found(format!("column {} not found", field_name)));
+        };
+
+        fn is_basic_numeric(dt: finch_types::DataType) -> bool {
+            matches!(
+                dt,
+                finch_types::DataType::Int32
+                    | finch_types::DataType::Int64
+                    | finch_types::DataType::Uint32
+                    | finch_types::DataType::Uint64
+                    | finch_types::DataType::Float32
+                    | finch_types::DataType::Float64
+            )
         }
 
-        let mut new_schema = version.schema.clone();
-        if let Some(new_name) = rename_to {
-            if new_schema.has_field(new_name) {
-                return Err(Status::already_exists(format!("field '{}' already exists", new_name)));
-            }
-            if let Some(f) = new_schema.get_field_mut(field_name) {
-                f.name = new_name.to_string();
+        // zvec parity: DDL column operations are only supported for basic numeric scalar fields.
+        if !existing.data_type.is_scalar() || !is_basic_numeric(existing.data_type) {
+            return Err(Status::invalid_argument(
+                "alter_column is only supported for basic numeric scalar fields",
+            ));
+        }
+
+        if let (Some(new_name), Some(fs)) = (rename_to, field_schema.as_ref()) {
+            if new_name != fs.name {
+                return Err(Status::invalid_argument(
+                    "alter_column: new_name must match field_schema.name when both are provided",
+                ));
             }
         }
-        let mut new_version = (*version).clone();
-        new_version.schema = new_schema;
-        if let Some(new_name) = rename_to {
-            for seg in &mut new_version.persisted_segments {
-                for f in &mut seg.indexed_vector_fields {
-                    if f == field_name { *f = new_name.to_string(); }
+
+        let target_schema: FieldSchema = if let Some(mut fs) = field_schema {
+            if !fs.data_type.is_scalar() || !is_basic_numeric(fs.data_type) {
+                return Err(Status::invalid_argument(
+                    "alter_column only supports basic numeric scalar field_schema",
+                ));
+            }
+            // If caller didn't specify index params, preserve existing index params by default.
+            if fs.index_params.is_none() {
+                fs.index_params = existing.index_params.clone();
+            }
+            fs
+        } else {
+            let mut fs = existing.clone();
+            if let Some(new_name) = rename_to {
+                fs.name = new_name.to_string();
+            }
+            fs
+        };
+
+        let old_name = existing.name.clone();
+        let new_name = target_schema.name.clone();
+        let need_rewrite_forward =
+            old_name != new_name
+                || existing.data_type != target_schema.data_type
+                || existing.nullable != target_schema.nullable;
+
+        if old_name != new_name && version.schema.has_field(&new_name) {
+            return Err(Status::already_exists(format!("column {} already exists", new_name)));
+        }
+
+        // Validate the updated schema.
+        let mut new_schema = version.schema.clone();
+        if let Some(f) = new_schema.get_field_mut(&old_name) {
+            *f = target_schema.clone();
+        }
+        new_schema.validate()?;
+
+        use arrow::array::{Array, new_null_array};
+        use arrow::ipc::reader::FileReader;
+        use arrow::ipc::writer::FileWriter;
+        use arrow::record_batch::RecordBatch;
+
+        fn cast_numeric_column(
+            old_name: &str,
+            new_field: &FieldSchema,
+            batch: &RecordBatch,
+        ) -> ZResult<Arc<dyn Array>> {
+            use arrow::array::*;
+
+            let n = batch.num_rows();
+            let Some(col) = batch
+                .column_by_name(old_name)
+                .or_else(|| batch.column_by_name(&new_field.name))
+            else {
+                let arrow_dt = finch_storage::data_type_to_arrow(&new_field.data_type)
+                    .ok_or_else(|| Status::invalid_argument("alter_column unsupported data type"))?;
+                return Ok(new_null_array(&arrow_dt, n));
+            };
+
+            let require_nonnull = !new_field.nullable;
+
+            macro_rules! ensure_nonnull {
+                ($is_null:expr) => {
+                    if require_nonnull && $is_null {
+                        return Err(Status::invalid_argument(
+                            "alter_column produced null for non-nullable column",
+                        ));
+                    }
+                };
+            }
+
+            fn get_i128(col: &Arc<dyn Array>, row: usize) -> ZResult<Option<i128>> {
+                if col.is_null(row) {
+                    return Ok(None);
+                }
+                match col.data_type() {
+                    arrow::datatypes::DataType::Int32 => Ok(Some(
+                        col.as_any()
+                            .downcast_ref::<Int32Array>()
+                            .unwrap()
+                            .value(row) as i128,
+                    )),
+                    arrow::datatypes::DataType::Int64 => Ok(Some(
+                        col.as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap()
+                            .value(row) as i128,
+                    )),
+                    arrow::datatypes::DataType::UInt32 => Ok(Some(
+                        col.as_any()
+                            .downcast_ref::<UInt32Array>()
+                            .unwrap()
+                            .value(row) as i128,
+                    )),
+                    arrow::datatypes::DataType::UInt64 => {
+                        let v = col
+                            .as_any()
+                            .downcast_ref::<UInt64Array>()
+                            .unwrap()
+                            .value(row);
+                        if v > i128::MAX as u64 {
+                            return Err(Status::invalid_argument(
+                                "alter_column cast out of int range",
+                            ));
+                        }
+                        Ok(Some(v as i128))
+                    }
+                    arrow::datatypes::DataType::Float32 => {
+                        let v = col
+                            .as_any()
+                            .downcast_ref::<Float32Array>()
+                            .unwrap()
+                            .value(row) as f64;
+                        if !v.is_finite() {
+                            return Err(Status::invalid_argument(
+                                "alter_column cast from non-finite float",
+                            ));
+                        }
+                        Ok(Some(v.trunc() as i128))
+                    }
+                    arrow::datatypes::DataType::Float64 => {
+                        let v = col
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .unwrap()
+                            .value(row);
+                        if !v.is_finite() {
+                            return Err(Status::invalid_argument(
+                                "alter_column cast from non-finite float",
+                            ));
+                        }
+                        Ok(Some(v.trunc() as i128))
+                    }
+                    _ => Err(Status::invalid_argument(
+                        "alter_column only supports numeric scalar casts",
+                    )),
                 }
             }
+
+            fn get_u128(col: &Arc<dyn Array>, row: usize) -> ZResult<Option<u128>> {
+                if col.is_null(row) {
+                    return Ok(None);
+                }
+                match col.data_type() {
+                    arrow::datatypes::DataType::Int32 => {
+                        let v = col.as_any().downcast_ref::<Int32Array>().unwrap().value(row);
+                        if v < 0 {
+                            return Err(Status::invalid_argument("alter_column cast produced negative value for unsigned"));
+                        }
+                        Ok(Some(v as u128))
+                    }
+                    arrow::datatypes::DataType::Int64 => {
+                        let v = col.as_any().downcast_ref::<Int64Array>().unwrap().value(row);
+                        if v < 0 {
+                            return Err(Status::invalid_argument("alter_column cast produced negative value for unsigned"));
+                        }
+                        Ok(Some(v as u128))
+                    }
+                    arrow::datatypes::DataType::UInt32 => Ok(Some(
+                        col.as_any()
+                            .downcast_ref::<UInt32Array>()
+                            .unwrap()
+                            .value(row) as u128,
+                    )),
+                    arrow::datatypes::DataType::UInt64 => Ok(Some(
+                        col.as_any()
+                            .downcast_ref::<UInt64Array>()
+                            .unwrap()
+                            .value(row) as u128,
+                    )),
+                    arrow::datatypes::DataType::Float32 => {
+                        let v = col.as_any().downcast_ref::<Float32Array>().unwrap().value(row) as f64;
+                        if !v.is_finite() {
+                            return Err(Status::invalid_argument("alter_column cast from non-finite float"));
+                        }
+                        let t = v.trunc();
+                        if t < 0.0 {
+                            return Err(Status::invalid_argument("alter_column cast produced negative value for unsigned"));
+                        }
+                        Ok(Some(t as u128))
+                    }
+                    arrow::datatypes::DataType::Float64 => {
+                        let v = col.as_any().downcast_ref::<Float64Array>().unwrap().value(row);
+                        if !v.is_finite() {
+                            return Err(Status::invalid_argument("alter_column cast from non-finite float"));
+                        }
+                        let t = v.trunc();
+                        if t < 0.0 {
+                            return Err(Status::invalid_argument("alter_column cast produced negative value for unsigned"));
+                        }
+                        Ok(Some(t as u128))
+                    }
+                    _ => Err(Status::invalid_argument(
+                        "alter_column only supports numeric scalar casts",
+                    )),
+                }
+            }
+
+            fn get_f64(col: &Arc<dyn Array>, row: usize) -> ZResult<Option<f64>> {
+                if col.is_null(row) {
+                    return Ok(None);
+                }
+                let v = match col.data_type() {
+                    arrow::datatypes::DataType::Int32 => col
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .value(row) as f64,
+                    arrow::datatypes::DataType::Int64 => col
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .value(row) as f64,
+                    arrow::datatypes::DataType::UInt32 => col
+                        .as_any()
+                        .downcast_ref::<UInt32Array>()
+                        .unwrap()
+                        .value(row) as f64,
+                    arrow::datatypes::DataType::UInt64 => col
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .unwrap()
+                        .value(row) as f64,
+                    arrow::datatypes::DataType::Float32 => col
+                        .as_any()
+                        .downcast_ref::<Float32Array>()
+                        .unwrap()
+                        .value(row) as f64,
+                    arrow::datatypes::DataType::Float64 => col
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap()
+                        .value(row),
+                    _ => {
+                        return Err(Status::invalid_argument(
+                            "alter_column only supports numeric scalar casts",
+                        ))
+                    }
+                };
+                if !v.is_finite() {
+                    return Err(Status::invalid_argument(
+                        "alter_column cast from non-finite float",
+                    ));
+                }
+                Ok(Some(v))
+            }
+
+            match new_field.data_type {
+                finch_types::DataType::Int32 => {
+                    let mut b = Int32Builder::new();
+                    for row in 0..n {
+                        let v = get_i128(&col, row)?;
+                        match v {
+                            None => {
+                                ensure_nonnull!(true);
+                                b.append_null();
+                            }
+                            Some(v) => {
+                                if v < i32::MIN as i128 || v > i32::MAX as i128 {
+                                    return Err(Status::invalid_argument(
+                                        "alter_column cast out of int32 range",
+                                    ));
+                                }
+                                b.append_value(v as i32);
+                            }
+                        }
+                    }
+                    Ok(Arc::new(b.finish()))
+                }
+                finch_types::DataType::Int64 => {
+                    let mut b = Int64Builder::new();
+                    for row in 0..n {
+                        let v = get_i128(&col, row)?;
+                        match v {
+                            None => {
+                                ensure_nonnull!(true);
+                                b.append_null();
+                            }
+                            Some(v) => {
+                                if v < i64::MIN as i128 || v > i64::MAX as i128 {
+                                    return Err(Status::invalid_argument(
+                                        "alter_column cast out of int64 range",
+                                    ));
+                                }
+                                b.append_value(v as i64);
+                            }
+                        }
+                    }
+                    Ok(Arc::new(b.finish()))
+                }
+                finch_types::DataType::Uint32 => {
+                    let mut b = UInt32Builder::new();
+                    for row in 0..n {
+                        let v = get_u128(&col, row)?;
+                        match v {
+                            None => {
+                                ensure_nonnull!(true);
+                                b.append_null();
+                            }
+                            Some(v) => {
+                                if v > u32::MAX as u128 {
+                                    return Err(Status::invalid_argument(
+                                        "alter_column cast out of uint32 range",
+                                    ));
+                                }
+                                b.append_value(v as u32);
+                            }
+                        }
+                    }
+                    Ok(Arc::new(b.finish()))
+                }
+                finch_types::DataType::Uint64 => {
+                    let mut b = UInt64Builder::new();
+                    for row in 0..n {
+                        let v = get_u128(&col, row)?;
+                        match v {
+                            None => {
+                                ensure_nonnull!(true);
+                                b.append_null();
+                            }
+                            Some(v) => {
+                                if v > u64::MAX as u128 {
+                                    return Err(Status::invalid_argument(
+                                        "alter_column cast out of uint64 range",
+                                    ));
+                                }
+                                b.append_value(v as u64);
+                            }
+                        }
+                    }
+                    Ok(Arc::new(b.finish()))
+                }
+                finch_types::DataType::Float32 => {
+                    let mut b = Float32Builder::new();
+                    for row in 0..n {
+                        let v = get_f64(&col, row)?;
+                        match v {
+                            None => {
+                                ensure_nonnull!(true);
+                                b.append_null();
+                            }
+                            Some(v) => {
+                                let f = v as f32;
+                                if !f.is_finite() {
+                                    return Err(Status::invalid_argument(
+                                        "alter_column cast out of float32 range",
+                                    ));
+                                }
+                                b.append_value(f);
+                            }
+                        }
+                    }
+                    Ok(Arc::new(b.finish()))
+                }
+                finch_types::DataType::Float64 => {
+                    let mut b = Float64Builder::new();
+                    for row in 0..n {
+                        let v = get_f64(&col, row)?;
+                        match v {
+                            None => {
+                                ensure_nonnull!(true);
+                                b.append_null();
+                            }
+                            Some(v) => b.append_value(v),
+                        }
+                    }
+                    Ok(Arc::new(b.finish()))
+                }
+                _ => Err(Status::invalid_argument(
+                    "alter_column only supports basic numeric scalar field_schema",
+                )),
+            }
         }
+
+        fn rewrite_forward_alter_numeric_column(
+            forward_path: &Path,
+            old_name: &str,
+            new_schema: &CollectionSchema,
+            new_field: &FieldSchema,
+        ) -> ZResult<()> {
+            let tmp_path = forward_path.with_extension("arrow.tmp");
+            let parent = forward_path.parent().unwrap_or_else(|| Path::new("."));
+
+            let in_file = std::fs::File::open(forward_path)
+                .map_err(|e| Status::io_error(e.to_string()))?;
+            let reader = FileReader::try_new(in_file, None)
+                .map_err(|e| Status::io_error(e.to_string()))?;
+
+            let out_schema = finch_storage::ipc_schema_for_collection(new_schema);
+            let out_file = std::fs::File::create(&tmp_path)
+                .map_err(|e| Status::io_error(e.to_string()))?;
+            let mut writer = FileWriter::try_new(out_file, &out_schema)
+                .map_err(|e| Status::io_error(e.to_string()))?;
+
+            for batch_result in reader {
+                let batch = batch_result.map_err(|e| Status::io_error(e.to_string()))?;
+                let mut cols: Vec<Arc<dyn Array>> = Vec::with_capacity(out_schema.fields().len());
+
+                for f in out_schema.fields() {
+                    let name = f.name();
+                    if name == &new_field.name {
+                        cols.push(cast_numeric_column(old_name, new_field, &batch)?);
+                        continue;
+                    }
+                    if let Some(col) = batch.column_by_name(name) {
+                        cols.push(col.clone());
+                    } else {
+                        cols.push(new_null_array(f.data_type(), batch.num_rows()));
+                    }
+                }
+
+                let out_batch = RecordBatch::try_new(out_schema.clone(), cols)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+                writer.write(&out_batch)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+            }
+
+            writer.finish().map_err(|e| Status::io_error(e.to_string()))?;
+
+            if let Ok(f) = std::fs::File::open(&tmp_path) {
+                let _ = f.sync_all();
+            }
+
+            let _ = std::fs::remove_file(forward_path);
+            std::fs::rename(&tmp_path, forward_path)
+                .map_err(|e| Status::io_error(e.to_string()))?;
+
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        }
+
+        if need_rewrite_forward {
+            let segs = self.persisted_segments.read().clone();
+            let jobs: Vec<(Arc<PersistedSegment>, PathBuf)> = segs
+                .iter()
+                .map(|seg| {
+                    let seg_path = self.path.join(format!("seg_{}", seg.id));
+                    let forward_path = seg_path.join("forward.arrow");
+                    (seg.clone(), forward_path)
+                })
+                .collect();
+
+            let maybe_pool = Self::build_thread_pool(options.concurrency)?;
+            let built: Vec<ZResult<()>> = if let Some(pool) = &maybe_pool {
+                pool.install(|| {
+                    jobs.par_iter()
+                        .map(|(seg, forward_path)| {
+                            if !forward_path.exists() {
+                                return Ok(());
+                            }
+                            rewrite_forward_alter_numeric_column(
+                                forward_path,
+                                &old_name,
+                                &new_schema,
+                                &target_schema,
+                            )?;
+                            let reopened = Arc::new(MmapForwardStore::open(forward_path)?);
+                            *seg.forward_store.write() = reopened;
+                            Ok(())
+                        })
+                        .collect()
+                })
+            } else {
+                jobs.iter()
+                    .map(|(seg, forward_path)| {
+                        if !forward_path.exists() {
+                            return Ok(());
+                        }
+                        rewrite_forward_alter_numeric_column(
+                            forward_path,
+                            &old_name,
+                            &new_schema,
+                            &target_schema,
+                        )?;
+                        let reopened = Arc::new(MmapForwardStore::open(forward_path)?);
+                        *seg.forward_store.write() = reopened;
+                        Ok(())
+                    })
+                    .collect()
+            };
+            for r in built {
+                r?;
+            }
+        }
+
+        let mut new_version = (*version).clone();
+        new_version.schema = new_schema;
         self.version_manager.flush(&new_version)?;
         self.refresh_writing_segment_schema_locked(&new_version.schema)?;
 
-        // Rebuild the index for the (possibly renamed) field when requested.
-        if options.rebuild_index {
-            let target = rename_to.unwrap_or(field_name);
-            let params = self.cur_version().schema.get_field(target)
-                .and_then(|f| f.index_params.clone());
-            if let Some(params) = params {
-                let cfg = crate::config::global_config();
-                let concurrency = options
-                    .concurrency
-                    .or(Some(cfg.optimize_thread_count as usize));
-                self.create_index_locked(target, params, concurrency)?;
+        // zvec parity: if the field is indexed (invert), rebuild the index after alter.
+        // This is required because the invert index encodes field_name in its key prefix.
+        let params = self
+            .cur_version()
+            .schema
+            .get_field(&new_name)
+            .and_then(|f| f.index_params.clone());
+        if let Some(params) = params {
+            let cfg = crate::config::global_config();
+            let concurrency = options
+                .concurrency
+                .or(Some(cfg.optimize_thread_count as usize));
+            // Avoid reopening the same RocksDB path twice when create_index_locked
+            // refreshes the active writing segment for invert indexes.
+            self.writing_segment.lock().drop_invert_indexes();
+            let res = self.create_index_locked(&new_name, params, concurrency);
+            if res.is_err() {
+                let _ = self.writing_segment.lock().reopen_invert_indexes(&self.path);
             }
+            res?;
         }
 
         Ok(())
@@ -2096,34 +2966,27 @@ impl Collection {
             writing.dump(&self.path)?
         };
 
-        let mut seg = PersistedSegment::open(&meta)?;
+        let mut seg = PersistedSegment::open_forward_only(&meta)?;
 
         let version = self.cur_version();
 
         // Snapshot delete bitmap before truncating WAL. This guarantees that
         // any tombstones (update/upsert replacements) become durable even if
         // they weren't explicitly flushed via `delete()` calls.
-        let new_delete_suffix = self.delete_store.write().snapshot()?;
-
-        // Auto-build vector indexes declared in the schema for this newly flushed segment,
-        // keeping indexes current on flush.
-        let mut indexed_fields: Vec<String> = Vec::new();
-        for field in &version.schema.fields {
-            if let Some(params) = &field.index_params {
-                if matches!(params, IndexParams::Invert(_)) { continue; }
-                let index_path = self.path.join(
-                    format!("seg_{}/idx_{}", meta.segment_id, field.name)
-                );
-                if IndexBuilder::build_from_persisted(&seg, &field.name, params, &index_path).is_ok() {
-                    if let Ok(idx) = IndexBuilder::load_index(&field.name, params, &index_path) {
-                        seg.add_vector_index(field.name.clone(), idx);
-                        indexed_fields.push(field.name.clone());
-                    }
-                }
+        let old_delete_suffix = version.delete_suffix;
+        let new_delete_suffix = {
+            let mut store = self.delete_store.write();
+            if store.modified_since_last_snapshot() {
+                store.snapshot()?
+            } else {
+                old_delete_suffix
             }
-        }
+        };
 
-        let seg = Arc::new(seg);
+        // zvec parity: flushing persists data, but does not necessarily build vector indexes.
+        // Indexes are typically built during `create_index()` or `optimize()`.
+        let indexed_fields: Vec<String> = Vec::new();
+
         let mut new_version = (*version).clone();
         new_version.delete_suffix = new_delete_suffix;
 
@@ -2138,21 +3001,45 @@ impl Collection {
         let new_seg_id = new_version.next_segment_id;
         new_version.writing_segment_id = Some(new_seg_id);
 
-        // Create the next writing segment up-front so manifest and in-memory state
-        // advance together if all steps succeed.
-        let new_writing = make_writing_segment(new_seg_id, &version.schema, &self.path, false)?;
-
         // Snapshot the id_map to a versioned checkpoint before committing the
         // manifest.
+        let active_id_map_path = self.id_map.path().to_path_buf();
         let new_id_map_suffix = version.id_map_suffix + 1;
         let new_id_map_path = id_map_path_for_suffix(&self.path, new_id_map_suffix);
         self.id_map.create_snapshot(&new_id_map_path)?;
         new_version.id_map_suffix = new_id_map_suffix;
 
         self.version_manager.flush(&new_version)?;
-        self.persisted_segments.write().push(seg);
 
+        // Avoid having multiple writable RocksDB-backed invert indexes open at
+        // once (old writing segment + new writing segment). Drop the current
+        // writing segment's invert handles before opening the next one.
+        self.writing_segment.lock().drop_invert_indexes();
+
+        let new_writing = match make_writing_segment(new_seg_id, &version.schema, &self.path, false) {
+            Ok(w) => w,
+            Err(e) => {
+                // Best-effort rollback: attempt to re-open invert handles so the
+                // collection remains usable for subsequent writes.
+                let _ = self.writing_segment.lock().reopen_invert_indexes(&self.path);
+                return Err(e);
+            }
+        };
+
+        // Switch to the next writing segment before opening any persisted invert
+        // indexes for the flushed segment.
         *self.writing_segment.lock() = new_writing;
+
+        // Now that the old writing segment is dropped, open persisted invert
+        // indexes read-only and publish the segment to query paths.
+        let _ = seg.load_invert_indexes(&meta);
+        let seg = Arc::new(seg);
+        self.persisted_segments.write().push(seg);
+        cleanup_old_id_map_checkpoints(&self.path, &active_id_map_path, new_id_map_suffix);
+        if old_delete_suffix != new_delete_suffix {
+            let _ = std::fs::remove_file(self.path.join(format!("delete_{}.bitmap", old_delete_suffix)));
+            let _ = fs::File::open(&self.path).and_then(|d| d.sync_all());
+        }
 
         // Switch to a fresh WAL for the new writing segment id. Old WAL files
         // are never replayed again once the manifest advances (zvec parity).
@@ -2194,13 +3081,32 @@ impl Collection {
     /// must be reinitialized with the updated schema so subsequent inserts
     /// correctly populate forward/invert stores (zvec parity).
     fn refresh_writing_segment_schema_locked(&self, schema: &CollectionSchema) -> ZResult<()> {
-        let writing_id = self.writing_segment.lock().id;
-        let new_writing = make_writing_segment(writing_id, schema, &self.path, false)?;
+        let writing_id = {
+            let mut writing = self.writing_segment.lock();
+            let id = writing.id;
+            // Avoid holding multiple writable RocksDB-backed invert indexes at
+            // once (old writing segment + refreshed writing segment).
+            writing.drop_invert_indexes();
+            id
+        };
+
+        let new_writing = match make_writing_segment(writing_id, schema, &self.path, false) {
+            Ok(w) => w,
+            Err(e) => {
+                // Best-effort rollback: attempt to re-open invert handles so the
+                // collection remains usable for subsequent writes.
+                let _ = self.writing_segment.lock().reopen_invert_indexes(&self.path);
+                return Err(e);
+            }
+        };
+
         *self.writing_segment.lock() = new_writing;
         Ok(())
     }
 
-    /// Merge all persisted segments into one, removing deleted docs and rebuilding indexes
+    /// Compact persisted segments, removing deleted docs and rebuilding indexes.
+    ///
+    /// This is a streaming implementation: it does not materialize all docs in memory.
     pub fn optimize(&self, options: OptimizeOptions) -> ZResult<()> {
         self.check_not_readonly()?;
         let _guard = self.write_lock.lock();
@@ -2208,195 +3114,441 @@ impl Collection {
         // First flush writing segment
         self.flush_writing_segment_locked()?;
 
-        let segs = self.persisted_segments.read().clone();
-        if segs.len() < 2 {
-            return Ok(()); // Nothing to merge
+        let mut segs = self.persisted_segments.read().clone();
+        if segs.is_empty() {
+            return Ok(()); // Nothing to optimize
         }
-
-        // If the caller set a max_segments budget, skip if we're already within it.
-        if let Some(max) = options.max_segments {
-            if segs.len() <= max {
-                return Ok(());
-            }
-        }
+        segs.sort_unstable_by_key(|s| s.id);
 
         let version = self.cur_version();
+        let schema = version.schema.clone();
         let delete_bitmap = Arc::new(self.delete_store.read().bitmap().clone());
-        let cfg = crate::config::global_config();
-        let concurrency = options
-            .concurrency
-            .or(Some(cfg.optimize_thread_count as usize));
-        let maybe_pool = Self::build_thread_pool(concurrency)?;
-
-        // Collect all live docs from all segments.
-        let collected: Vec<ZResult<Vec<(u64, Doc)>>> = if let Some(pool) = &maybe_pool {
-            pool.install(|| {
-                segs.par_iter()
-                    .map(|seg| {
-                        let ids: Vec<u64> = (seg.min_doc_id..=seg.max_doc_id).collect();
-                        let docs = seg.fetch_docs(&ids)?;
-                        let mut pairs = Vec::new();
-                        for (id, maybe_doc) in ids.iter().zip(docs.iter()) {
-                            if !delete_bitmap.contains(*id) {
-                                if let Some(doc) = maybe_doc {
-                                    pairs.push((*id, doc.clone()));
-                                }
-                            }
-                        }
-                        Ok(pairs)
-                    })
-                    .collect()
-            })
-        } else {
-            segs.iter()
-                .map(|seg| {
-                    let ids: Vec<u64> = (seg.min_doc_id..=seg.max_doc_id).collect();
-                    let docs = seg.fetch_docs(&ids)?;
-                    let mut pairs = Vec::new();
-                    for (id, maybe_doc) in ids.iter().zip(docs.iter()) {
-                        if !delete_bitmap.contains(*id) {
-                            if let Some(doc) = maybe_doc {
-                                pairs.push((*id, doc.clone()));
-                            }
-                        }
-                    }
-                    Ok(pairs)
-                })
-                .collect()
-        };
-
-        let mut all_pairs: Vec<(u64, Doc)> = Vec::new();
-        for pairs in collected {
-            all_pairs.extend(pairs?);
-        }
-        if all_pairs.is_empty() {
-            return Ok(());
-        }
-        all_pairs.sort_unstable_by_key(|(doc_id, _)| *doc_id);
-
-        let chunks = split_docs_by_target_size(
-            all_pairs,
-            options.target_segment_size,
-        );
+        let wants_target_split = options.target_segment_size.is_some_and(|v| v > 0);
 
         let indexed_field_params: Vec<(String, IndexParams)> = version
             .schema
             .indexed_vector_fields()
             .filter_map(|f| f.index_params.clone().map(|p| (f.name.clone(), p)))
             .collect();
-        let indexed_fields: Vec<String> = indexed_field_params.iter().map(|(n, _)| n.clone()).collect();
+        let indexed_fields: Vec<String> =
+            indexed_field_params.iter().map(|(n, _)| n.clone()).collect();
+
+        let needs_index_build = if indexed_fields.is_empty() {
+            false
+        } else {
+            version.persisted_segments.iter().any(|s| {
+                indexed_fields
+                    .iter()
+                    .any(|f| !s.indexed_vector_fields.iter().any(|x| x == f))
+            })
+        };
+
+        let mut meta_by_id: HashMap<u32, PersistedSegmentVersion> = HashMap::new();
+        for m in &version.persisted_segments {
+            meta_by_id.insert(m.segment_id, m.clone());
+        }
+
+        // Compute the delete ratio against the docs currently present in segments.
+        // Tombstones for doc_ids that no longer exist (e.g. after rebuild compaction) must not
+        // force optimize to rebuild again (zvec parity).
+        let mut live_by_id: HashMap<u32, u64> = HashMap::new();
+        let mut total_doc_count: u64 = 0;
+        let mut total_live_count: u64 = 0;
+        for seg in &segs {
+            let meta = meta_by_id.get(&seg.id).ok_or_else(|| {
+                Status::internal("optimize: missing segment meta for persisted segment")
+            })?;
+            total_doc_count = total_doc_count.saturating_add(meta.doc_count);
+            let deleted = count_deleted_docs_in_segment(meta, seg, &delete_bitmap)?;
+            let live = meta.doc_count.saturating_sub(deleted);
+            total_live_count = total_live_count.saturating_add(live);
+            live_by_id.insert(seg.id, live);
+        }
+        let deleted_in_segments = total_doc_count.saturating_sub(total_live_count);
+        let has_deletes_in_segments = deleted_in_segments > 0;
+
+        let rebuild = total_doc_count > 0
+            && (total_live_count as f64)
+                < (total_doc_count as f64) * (1.0 - COMPACT_DELETE_RATIO_THRESHOLD);
+
+        // If the caller set a max_segments budget, skip if we're already within it and there is no work.
+        if let Some(max) = options.max_segments {
+            if segs.len() <= max && !has_deletes_in_segments && !wants_target_split && !needs_index_build {
+                return Ok(());
+            }
+        }
+
+        // Fast path: one segment and only missing indexes (no deletes/target split).
+        if segs.len() == 1 && !has_deletes_in_segments && !wants_target_split && needs_index_build && !rebuild {
+            let seg = &segs[0];
+            let seg_id = seg.id;
+            let Some(seg_meta) = version.persisted_segments.iter().find(|s| s.segment_id == seg_id) else {
+                return Err(Status::internal("optimize: missing segment meta for persisted segment"));
+            };
+
+            let mut built_fields: Vec<String> = seg_meta.indexed_vector_fields.clone();
+            for (field_name, params) in &indexed_field_params {
+                if built_fields.iter().any(|x| x == field_name) {
+                    continue;
+                }
+                let index_path = self
+                    .path
+                    .join(format!("seg_{}/idx_{}", seg_id, field_name));
+                IndexBuilder::build_from_persisted(seg, field_name, params, &index_path)?;
+                if let Ok(idx) = IndexBuilder::load_index(field_name, params, &index_path) {
+                    seg.add_vector_index(field_name.clone(), idx);
+                    built_fields.push(field_name.clone());
+                }
+            }
+            built_fields.sort();
+            built_fields.dedup();
+
+            let mut new_version = (*version).clone();
+            if let Some(m) = new_version
+                .persisted_segments
+                .iter_mut()
+                .find(|s| s.segment_id == seg_id)
+            {
+                m.indexed_vector_fields = built_fields;
+            }
+            self.version_manager.flush(&new_version)?;
+            return Ok(());
+        }
+
+        // If there's nothing to do, return.
+        if segs.len() == 1 && !has_deletes_in_segments && !wants_target_split && !needs_index_build {
+            return Ok(());
+        }
+
+        let cfg = crate::config::global_config();
+        let concurrency = options
+            .concurrency
+            .or(Some(cfg.optimize_thread_count as usize));
+        let maybe_pool = Self::build_thread_pool(concurrency)?;
 
         // Avoid reusing the currently-open writing segment id. Reusing it causes
         // RocksDB invert-index lock conflicts during optimize.
         let active_writing_seg_id = self.writing_segment.lock().id;
-        let base_seg_id = version
+        let reserved_segment_ids: HashSet<u32> = version
+            .persisted_segments
+            .iter()
+            .map(|s| s.segment_id)
+            .chain(std::iter::once(active_writing_seg_id))
+            .collect();
+        let mut next_out_seg_id = version
             .next_segment_id
             .max(active_writing_seg_id.saturating_add(1));
-        let path = self.path.clone();
-        let schema = version.schema.clone();
 
-        let jobs: Vec<(u32, Vec<(u64, Doc)>)> = chunks
-            .into_iter()
-            .enumerate()
-            .map(|(i, docs)| (base_seg_id + i as u32, docs))
-            .collect();
+        let max_docs_per_segment = schema.max_doc_count_per_segment.max(1);
+        let target_segment_size = options.target_segment_size.filter(|v| *v > 0);
 
-        let built: Vec<ZResult<(Arc<PersistedSegment>, PersistedSegmentVersion)>> = if let Some(pool) = &maybe_pool {
-            pool.install(|| {
-                jobs.into_par_iter()
-                    .map(|(seg_id, docs)| {
-                        let mut writing = make_writing_segment(seg_id, &schema, &path, false)?;
-                        for (doc_id, doc) in &docs {
-                            writing.insert(*doc_id, doc.clone())?;
-                        }
-                        let meta = writing.dump(&path)?;
-                        let mut seg = PersistedSegment::open(&meta)?;
+        #[derive(Debug)]
+        enum OptimizeTask {
+            BuildIndexes { seg_id: u32 },
+            Compact { input_ids: Vec<u32>, drop_deleted: bool },
+        }
 
-                        for (field_name, params) in &indexed_field_params {
-                            let index_path = path.join(format!("seg_{}/idx_{}", seg_id, field_name));
-                            if IndexBuilder::build_from_persisted(&seg, field_name, params, &index_path).is_ok() {
-                                if let Ok(idx) = IndexBuilder::load_index(field_name, params, &index_path) {
-                                    seg.add_vector_index(field_name.clone(), idx);
-                                }
-                            }
-                        }
+        fn push_task_for_group(
+            group: &[u32],
+            rebuild: bool,
+            wants_target_split: bool,
+            indexed_fields: &[String],
+            meta_by_id: &HashMap<u32, PersistedSegmentVersion>,
+            tasks: &mut Vec<OptimizeTask>,
+        ) -> ZResult<()> {
+            if group.is_empty() {
+                return Ok(());
+            }
 
-                        Ok((
-                            Arc::new(seg),
-                            PersistedSegmentVersion {
-                                segment_id: seg_id,
-                                min_doc_id: meta.min_doc_id,
-                                max_doc_id: meta.max_doc_id,
-                                doc_count: meta.doc_count,
-                                indexed_vector_fields: indexed_fields.clone(),
-                            },
-                        ))
-                    })
-                    .collect()
-            })
-        } else {
-            jobs.into_iter()
-                .map(|(seg_id, docs)| {
-                    let mut writing = make_writing_segment(seg_id, &schema, &path, false)?;
-                    for (doc_id, doc) in &docs {
-                        writing.insert(*doc_id, doc.clone())?;
+            if group.len() == 1 && !rebuild && !wants_target_split {
+                let seg_id = group[0];
+                if indexed_fields.is_empty() {
+                    return Ok(());
+                }
+                let meta = meta_by_id.get(&seg_id).ok_or_else(|| {
+                    Status::internal("optimize: missing segment meta for persisted segment")
+                })?;
+                let all_ready = indexed_fields
+                    .iter()
+                    .all(|f| meta.indexed_vector_fields.iter().any(|x| x == f));
+                if !all_ready {
+                    tasks.push(OptimizeTask::BuildIndexes { seg_id });
+                }
+                return Ok(());
+            }
+
+            tasks.push(OptimizeTask::Compact {
+                input_ids: group.to_vec(),
+                drop_deleted: rebuild,
+            });
+            Ok(())
+        }
+
+        // zvec parity: decide whether optimize should rebuild (drop deleted docs) based on delete ratio,
+        // and otherwise only merge segments / build missing indexes.
+        let mut tasks: Vec<OptimizeTask> = Vec::new();
+        let mut cur_group: Vec<u32> = Vec::new();
+        let mut cur_doc_count: u64 = 0;
+        let mut cur_live_count: u64 = 0;
+
+        for seg in &segs {
+            let meta = meta_by_id.get(&seg.id).ok_or_else(|| {
+                Status::internal("optimize: missing segment meta for persisted segment")
+            })?;
+            let seg_doc_count = meta.doc_count;
+            let seg_live_count = *live_by_id.get(&seg.id).unwrap_or(&seg_doc_count);
+
+            if !cur_group.is_empty() {
+                let would_exceed = if rebuild {
+                    cur_live_count.saturating_add(seg_live_count) > max_docs_per_segment
+                } else {
+                    cur_doc_count.saturating_add(seg_doc_count) > max_docs_per_segment
+                };
+                if would_exceed {
+                    push_task_for_group(
+                        &cur_group,
+                        rebuild,
+                        wants_target_split,
+                        &indexed_fields,
+                        &meta_by_id,
+                        &mut tasks,
+                    )?;
+                    cur_group.clear();
+                    cur_doc_count = 0;
+                    cur_live_count = 0;
+                }
+            }
+
+            cur_group.push(seg.id);
+            cur_doc_count = cur_doc_count.saturating_add(seg_doc_count);
+            cur_live_count = cur_live_count.saturating_add(seg_live_count);
+        }
+
+        push_task_for_group(
+            &cur_group,
+            rebuild,
+            wants_target_split,
+            &indexed_fields,
+            &meta_by_id,
+            &mut tasks,
+        )?;
+
+        if tasks.is_empty() {
+            return Ok(());
+        }
+
+        // Helper: compact a group of input segments into one-or-more output segments, optionally dropping deletes.
+        let compact_group = |start_seg_id: u32,
+                             input_segs: &[Arc<PersistedSegment>],
+                             drop_deleted: bool|
+         -> ZResult<(Vec<Arc<PersistedSegment>>, Vec<PersistedSegmentVersion>, u32)> {
+            // Phase 1: stream through input segments and write new forward stores.
+            let mut written: Vec<WrittenSegmentMeta> = Vec::new();
+            let mut next_seg_id: u32 = start_seg_id;
+            let mut writing: Option<WritingSegment> = None;
+
+            let mut flush_writing =
+                |writing: &mut WritingSegment, written: &mut Vec<WrittenSegmentMeta>| -> ZResult<()> {
+                    if writing.doc_count.load(Ordering::Relaxed) == 0 {
+                        return Ok(());
                     }
-                    let meta = writing.dump(&path)?;
-                    let mut seg = PersistedSegment::open(&meta)?;
+                    let meta = writing.dump(&self.path)?;
+                    written.push(meta);
+                    Ok(())
+                };
 
-                    for (field_name, params) in &indexed_field_params {
-                        let index_path = path.join(format!("seg_{}/idx_{}", seg_id, field_name));
-                        if IndexBuilder::build_from_persisted(&seg, field_name, params, &index_path).is_ok() {
-                            if let Ok(idx) = IndexBuilder::load_index(field_name, params, &index_path) {
-                                seg.add_vector_index(field_name.clone(), idx);
-                            }
+            for seg in input_segs {
+                let forward = seg.forward_store.read();
+                forward.scan_rows(|doc_id, batch, row| {
+                    if drop_deleted && delete_bitmap.contains(doc_id) {
+                        return Ok(());
+                    }
+
+                    if writing.is_none() {
+                        ensure_orphan_segment_dir_removed(&self.path, next_seg_id, &reserved_segment_ids)?;
+                        writing = Some(make_writing_segment(next_seg_id, &schema, &self.path, false)?);
+                    }
+
+                    let doc = finch_storage::MmapForwardStore::extract_doc_from_batch(batch, row, doc_id);
+                    let doc_bytes = approx_doc_bytes(&doc).max(1);
+
+                    if let Some(cur) = writing.as_ref() {
+                        let cur_docs = cur.doc_count.load(Ordering::Relaxed);
+                        let cur_bytes = cur.forward_store.approx_bytes() as u64;
+                        let would_exceed_docs = cur_docs >= max_docs_per_segment;
+                        let would_exceed_bytes = target_segment_size
+                            .is_some_and(|t| cur_docs > 0 && cur_bytes.saturating_add(doc_bytes) > t);
+                        if would_exceed_docs || would_exceed_bytes {
+                            let cur = writing.as_mut().unwrap();
+                            flush_writing(cur, &mut written)?;
+                            next_seg_id = next_seg_id.saturating_add(1);
+                            ensure_orphan_segment_dir_removed(&self.path, next_seg_id, &reserved_segment_ids)?;
+                            writing = Some(make_writing_segment(next_seg_id, &schema, &self.path, false)?);
                         }
                     }
 
-                    Ok((
-                        Arc::new(seg),
-                        PersistedSegmentVersion {
-                            segment_id: seg_id,
-                            min_doc_id: meta.min_doc_id,
-                            max_doc_id: meta.max_doc_id,
-                            doc_count: meta.doc_count,
-                            indexed_vector_fields: indexed_fields.clone(),
-                        },
-                    ))
-                })
-                .collect()
+                    writing.as_mut().unwrap().insert(doc_id, doc)?;
+                    Ok(())
+                })?;
+            }
+
+            if let Some(mut cur) = writing.take() {
+                flush_writing(&mut cur, &mut written)?;
+                if cur.doc_count.load(Ordering::Relaxed) > 0 {
+                    next_seg_id = next_seg_id.saturating_add(1);
+                }
+            }
+
+            // Phase 2: open new persisted segments and build vector indexes.
+            let build_one = |meta: WrittenSegmentMeta| -> ZResult<(Arc<PersistedSegment>, PersistedSegmentVersion)> {
+                let seg_id = meta.segment_id;
+                let seg = PersistedSegment::open(&meta)?;
+
+                let mut built_fields: Vec<String> = Vec::new();
+                for (field_name, params) in &indexed_field_params {
+                    let index_path = self
+                        .path
+                        .join(format!("seg_{}/idx_{}", seg_id, field_name));
+                    if IndexBuilder::build_from_persisted(&seg, field_name, params, &index_path).is_ok() {
+                        if let Ok(idx) = IndexBuilder::load_index(field_name, params, &index_path) {
+                            seg.add_vector_index(field_name.clone(), idx);
+                            built_fields.push(field_name.clone());
+                        }
+                    }
+                }
+                built_fields.sort();
+                built_fields.dedup();
+
+                Ok((
+                    Arc::new(seg),
+                    PersistedSegmentVersion {
+                        segment_id: seg_id,
+                        min_doc_id: meta.min_doc_id,
+                        max_doc_id: meta.max_doc_id,
+                        doc_count: meta.doc_count,
+                        indexed_vector_fields: built_fields,
+                    },
+                ))
+            };
+
+            let built: Vec<ZResult<(Arc<PersistedSegment>, PersistedSegmentVersion)>> = if written.is_empty() {
+                Vec::new()
+            } else if let Some(pool) = &maybe_pool {
+                pool.install(|| written.into_par_iter().map(build_one).collect())
+            } else {
+                written.into_iter().map(build_one).collect()
+            };
+
+            let mut out_segs: Vec<Arc<PersistedSegment>> = Vec::new();
+            let mut out_versions: Vec<PersistedSegmentVersion> = Vec::new();
+            for item in built {
+                let (seg, ver) = item?;
+                out_segs.push(seg);
+                out_versions.push(ver);
+            }
+
+            out_segs.sort_unstable_by_key(|s| s.id);
+            out_versions.sort_unstable_by_key(|s| s.segment_id);
+            Ok((out_segs, out_versions, next_seg_id))
         };
 
-        let mut new_segs: Vec<Arc<PersistedSegment>> = Vec::new();
-        let mut new_seg_versions: Vec<PersistedSegmentVersion> = Vec::new();
-        for item in built {
-            let (seg, ver) = item?;
-            new_segs.push(seg);
-            new_seg_versions.push(ver);
-        }
-        new_segs.sort_unstable_by_key(|s| s.id);
-        new_seg_versions.sort_unstable_by_key(|s| s.segment_id);
-
-        let old_seg_ids: Vec<u32> = segs.iter().map(|s| s.id).collect();
-
         let mut new_version = (*version).clone();
-        new_version.persisted_segments.retain(|s| !old_seg_ids.contains(&s.segment_id));
-        new_version.persisted_segments.extend(new_seg_versions);
-        new_version.next_segment_id = base_seg_id + new_segs.len() as u32;
         new_version.writing_segment_id = Some(active_writing_seg_id);
 
-        // Snapshot id_map to a versioned checkpoint before committing manifest.
-        let new_id_map_suffix = version.id_map_suffix + 1;
-        let new_id_map_path = id_map_path_for_suffix(&self.path, new_id_map_suffix);
-        self.id_map.create_snapshot(&new_id_map_path)?;
-        new_version.id_map_suffix = new_id_map_suffix;
+        let mut seg_map: HashMap<u32, Arc<PersistedSegment>> =
+            segs.iter().map(|s| (s.id, s.clone())).collect();
+        let mut removed_seg_ids: Vec<u32> = Vec::new();
+        let mut did_compact = false;
+
+        for task in tasks {
+            match task {
+                OptimizeTask::BuildIndexes { seg_id } => {
+                    let seg = seg_map.get(&seg_id).cloned().ok_or_else(|| {
+                        Status::internal("optimize: missing persisted segment for index build")
+                    })?;
+                    let Some(seg_meta) = new_version.persisted_segments.iter().find(|s| s.segment_id == seg_id) else {
+                        return Err(Status::internal("optimize: missing segment meta for persisted segment"));
+                    };
+
+                    let mut built_fields: Vec<String> = seg_meta.indexed_vector_fields.clone();
+                    for (field_name, params) in &indexed_field_params {
+                        if built_fields.iter().any(|x| x == field_name) {
+                            continue;
+                        }
+                        let index_path = self
+                            .path
+                            .join(format!("seg_{}/idx_{}", seg_id, field_name));
+                        IndexBuilder::build_from_persisted(&seg, field_name, params, &index_path)?;
+                        if let Ok(idx) = IndexBuilder::load_index(field_name, params, &index_path) {
+                            seg.add_vector_index(field_name.clone(), idx);
+                            built_fields.push(field_name.clone());
+                        }
+                    }
+                    built_fields.sort();
+                    built_fields.dedup();
+
+                    if let Some(m) = new_version
+                        .persisted_segments
+                        .iter_mut()
+                        .find(|s| s.segment_id == seg_id)
+                    {
+                        m.indexed_vector_fields = built_fields;
+                    }
+                }
+                OptimizeTask::Compact {
+                    input_ids,
+                    drop_deleted,
+                } => {
+                    let mut input_segs: Vec<Arc<PersistedSegment>> = Vec::with_capacity(input_ids.len());
+                    for id in &input_ids {
+                        let seg = seg_map.get(id).cloned().ok_or_else(|| {
+                            Status::internal("optimize: missing persisted segment for compaction")
+                        })?;
+                        input_segs.push(seg);
+                    }
+                    input_segs.sort_unstable_by_key(|s| s.id);
+
+                    let (out_segs, out_versions, next_id) =
+                        compact_group(next_out_seg_id, &input_segs, drop_deleted)?;
+                    next_out_seg_id = next_id;
+                    did_compact = true;
+
+                    for id in &input_ids {
+                        removed_seg_ids.push(*id);
+                        seg_map.remove(id);
+                    }
+                    for seg in out_segs {
+                        seg_map.insert(seg.id, seg);
+                    }
+
+                    new_version
+                        .persisted_segments
+                        .retain(|s| !input_ids.contains(&s.segment_id));
+                    new_version.persisted_segments.extend(out_versions);
+                }
+            }
+        }
+
+        if did_compact {
+            new_version.next_segment_id = next_out_seg_id;
+        }
+        new_version.persisted_segments.sort_unstable_by_key(|s| s.segment_id);
 
         self.version_manager.flush(&new_version)?;
+
+        // Publish updated segment set to query paths.
+        let mut new_segs: Vec<Arc<PersistedSegment>> = seg_map.into_values().collect();
+        new_segs.sort_unstable_by_key(|s| s.id);
         *self.persisted_segments.write() = new_segs;
 
-        // Remove old segment directories
-        for seg in &segs {
-            let _ = std::fs::remove_dir_all(self.path.join(format!("seg_{}", seg.id)));
+        // Remove old segment directories (best-effort) only after the manifest is committed.
+        if did_compact {
+            removed_seg_ids.sort_unstable();
+            removed_seg_ids.dedup();
+            for seg_id in removed_seg_ids {
+                let _ = std::fs::remove_dir_all(self.path.join(format!("seg_{}", seg_id)));
+            }
+            let _ = fs::File::open(&self.path).and_then(|d| d.sync_all());
         }
 
         Ok(())
@@ -2406,30 +3558,26 @@ impl Collection {
         let version = self.cur_version();
         let delete_bitmap = self.delete_store.read().bitmap().clone();
 
-        fn count_deletes_in_range(
-            bm: &roaring::RoaringTreemap,
-            min_doc_id: u64,
-            max_doc_id: u64,
-        ) -> u64 {
-            if min_doc_id > max_doc_id {
-                return 0;
-            }
-            bm.iter()
-                .skip_while(|&x| x < min_doc_id)
-                .take_while(|&x| x <= max_doc_id)
-                .count() as u64
-        }
+        let seg_map: HashMap<u32, Arc<PersistedSegment>> = self
+            .persisted_segments
+            .read()
+            .iter()
+            .map(|s| (s.id, s.clone()))
+            .collect();
 
         // Live doc counts per persisted segment (used to weight index completeness).
-        let persisted_live_counts: Vec<(u32, u64)> = version
-            .persisted_segments
-            .iter()
-            .map(|s| {
-                let del = count_deletes_in_range(&delete_bitmap, s.min_doc_id, s.max_doc_id);
-                let live = s.doc_count.saturating_sub(del);
-                (s.segment_id, live)
-            })
-            .collect();
+        let mut persisted_live_counts: Vec<(u32, u64)> = Vec::with_capacity(version.persisted_segments.len());
+        for meta in &version.persisted_segments {
+            let del = if is_contiguous_range(meta.doc_count, meta.min_doc_id, meta.max_doc_id) {
+                bitmap_count_in_range_inclusive(&delete_bitmap, meta.min_doc_id, meta.max_doc_id)
+            } else if let Some(seg) = seg_map.get(&meta.segment_id) {
+                count_deleted_docs_in_segment(meta, seg, &delete_bitmap)?
+            } else {
+                bitmap_count_in_range_inclusive(&delete_bitmap, meta.min_doc_id, meta.max_doc_id)
+            };
+            let live = meta.doc_count.saturating_sub(del);
+            persisted_live_counts.push((meta.segment_id, live));
+        }
 
         // Live docs in writing segment.
         let writing = self.writing_segment.lock();
@@ -2439,7 +3587,7 @@ impl Collection {
         let writing_del = if writing_doc_count == 0 || writing_min == u64::MAX {
             0
         } else {
-            count_deletes_in_range(&delete_bitmap, writing_min, writing_max)
+            bitmap_count_in_range_inclusive(&delete_bitmap, writing_min, writing_max)
         };
         let writing_live = writing_doc_count.saturating_sub(writing_del);
         drop(writing);
@@ -2516,6 +3664,32 @@ fn id_map_path_for_suffix(base: &Path, suffix: u32) -> PathBuf {
     }
 }
 
+fn cleanup_old_id_map_checkpoints(base: &Path, active_path: &Path, keep_suffix: u32) {
+    if let Ok(entries) = std::fs::read_dir(base) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue; };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(suf) = name.strip_prefix("id_map_") else { continue; };
+            let Ok(suf) = suf.parse::<u32>() else { continue; };
+            if suf >= keep_suffix {
+                continue;
+            }
+            let p = entry.path();
+            if p == active_path {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+
+    // Best-effort crash safety: persist directory entry deletions.
+    let _ = std::fs::File::open(base).and_then(|d| d.sync_all());
+}
+
 /// Acquire a process-level lock on the collection directory.
 /// Read-only opens use shared lock; read-write opens use exclusive lock.
 fn acquire_file_lock(path: &Path, read_only: bool) -> ZResult<fs::File> {
@@ -2534,36 +3708,6 @@ fn acquire_file_lock(path: &Path, read_only: bool) -> ZResult<fs::File> {
             .map_err(|_| Status::io_error("collection is already locked by another process"))?;
     }
     Ok(file)
-}
-
-fn split_docs_by_target_size(
-    docs: Vec<(u64, Doc)>,
-    target_segment_size: Option<u64>,
-) -> Vec<Vec<(u64, Doc)>> {
-    let target = match target_segment_size {
-        Some(v) if v > 0 => v,
-        _ => return vec![docs],
-    };
-
-    let mut chunks: Vec<Vec<(u64, Doc)>> = Vec::new();
-    let mut current: Vec<(u64, Doc)> = Vec::new();
-    let mut current_bytes = 0u64;
-
-    for (doc_id, doc) in docs {
-        let doc_bytes = approx_doc_bytes(&doc).max(1);
-        if !current.is_empty() && current_bytes.saturating_add(doc_bytes) > target {
-            chunks.push(current);
-            current = Vec::new();
-            current_bytes = 0;
-        }
-        current_bytes = current_bytes.saturating_add(doc_bytes);
-        current.push((doc_id, doc));
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-
-    chunks
 }
 
 fn approx_doc_bytes(doc: &Doc) -> u64 {

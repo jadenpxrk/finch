@@ -162,12 +162,18 @@ impl Collection {
         &self,
         field: String,
         rename_to: Option<String>,
+        field_schema: Option<FieldSchemaOptions>,
         rebuild_index: Option<bool>,
         concurrency: Option<u32>,
     ) -> Result<()> {
+        let field_schema = match field_schema {
+            None => None,
+            Some(opts) => Some(finch_types::FieldSchema::try_from(opts)?),
+        };
         self.inner_arc()?.alter_column(
             &field,
             rename_to.as_deref(),
+            field_schema,
             finch_types::AlterColumnOptions {
                 rebuild_index: rebuild_index.unwrap_or(false),
                 concurrency: concurrency.map(|n| n as usize),

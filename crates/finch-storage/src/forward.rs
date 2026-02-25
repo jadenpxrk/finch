@@ -6,8 +6,11 @@ use std::sync::Arc;
 use std::fs::File;
 
 use arrow::array::*;
+use arrow::buffer::Buffer;
 use arrow::datatypes::{DataType as ArrowType, Field, Schema};
-use arrow::ipc::reader::FileReader;
+use arrow::ipc;
+use arrow::ipc::convert::fb_to_schema;
+use arrow::ipc::reader::{FileDecoder, read_footer_length};
 use arrow::ipc::writer::FileWriter;
 use arrow::record_batch::RecordBatch;
 use finch_types::{CollectionSchema, DataType, Doc, MetricType, Status, Value, ZResult};
@@ -190,8 +193,14 @@ impl MemoryForwardStore {
         }
 
         for (field_name, col_values) in self.sparse_vector_fields.iter_mut() {
-            let bytes = doc.get_sparse_f32(field_name).map(|(indices, values)| {
-                encode_sparse_f32(indices, values)
+            // zvec parity: treat empty sparse vectors as "not set" (NULL) rather than
+            // a present-but-empty vector.
+            let bytes = doc.get_sparse_f32(field_name).and_then(|(indices, values)| {
+                if indices.is_empty() || values.is_empty() {
+                    None
+                } else {
+                    Some(encode_sparse_f32(indices, values))
+                }
             });
             if let Some(b) = &bytes {
                 self.approx_bytes += b.len();
@@ -757,18 +766,73 @@ pub struct MmapForwardStore {
 
 impl MmapForwardStore {
     pub fn open(path: &Path) -> ZResult<Self> {
+        // Zero-copy IPC read:
+        // - mmap the IPC file
+        // - decode record batches against `Buffer` slices (no per-process copies)
         let file = File::open(path).map_err(|e| Status::io_error(e.to_string()))?;
-        let reader = FileReader::try_new(file, None)
-            .map_err(|e| Status::io_error(e.to_string()))?;
+        let mmap =
+            unsafe { memmap2::Mmap::map(&file) }.map_err(|e| Status::io_error(e.to_string()))?;
+        let bytes = bytes::Bytes::from_owner(mmap);
+        let buffer = Buffer::from(bytes);
 
-        let mut batches = Vec::new();
-        let mut batch_doc_id_ranges: Vec<(u64, u64)> = Vec::new();
+        if buffer.len() < 10 {
+            return Err(Status::io_error("invalid Arrow IPC file (too small)"));
+        }
+
+        let trailer_start = buffer.len() - 10;
+        let footer_len = read_footer_length(
+            buffer[trailer_start..]
+                .try_into()
+                .map_err(|_| Status::io_error("invalid Arrow IPC trailer"))?,
+        )
+        .map_err(|e| Status::io_error(e.to_string()))?;
+        if footer_len > trailer_start {
+            return Err(Status::io_error("invalid Arrow IPC footer length"));
+        }
+
+        let footer = ipc::root_as_footer(&buffer[trailer_start - footer_len..trailer_start])
+            .map_err(|e| Status::io_error(format!("invalid Arrow IPC footer: {e:?}")))?;
+        let ipc_schema = footer
+            .schema()
+            .ok_or_else(|| Status::io_error("Arrow IPC footer missing schema"))?;
+        let schema = fb_to_schema(ipc_schema);
+
+        let mut decoder = FileDecoder::new(Arc::new(schema), footer.version());
+
+        // Read dictionaries (if present).
+        if let Some(dicts) = footer.dictionaries() {
+            for block in dicts {
+                let block_len = (block.bodyLength() as usize)
+                    .checked_add(block.metaDataLength() as usize)
+                    .ok_or_else(|| Status::io_error("Arrow IPC dictionary block overflow"))?;
+                let data = buffer.slice_with_length(block.offset() as _, block_len);
+                decoder
+                    .read_dictionary(block, &data)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+            }
+        }
+
+        let batch_blocks: Vec<ipc::Block> = footer
+            .recordBatches()
+            .map(|b| b.iter().copied().collect())
+            .unwrap_or_default();
+
+        let mut batches: Vec<RecordBatch> = Vec::with_capacity(batch_blocks.len());
+        let mut batch_doc_id_ranges: Vec<(u64, u64)> = Vec::with_capacity(batch_blocks.len());
         let mut doc_count: usize = 0;
 
-        for batch_result in reader {
-            let batch = batch_result.map_err(|e| Status::io_error(e.to_string()))?;
+        for block in &batch_blocks {
+            let block_len = (block.bodyLength() as usize)
+                .checked_add(block.metaDataLength() as usize)
+                .ok_or_else(|| Status::io_error("Arrow IPC record batch block overflow"))?;
+            let data = buffer.slice_with_length(block.offset() as _, block_len);
+            let batch = decoder
+                .read_record_batch(block, &data)
+                .map_err(|e| Status::io_error(e.to_string()))?
+                .ok_or_else(|| Status::io_error("unexpected empty record batch"))?;
+
             let len = batch.num_rows();
-            doc_count += len;
+            doc_count = doc_count.saturating_add(len);
 
             let col = batch.column_by_name("__doc_id__").ok_or_else(|| {
                 Status::io_error("forward store missing __doc_id__ column".to_string())
@@ -793,6 +857,81 @@ impl MmapForwardStore {
             batch_doc_id_ranges,
             doc_count,
         })
+    }
+
+    /// Visit every row in doc-id order, exposing the raw `RecordBatch` and row offset.
+    ///
+    /// This is used by compaction/DDL paths to stream through the forward store without
+    /// materializing ID lists first.
+    pub fn scan_rows<F>(&self, mut f: F) -> ZResult<()>
+    where
+        F: FnMut(u64, &RecordBatch, usize) -> ZResult<()>,
+    {
+        for batch in &self.batches {
+            let col = batch.column_by_name("__doc_id__").ok_or_else(|| {
+                Status::io_error("forward store missing __doc_id__ column".to_string())
+            })?;
+            let id_col = col.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| {
+                Status::io_error("forward store __doc_id__ column has wrong type".to_string())
+            })?;
+            for row in 0..id_col.len() {
+                let doc_id = id_col.value(row);
+                f(doc_id, batch, row)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Visit every row in doc-id order for a `LargeBinary` column.
+    ///
+    /// This avoids per-row `column_by_name()` lookups and is intended for
+    /// streaming index-build paths.
+    pub fn scan_large_binary_column_rows<F>(&self, col_name: &str, mut f: F) -> ZResult<()>
+    where
+        F: FnMut(u64, Option<&[u8]>) -> ZResult<()>,
+    {
+        if !self.has_column(col_name) {
+            return Err(Status::invalid_argument(format!(
+                "forward store missing column '{}'",
+                col_name
+            )));
+        }
+
+        for batch in &self.batches {
+            let id_col = batch
+                .column_by_name("__doc_id__")
+                .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+                .ok_or_else(|| Status::io_error("forward store missing __doc_id__ column".to_string()))?;
+
+            let col = batch
+                .column_by_name(col_name)
+                .ok_or_else(|| Status::io_error(format!("forward store missing column '{}'", col_name)))?;
+            let bin = col
+                .as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .ok_or_else(|| Status::io_error(format!("forward store column '{}' has wrong type", col_name)))?;
+
+            for row in 0..id_col.len() {
+                let doc_id = id_col.value(row);
+                if bin.is_null(row) {
+                    f(doc_id, None)?;
+                } else {
+                    f(doc_id, Some(bin.value(row)))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Return whether the forward store schema contains a column with `name`.
+    ///
+    /// The Arrow IPC schema is consistent across record batches, so checking
+    /// the first batch is sufficient.
+    pub fn has_column(&self, name: &str) -> bool {
+        self.batches
+            .first()
+            .map(|b| b.schema().index_of(name).is_ok())
+            .unwrap_or(false)
     }
 
     pub fn get_by_doc_ids(&self, ids: &[u64]) -> ZResult<Vec<Option<Doc>>> {
@@ -949,6 +1088,10 @@ impl MmapForwardStore {
 
     fn extract_doc(&self, batch_idx: usize, row: usize, doc_id: u64) -> Doc {
         let batch = &self.batches[batch_idx];
+        Self::extract_doc_from_batch(batch, row, doc_id)
+    }
+
+    pub fn extract_doc_from_batch(batch: &RecordBatch, row: usize, doc_id: u64) -> Doc {
         let schema = batch.schema();
 
         let pk = batch.column_by_name("__pk__")
@@ -1019,10 +1162,13 @@ impl MmapForwardStore {
                         if !bin_col.is_null(row) {
                             let bytes = bin_col.value(row);
                             if let Ok((indices, values)) = decode_sparse_f32(bytes) {
-                                doc.fields.insert(
-                                    vec_field.to_string(),
-                                    Value::SparseF32 { indices, values },
-                                );
+                                // zvec parity: an encoded empty sparse vector is treated as not set.
+                                if !indices.is_empty() && !values.is_empty() {
+                                    doc.fields.insert(
+                                        vec_field.to_string(),
+                                        Value::SparseF32 { indices, values },
+                                    );
+                                }
                             }
                         }
                     }
@@ -1255,7 +1401,13 @@ fn encode_sparse_f32(indices: &[u32], values: &[f32]) -> Vec<u8> {
     buf
 }
 
-fn decode_sparse_f32(bytes: &[u8]) -> ZResult<(Vec<u32>, Vec<f32>)> {
+/// Decode Finch's sparse vector encoding used in persisted forward stores.
+///
+/// Format:
+/// - u32 count N (little-endian)
+/// - N x u32 indices (little-endian)
+/// - N x f32 values (little-endian)
+pub fn decode_sparse_f32(bytes: &[u8]) -> ZResult<(Vec<u32>, Vec<f32>)> {
     use byteorder::{LittleEndian, ReadBytesExt};
     let mut cur = std::io::Cursor::new(bytes);
     let n = cur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
@@ -1301,7 +1453,7 @@ mod tests {
 
         // Validate the file contains multiple record batches (ceil(5000/4096) = 2).
         let f = std::fs::File::open(&path).unwrap();
-        let reader = FileReader::try_new(f, None).unwrap();
+        let reader = arrow::ipc::reader::FileReader::try_new(f, None).unwrap();
         let batch_count = reader.count();
         assert_eq!(batch_count, 2);
 

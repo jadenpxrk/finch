@@ -10,6 +10,7 @@ pub struct DeleteStore {
     bitmap: RoaringTreemap,
     base_path: PathBuf,
     pub path_suffix: u32,
+    modified_since_last_snapshot: bool,
 }
 
 impl DeleteStore {
@@ -18,6 +19,7 @@ impl DeleteStore {
             bitmap: RoaringTreemap::new(),
             base_path: base_path.as_ref().to_path_buf(),
             path_suffix: suffix,
+            modified_since_last_snapshot: false,
         }
     }
 
@@ -36,11 +38,13 @@ impl DeleteStore {
             bitmap,
             base_path: base_path.as_ref().to_path_buf(),
             path_suffix: suffix,
+            modified_since_last_snapshot: false,
         })
     }
 
     pub fn mark_deleted(&mut self, doc_id: u64) {
         self.bitmap.insert(doc_id);
+        self.modified_since_last_snapshot = true;
     }
 
     pub fn is_deleted(&self, doc_id: u64) -> bool {
@@ -59,6 +63,7 @@ impl DeleteStore {
         let _ = writer.get_ref().sync_all();
         let _ = fs::File::open(&self.base_path).and_then(|d| d.sync_all());
         self.path_suffix = new_suffix;
+        self.modified_since_last_snapshot = false;
         Ok(new_suffix)
     }
 
@@ -83,5 +88,9 @@ impl DeleteStore {
 
     pub fn bitmap(&self) -> &RoaringTreemap {
         &self.bitmap
+    }
+
+    pub fn modified_since_last_snapshot(&self) -> bool {
+        self.modified_since_last_snapshot
     }
 }

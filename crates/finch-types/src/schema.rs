@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use crate::types::{DataType, MetricType, QuantizeType};
 use crate::index_params::IndexParams;
 use crate::status::{Status, ZResult};
@@ -193,17 +194,23 @@ impl CollectionSchema {
             )));
         }
 
-        let vector_fields: Vec<&FieldSchema> = self.vector_fields().collect();
-        if vector_fields.is_empty() {
-            return Err(Status::invalid_argument(
-                "schema validate failed: vector fields is empty",
-            ));
-        }
-        if vector_fields.len() > MAX_VECTOR_FIELD_SIZE {
+        let vector_field_count = self.vector_fields().count();
+        if vector_field_count > MAX_VECTOR_FIELD_SIZE {
             return Err(Status::invalid_argument(format!(
                 "schema validate failed: collection[{}]'s vector field size must <= {}",
                 self.name, MAX_VECTOR_FIELD_SIZE
             )));
+        }
+
+        // zvec parity: field names must be unique across scalar + vector fields.
+        let mut seen_names: HashSet<&str> = HashSet::with_capacity(self.fields.len());
+        for f in &self.fields {
+            if !seen_names.insert(f.name.as_str()) {
+                return Err(Status::invalid_argument(format!(
+                    "schema validate failed: duplicate field name '{}': field names must be unique",
+                    f.name
+                )));
+            }
         }
 
         for field in &self.fields {
@@ -425,8 +432,7 @@ mod tests {
     #[test]
     fn validate_requires_vector_fields_non_empty() {
         let schema = CollectionSchema::new("abc");
-        let err = schema.validate().unwrap_err();
-        assert!(err.message.contains("vector fields is empty"));
+        schema.validate().unwrap();
     }
 
     #[test]

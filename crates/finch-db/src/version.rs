@@ -67,12 +67,7 @@ impl VersionManager {
 
     /// Load an existing collection manifest
     pub fn load(path: &Path) -> ZResult<Self> {
-        let (manifest_path, next_manifest_id) = pick_manifest_for_load(path)?;
-        let data = fs::read(&manifest_path).map_err(|e| Status::io_error(e.to_string()))?;
-        let manifest = Manifest::decode(&data)
-            .map_err(|e| Status::io_error(format!("manifest decode error: {}", e)))?;
-
-        let version = decode_manifest(manifest)?;
+        let (version, next_manifest_id) = load_latest_valid_version(path)?;
         Ok(VersionManager {
             path: path.to_path_buf(),
             current: RwLock::new(Arc::new(version)),
@@ -199,8 +194,8 @@ fn manifest_path_for_id(path: &Path, id: u64) -> PathBuf {
     path.join(format!("{MANIFEST_PREFIX}.{id}"))
 }
 
-fn pick_manifest_for_load(path: &Path) -> ZResult<(PathBuf, u64)> {
-    let mut max_id: Option<u64> = None;
+fn load_latest_valid_version(path: &Path) -> ZResult<(Version, u64)> {
+    let mut ids: Vec<u64> = Vec::new();
 
     let entries = fs::read_dir(path).map_err(|e| Status::io_error(e.to_string()))?;
     for entry in entries {
@@ -212,22 +207,54 @@ fn pick_manifest_for_load(path: &Path) -> ZResult<(PathBuf, u64)> {
         }
         let suffix = &name[MANIFEST_PREFIX.len() + 1..];
         if let Ok(id) = suffix.parse::<u64>() {
-            max_id = Some(max_id.map_or(id, |cur| cur.max(id)));
+            ids.push(id);
         }
     }
 
-    if let Some(id) = max_id {
-        return Ok((manifest_path_for_id(path, id), id + 1));
+    if !ids.is_empty() {
+        ids.sort_unstable();
+        let max_id = *ids.last().unwrap();
+        let next_id = max_id + 1;
+
+        // Try newest -> oldest until one decodes. This handles the crash window
+        // where a new manifest file was created but is corrupt/truncated, while
+        // the previous manifest is still present on disk.
+        for &id in ids.iter().rev() {
+            let manifest_path = manifest_path_for_id(path, id);
+            let data = match fs::read(&manifest_path) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            let manifest = match Manifest::decode(&data) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let version = match decode_manifest(manifest) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            return Ok((version, next_id));
+        }
+
+        return Err(Status::io_error("no valid manifest file found".to_string()));
     }
 
     // Backward compatibility with legacy finch manifest names.
     let legacy_upper = path.join(LEGACY_MANIFEST_FILE);
     if legacy_upper.exists() {
-        return Ok((legacy_upper, 0));
+        let data = fs::read(&legacy_upper).map_err(|e| Status::io_error(e.to_string()))?;
+        let manifest = Manifest::decode(&data)
+            .map_err(|e| Status::io_error(format!("manifest decode error: {}", e)))?;
+        let version = decode_manifest(manifest)?;
+        return Ok((version, 0));
     }
     let legacy_lower = path.join(MANIFEST_PREFIX);
     if legacy_lower.exists() {
-        return Ok((legacy_lower, 0));
+        let data = fs::read(&legacy_lower).map_err(|e| Status::io_error(e.to_string()))?;
+        let manifest = Manifest::decode(&data)
+            .map_err(|e| Status::io_error(format!("manifest decode error: {}", e)))?;
+        let version = decode_manifest(manifest)?;
+        return Ok((version, 0));
     }
 
     Err(Status::not_found("no manifest file found"))
@@ -289,6 +316,36 @@ mod tests {
 
         assert!(!dir.join("manifest.1").exists());
         assert!(dir.join("manifest.2").exists());
+
+        drop(loaded);
+        fs::remove_dir_all(&dir).expect("test temp dir should be removed");
+    }
+
+    #[test]
+    fn load_skips_corrupt_latest_manifest_when_previous_exists() {
+        let dir = test_dir("corrupt_latest");
+
+        let manager = VersionManager::create(&dir, test_schema(), false).expect("create should work");
+        let v0 = (*manager.current()).clone();
+
+        let mut v1 = v0.clone();
+        v1.next_segment_id += 1;
+        manager.update(v1).expect("update should work");
+        assert!(dir.join("manifest.1").exists());
+
+        // Simulate crash window: previous manifest still exists on disk.
+        let m0 = encode_manifest(&v0).expect("encode v0");
+        let buf0 = m0.encode().expect("encode bytes");
+        fs::write(dir.join("manifest.0"), buf0).expect("write manifest.0");
+
+        // Corrupt latest manifest.
+        fs::write(dir.join("manifest.1"), b"\x01").expect("corrupt manifest.1");
+
+        drop(manager);
+
+        let loaded = VersionManager::load(&dir).expect("load should skip corrupt manifest.1");
+        assert_eq!(loaded.current().next_segment_id, v0.next_segment_id);
+        assert_eq!(*loaded.next_manifest_id.lock(), 2);
 
         drop(loaded);
         fs::remove_dir_all(&dir).expect("test temp dir should be removed");

@@ -128,7 +128,7 @@ pub fn distance_to_quantized(
             });
             let denom = (norm_x * norm_q).sqrt();
             if denom < 1e-10 {
-                1.0
+                0.0
             } else {
                 1.0 - (dot / denom)
             }

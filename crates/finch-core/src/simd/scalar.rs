@@ -22,7 +22,9 @@ pub fn cosine_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     }
     let denom = (norm_a * norm_b).sqrt();
     if denom < 1e-10 {
-        1.0
+        // zvec parity: if either vector has zero magnitude, treat cosine distance as 0.0
+        // rather than max distance.
+        0.0
     } else {
         1.0 - (dot / denom)
     }

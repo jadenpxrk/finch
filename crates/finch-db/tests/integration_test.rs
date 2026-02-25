@@ -9,6 +9,7 @@ use finch_types::{
     MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD, Doc, Value,
 };
 use finch_db::Collection;
+use finch_db::invert::InvertIndex;
 use half::f16;
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -70,6 +71,92 @@ fn test_destroy_removes_collection_dir() {
 fn test_open_missing() {
     let path = temp_dir("missing");
     assert!(Collection::open(&path, CollectionOptions::default()).is_err());
+}
+
+#[test]
+fn test_open_empty_dir_fails() {
+    let path = temp_dir("empty_dir");
+    std::fs::create_dir_all(&path).unwrap();
+    assert!(Collection::open(&path, CollectionOptions::default()).is_err());
+}
+
+#[test]
+fn test_open_fails_when_segment_forward_store_is_missing() {
+    fn find_forward_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return; };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                find_forward_files(&path, out);
+            } else if path.file_name().and_then(|s| s.to_str()) == Some("forward.arrow") {
+                out.push(path);
+            }
+        }
+    }
+
+    let path = temp_dir("open_corrupt_forward");
+    let schema = CollectionSchema::new("corruption")
+        .with_field(
+            FieldSchema::new("id", DataType::Int64).with_index(IndexParams::Invert(InvertIndexParams {
+                enable_range_optimization: true,
+                enable_extended_wildcard: false,
+            })),
+        )
+        .with_field(FieldSchema::new("name", DataType::String).with_index(IndexParams::Invert(
+            InvertIndexParams {
+                enable_range_optimization: false,
+                enable_extended_wildcard: false,
+            },
+        )))
+        .with_field(
+            FieldSchema::new("emb", DataType::VectorFp32)
+                .with_dimension(8)
+                .with_index(IndexParams::Hnsw(HnswIndexParams::new(MetricType::L2))),
+        );
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    let docs = vec![Doc::new("d1")
+        .set("id", 1i64)
+        .set("name", "test")
+        .set("emb", vec![0.1f32, 0.2, 0.0, 0.3, 0.0, 0.0, 0.4, 0.0])];
+    let st = col.insert(docs).unwrap();
+    assert!(
+        st.iter().all(|s| s.is_ok()),
+        "expected insert to succeed, got statuses: {st:?}"
+    );
+    col.flush().unwrap();
+    drop(col);
+
+    let mut forwards = Vec::new();
+    find_forward_files(&path, &mut forwards);
+    assert!(!forwards.is_empty(), "expected at least one forward.arrow file");
+
+    std::fs::remove_file(&forwards[0]).unwrap();
+
+    assert!(Collection::open(&path, CollectionOptions::default()).is_err());
+}
+
+#[test]
+fn test_collection_path_validation_matches_zvec() {
+    let base = temp_dir("path_val");
+    std::fs::create_dir_all(&base).unwrap();
+
+    let good = base.join("ok_subdir");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4));
+    let col = Collection::create_and_open(&good, schema, CollectionOptions::default()).unwrap();
+    drop(col);
+
+    let bad = base.join("bad dir"); // contains space
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4));
+    let err = match Collection::create_and_open(&bad, schema, CollectionOptions::default()) {
+        Ok(_) => panic!("expected create_and_open to reject invalid path"),
+        Err(e) => e,
+    };
+    assert!(err.message.contains("collection path"), "err={err:?}");
+
+    std::fs::remove_dir_all(&base).ok();
 }
 
 // ── Insert / Query ─────────────────────────────────────────────────────────────
@@ -655,6 +742,41 @@ fn test_query_with_gt_filter() {
 }
 
 #[test]
+fn test_query_radius_filters_results_like_zvec() {
+    let path = temp_dir("query_radius");
+    let schema = CollectionSchema::new("test")
+        .with_field(
+            FieldSchema::new("emb", DataType::VectorFp32)
+                .with_dimension(1)
+                .with_index(IndexParams::Flat(FlatIndexParams {
+                    metric: MetricType::L2,
+                    quantize: QuantizeType::Undefined,
+                    column_major: false,
+                })),
+        );
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    col.insert(vec![
+        Doc::new("a").set("emb", vec![0.0f32]),
+        Doc::new("b").set("emb", vec![0.4f32]), // dist=0.16 from query [0]
+        Doc::new("c").set("emb", vec![0.6f32]), // dist=0.36
+        Doc::new("d").set("emb", vec![1.0f32]), // dist=1.0
+    ])
+    .unwrap();
+
+    let mut qp = QueryParams::default();
+    qp.radius = Some(0.25); // include only dist <= 0.25 => {a,b}
+
+    let q = VectorQuery::new("emb", vec![0.0f32], 10).with_params(qp);
+    let mut pks: Vec<String> = col.query(q).unwrap().iter().map(|d| d.pk.clone()).collect();
+    pks.sort();
+    assert_eq!(pks, vec!["a".to_string(), "b".to_string()]);
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
 fn test_query_with_and_filter() {
     let path = temp_dir("filter_and");
     let schema = CollectionSchema::new("test")
@@ -763,6 +885,1771 @@ fn test_query_invalid_filter_type_mismatch_errors() {
         "expected type-mismatch error, got: {}",
         err.message
     );
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_query_invalid_filter_integer_fields_reject_float_literals_like_zvec() {
+    let path = temp_dir("filter_int_reject_float");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("age", DataType::Uint32))
+        .with_field(FieldSchema::new("nums", DataType::ArrayInt32));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![Doc::new("d1")
+        .set("emb", vec![1.0f32, 0.0, 0.0, 0.0])
+        .set("age", 1u32)
+        .set("nums", vec![1i32, 2, 3])])
+        .unwrap();
+
+    // zvec rejects float literals for integer fields.
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("age = 1.1");
+    let err = col.query(q).unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(
+        err.message.contains("type mismatch"),
+        "expected type-mismatch error, got: {}",
+        err.message
+    );
+
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("age IN (1.1, 2, 3)");
+    let err = col.query(q).unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(
+        err.message.contains("type mismatch"),
+        "expected type-mismatch error, got: {}",
+        err.message
+    );
+
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("nums contain_any (1.1)");
+    let err = col.query(q).unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(
+        err.message.contains("incompatible") || err.message.contains("type mismatch"),
+        "expected type-mismatch error, got: {}",
+        err.message
+    );
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_query_invalid_filter_bool_op_errors() {
+    let path = temp_dir("filter_bool_op");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("flag", DataType::Bool));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![Doc::new("d1")
+        .set("emb", vec![1.0f32, 0.0, 0.0, 0.0])
+        .set("flag", true)])
+        .unwrap();
+
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("flag > true");
+    let err = col.query(q).unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(
+        err.message.contains("bool fields"),
+        "expected bool-op error, got: {}",
+        err.message
+    );
+
+    let q =
+        VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("flag IN (true, false)");
+    let err = col.query(q).unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(
+        err.message.contains("bool fields") || err.message.contains("bool"),
+        "expected bool-in error, got: {}",
+        err.message
+    );
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_filter_only_query_like_semantics_match_zvec() {
+    use finch_types::{IndexParams, InvertIndexParams};
+
+    let path = temp_dir("filter_only_like");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("name", DataType::String).not_null())
+        .with_field(
+            FieldSchema::new("invert_name", DataType::String)
+                .not_null()
+                .with_index(IndexParams::Invert(InvertIndexParams {
+                    enable_range_optimization: false,
+                    enable_extended_wildcard: false,
+                })),
+        )
+        .with_field(
+            FieldSchema::new("extended_invert_name", DataType::String)
+                .not_null()
+                .with_index(IndexParams::Invert(InvertIndexParams {
+                    enable_range_optimization: false,
+                    enable_extended_wildcard: true,
+                })),
+        );
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    fn make_doc(i: u64) -> Doc {
+        let mut name = String::from("user-");
+        if (5000..8000).contains(&i) {
+            name.push('%');
+        } else if i >= 8000 {
+            name.push('_');
+        }
+        name.push_str(&(i % 100).to_string());
+
+        Doc::new(format!("pk_{i}"))
+            .set("name", name.clone())
+            .set("invert_name", name.clone())
+            .set("extended_invert_name", name)
+    }
+
+    let mut batch: Vec<Doc> = Vec::new();
+    for i in 0..10_000u64 {
+        batch.push(make_doc(i));
+        if batch.len() == 1024 {
+            col.insert(std::mem::take(&mut batch)).unwrap();
+        }
+    }
+    if !batch.is_empty() {
+        col.insert(batch).unwrap();
+    }
+
+    // Force persisted path (zvec tests run against persisted segments).
+    col.flush().unwrap();
+
+    // LIKE '%' matches all.
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("name LIKE '%'")
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for i in 0..200u64 {
+        assert_eq!(docs[i as usize].pk, format!("pk_{i}"));
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("invert_name LIKE '%'")
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for i in 0..200u64 {
+        assert_eq!(docs[i as usize].pk, format!("pk_{i}"));
+    }
+
+    // Prefix: user-22% matches only docs with name "user-22..." (i < 5000).
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("name LIKE 'user-22%'")
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 50);
+    for i in 0..50u64 {
+        let id = i * 100 + 22;
+        assert_eq!(docs[i as usize].pk, format!("pk_{id}"));
+    }
+
+    // Invert prefix like: should behave identically (and can be pushed down).
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("invert_name LIKE 'user-22%'")
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 50);
+    for i in 0..50u64 {
+        let id = i * 100 + 22;
+        assert_eq!(docs[i as usize].pk, format!("pk_{id}"));
+    }
+
+    // Suffix: '%ser-22'
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("name LIKE '%ser-22'")
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 50);
+    for i in 0..50u64 {
+        let id = i * 100 + 22;
+        assert_eq!(docs[i as usize].pk, format!("pk_{id}"));
+    }
+
+    // Not-extended invert suffix like: should still behave correctly (but may run as forward).
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("invert_name LIKE '%ser-22'")
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 50);
+    for i in 0..50u64 {
+        let id = i * 100 + 22;
+        assert_eq!(docs[i as usize].pk, format!("pk_{id}"));
+    }
+
+    // Extended invert suffix like: can be pushed down.
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("extended_invert_name LIKE '%ser-22'")
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 50);
+    for i in 0..50u64 {
+        let id = i * 100 + 22;
+        assert_eq!(docs[i as usize].pk, format!("pk_{id}"));
+    }
+
+    // Middle: 'user%2' => last digit 2 (topk=200).
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("name LIKE 'user%2'")
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for i in 0..200u64 {
+        let id = i * 10 + 2;
+        assert_eq!(docs[i as usize].pk, format!("pk_{id}"));
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("extended_invert_name LIKE 'user%2'")
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for i in 0..200u64 {
+        let id = i * 10 + 2;
+        assert_eq!(docs[i as usize].pk, format!("pk_{id}"));
+    }
+
+    // UnderScore: 'user-_2' => i < 5000, 2-digit suffix, last digit 2.
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("name LIKE 'user-_2'")
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected_id = 0u64;
+    for doc in docs.iter() {
+        while expected_id < 5000 && (expected_id % 100 % 10 != 2 || expected_id % 100 < 10) {
+            expected_id += 1;
+        }
+        assert!(expected_id < 5000, "expected more matches before doc_id 5000");
+        assert_eq!(doc.pk, format!("pk_{expected_id}"));
+        expected_id += 1;
+    }
+
+    // Invert UnderScore: should still behave correctly (but may run as forward).
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("invert_name LIKE 'user-_2'")
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected_id = 0u64;
+    for doc in docs.iter() {
+        while expected_id < 5000 && (expected_id % 100 % 10 != 2 || expected_id % 100 < 10) {
+            expected_id += 1;
+        }
+        assert!(expected_id < 5000, "expected more matches before doc_id 5000");
+        assert_eq!(doc.pk, format!("pk_{expected_id}"));
+        expected_id += 1;
+    }
+
+    // Escape percent: user-\%% matches doc_ids [5000..5200).
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter(r#"name LIKE 'user-\%%'"#)
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for i in 0..200u64 {
+        let id = 5000 + i;
+        assert_eq!(docs[i as usize].pk, format!("pk_{id}"));
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter(r#"invert_name LIKE 'user-\%%'"#)
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for i in 0..200u64 {
+        let id = 5000 + i;
+        assert_eq!(docs[i as usize].pk, format!("pk_{id}"));
+    }
+
+    // Escape underscore: user-\_% matches doc_ids [8000..8200).
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter(r#"name LIKE 'user-\_%'"#)
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for i in 0..200u64 {
+        let id = 8000 + i;
+        assert_eq!(docs[i as usize].pk, format!("pk_{id}"));
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter(r#"invert_name LIKE 'user-\_%'"#)
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for i in 0..200u64 {
+        let id = 8000 + i;
+        assert_eq!(docs[i as usize].pk, format!("pk_{id}"));
+    }
+
+    // No wildcard: runs as equality (invert_name like 'user-22').
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter(r#"invert_name LIKE 'user-22'"#)
+        .with_output_fields(vec!["name".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 50);
+    for i in 0..50u64 {
+        let id = i * 100 + 22;
+        assert_eq!(docs[i as usize].pk, format!("pk_{id}"));
+    }
+
+    // zvec parity: upstream SQL grammar does not support `NOT LIKE`.
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("name NOT LIKE '%'")
+        .with_output_fields(vec![]);
+    let err = col.query(q).unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(err.message.contains("NOT LIKE"));
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_filter_only_query_contain_all_semantics_match_zvec() {
+    let path = temp_dir("filter_only_contain_all");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("str_array", DataType::ArrayString))
+        .with_field(FieldSchema::new("i32_array", DataType::ArrayInt32))
+        .with_field(FieldSchema::new("i64_array", DataType::ArrayInt64))
+        .with_field(FieldSchema::new("u32_array", DataType::ArrayUint32))
+        .with_field(FieldSchema::new("u64_array", DataType::ArrayUint64))
+        .with_field(FieldSchema::new("fp32_array", DataType::ArrayFp32))
+        .with_field(FieldSchema::new("fp64_array", DataType::ArrayFp64));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    fn make_doc(i: u64) -> Doc {
+        let size = (i % 100) as u32;
+        let mut doc = Doc::new(format!("pk_{i}"));
+        if size > 0 {
+            let i32_arr: Vec<i32> = (1..=size).map(|x| x as i32).collect();
+            let i64_arr: Vec<i64> = (1..=size).map(|x| x as i64).collect();
+            let u32_arr: Vec<u32> = (1..=size).collect();
+            let u64_arr: Vec<u64> = (1..=size).map(|x| x as u64).collect();
+            let f32_arr: Vec<f32> = (1..=size).map(|x| x as f32).collect();
+            let f64_arr: Vec<f64> = (1..=size).map(|x| x as f64).collect();
+            let str_arr: Vec<String> = (1..=size).map(|x| format!("name{x}")).collect();
+
+            doc = doc
+                .set("str_array", Value::ArrayString(str_arr))
+                .set("i32_array", Value::ArrayI32(i32_arr))
+                .set("i64_array", Value::ArrayI64(i64_arr))
+                .set("u32_array", Value::ArrayU32(u32_arr))
+                .set("u64_array", Value::ArrayU64(u64_arr))
+                .set("fp32_array", Value::ArrayF32(f32_arr))
+                .set("fp64_array", Value::ArrayF64(f64_arr));
+        }
+        doc
+    }
+
+    let mut batch: Vec<Doc> = Vec::new();
+    for i in 0..10_000u64 {
+        batch.push(make_doc(i));
+        if batch.len() == 1024 {
+            col.insert(std::mem::take(&mut batch)).unwrap();
+        }
+    }
+    if !batch.is_empty() {
+        col.insert(batch).unwrap();
+    }
+    col.flush().unwrap();
+
+    fn assert_threshold_filter(col: &Collection, filter: String, start: u64, threshold: u64) {
+        let q = VectorQuery::new("", vec![], 200)
+            .with_filter(filter)
+            .with_output_fields(vec![]);
+        let docs = col.query(q).unwrap();
+        assert_eq!(docs.len(), 200);
+
+        let mut i = start;
+        for doc in docs.iter() {
+            assert_eq!(doc.pk, format!("pk_{i}"));
+            i += 1;
+            while i % 100 < threshold {
+                i += 1;
+            }
+        }
+    }
+
+    // contain_all (1..32): first 200 doc_ids in order where `doc_id % 100 >= 32`.
+    let mut list_1_32 = String::new();
+    for i in 1..=32 {
+        if i > 1 {
+            list_1_32.push_str(", ");
+        }
+        list_1_32.push_str(&i.to_string());
+    }
+    assert_threshold_filter(&col, format!("i32_array contain_all ({list_1_32})"), 32, 32);
+    assert_threshold_filter(&col, format!("i64_array contain_all ({list_1_32})"), 32, 32);
+    assert_threshold_filter(&col, format!("u32_array contain_all ({list_1_32})"), 32, 32);
+    assert_threshold_filter(&col, format!("u64_array contain_all ({list_1_32})"), 32, 32);
+    assert_threshold_filter(&col, format!("fp32_array contain_all ({list_1_32})"), 32, 32);
+    assert_threshold_filter(&col, format!("fp64_array contain_all ({list_1_32})"), 32, 32);
+    {
+        let mut list = String::new();
+        for i in 1..=32 {
+            if i > 1 {
+                list.push_str(", ");
+            }
+            list.push_str(&format!("'name{i}'"));
+        }
+        assert_threshold_filter(&col, format!("str_array contain_all ({list})"), 32, 32);
+    }
+
+    // contain_any (98,99,100): first 200 doc_ids where `doc_id % 100 >= 98`.
+    assert_threshold_filter(&col, "i32_array contain_any (98,99,100)".to_string(), 98, 98);
+    assert_threshold_filter(&col, "i64_array contain_any (98,99,100)".to_string(), 98, 98);
+    assert_threshold_filter(&col, "u32_array contain_any (98,99,100)".to_string(), 98, 98);
+    assert_threshold_filter(&col, "u64_array contain_any (98,99,100)".to_string(), 98, 98);
+    assert_threshold_filter(&col, "fp32_array contain_any (98,99,100)".to_string(), 98, 98);
+    assert_threshold_filter(&col, "fp64_array contain_any (98,99,100)".to_string(), 98, 98);
+    assert_threshold_filter(
+        &col,
+        "str_array contain_any ('name98','name99','name100')".to_string(),
+        98,
+        98,
+    );
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_filter_only_query_is_null_semantics_match_zvec() {
+    use finch_types::{IndexParams, InvertIndexParams};
+
+    let path = temp_dir("filter_only_is_null");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("age", DataType::Int32).not_null())
+        .with_field(
+            FieldSchema::new("optional_age", DataType::Int32)
+                .with_index(IndexParams::Invert(InvertIndexParams::default())),
+        );
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    fn make_doc(i: u64) -> Doc {
+        let mut doc = Doc::new(format!("pk_{i}")).set("age", (i % 100) as i32);
+        if i % 100 != 0 {
+            doc = doc.set("optional_age", (i % 100) as i32);
+        }
+        doc
+    }
+
+    let mut batch: Vec<Doc> = Vec::new();
+    for i in 0..10_000u64 {
+        batch.push(make_doc(i));
+        if batch.len() == 1024 {
+            col.insert(std::mem::take(&mut batch)).unwrap();
+        }
+    }
+    if !batch.is_empty() {
+        col.insert(batch).unwrap();
+    }
+    col.flush().unwrap();
+
+    // `optional_age IS NULL` matches doc_ids 0, 100, 200, ...
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("optional_age IS NULL")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 100);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = (j as u64) * 100;
+        assert_eq!(doc.pk, format!("pk_{id}"));
+    }
+
+    // `optional_age IS NOT NULL` skips multiples of 100.
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("optional_age IS NOT NULL")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected_id = 0u64;
+    for doc in docs.iter() {
+        expected_id += 1;
+        if expected_id % 100 == 0 {
+            expected_id += 1;
+        }
+        assert_eq!(doc.pk, format!("pk_{expected_id}"));
+    }
+
+    // Non-nullable `age` should never be null.
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("age IS NULL")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert!(docs.is_empty());
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_filter_only_query_str_in_and_not_in_semantics_match_zvec() {
+    let path = temp_dir("filter_only_str_in_not_in");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("id", DataType::Int64).not_null())
+        .with_field(FieldSchema::new("name", DataType::String).not_null());
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    fn make_doc(i: u64) -> Doc {
+        Doc::new(format!("pk_{i}"))
+            .set("id", i as i64)
+            .set("name", format!("user_{}", i % 100))
+    }
+
+    let mut batch: Vec<Doc> = Vec::new();
+    for i in 0..10_000u64 {
+        batch.push(make_doc(i));
+        if batch.len() == 1024 {
+            col.insert(std::mem::take(&mut batch)).unwrap();
+        }
+    }
+    if !batch.is_empty() {
+        col.insert(batch).unwrap();
+    }
+    col.flush().unwrap();
+
+    // zvec ForwardRecallTest.StrIn
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("name IN ('user_1', 'user_2')")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 1u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        if expected % 100 == 1 {
+            expected += 1;
+        } else if expected % 100 == 2 {
+            expected += 99;
+        } else {
+            panic!("unexpected expected id state: {expected}");
+        }
+    }
+
+    // zvec ForwardRecallTest.StrNotIn
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("name NOT IN ('user_1', 'user_2')")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 0u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        if expected % 100 == 0 {
+            expected += 3;
+        } else {
+            expected += 1;
+        }
+    }
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_filter_only_query_invert_str_in_and_not_in_semantics_match_zvec() {
+    let path = temp_dir("filter_only_invert_str_in_not_in");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("id", DataType::Int64).not_null())
+        .with_field(
+            FieldSchema::new("invert_name", DataType::String)
+                .not_null()
+                .with_index(IndexParams::Invert(InvertIndexParams {
+                    enable_range_optimization: false,
+                    enable_extended_wildcard: false,
+                })),
+        );
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    fn make_doc(i: u64) -> Doc {
+        Doc::new(format!("pk_{i}"))
+            .set("id", i as i64)
+            .set("invert_name", format!("user_{}", i % 100))
+    }
+
+    let mut batch: Vec<Doc> = Vec::new();
+    for i in 0..10_000u64 {
+        batch.push(make_doc(i));
+        if batch.len() == 1024 {
+            col.insert(std::mem::take(&mut batch)).unwrap();
+        }
+    }
+    if !batch.is_empty() {
+        col.insert(batch).unwrap();
+    }
+    col.flush().unwrap();
+
+    // zvec InvertRecallTest.StrIn / StrNotIn (behavior mirrors forward path).
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("invert_name IN ('user_1', 'user_2')")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 1u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        if expected % 100 == 1 {
+            expected += 1;
+        } else if expected % 100 == 2 {
+            expected += 99;
+        } else {
+            panic!("unexpected expected id state: {expected}");
+        }
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("invert_name NOT IN ('user_1', 'user_2')")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 0u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        if expected % 100 == 0 {
+            expected += 3;
+        } else {
+            expected += 1;
+        }
+    }
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_filter_only_query_double_quoted_strings_work() {
+    let path = temp_dir("filter_only_double_quote");
+    let schema = CollectionSchema::new("test").with_field(FieldSchema::new("name", DataType::String).not_null());
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![
+        Doc::new("pk_0").set("name", "user_0"),
+        Doc::new("pk_1").set("name", "user_1"),
+        Doc::new("pk_2").set("name", "user_2"),
+        Doc::new("pk_3").set("name", "user_3"),
+    ])
+    .unwrap();
+    col.flush().unwrap();
+
+    let q = VectorQuery::new("", vec![], 10)
+        .with_filter(r#"name IN ("user_1", "user_3")"#)
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    let got: std::collections::HashSet<_> = docs.iter().map(|d| d.pk.as_str()).collect();
+    assert_eq!(got.len(), 2);
+    assert!(got.contains("pk_1"));
+    assert!(got.contains("pk_3"));
+
+    let q = VectorQuery::new("", vec![], 10)
+        .with_filter(r#"name = "user_2""#)
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].pk, "pk_2");
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_filter_only_query_recall_base_scalar_semantics_match_zvec() {
+    let path = temp_dir("filter_only_recall_base");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("id", DataType::Int64).not_null())
+        .with_field(
+            FieldSchema::new("invert_id", DataType::Int64)
+                .not_null()
+                .with_index(IndexParams::Invert(InvertIndexParams::default())),
+        )
+        .with_field(FieldSchema::new("bool", DataType::Bool).not_null())
+        .with_field(
+            FieldSchema::new("invert_bool", DataType::Bool)
+                .not_null()
+                .with_index(IndexParams::Invert(InvertIndexParams::default())),
+        )
+        .with_field(FieldSchema::new("bool_array", DataType::ArrayBool).not_null())
+        .with_field(
+            FieldSchema::new("invert_bool_array", DataType::ArrayBool)
+                .not_null()
+                .with_index(IndexParams::Invert(InvertIndexParams::default())),
+        )
+        .with_field(FieldSchema::new("name", DataType::String).not_null())
+        .with_field(
+            FieldSchema::new("invert_name", DataType::String)
+                .not_null()
+                .with_index(IndexParams::Invert(InvertIndexParams::default())),
+        )
+        .with_field(FieldSchema::new("optional_age", DataType::Uint32))
+        .with_field(
+            FieldSchema::new("invert_optional_age", DataType::Uint32).with_index(IndexParams::Invert(
+                InvertIndexParams::default(),
+            )),
+        )
+        .with_field(FieldSchema::new("category_set", DataType::ArrayInt32))
+        .with_field(
+            FieldSchema::new("invert_category_set", DataType::ArrayInt32).with_index(IndexParams::Invert(
+                InvertIndexParams::default(),
+            )),
+        );
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    fn make_doc(i: u64) -> Doc {
+        let mut doc = Doc::new(format!("pk_{i}"))
+            .set("id", i as i64)
+            .set("invert_id", i as i64)
+            .set("bool", i % 100 == 0)
+            .set("invert_bool", i % 100 == 0)
+            .set("name", format!("user_{}", i % 100))
+            .set("invert_name", format!("user_{}", i % 100));
+
+        if (i % 100) != 0 {
+            doc = doc.set("optional_age", (i % 100) as u32);
+            doc = doc.set("invert_optional_age", (i % 100) as u32);
+        }
+
+        let category_size = i % 100;
+        if category_size > 0 {
+            let category: Vec<i32> = (1..=category_size as i32).collect();
+            doc = doc
+                .set("category_set", Value::ArrayI32(category.clone()))
+                .set("invert_category_set", Value::ArrayI32(category));
+        }
+
+        let bool_array = if i % 3 == 0 {
+            vec![true, false, true]
+        } else if i % 3 == 1 {
+            vec![true, true, true]
+        } else {
+            vec![false, false, false]
+        };
+        doc = doc
+            .set("bool_array", Value::ArrayBool(bool_array.clone()))
+            .set("invert_bool_array", Value::ArrayBool(bool_array));
+
+        doc
+    }
+
+    let mut batch: Vec<Doc> = Vec::new();
+    for i in 0..10_000u64 {
+        batch.push(make_doc(i));
+        if batch.len() == 1024 {
+            col.insert(std::mem::take(&mut batch)).unwrap();
+        }
+    }
+    if !batch.is_empty() {
+        col.insert(batch).unwrap();
+    }
+    col.flush().unwrap();
+
+    // ForwardRecallTest.BoolContainAll: ids 0,3,6,...
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("bool_array contain_all (true, false)")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = (j as u64) * 3;
+        assert_eq!(doc.pk, format!("pk_{id}"));
+    }
+
+    // ForwardRecallTest.BoolContainAny: skip i%3==2.
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("bool_array contain_any (true)")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 0u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        expected += 1;
+        if expected % 3 == 2 {
+            expected += 1;
+        }
+    }
+
+    // ForwardRecallTest.BoolEqTrue: 0,100,200,... (100 matches total).
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("bool = TRuE")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 100);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = (j as u64) * 100;
+        assert_eq!(doc.pk, format!("pk_{id}"));
+    }
+
+    // ForwardRecallTest.BoolEqFalse: start at 1, skip i%100==0.
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("bool = false")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 1u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        expected += 1;
+        if expected % 100 == 0 {
+            expected += 1;
+        }
+    }
+
+    // ForwardRecallTest.ArrayLengthEq
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("array_length(category_set) = 32")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 100);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = 32u64 + (j as u64) * 100;
+        assert_eq!(doc.pk, format!("pk_{id}"));
+    }
+
+    // ForwardRecallTest.ArrayLengthGe
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("array_length(category_set) >= 32")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 32u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        expected += 1;
+        while expected % 100 < 32 {
+            expected += 1;
+        }
+    }
+
+    // ForwardRecallTest.NotContainAny: excludes null category_set rows (i%100==0).
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("category_set not contain_any (98,99,100)")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 1u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        expected += 1;
+        while expected % 100 >= 98 || expected % 100 == 0 {
+            expected += 1;
+        }
+    }
+
+    // ForwardRecallTest.StrGe (forward): skip i%100==0
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("name >= 'user_1'")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 0u64;
+    for doc in docs.iter() {
+        if expected % 100 == 0 {
+            expected += 1;
+        }
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        expected += 1;
+    }
+
+    // ForwardRecallTest.StrIn but with double quotes (zvec query_info_test.cc style).
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter(r#"name IN ("user_1", "user_2")"#)
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 1u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        if expected % 100 == 1 {
+            expected += 1;
+        } else if expected % 100 == 2 {
+            expected += 99;
+        } else {
+            panic!("unexpected expected id state: {expected}");
+        }
+    }
+
+    // InvertRecallTest.StrGe
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("invert_name >= 'user_1'")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 0u64;
+    for doc in docs.iter() {
+        if expected % 100 == 0 {
+            expected += 1;
+        }
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        expected += 1;
+    }
+
+    // InvertRecallTest.NotContainAny: excludes null invert_category_set rows (i%100==0).
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("invert_category_set not contain_any (98,99,100)")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 1u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        expected += 1;
+        while expected % 100 >= 98 || expected % 100 == 0 {
+            expected += 1;
+        }
+    }
+
+    // InvertRecallTest.StrLike: escaped '_' is treated as literal underscore.
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter(r#"invert_name like 'user\_9%'"#)
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 9u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        if expected % 100 == 9 {
+            expected += 81;
+        } else if expected % 100 == 99 {
+            expected += 10;
+        } else {
+            expected += 1;
+        }
+    }
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_vector_query_recall_base_dense_semantics_match_zvec() {
+    let path = temp_dir("vector_recall_base_dense");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("id", DataType::Int64).not_null())
+        .with_field(
+            FieldSchema::new("invert_id", DataType::Int64)
+                .not_null()
+                .with_index(IndexParams::Invert(InvertIndexParams::default())),
+        )
+        .with_field(
+            FieldSchema::new("dense", DataType::VectorFp32)
+                .with_dimension(4)
+                .with_index(IndexParams::Flat(FlatIndexParams::new(MetricType::L2))),
+        );
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    fn make_doc(i: u64) -> Doc {
+        let v = vec![i as f32; 4];
+        Doc::new(format!("pk_{i}"))
+            .set("id", i as i64)
+            .set("invert_id", i as i64)
+            .set("dense", v)
+    }
+
+    // Keep this smaller than zvec's 10k doc recall_base to avoid ballooning test runtime,
+    // while still validating ordering + score semantics.
+    let mut batch: Vec<Doc> = Vec::new();
+    for i in 0..2_000u64 {
+        batch.push(make_doc(i));
+        if batch.len() == 1024 {
+            col.insert(std::mem::take(&mut batch)).unwrap();
+        }
+    }
+    if !batch.is_empty() {
+        col.insert(batch).unwrap();
+    }
+    col.flush().unwrap();
+
+    // VectorRecallTest.Basic (dense, L2 squared distance).
+    let q = VectorQuery::new("dense", vec![0.0f32; 4], 200)
+        .with_output_fields(vec!["id".to_string()]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for (i, doc) in docs.iter().enumerate() {
+        let id = i as u64;
+        assert_eq!(doc.pk, format!("pk_{id}"));
+        let expected = (id as f32) * (id as f32) * 4.0;
+        assert!(
+            (doc.score - expected).abs() < 1e-5,
+            "score mismatch for {id}: got={}, expected={}",
+            doc.score,
+            expected
+        );
+    }
+
+    // VectorRecallTest.HybridInvertFilter: invert_id >= 1.
+    let q = VectorQuery::new("dense", vec![0.0f32; 4], 200)
+        .with_filter("invert_id >= 1")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = (j as u64) + 1;
+        assert_eq!(doc.pk, format!("pk_{id}"));
+        let expected = (id as f32) * (id as f32) * 4.0;
+        assert!((doc.score - expected).abs() < 1e-5);
+    }
+
+    // VectorRecallTest.HybridInvertFilterBfByKeys: invert_id < 199, topk=199.
+    let q = VectorQuery::new("dense", vec![0.0f32; 4], 199)
+        .with_filter("invert_id < 199")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 199);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = j as u64;
+        assert_eq!(doc.pk, format!("pk_{id}"));
+        let expected = (id as f32) * (id as f32) * 4.0;
+        assert!((doc.score - expected).abs() < 1e-5);
+    }
+
+    // VectorRecallTest.HybridForwardFilter: id >= 1.
+    let q = VectorQuery::new("dense", vec![0.0f32; 4], 200)
+        .with_filter("id >= 1")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = (j as u64) + 1;
+        assert_eq!(doc.pk, format!("pk_{id}"));
+        let expected = (id as f32) * (id as f32) * 4.0;
+        assert!((doc.score - expected).abs() < 1e-5);
+    }
+
+    // VectorRecallTest.HybridInvertForwardFilter: invert_id >= 1 AND id <= 100.
+    let q = VectorQuery::new("dense", vec![0.0f32; 4], 200)
+        .with_filter("invert_id >= 1 and id <= 100")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 100);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = (j as u64) + 1;
+        assert_eq!(doc.pk, format!("pk_{id}"));
+        let expected = (id as f32) * (id as f32) * 4.0;
+        assert!((doc.score - expected).abs() < 1e-5);
+    }
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_vector_query_recall_base_sparse_semantics_match_zvec() {
+    let path = temp_dir("vector_recall_base_sparse");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("id", DataType::Int64).not_null())
+        .with_field(
+            FieldSchema::new("sparse", DataType::SparseFp32)
+                .with_dimension(100)
+                .with_index(IndexParams::FlatSparse(FlatIndexParams::new(MetricType::InnerProduct))),
+        );
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    fn make_doc(i: u64) -> Doc {
+        let nnz = (i % 100) as usize;
+        let mut indices = Vec::with_capacity(nnz);
+        let mut values = Vec::with_capacity(nnz);
+        for j in 0..nnz {
+            indices.push(j as u32);
+            values.push(i as f32);
+        }
+
+        Doc::new(format!("pk_{i}"))
+            .set("id", i as i64)
+            // zvec parity: docs where i%100==0 set an "empty sparse vector" (treated as NULL)
+            .set("sparse", Value::SparseF32 { indices, values })
+    }
+
+    // Keep this smaller than zvec's 10k recall_base to avoid ballooning test runtime.
+    let mut batch: Vec<Doc> = Vec::new();
+    for i in 0..2_000u64 {
+        batch.push(make_doc(i));
+        if batch.len() == 1024 {
+            col.insert(std::mem::take(&mut batch)).unwrap();
+        }
+    }
+    if !batch.is_empty() {
+        col.insert(batch).unwrap();
+    }
+    col.flush().unwrap();
+
+    // zvec forward recall expects empty sparse vectors to behave like NULL / not present.
+    let fetched = col.fetch(vec!["pk_0".to_string()]).unwrap();
+    let d0 = fetched.get("pk_0").expect("pk_0 exists");
+    assert!(
+        !d0.fields.contains_key("sparse"),
+        "empty sparse vector should not round-trip as a present value"
+    );
+
+    // VectorRecallTest.Sparse: query sparse [0,1,2,3] values [1,1,1,1] with IP.
+    let mut q = VectorQuery::new("sparse", Vec::new(), 200).with_output_fields(vec![]);
+    q.sparse_indices = vec![0, 1, 2, 3];
+    q.sparse_values = vec![1.0, 1.0, 1.0, 1.0];
+
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+
+    let mut expected = 1_999u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, format!("pk_{expected}"));
+        let expected_score = (expected as f32) * 4.0;
+        assert!((doc.score - expected_score).abs() < 1e-4);
+
+        expected = expected.saturating_sub(1);
+        while expected % 100 <= 3 {
+            expected = expected.saturating_sub(1);
+        }
+    }
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_vector_query_dense_inner_product_score_semantics_match_zvec() {
+    let path = temp_dir("vector_dense_ip_score");
+    let schema = CollectionSchema::new("test")
+        .with_field(
+            FieldSchema::new("emb", DataType::VectorFp32)
+                .with_dimension(2)
+                .with_index(IndexParams::Flat(FlatIndexParams::new(MetricType::InnerProduct))),
+        );
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    col.insert(vec![
+        Doc::new("d1").set("emb", vec![1.0f32, 0.0]),   // dot=1.0
+        Doc::new("d2").set("emb", vec![0.5f32, 0.0]),   // dot=0.5
+        Doc::new("d3").set("emb", vec![0.1f32, 0.0]),   // dot=0.1
+    ]).unwrap();
+    col.flush().unwrap();
+
+    let q = VectorQuery::new("emb", vec![1.0, 0.0], 3).with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 3);
+    assert_eq!(docs[0].pk, "d1");
+    assert!((docs[0].score - 1.0).abs() < 1e-6);
+    assert_eq!(docs[1].pk, "d2");
+    assert!((docs[1].score - 0.5).abs() < 1e-6);
+    assert_eq!(docs[2].pk, "d3");
+    assert!((docs[2].score - 0.1).abs() < 1e-6);
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_vector_query_dense_cosine_distance_semantics_match_zvec() {
+    let path = temp_dir("vector_dense_cosine_score");
+    let schema = CollectionSchema::new("test")
+        .with_field(
+            FieldSchema::new("emb", DataType::VectorFp32)
+                .with_dimension(2)
+                .with_index(IndexParams::Flat(FlatIndexParams::new(MetricType::Cosine))),
+        );
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    col.insert(vec![
+        Doc::new("d1").set("emb", vec![1.0f32, 0.0]),    // cosine dist = 0
+        Doc::new("d2").set("emb", vec![0.0f32, 1.0]),    // cosine dist = 1
+        Doc::new("d3").set("emb", vec![-1.0f32, 0.0]),   // cosine dist = 2
+    ]).unwrap();
+    col.flush().unwrap();
+
+    let q = VectorQuery::new("emb", vec![1.0, 0.0], 3).with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 3);
+
+    assert_eq!(docs[0].pk, "d1");
+    assert!((docs[0].score - 0.0).abs() < 1e-6);
+    assert_eq!(docs[1].pk, "d2");
+    assert!((docs[1].score - 1.0).abs() < 1e-6);
+    assert_eq!(docs[2].pk, "d3");
+    assert!((docs[2].score - 2.0).abs() < 1e-6);
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_filter_only_query_forward_and_invert_recall_semantics_match_zvec() {
+    let path = temp_dir("filter_only_forward_invert_recall");
+
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("id", DataType::Int64).not_null())
+        .with_field(
+            FieldSchema::new("invert_id", DataType::Int64)
+                .not_null()
+                .with_index(IndexParams::Invert(InvertIndexParams::default())),
+        )
+        .with_field(FieldSchema::new("age", DataType::Int32).not_null())
+        .with_field(
+            FieldSchema::new("invert_age", DataType::Int32)
+                .not_null()
+                .with_index(IndexParams::Invert(InvertIndexParams::default())),
+        )
+        .with_field(FieldSchema::new("name", DataType::String).not_null())
+        .with_field(
+            FieldSchema::new("invert_name", DataType::String)
+                .not_null()
+                .with_index(IndexParams::Invert(InvertIndexParams::default())),
+        )
+        .with_field(FieldSchema::new("optional_age", DataType::Uint32))
+        .with_field(
+            FieldSchema::new("invert_optional_age", DataType::Uint32).with_index(IndexParams::Invert(
+                InvertIndexParams::default(),
+            )),
+        );
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    fn make_doc(i: u64) -> Doc {
+        let mut doc = Doc::new(format!("pk_{i}"))
+            .set("id", i as i64)
+            .set("invert_id", i as i64)
+            .set("age", (i % 100) as i32)
+            .set("invert_age", (i % 100) as i32)
+            .set("name", format!("user_{}", i % 100))
+            .set("invert_name", format!("user_{}", i % 100));
+
+        if (i % 100) != 0 {
+            doc = doc.set("optional_age", (i % 100) as u32);
+            doc = doc.set("invert_optional_age", (i % 100) as u32);
+        }
+
+        doc
+    }
+
+    // Smaller than zvec's 10k, but exercises all modulo-100 patterns + >1000 cutoffs.
+    const N: u64 = 2_000;
+    let mut batch: Vec<Doc> = Vec::new();
+    for i in 0..N {
+        batch.push(make_doc(i));
+        if batch.len() == 1024 {
+            col.insert(std::mem::take(&mut batch)).unwrap();
+        }
+    }
+    if !batch.is_empty() {
+        col.insert(batch).unwrap();
+    }
+    col.flush().unwrap();
+
+    fn pk(i: u64) -> String {
+        format!("pk_{i}")
+    }
+
+    // ── Forward numeric recall suite (zvec forward_recall_test.cc patterns) ──
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("age = 1")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 20);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = 1u64 + (j as u64) * 100;
+        assert_eq!(doc.pk, pk(id));
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("id > 1000")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = 1001u64 + (j as u64);
+        assert_eq!(doc.pk, pk(id));
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("id >= 1000")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = 1000u64 + (j as u64);
+        assert_eq!(doc.pk, pk(id));
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("id < 100")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 100);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = j as u64;
+        assert_eq!(doc.pk, pk(id));
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("id <= 100")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 101);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = j as u64;
+        assert_eq!(doc.pk, pk(id));
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("id <= 100 and id > 50")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 50);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = 51u64 + (j as u64);
+        assert_eq!(doc.pk, pk(id));
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("id < 100 or id > 200")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = if j < 100 { j as u64 } else { (j as u64) + 101 };
+        assert_eq!(doc.pk, pk(id));
+    }
+
+    // ── Forward string recall suite ──
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("name = 'user_1'")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 20);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = 1u64 + (j as u64) * 100;
+        assert_eq!(doc.pk, pk(id));
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("name IN ('user_1', 'user_2')")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 40);
+    let mut expected = 1u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, pk(expected));
+        if expected % 100 == 1 {
+            expected += 1;
+        } else if expected % 100 == 2 {
+            expected += 99;
+        } else {
+            panic!("unexpected expected id state: {expected}");
+        }
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("name NOT IN ('user_1', 'user_2')")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 0u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, pk(expected));
+        if expected % 100 == 0 {
+            expected += 3;
+        } else {
+            expected += 1;
+        }
+    }
+
+    // zvec forward_recall_test.cc: name like 'user_9%'
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("name like 'user_9%'")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 9u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, pk(expected));
+        if expected % 100 == 9 {
+            expected += 81;
+        } else if expected % 100 == 99 {
+            expected += 10;
+        } else {
+            expected += 1;
+        }
+    }
+
+    // ── NULL semantics (forward) ──
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("optional_age is null")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 20);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = (j as u64) * 100;
+        assert_eq!(doc.pk, pk(id));
+    }
+
+    // ── Invert numeric recall suite (invert_* fields) ──
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("invert_id > 1000")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = 1001u64 + (j as u64);
+        assert_eq!(doc.pk, pk(id));
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("invert_id <= 100 and invert_id > 50")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 50);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = 51u64 + (j as u64);
+        assert_eq!(doc.pk, pk(id));
+    }
+
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("invert_name NOT IN ('user_1', 'user_2')")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 0u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, pk(expected));
+        if expected % 100 == 0 {
+            expected += 3;
+        } else {
+            expected += 1;
+        }
+    }
+
+    // zvec invert_recall_test.cc: invert_name like 'user\\_9%'
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter(r#"invert_name like 'user\_9%'"#)
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 200);
+    let mut expected = 9u64;
+    for doc in docs.iter() {
+        assert_eq!(doc.pk, pk(expected));
+        if expected % 100 == 9 {
+            expected += 81;
+        } else if expected % 100 == 99 {
+            expected += 10;
+        } else {
+            expected += 1;
+        }
+    }
+
+    // ── NULL semantics (invert) ──
+    let q = VectorQuery::new("", vec![], 200)
+        .with_filter("invert_optional_age is null")
+        .with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 20);
+    for (j, doc) in docs.iter().enumerate() {
+        let id = (j as u64) * 100;
+        assert_eq!(doc.pk, pk(id));
+    }
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_optimize_removes_deleted_docs_and_old_segments() {
+    let path = temp_dir("optimize_deletes_cleanup");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("id", DataType::Int64).not_null())
+        .with_field(
+            FieldSchema::new("emb", DataType::VectorFp32)
+                .with_dimension(4)
+                .with_index(IndexParams::Flat(FlatIndexParams::new(MetricType::L2))),
+        );
+
+    let mut opts = CollectionOptions::default();
+    opts.max_buffer_size = 1024; // force multiple flush/rotate during insert
+    let col = Collection::create_and_open(&path, schema, opts).unwrap();
+
+    let mut docs = Vec::new();
+    for i in 0..200u64 {
+        docs.push(
+            Doc::new(format!("d{i}"))
+                .set("id", i as i64)
+                .set("emb", vec![i as f32; 4]),
+        );
+        if docs.len() == 128 {
+            col.insert(std::mem::take(&mut docs)).unwrap();
+        }
+    }
+    if !docs.is_empty() {
+        col.insert(docs).unwrap();
+    }
+
+    // Ensure we actually created more than one persisted segment directory.
+    col.flush().unwrap();
+    let seg_dirs_before: Vec<_> = std::fs::read_dir(&path)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter(|e| e.file_name().to_string_lossy().starts_with("seg_"))
+        .collect();
+    assert!(seg_dirs_before.len() >= 2, "expected multiple persisted segments before optimize");
+
+    // Delete a prefix of docs.
+    let to_delete: Vec<String> = (0..10u64).map(|i| format!("d{i}")).collect();
+    let statuses = col.delete(to_delete).unwrap();
+    assert!(statuses.iter().all(|s| s.is_ok()));
+
+    // Optimize into a single segment and verify tombstones are applied.
+    col.optimize(OptimizeOptions {
+        target_segment_size: Some(u64::MAX),
+        ..Default::default()
+    }).unwrap();
+
+    let seg_dirs_after: Vec<_> = std::fs::read_dir(&path)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter(|e| e.file_name().to_string_lossy().starts_with("seg_"))
+        .collect();
+    assert_eq!(seg_dirs_after.len(), 1, "optimize should remove old segment directories");
+
+    let stats = col.stats().unwrap();
+    assert_eq!(stats.doc_count, 190, "deleted docs should not count as live after optimize");
+
+    // Query should skip deleted docs (d0..d9) and return d10.. first.
+    let q = VectorQuery::new("emb", vec![0.0f32; 4], 5).with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 5);
+    assert_eq!(docs[0].pk, "d10");
+    assert_eq!(docs[1].pk, "d11");
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_optimize_resets_delete_bitmap_and_stats_for_middle_deletes() {
+    let path = temp_dir("optimize_delete_reset_middle");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("id", DataType::Int64).not_null())
+        .with_field(
+            FieldSchema::new("emb", DataType::VectorFp32)
+                .with_dimension(4)
+                .with_index(IndexParams::Flat(FlatIndexParams::new(MetricType::L2))),
+        );
+
+    let mut opts = CollectionOptions::default();
+    opts.max_buffer_size = 1024; // force multiple persisted segments
+    let col = Collection::create_and_open(&path, schema, opts).unwrap();
+
+    let mut docs = Vec::new();
+    for i in 0..200u64 {
+        docs.push(
+            Doc::new(format!("d{i}"))
+                .set("id", i as i64)
+                .set("emb", vec![i as f32; 4]),
+        );
+        if docs.len() == 128 {
+            col.insert(std::mem::take(&mut docs)).unwrap();
+        }
+    }
+    if !docs.is_empty() {
+        col.insert(docs).unwrap();
+    }
+
+    col.flush().unwrap();
+
+    fn current_delete_suffix(dir: &std::path::Path) -> u32 {
+        let mut suffixes: Vec<u32> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                let n = name.strip_prefix("delete_")?.strip_suffix(".bitmap")?;
+                n.parse::<u32>().ok()
+            })
+            .collect();
+        suffixes.sort_unstable();
+        assert!(
+            !suffixes.is_empty(),
+            "expected at least one delete_*.bitmap in collection dir"
+        );
+        *suffixes.last().unwrap()
+    }
+
+    let suffix_before_delete = current_delete_suffix(&path);
+
+    // Delete a doc in the middle of the doc_id range (not prefix/suffix).
+    let statuses = col.delete(vec!["d50".to_string()]).unwrap();
+    assert_eq!(statuses.len(), 1);
+    assert!(statuses[0].is_ok());
+    let suffix_after_delete = current_delete_suffix(&path);
+    assert_eq!(
+        suffix_after_delete,
+        suffix_before_delete + 1,
+        "delete() should rotate the delete bitmap suffix"
+    );
+    assert!(
+        !path.join(format!("delete_{}.bitmap", suffix_before_delete)).exists(),
+        "expected previous delete bitmap to be removed after delete() rotation"
+    );
+
+    col.optimize(OptimizeOptions {
+        target_segment_size: Some(u64::MAX),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let suffix_after_optimize = current_delete_suffix(&path);
+    assert_eq!(
+        suffix_after_optimize, suffix_after_delete,
+        "zvec parity: optimize() should not rotate/reset delete tombstones"
+    );
+    assert!(
+        path.join(format!("delete_{}.bitmap", suffix_after_optimize)).exists(),
+        "expected current delete bitmap to exist after optimize()"
+    );
+
+    let stats = col.stats().unwrap();
+    assert_eq!(stats.doc_count, 199, "stats should not undercount after optimize()");
+
+    // Query near the deleted point should not return d50.
+    let q = VectorQuery::new("emb", vec![50.0f32; 4], 5).with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert!(docs.iter().all(|d| d.pk != "d50"));
+    assert!(
+        docs.iter().any(|d| d.pk == "d49") || docs.iter().any(|d| d.pk == "d51"),
+        "expected nearest neighbors around the deleted point"
+    );
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_optimize_rebuild_drops_deleted_docs_when_delete_ratio_is_high() {
+    use finch_db::version::VersionManager;
+
+    let path = temp_dir("optimize_rebuild_threshold");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("id", DataType::Int64).not_null())
+        .with_field(
+            FieldSchema::new("emb", DataType::VectorFp32)
+                .with_dimension(4)
+                .with_index(IndexParams::Flat(FlatIndexParams::new(MetricType::L2))),
+        );
+
+    let mut opts = CollectionOptions::default();
+    opts.max_buffer_size = 1024;
+    let col = Collection::create_and_open(&path, schema, opts).unwrap();
+
+    // Insert 100 docs and flush.
+    let docs: Vec<Doc> = (0..100u64)
+        .map(|i| Doc::new(format!("d{i}")).set("id", i as i64).set("emb", vec![i as f32; 4]))
+        .collect();
+    for chunk in docs.chunks(128) {
+        col.insert(chunk.to_vec()).unwrap();
+    }
+    col.flush().unwrap();
+
+    // Delete 50% of docs -> should cross rebuild threshold (0.3) and physically drop deleted docs.
+    let to_delete: Vec<String> = (0..50u64).map(|i| format!("d{i}")).collect();
+    let statuses = col.delete(to_delete).unwrap();
+    assert!(statuses.iter().all(|s| s.is_ok()));
+
+    let suffix_after_delete = VersionManager::load(&path).unwrap().current().delete_suffix;
+
+    col.optimize(OptimizeOptions {
+        target_segment_size: Some(u64::MAX),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let vm = VersionManager::load(&path).unwrap();
+    let v = vm.current();
+    assert_eq!(
+        v.delete_suffix, suffix_after_delete,
+        "zvec parity: optimize should not rotate/reset delete tombstones"
+    );
+
+    let stats = col.stats().unwrap();
+    assert_eq!(stats.doc_count, 50, "rebuild optimize should drop deleted docs");
+
+    let persisted_count: u64 = v.persisted_segments.iter().map(|s| s.doc_count).sum();
+    assert_eq!(persisted_count, 50, "persisted forward stores should only contain live docs");
+
+    // Query near the deleted region should not return d0..d49; nearest should be d50.
+    let q = VectorQuery::new("emb", vec![0.0f32; 4], 1).with_output_fields(vec![]);
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].pk, "d50");
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_optimize_removes_orphan_output_segment_dir_before_writing() {
+    use finch_db::version::VersionManager;
+
+    let path = temp_dir("optimize_orphan_output_dir");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("id", DataType::Int64).not_null());
+
+    let mut opts = CollectionOptions::default();
+    opts.max_buffer_size = 1024; // force multiple persisted segments
+    let col = Collection::create_and_open(&path, schema, opts).unwrap();
+
+    let docs: Vec<Doc> = (0..200u64)
+        .map(|i| Doc::new(format!("d{i}")).set("id", i as i64).set("emb", vec![i as f32; 4]))
+        .collect();
+    for chunk in docs.chunks(128) {
+        col.insert(chunk.to_vec()).unwrap();
+    }
+    col.flush().unwrap();
+
+    let vm = VersionManager::load(&path).unwrap();
+    let v = vm.current();
+    let active_writing = v.writing_segment_id.unwrap_or(0);
+    let base_out = v.next_segment_id.max(active_writing.saturating_add(1));
+
+    // Simulate a previous crashed optimize that left behind an orphan output directory.
+    let orphan = path.join(format!("seg_{}", base_out));
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("ORPHAN"), b"stale").unwrap();
+    assert!(orphan.join("ORPHAN").exists());
+
+    col.optimize(OptimizeOptions {
+        target_segment_size: Some(u64::MAX),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Optimize should have removed the orphan and written a valid segment directory in its place.
+    assert!(path.join(format!("seg_{}", base_out)).exists());
+    assert!(!path.join(format!("seg_{}/ORPHAN", base_out)).exists());
 
     drop(col);
     std::fs::remove_dir_all(&path).ok();
@@ -1160,9 +3047,11 @@ fn test_drop_column() {
     let schema = basic_schema(4);
     let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
 
-    col.drop_column("label").unwrap();
+    col.add_column(FieldSchema::new("x", DataType::Int32), AddColumnOptions::default())
+        .unwrap();
+    col.drop_column("x").unwrap();
     let info = col.schema_info();
-    assert!(!info.has_field("label"), "label field should be gone after drop_column");
+    assert!(!info.has_field("x"), "x field should be gone after drop_column");
 
     // Dropping non-existent field should fail
     assert!(col.drop_column("nonexistent").is_err());
@@ -1177,9 +3066,12 @@ fn test_alter_column_rename() {
     let schema = basic_schema(4);
     let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
 
-    col.alter_column("label", Some("category"), AlterColumnOptions::default()).unwrap();
+    col.add_column(FieldSchema::new("x", DataType::Int32), AddColumnOptions::default())
+        .unwrap();
+    col.alter_column("x", Some("category"), None, AlterColumnOptions::default())
+        .unwrap();
     let info = col.schema_info();
-    assert!(!info.has_field("label"), "old name should be gone");
+    assert!(!info.has_field("x"), "old name should be gone");
     assert!(info.has_field("category"), "new name should exist");
 
     drop(col);
@@ -1425,6 +3317,247 @@ fn test_schema_validation_vector_no_dim() {
 }
 
 #[test]
+fn test_query_contain_empty_list_semantics_match_zvec() {
+    let path = temp_dir("contain_empty_list_semantics");
+
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("tags", DataType::ArrayString));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    let statuses = col.insert(vec![
+        // Missing tags => NULL
+        Doc::new("d1").set("emb", vec![1.0f32, 0.0, 0.0, 0.0]),
+        // Explicit null tags => NULL
+        Doc::new("d2")
+            .set("emb", vec![0.0f32, 1.0, 0.0, 0.0])
+            .set("tags", Value::Null),
+        // Non-null tags
+        Doc::new("d3")
+            .set("emb", vec![0.0f32, 0.0, 1.0, 0.0])
+            .set("tags", Value::ArrayString(vec!["a".to_string()])),
+        // Empty-but-non-null tags
+        Doc::new("d4")
+            .set("emb", vec![0.0f32, 0.0, 0.0, 1.0])
+            .set("tags", Value::ArrayString(Vec::<String>::new())),
+    ])
+    .unwrap();
+    assert!(statuses.iter().all(|s| s.is_ok()));
+
+    fn pks(col: &Collection, filter: &str) -> Vec<String> {
+        let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter(filter);
+        let mut out: Vec<String> = col.query(q).unwrap().iter().map(|d| d.pk.clone()).collect();
+        out.sort();
+        out
+    }
+
+    // `contain_any()` => false.
+    assert!(pks(&col, "tags contain_any ()").is_empty());
+    // `contain_all()` => `is not null`.
+    assert_eq!(pks(&col, "tags contain_all ()"), vec!["d3".to_string(), "d4".to_string()]);
+    // `not contain_all()` => false.
+    assert!(pks(&col, "tags NOT CONTAIN_ALL ()").is_empty());
+    // `not contain_any()` => `is not null`.
+    assert_eq!(pks(&col, "tags NOT CONTAIN_ANY ()"), vec!["d3".to_string(), "d4".to_string()]);
+
+    // Persist and re-check.
+    col.flush().unwrap();
+    assert!(pks(&col, "tags contain_any ()").is_empty());
+    assert_eq!(pks(&col, "tags contain_all ()"), vec!["d3".to_string(), "d4".to_string()]);
+    assert!(pks(&col, "tags NOT CONTAIN_ALL ()").is_empty());
+    assert_eq!(pks(&col, "tags NOT CONTAIN_ANY ()"), vec!["d3".to_string(), "d4".to_string()]);
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_invert_index_tracks_null_and_nonnull_for_is_null_filters() {
+    let path = temp_dir("invert_null_nonnull_markers");
+
+    let schema = CollectionSchema::new("test")
+        .with_field(
+            FieldSchema::new("emb", DataType::VectorFp32)
+                .with_dimension(4)
+                .with_index(IndexParams::Hnsw(HnswIndexParams::new(MetricType::L2))),
+        )
+        .with_field(
+            FieldSchema::new("tag", DataType::String)
+                .with_index(IndexParams::Invert(InvertIndexParams::default())),
+        );
+
+    {
+        let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+        col.insert(vec![
+            // Missing tag => IS NULL
+            Doc::new("d1").set("emb", vec![1.0f32, 0.0, 0.0, 0.0]),
+            // Explicit null => IS NULL
+            Doc::new("d2")
+                .set("emb", vec![0.0f32, 1.0, 0.0, 0.0])
+                .set("tag", Value::Null),
+            // Non-null => IS NOT NULL
+            Doc::new("d3")
+                .set("emb", vec![0.0f32, 0.0, 1.0, 0.0])
+                .set("tag", "x"),
+        ])
+        .unwrap();
+        col.flush().unwrap();
+    }
+
+    let ro_opts = CollectionOptions {
+        read_only: true,
+        enable_mmap: false,
+        max_buffer_size: CollectionOptions::DEFAULT_MAX_BUFFER_SIZE,
+    };
+
+    let (d1_id, d2_id, d3_id) = {
+        let col = Collection::open(&path, ro_opts).unwrap();
+        let fetched = col
+            .fetch(vec!["d1".to_string(), "d2".to_string(), "d3".to_string()])
+            .unwrap();
+        (
+            fetched.get("d1").unwrap().doc_id,
+            fetched.get("d2").unwrap().doc_id,
+            fetched.get("d3").unwrap().doc_id,
+        )
+    };
+
+    // Find the segment's invert index that contains our entries (post-flush,
+    // the new writing segment may exist but should be empty).
+    let mut idx: Option<InvertIndex> = None;
+    for entry in std::fs::read_dir(&path).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("seg_") {
+            continue;
+        }
+        let inv_path = entry.path().join("tag_invert");
+        if !inv_path.exists() {
+            continue;
+        }
+        let ro = InvertIndex::open_read_only(
+            &inv_path,
+            "tag".to_string(),
+            DataType::String,
+            InvertIndexParams::default(),
+        )
+        .unwrap();
+        if ro.lookup_is_null().unwrap().len() > 0 || ro.lookup_is_not_null().unwrap().len() > 0 {
+            idx = Some(ro);
+            break;
+        }
+    }
+    let idx = idx.expect("expected to find a tag_invert RocksDB with entries");
+
+    let nulls = idx.lookup_is_null().unwrap();
+    assert!(nulls.contains(d1_id));
+    assert!(nulls.contains(d2_id));
+    assert!(!nulls.contains(d3_id));
+
+    let nonnulls = idx.lookup_is_not_null().unwrap();
+    assert!(!nonnulls.contains(d1_id));
+    assert!(!nonnulls.contains(d2_id));
+    assert!(nonnulls.contains(d3_id));
+
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_query_eq_or_rewrites_to_in_and_ne_or_rewrites_to_not_in_like_zvec() {
+    let path = temp_dir("rewrite_eq_or_ne_or");
+
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("age", DataType::Int64));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    let statuses = col
+        .insert(vec![
+            Doc::new("d10")
+                .set("emb", vec![10.0f32, 0.0, 0.0, 0.0])
+                .set("age", 10_i64),
+            Doc::new("d20")
+                .set("emb", vec![20.0f32, 0.0, 0.0, 0.0])
+                .set("age", 20_i64),
+            Doc::new("d30")
+                .set("emb", vec![30.0f32, 0.0, 0.0, 0.0])
+                .set("age", 30_i64),
+        ])
+        .unwrap();
+    assert!(statuses.iter().all(|s| s.is_ok()));
+
+    fn pks(col: &Collection, filter: &str) -> Vec<String> {
+        let q = VectorQuery::new("emb", vec![0.0, 0.0, 0.0, 0.0], 10).with_filter(filter);
+        let mut out: Vec<String> = col.query(q).unwrap().iter().map(|d| d.pk.clone()).collect();
+        out.sort();
+        out
+    }
+
+    // zvec parity: `a = 10 OR a = 20` becomes `a IN (10,20)` (same results).
+    assert_eq!(pks(&col, "age = 10 OR age = 20"), vec!["d10".to_string(), "d20".to_string()]);
+
+    // zvec parity: `a != 10 OR a != 20` becomes `a NOT IN (10,20)` (non-standard,
+    // but matches zvec simple_rewriter_test expectations).
+    assert_eq!(pks(&col, "age != 10 OR age != 20"), vec!["d30".to_string()]);
+
+    col.flush().unwrap();
+    assert_eq!(pks(&col, "age = 10 OR age = 20"), vec!["d10".to_string(), "d20".to_string()]);
+    assert_eq!(pks(&col, "age != 10 OR age != 20"), vec!["d30".to_string()]);
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_create_invert_index_builds_null_markers_for_is_null_pushdown() {
+    let path = temp_dir("create_invert_null_markers");
+
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("tag", DataType::String));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    let statuses = col
+        .insert(vec![
+            // Missing tag => NULL
+            Doc::new("d1").set("emb", vec![1.0f32, 0.0, 0.0, 0.0]),
+            // Explicit null => NULL
+            Doc::new("d2")
+                .set("emb", vec![0.0f32, 1.0, 0.0, 0.0])
+                .set("tag", Value::Null),
+            // Non-null => IS NOT NULL
+            Doc::new("d3")
+                .set("emb", vec![0.0f32, 0.0, 1.0, 0.0])
+                .set("tag", "x"),
+        ])
+        .unwrap();
+    assert!(statuses.iter().all(|s| s.is_ok()));
+    col.flush().unwrap();
+
+    // Build invert index after the fact (DDL). This must include NULL/nonnull
+    // markers so `IS NULL` pushdown stays correct.
+    col.create_index(
+        "tag",
+        IndexParams::Invert(InvertIndexParams::default()),
+        CreateIndexOptions::default(),
+    )
+    .unwrap();
+
+    fn pks(col: &Collection, filter: &str) -> Vec<String> {
+        let q = VectorQuery::new("emb", vec![0.0, 0.0, 0.0, 0.0], 10).with_filter(filter);
+        let mut out: Vec<String> = col.query(q).unwrap().iter().map(|d| d.pk.clone()).collect();
+        out.sort();
+        out
+    }
+
+    assert_eq!(pks(&col, "tag IS NULL"), vec!["d1".to_string(), "d2".to_string()]);
+    assert_eq!(pks(&col, "tag IS NOT NULL"), vec!["d3".to_string()]);
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
 fn test_schema_default_max_docs_matches_compat_default() {
     let schema = CollectionSchema::new("test");
     assert_eq!(schema.max_doc_count_per_segment, MAX_DOC_COUNT_PER_SEGMENT);
@@ -1437,6 +3570,52 @@ fn test_schema_validation_rejects_too_small_segment_limit() {
         .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
         .with_max_docs_per_segment(MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD - 1);
     assert!(Collection::create_and_open(&path, schema, CollectionOptions::default()).is_err());
+}
+
+#[test]
+fn test_sql_filter_allows_keyword_field_names_like_zvec() {
+    let path = temp_dir("keyword_fields_filter");
+
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("and", DataType::Int64))
+        .with_field(FieldSchema::new("or", DataType::String))
+        .with_field(FieldSchema::new("select", DataType::Int64));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    let statuses = col
+        .insert(vec![
+            Doc::new("d1")
+                .set("and", 1_i64)
+                .set("or", "x")
+                .set("select", 9_i64),
+            Doc::new("d2")
+                .set("and", 2_i64)
+                .set("or", "y")
+                .set("select", 10_i64),
+        ])
+        .unwrap();
+    assert!(statuses.iter().all(|s| s.is_ok()));
+
+    // Filter-only query: empty field_name means "no vector query".
+    fn pks(col: &Collection, filter: &str) -> Vec<String> {
+        let q = VectorQuery::new("", Vec::<f32>::new(), 10).with_filter(filter);
+        let mut out: Vec<String> = col.query(q).unwrap().iter().map(|d| d.pk.clone()).collect();
+        out.sort();
+        out
+    }
+
+    assert_eq!(pks(&col, "and = 1"), vec!["d1".to_string()]);
+    assert_eq!(pks(&col, "or = 'y'"), vec!["d2".to_string()]);
+    assert_eq!(pks(&col, "select != 10"), vec!["d1".to_string()]);
+
+    // Ensure keyword operators still work: `OR` here is the boolean operator.
+    assert_eq!(
+        pks(&col, "or = 'x' OR and = 2"),
+        vec!["d1".to_string(), "d2".to_string()]
+    );
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
 }
 
 // ── HNSW index ───────────────────────────────────────────────────────────────
@@ -1576,6 +3755,43 @@ fn test_ivf_index_search() {
     // d0 and d4/d8/d12/d16 all have [1,0,0,0] — top result must be one of them
     let top_idx: usize = results[0].pk[1..].parse().unwrap();
     assert_eq!(top_idx % 4, 0, "top result should be in the [1,0,0,0] cluster");
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_ivf_index_auto_n_list_zero_does_not_panic() {
+    let path = temp_dir("ivf_auto_nlist");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    let docs: Vec<Doc> = (0..12).map(|i| {
+        let mut v = vec![0.0f32; 4];
+        v[i % 4] = 1.0;
+        Doc::new(format!("d{}", i)).set("emb", v)
+    }).collect();
+    col.insert(docs).unwrap();
+
+    col.create_index(
+        "emb",
+        IndexParams::Ivf(IvfIndexParams {
+            n_list: 0, // auto
+            n_iters: 2,
+            use_soar: false,
+            l1_index: None,
+            metric: MetricType::L2,
+            quantize: Default::default(),
+        }),
+        CreateIndexOptions::default(),
+    ).unwrap();
+
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 3)
+        .with_params(QueryParams { n_probe: Some(4), ..Default::default() });
+    let results = col.query(q).unwrap();
+    assert!(!results.is_empty());
 
     drop(col);
     std::fs::remove_dir_all(&path).ok();
@@ -2314,6 +4530,91 @@ fn test_drop_index_persists_across_reopen() {
 }
 
 #[test]
+fn test_drop_sparse_index_persists_across_reopen() {
+    let path = temp_dir("drop_sparse_idx_reopen");
+    let schema = CollectionSchema::new("test").with_field(
+        FieldSchema::new("sparse_emb", DataType::SparseFp32)
+            .with_dimension(1000)
+            .with_index(IndexParams::FlatSparse(FlatIndexParams {
+                metric: MetricType::InnerProduct,
+                quantize: QuantizeType::Undefined,
+                column_major: false,
+            })),
+    );
+
+    {
+        let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+        col.insert(vec![
+            Doc::new("d1").set("sparse_emb", Value::SparseF32 {
+                indices: vec![0, 5, 10],
+                values: vec![1.0, 0.5, 0.3],
+            }),
+            Doc::new("d2").set("sparse_emb", Value::SparseF32 {
+                indices: vec![1, 6, 100],
+                values: vec![1.0, 0.5, 0.3],
+            }),
+            Doc::new("d3").set("sparse_emb", Value::SparseF32 {
+                indices: vec![0, 5, 10],
+                values: vec![0.8, 0.4, 0.2],
+            }),
+        ])
+        .unwrap();
+
+        col.flush().unwrap();
+
+        let mut q = VectorQuery::new("sparse_emb", Vec::new(), 2);
+        q.sparse_indices = vec![0, 5, 10];
+        q.sparse_values = vec![1.0, 0.5, 0.3];
+        let results = col.query(q).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].pk, "d1");
+
+        // Drop the index and ensure brute-force fallback remains correct.
+        col.drop_index("sparse_emb").unwrap();
+        assert!(
+            col.schema_info()
+                .get_field("sparse_emb")
+                .map(|f| f.index_params.is_none())
+                .unwrap_or(false),
+            "index_params should be cleared after drop_index"
+        );
+
+        let mut q = VectorQuery::new("sparse_emb", Vec::new(), 2);
+        q.sparse_indices = vec![0, 5, 10];
+        q.sparse_values = vec![1.0, 0.5, 0.3];
+        let results = col.query(q).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].pk, "d1");
+    }
+
+    // Reopen: index must remain dropped and on-disk index dirs removed.
+    let col = Collection::open(&path, CollectionOptions::default()).unwrap();
+    let info = col.schema_info();
+    assert!(
+        info.get_field("sparse_emb")
+            .map(|f| f.index_params.is_none())
+            .unwrap_or(false),
+        "index_params should remain cleared after reopen"
+    );
+    for ent in std::fs::read_dir(&path).unwrap() {
+        let ent = ent.unwrap();
+        let name = ent.file_name().to_string_lossy().to_string();
+        if !name.starts_with("seg_") {
+            continue;
+        }
+        let idx_dir = ent.path().join("idx_sparse_emb");
+        assert!(
+            !idx_dir.exists(),
+            "idx_sparse_emb must not exist after drop_index"
+        );
+    }
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
 fn test_create_index_rebuild_semantics() {
     let path = temp_dir("create_idx_rebuild");
     let schema = CollectionSchema::new("test")
@@ -2382,6 +4683,42 @@ fn test_create_index_rebuild_semantics() {
     let results = col.query(q).unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].pk, "d1");
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_create_index_rebuild_updates_writing_segment_metric_even_with_invert_index() {
+    let path = temp_dir("create_idx_rebuild_invert_writing_metric");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("id", DataType::Int64).not_null().with_index(IndexParams::Invert(
+            InvertIndexParams { enable_range_optimization: true, enable_extended_wildcard: false },
+        )))
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(1));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    // Switch vector index params to L2 HNSW. This should update the active writing segment's
+    // in-memory vector store metric without re-opening invert RocksDB handles.
+    col.create_index(
+        "emb",
+        IndexParams::Hnsw(HnswIndexParams::new(MetricType::L2)),
+        CreateIndexOptions { rebuild: true, concurrency: None },
+    )
+    .unwrap();
+
+    // Insert into the active writing segment (no flush). Query must use L2, not IP.
+    col.insert(vec![
+        Doc::new("low").set("id", 1i64).set("emb", vec![1.0f32]),
+        Doc::new("high").set("id", 2i64).set("emb", vec![100.0f32]),
+    ])
+    .unwrap();
+
+    let q = VectorQuery::new("emb", vec![1.1f32], 1);
+    let results = col.query(q).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].pk, "low");
 
     drop(col);
     std::fs::remove_dir_all(&path).ok();
@@ -2498,8 +4835,11 @@ fn test_alter_column_rejects_duplicate_name() {
     let schema = basic_schema(4);
     let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
 
-    // Renaming "label" to "emb" should fail since "emb" already exists
-    let result = col.alter_column("label", Some("emb"), AlterColumnOptions::default());
+    col.add_column(FieldSchema::new("x", DataType::Int32), AddColumnOptions::default())
+        .unwrap();
+
+    // Renaming "x" to "label" should fail since "label" already exists
+    let result = col.alter_column("x", Some("label"), None, AlterColumnOptions::default());
     assert!(result.is_err(), "renaming to an existing field name should fail");
 
     drop(col);
@@ -2524,6 +4864,100 @@ fn test_create_writes_initial_delete_0_bitmap() {
     );
 
     drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_delete_bitmap_rotation_removes_old_snapshot_like_zvec() {
+    let path = temp_dir("delete_bitmap_rotation");
+    let schema = basic_schema(4);
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![Doc::new("d1").set("emb", vec![1.0f32, 0.0, 0.0, 0.0])])
+        .unwrap();
+
+    assert!(path.join("delete_0.bitmap").exists());
+    assert!(!path.join("delete_1.bitmap").exists());
+
+    let res = col.delete(vec!["d1".to_string()]).unwrap();
+    assert!(res[0].is_ok());
+
+    assert!(path.join("delete_1.bitmap").exists(), "expected delete_1.bitmap after delete()");
+    assert!(
+        !path.join("delete_0.bitmap").exists(),
+        "expected delete_0.bitmap to be removed after delete snapshot advances"
+    );
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_id_map_snapshot_rotation_removes_old_snapshots() {
+    let path = temp_dir("id_map_rotation");
+    let schema = basic_schema(4);
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    // 1st flush: create id_map_1 snapshot (suffix advances from 0 -> 1).
+    col.insert(vec![
+        Doc::new("d1").set("emb", vec![1.0f32, 0.0, 0.0, 0.0]),
+        Doc::new("d2").set("emb", vec![0.0f32, 1.0, 0.0, 0.0]),
+    ])
+    .unwrap();
+    col.flush().unwrap();
+
+    assert!(path.join("id_map").exists(), "base id_map should exist");
+    assert!(path.join("id_map_1").exists(), "expected id_map_1 snapshot after first flush");
+
+    // 2nd flush: create id_map_2 snapshot and remove id_map_1.
+    col.insert(vec![
+        Doc::new("d3").set("emb", vec![0.0f32, 0.0, 1.0, 0.0]),
+        Doc::new("d4").set("emb", vec![0.0f32, 0.0, 0.0, 1.0]),
+    ])
+    .unwrap();
+    col.flush().unwrap();
+
+    assert!(path.join("id_map_2").exists(), "expected id_map_2 snapshot after second flush");
+    assert!(
+        !path.join("id_map_1").exists(),
+        "expected id_map_1 to be removed after snapshot rotation"
+    );
+
+    // Ensure reopen can still resolve PKs.
+    drop(col);
+    let reopen = Collection::open(&path, CollectionOptions::default()).unwrap();
+    let fetched = reopen.fetch(vec!["d1".to_string(), "d4".to_string()]).unwrap();
+    assert!(fetched.get("d1").is_some());
+    assert!(fetched.get("d4").is_some());
+
+    drop(reopen);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_id_map_snapshot_rotation_does_not_remove_active_checkpoint_on_reopen() {
+    let path = temp_dir("id_map_rotation_reopen");
+    let schema = basic_schema(4);
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![Doc::new("d1").set("emb", vec![1.0f32, 0.0, 0.0, 0.0])])
+        .unwrap();
+    col.flush().unwrap();
+    assert!(path.join("id_map_1").exists(), "expected id_map_1 after flush");
+    drop(col);
+
+    // Reopen: the live id_map is now `id_map_1` (manifest suffix=1). Snapshot rotation must
+    // not delete the active RocksDB directory.
+    let reopen = Collection::open(&path, CollectionOptions::default()).unwrap();
+    reopen
+        .insert(vec![Doc::new("d2").set("emb", vec![0.0f32, 1.0, 0.0, 0.0])])
+        .unwrap();
+    reopen.flush().unwrap();
+
+    assert!(path.join("id_map_1").exists(), "active id_map_1 should still exist after flush");
+    assert!(path.join("id_map_2").exists(), "expected id_map_2 checkpoint after flush");
+
+    drop(reopen);
     std::fs::remove_dir_all(&path).ok();
 }
 
@@ -2595,6 +5029,146 @@ fn test_optimize_target_segment_size_and_concurrency() {
     let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 3);
     let results = col.query(q).unwrap();
     assert_eq!(results.len(), 3);
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_optimize_concurrency_zero_does_not_assume_contiguous_doc_ids() {
+    let path = temp_dir("opt_concurrency_zero");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_max_docs_per_segment(MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD);
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    // Insert a small set, flush to create persisted segments.
+    let doc_count = (MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD + 100) as usize;
+    let docs: Vec<Doc> = (0..doc_count)
+        .map(|i| {
+            let mut v = vec![0.0f32; 4];
+            v[i % 4] = 1.0;
+            Doc::new(format!("d{i}")).set("emb", v)
+        })
+        .collect();
+    for chunk in docs.chunks(1024) {
+        col.insert(chunk.to_vec()).unwrap();
+    }
+    col.flush().unwrap();
+
+    // Create holes by deleting a subset before optimize.
+    col.delete(vec!["d3".to_string()]).unwrap();
+    col.delete(vec!["d7".to_string()]).unwrap();
+    col.delete(vec!["d12".to_string()]).unwrap();
+    col.delete(vec![format!("d{}", MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD + 5)])
+        .unwrap();
+
+    // Force the non-parallel optimize path.
+    col.optimize(OptimizeOptions {
+        concurrency: Some(0),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let stats = col.stats().unwrap();
+    assert_eq!(stats.doc_count, (doc_count - 4) as u64);
+
+    // Query should still work after optimize.
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 100);
+    let results = col.query(q).unwrap();
+    let mut pks: Vec<String> = results.iter().map(|d| d.pk.clone()).collect();
+    pks.sort();
+    assert!(!pks.contains(&"d3".to_string()));
+    assert!(!pks.contains(&"d7".to_string()));
+    assert!(!pks.contains(&"d12".to_string()));
+    assert!(!pks.contains(&format!(
+        "d{}",
+        MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD + 5
+    )));
+    assert_eq!(pks.len(), (doc_count - 4).min(100));
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_manifest_and_segment_metadata_after_flush_and_optimize() {
+    use finch_db::version::VersionManager;
+
+    let path = temp_dir("manifest_segment_meta");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_max_docs_per_segment(MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD);
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    let doc_count = (MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD as usize * 2) + 500;
+    let docs: Vec<Doc> = (0..doc_count)
+        .map(|i| {
+            let mut v = vec![0.0f32; 4];
+            v[i % 4] = 1.0;
+            Doc::new(format!("d{i}")).set("emb", v)
+        })
+        .collect();
+    for chunk in docs.chunks(1024) {
+        col.insert(chunk.to_vec()).unwrap();
+    }
+
+    // Flush the final writing segment to persisted.
+    col.flush().unwrap();
+
+    let vm = VersionManager::load(&path).unwrap();
+    let v = vm.current();
+    assert_eq!(v.persisted_segments.len(), 3, "expected 2 full + 1 partial segment");
+    let mut seg_ids: Vec<u32> = v.persisted_segments.iter().map(|s| s.segment_id).collect();
+    seg_ids.sort_unstable();
+    assert_eq!(seg_ids, vec![0, 1, 2]);
+
+    let mut segs = v.persisted_segments.clone();
+    segs.sort_unstable_by_key(|s| s.segment_id);
+    assert_eq!(segs[0].min_doc_id, 0);
+    assert_eq!(segs[0].max_doc_id, MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD - 1);
+    assert_eq!(segs[0].doc_count, MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD);
+    assert_eq!(segs[1].min_doc_id, MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD);
+    assert_eq!(segs[1].max_doc_id, MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD * 2 - 1);
+    assert_eq!(segs[1].doc_count, MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD);
+    assert_eq!(segs[2].min_doc_id, MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD * 2);
+    assert_eq!(segs[2].max_doc_id, (doc_count - 1) as u64);
+    assert_eq!(segs[2].doc_count, 500);
+
+    // Manifest files are rolling: only the newest `manifest.N` should remain.
+    let manifest_files: Vec<_> = std::fs::read_dir(&path)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("manifest."))
+        .collect();
+    assert_eq!(manifest_files.len(), 1);
+
+    // Optimize merges into a new segment id and removes old segment dirs.
+    col.optimize(OptimizeOptions::default()).unwrap();
+
+    let vm = VersionManager::load(&path).unwrap();
+    let v = vm.current();
+    // zvec parity: when each segment is already at the schema max-docs limit, optimize should not
+    // merge segments (it would exceed the cap). With no index declared in the schema, optimize is a no-op.
+    assert_eq!(v.persisted_segments.len(), 3);
+    let mut segs = v.persisted_segments.clone();
+    segs.sort_unstable_by_key(|s| s.segment_id);
+    assert_eq!(segs.iter().map(|s| s.segment_id).collect::<Vec<_>>(), vec![0, 1, 2]);
+    assert_eq!(segs[0].min_doc_id, 0);
+    assert_eq!(segs[0].max_doc_id, MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD - 1);
+    assert_eq!(segs[0].doc_count, MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD);
+    assert_eq!(segs[1].min_doc_id, MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD);
+    assert_eq!(segs[1].max_doc_id, MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD * 2 - 1);
+    assert_eq!(segs[1].doc_count, MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD);
+    assert_eq!(segs[2].min_doc_id, MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD * 2);
+    assert_eq!(segs[2].max_doc_id, (doc_count - 1) as u64);
+    assert_eq!(segs[2].doc_count, 500);
+
+    assert!(path.join("seg_0").exists());
+    assert!(path.join("seg_1").exists());
+    assert!(path.join("seg_2").exists());
 
     drop(col);
     std::fs::remove_dir_all(&path).ok();
