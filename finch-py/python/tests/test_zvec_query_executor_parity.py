@@ -56,6 +56,19 @@ class FinchZvecQueryExecutorParityTest(unittest.TestCase):
         ret8 = v.get_vector(s8._get_object())
         self.assertTrue(np.array_equal(vec8, ret8))
 
+        # zvec parity: unsupported dense vector dtypes in set_vector/get_vector.
+        s16 = finch.VectorSchema(name="test", data_type=finch.DataType.VECTOR_INT16)
+        vec16i = np.array([1, 2, 3], dtype=np.int16)
+        with self.assertRaises(TypeError) as cm:
+            v.set_vector(s16._get_object(), vec16i)
+        self.assertIn("Unsupported dense vector type for ndarray input", str(cm.exception))
+
+        sb32 = finch.VectorSchema(name="test", data_type=finch.DataType.VECTOR_BINARY32)
+        vb32 = np.array([1, 2], dtype=np.uint32)
+        with self.assertRaises(TypeError) as cm:
+            v.set_vector(sb32._get_object(), vb32)
+        self.assertIn("Unsupported dense vector type for ndarray input", str(cm.exception))
+
         sp32 = finch.VectorSchema(name="test", data_type=finch.DataType.SPARSE_VECTOR_FP32)
         sparse = {1: 1.1, 2: 2.2, 3: 3.3}
         v.set_vector(sp32._get_object(), sparse)

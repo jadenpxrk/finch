@@ -74,12 +74,81 @@ impl DataType {
         )
     }
 
+    pub fn is_array(&self) -> bool {
+        matches!(
+            self,
+            DataType::ArrayBinary
+                | DataType::ArrayString
+                | DataType::ArrayBool
+                | DataType::ArrayInt32
+                | DataType::ArrayInt64
+                | DataType::ArrayUint32
+                | DataType::ArrayUint64
+                | DataType::ArrayFp32
+                | DataType::ArrayFp64
+        )
+    }
+
     pub fn is_sparse(&self) -> bool {
         matches!(self, DataType::SparseFp16 | DataType::SparseFp32)
     }
 
     pub fn is_scalar(&self) -> bool {
         !self.is_vector() && *self != DataType::Undefined
+    }
+
+    /// zvec parity: render data types using zvec's `DataTypeCodeBook::AsString` naming.
+    ///
+    /// This is intentionally *not* `Display` to avoid changing incidental formatting
+    /// across the codebase; call sites that need zvec-style messages should opt in.
+    pub fn as_zvec_str(&self) -> &'static str {
+        match self {
+            DataType::Undefined => "UNDEFINED",
+
+            DataType::Binary | DataType::Bytes => "BINARY",
+            DataType::String => "STRING",
+            DataType::Bool => "BOOL",
+            DataType::Int32 => "INT32",
+            DataType::Int64 => "INT64",
+            DataType::Uint32 => "UINT32",
+            DataType::Uint64 => "UINT64",
+            DataType::Float32 => "FLOAT",
+            DataType::Float64 => "DOUBLE",
+
+            DataType::VectorBinary32 => "VECTOR_BINARY32",
+            DataType::VectorBinary64 => "VECTOR_BINARY64",
+            DataType::VectorFp16 => "VECTOR_FP16",
+            DataType::VectorFp32 => "VECTOR_FP32",
+            DataType::VectorFp64 => "VECTOR_FP64",
+            DataType::VectorInt4 => "VECTOR_INT4",
+            DataType::VectorInt8 => "VECTOR_INT8",
+            DataType::VectorInt16 => "VECTOR_INT16",
+
+            DataType::SparseFp16 => "SPARSE_VECTOR_FP16",
+            DataType::SparseFp32 => "SPARSE_VECTOR_FP32",
+
+            DataType::ArrayBinary => "ARRAY_BINARY",
+            DataType::ArrayString => "ARRAY_STRING",
+            DataType::ArrayBool => "ARRAY_BOOL",
+            DataType::ArrayInt32 => "ARRAY_INT32",
+            DataType::ArrayInt64 => "ARRAY_INT64",
+            DataType::ArrayUint32 => "ARRAY_UINT32",
+            DataType::ArrayUint64 => "ARRAY_UINT64",
+            DataType::ArrayFp32 => "ARRAY_FLOAT",
+            DataType::ArrayFp64 => "ARRAY_DOUBLE",
+
+            // Finch-only extensions: best-effort stable names.
+            DataType::Int8 => "INT8",
+            DataType::Int16 => "INT16",
+            DataType::Uint8 => "UINT8",
+            DataType::Uint16 => "UINT16",
+            DataType::Float16 => "FLOAT16",
+            DataType::VectorBool => "VECTOR_BOOL",
+            DataType::VectorInt32 => "VECTOR_INT32",
+            DataType::VectorInt64 => "VECTOR_INT64",
+            DataType::VectorUint32 => "VECTOR_UINT32",
+            DataType::VectorUint64 => "VECTOR_UINT64",
+        }
     }
 }
 

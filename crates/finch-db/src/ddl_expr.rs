@@ -63,16 +63,34 @@ fn tokenize(s: &str) -> ZResult<Vec<Token>> {
                 out.push(Token::RParen);
                 i += 1;
             }
-            '0'..='9' | '.' => {
+            '0'..='9' => {
                 let start = i;
                 i += 1;
-                while i < chars.len() {
-                    let c2 = chars[i];
-                    if c2.is_ascii_digit() || c2 == '.' || c2 == 'e' || c2 == 'E' || c2 == '+' || c2 == '-' {
-                        // Allow scientific notation; parser will validate.
+                // Integer part.
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                // Fractional part.
+                if i < chars.len() && chars[i] == '.' {
+                    i += 1;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
                         i += 1;
-                    } else {
-                        break;
+                    }
+                }
+                // Optional exponent part: e[+/-]?\d+
+                if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                    let exp_start = i;
+                    i += 1;
+                    if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+                        i += 1;
+                    }
+                    let digits_start = i;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if digits_start == i {
+                        // Roll back: treat trailing `e` as invalid token boundary.
+                        i = exp_start;
                     }
                 }
                 let text: String = chars[start..i].iter().collect();
@@ -87,7 +105,8 @@ fn tokenize(s: &str) -> ZResult<Vec<Token>> {
                     i += 1;
                     while i < chars.len() {
                         let c2 = chars[i];
-                        if c2.is_ascii_alphanumeric() || c2 == '_' || c2 == '-' {
+                        // zvec parity: DDL arithmetic expression identifiers do not accept '-'.
+                        if c2.is_ascii_alphanumeric() || c2 == '_' {
                             i += 1;
                         } else {
                             break;
@@ -133,6 +152,11 @@ impl Parser {
         let mut lhs = match self.next().ok_or_else(|| Status::invalid_argument("empty expression"))? {
             Token::Number(v) => Expr::Number(v),
             Token::Ident(s) => Expr::Column(s),
+            Token::Plus => {
+                // zvec parity: unary plus is allowed.
+                let rhs = self.parse_expr(10)?;
+                rhs
+            }
             Token::Minus => {
                 let rhs = self.parse_expr(10)?;
                 Expr::Neg(Box::new(rhs))
@@ -281,5 +305,35 @@ impl BoundExpr {
                 _ => None,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_expression_accepts_no_whitespace_arithmetic_like_zvec() {
+        let e = parse_expression("1+2*3").unwrap();
+        // Just ensure it parsed; evaluation correctness is covered via collection integration tests.
+        assert!(matches!(e, Expr::Add(_, _)));
+    }
+
+    #[test]
+    fn test_parse_expression_accepts_unary_plus_like_zvec() {
+        let e = parse_expression("+123").unwrap();
+        assert!(matches!(e, Expr::Number(v) if (v - 123.0).abs() < 1e-12));
+    }
+
+    #[test]
+    fn test_parse_expression_rejects_leading_dot_number_like_zvec() {
+        let err = parse_expression(".5").unwrap_err();
+        assert!(err.message.contains("invalid character") || err.message.contains("invalid numeric literal"));
+    }
+
+    #[test]
+    fn test_parse_expression_scientific_notation_roundtrips() {
+        let e = parse_expression("1e-3+2").unwrap();
+        assert!(matches!(e, Expr::Add(_, _)));
     }
 }

@@ -204,21 +204,20 @@ impl PyHnswIndexParam {
         metric=PyMetricType::InnerProduct,
         m=50,
         ef_construction=500,
-        scaling_factor=50,
         quantize=PyQuantizeType::Undefined
     ))]
     fn new(
         metric: PyMetricType,
         m: usize,
         ef_construction: usize,
-        scaling_factor: usize,
         quantize: PyQuantizeType,
     ) -> Self {
         PyHnswIndexParam {
             inner: finch_types::HnswIndexParams {
                 m,
                 ef_construction,
-                scaling_factor,
+                // zvec parity: scaling factor is not exposed in DB HNSW params; it defaults to `m`.
+                scaling_factor: m,
                 metric: metric.into(),
                 quantize: quantize.into(),
             },
@@ -230,7 +229,6 @@ impl PyHnswIndexParam {
         d.set_item("metric_type", metric_name(self.inner.metric))?;
         d.set_item("m", self.inner.m)?;
         d.set_item("ef_construction", self.inner.ef_construction)?;
-        d.set_item("scaling_factor", self.inner.scaling_factor)?;
         d.set_item("quantize_type", quantize_name(self.inner.quantize))?;
         Ok(d.into())
     }
@@ -250,7 +248,6 @@ impl PyIvfIndexParam {
         n_list=0,
         n_iters=10,
         use_soar=false,
-        l1_index=None,
         quantize=PyQuantizeType::Undefined
     ))]
     fn new(
@@ -258,16 +255,14 @@ impl PyIvfIndexParam {
         n_list: usize,
         n_iters: usize,
         use_soar: bool,
-        l1_index: Option<&PyIvfIndexParam>,
         quantize: PyQuantizeType,
     ) -> Self {
-        let l1_index = l1_index.map(|p| Box::new(IndexParams::Ivf(p.inner.clone())));
         PyIvfIndexParam {
             inner: finch_types::IvfIndexParams {
                 n_list,
                 n_iters,
                 use_soar,
-                l1_index,
+                l1_index: None,
                 metric: metric.into(),
                 quantize: quantize.into(),
             },
@@ -281,7 +276,6 @@ impl PyIvfIndexParam {
         d.set_item("n_iters", self.inner.n_iters)?;
         d.set_item("use_soar", self.inner.use_soar)?;
         d.set_item("quantize_type", quantize_name(self.inner.quantize))?;
-        d.set_item("l1_index", self.inner.l1_index.is_some())?;
         Ok(d.into())
     }
 }
@@ -310,7 +304,6 @@ impl PyFlatIndexParam {
         let d = PyDict::new_bound(py);
         d.set_item("metric_type", metric_name(self.inner.metric))?;
         d.set_item("quantize_type", quantize_name(self.inner.quantize))?;
-        d.set_item("column_major", self.inner.column_major)?;
         Ok(d.into())
     }
 }
@@ -485,16 +478,13 @@ impl PyFieldSchema {
                 IndexParams::Hnsw(h) | IndexParams::HnswSparse(h) => {
                     d.set_item("m", h.m)?;
                     d.set_item("ef_construction", h.ef_construction)?;
-                    d.set_item("scaling_factor", h.scaling_factor)?;
                 }
                 IndexParams::Ivf(ivf) => {
                     d.set_item("n_list", ivf.n_list)?;
                     d.set_item("n_iters", ivf.n_iters)?;
                     d.set_item("use_soar", ivf.use_soar)?;
                 }
-                IndexParams::Flat(flat) | IndexParams::FlatSparse(flat) => {
-                    d.set_item("column_major", flat.column_major)?;
-                }
+                IndexParams::Flat(_) | IndexParams::FlatSparse(_) => {}
                 IndexParams::Invert(inv) => {
                     d.set_item("enable_range_optimization", inv.enable_range_optimization)?;
                     d.set_item("enable_extended_wildcard", inv.enable_extended_wildcard)?;

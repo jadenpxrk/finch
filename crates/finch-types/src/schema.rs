@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use crate::types::{DataType, MetricType, QuantizeType};
 use crate::index_params::IndexParams;
 use crate::status::{Status, ZResult};
+use crate::system_columns::is_reserved_field_name;
 
 /// Default/validation bounds for segment sizing.
 pub const MAX_DOC_COUNT_PER_SEGMENT: u64 = 10_000_000;
@@ -40,17 +41,8 @@ fn is_valid_field_name(name: &str) -> bool {
 }
 
 fn is_supported_dense_vector_type(dt: DataType) -> bool {
-    matches!(
-        dt,
-        DataType::VectorFp32
-            | DataType::VectorFp16
-            | DataType::VectorFp64
-            | DataType::VectorBinary32
-            | DataType::VectorBinary64
-            | DataType::VectorInt8
-            | DataType::VectorInt16
-            | DataType::VectorInt4
-    )
+    // zvec `support_dense_vector_type` in `db/index/common/schema.cc`.
+    matches!(dt, DataType::VectorFp32 | DataType::VectorFp16 | DataType::VectorInt8)
 }
 
 fn is_supported_sparse_vector_type(dt: DataType) -> bool {
@@ -195,6 +187,11 @@ impl CollectionSchema {
         }
 
         let vector_field_count = self.vector_fields().count();
+        if vector_field_count == 0 {
+            return Err(Status::invalid_argument(
+                "schema validate failed: vector fields is empty",
+            ));
+        }
         if vector_field_count > MAX_VECTOR_FIELD_SIZE {
             return Err(Status::invalid_argument(format!(
                 "schema validate failed: collection[{}]'s vector field size must <= {}",
@@ -217,6 +214,12 @@ impl CollectionSchema {
             if field.name.is_empty() {
                 return Err(Status::invalid_argument(format!(
                     "schema validate failed: field[{}]'s name is empty",
+                    field.name
+                )));
+            }
+            if is_reserved_field_name(field.name.as_str()) {
+                return Err(Status::invalid_argument(format!(
+                    "schema validate failed: field[{}]'s name is reserved",
                     field.name
                 )));
             }
@@ -251,7 +254,8 @@ impl CollectionSchema {
 
                     if !is_supported_dense_vector_type(field.data_type) {
                         return Err(Status::invalid_argument(format!(
-                            "schema validate failed: dense_vector's data type only support FP32/FP16/FP64/BINARY32/BINARY64/INT8/INT16/INT4, but field[{}]'s data type is {:?}",
+                            // Matches zvec error text (even though zvec supports FP16/INT8 too).
+                            "schema validate failed: dense_vector's data type only support FP32, but field[{}]'s data type is {:?}",
                             field.name, field.data_type
                         )));
                     }
@@ -259,7 +263,8 @@ impl CollectionSchema {
                     // zvec does not require dimension for sparse vectors.
                     if !is_supported_sparse_vector_type(field.data_type) {
                         return Err(Status::invalid_argument(format!(
-                            "schema validate failed: sparse_vector's data type only support FP32/FP16, but field[{}]'s data type is {:?}",
+                            // Matches zvec error text (even though zvec supports FP16 too).
+                            "schema validate failed: sparse_vector's data type only support FP32, but field[{}]'s data type is {:?}",
                             field.name, field.data_type
                         )));
                     }
@@ -268,6 +273,41 @@ impl CollectionSchema {
                 if let Some(index_params) = field.index_params.as_ref() {
                     let metric = index_params.metric().unwrap_or(MetricType::Undefined);
                     let quantize = index_params.quantize().unwrap_or(QuantizeType::Undefined);
+
+                    // zvec parity: Finch-core may have additional internal tuning knobs
+                    // (e.g. HNSW `scaling_factor`, FLAT `column_major`, composite IVF),
+                    // but finch-db's schema surface must remain zvec-compatible and
+                    // durable across manifest encoding.
+                    match index_params {
+                        IndexParams::Hnsw(p) | IndexParams::HnswSparse(p) => {
+                            // Finch treats `scaling_factor` as a derived parameter and does not
+                            // persist it in zvec-compatible protobuf manifests. Reject overrides
+                            // to avoid reopen-time mismatches.
+                            if p.scaling_factor != p.m {
+                                return Err(Status::invalid_argument(format!(
+                                    "schema validate failed: HNSW scaling_factor must equal m (field[{}])",
+                                    field.name
+                                )));
+                            }
+                        }
+                        IndexParams::Flat(p) | IndexParams::FlatSparse(p) => {
+                            if p.column_major {
+                                return Err(Status::invalid_argument(format!(
+                                    "schema validate failed: FLAT column_major is not supported (field[{}])",
+                                    field.name
+                                )));
+                            }
+                        }
+                        IndexParams::Ivf(p) => {
+                            if p.l1_index.is_some() {
+                                return Err(Status::invalid_argument(format!(
+                                    "schema validate failed: composite IVF is not supported (field[{}])",
+                                    field.name
+                                )));
+                            }
+                        }
+                        IndexParams::Invert(_) => {}
+                    }
 
                     if is_sparse {
                         let ok_index = matches!(index_params, IndexParams::FlatSparse(_) | IndexParams::HnswSparse(_));
@@ -292,70 +332,8 @@ impl CollectionSchema {
                             )));
                         }
 
-                        // Binary vectors are currently only supported by the binary FLAT index
-                        // (Hamming). Reject unsupported combinations early to avoid confusing
-                        // runtime behavior.
-                        if matches!(field.data_type, DataType::VectorBinary32 | DataType::VectorBinary64) {
-                            if !matches!(index_params, IndexParams::Flat(_)) {
-                                return Err(Status::invalid_argument(format!(
-                                    "schema validate failed: binary_vector's index_params only support FLAT index, but field[{}]'s index_params is {:?}",
-                                    field.name, index_params
-                                )));
-                            }
-                            if metric != MetricType::Hamming {
-                                return Err(Status::invalid_argument(format!(
-                                    "schema validate failed: binary_vector's index_params only support Hamming metric, but field[{}]'s metric is {:?}",
-                                    field.name, metric
-                                )));
-                            }
-                            if quantize != QuantizeType::Undefined {
-                                return Err(Status::invalid_argument(format!(
-                                    "schema validate failed: binary_vector does not support quantize, but field[{}]'s quantize_type is {:?}",
-                                    field.name, quantize
-                                )));
-                            }
-                        }
-                    }
-
-                    // Composite IVF (nested L1 index) sanity checks.
-                    if let IndexParams::Ivf(ivf) = index_params {
-                        if let Some(l1) = ivf.l1_index.as_deref() {
-                            if !ivf.use_soar {
-                                return Err(Status::invalid_argument(format!(
-                                    "schema validate failed: composite IVF requires use_soar=true (field[{}])",
-                                    field.name
-                                )));
-                            }
-                            match l1 {
-                                IndexParams::Flat(_) => {}
-                                IndexParams::Ivf(inner) => {
-                                    if inner.metric != ivf.metric {
-                                        return Err(Status::invalid_argument(format!(
-                                            "schema validate failed: composite IVF requires inner.metric == outer.metric (field[{}])",
-                                            field.name
-                                        )));
-                                    }
-                                    if inner.quantize != ivf.quantize {
-                                        return Err(Status::invalid_argument(format!(
-                                            "schema validate failed: composite IVF requires inner.quantize == outer.quantize (field[{}])",
-                                            field.name
-                                        )));
-                                    }
-                                    if inner.l1_index.is_some() {
-                                        return Err(Status::invalid_argument(format!(
-                                            "schema validate failed: composite IVF deeper than 1 level is not supported yet (field[{}])",
-                                            field.name
-                                        )));
-                                    }
-                                }
-                                _ => {
-                                    return Err(Status::invalid_argument(format!(
-                                        "schema validate failed: composite IVF only supports inner IVF/FLAT (field[{}])",
-                                        field.name
-                                    )));
-                                }
-                            }
-                        }
+                        // zvec DB schema does not allow binary dense vectors at all (VECTOR_BINARY32/64),
+                        // so there are no additional binary-specific index constraints here.
                     }
 
                     // Quantize-type compatibility (zvec `quantize_type_map`) plus finch limitations.
@@ -432,7 +410,8 @@ mod tests {
     #[test]
     fn validate_requires_vector_fields_non_empty() {
         let schema = CollectionSchema::new("abc");
-        schema.validate().unwrap();
+        let err = schema.validate().unwrap_err();
+        assert!(err.message.contains("vector fields is empty"));
     }
 
     #[test]
@@ -456,6 +435,47 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_hnsw_scaling_factor_override_like_zvec() {
+        let p = HnswIndexParams::new(MetricType::L2).with_scaling_factor(123);
+        let schema = CollectionSchema::new("abc").with_field(
+            FieldSchema::new("vec", DataType::VectorFp32)
+                .with_dimension(8)
+                .with_index(IndexParams::Hnsw(p)),
+        );
+        let err = schema.validate().unwrap_err();
+        assert!(err.message.contains("HNSW scaling_factor must equal m"));
+    }
+
+    #[test]
+    fn validate_rejects_flat_column_major_like_zvec() {
+        let p = FlatIndexParams {
+            metric: MetricType::L2,
+            quantize: QuantizeType::Undefined,
+            column_major: true,
+        };
+        let schema = CollectionSchema::new("abc").with_field(
+            FieldSchema::new("vec", DataType::VectorFp32)
+                .with_dimension(8)
+                .with_index(IndexParams::Flat(p)),
+        );
+        let err = schema.validate().unwrap_err();
+        assert!(err.message.contains("FLAT column_major is not supported"));
+    }
+
+    #[test]
+    fn validate_rejects_composite_ivf_like_zvec() {
+        let mut ivf = IvfIndexParams::new(MetricType::L2).with_n_list(16);
+        ivf.l1_index = Some(Box::new(IndexParams::Flat(FlatIndexParams::new(MetricType::L2))));
+        let schema = CollectionSchema::new("abc").with_field(
+            FieldSchema::new("vec", DataType::VectorFp32)
+                .with_dimension(8)
+                .with_index(IndexParams::Ivf(ivf)),
+        );
+        let err = schema.validate().unwrap_err();
+        assert!(err.message.contains("composite IVF is not supported"));
+    }
+
+    #[test]
     fn validate_rejects_sparse_metric_non_ip() {
         let schema = CollectionSchema::new("abc").with_field(
             FieldSchema::new("svec", DataType::SparseFp32).with_index(IndexParams::FlatSparse(
@@ -467,39 +487,14 @@ mod tests {
     }
 
     #[test]
-    fn validate_binary_vector_index_constraints() {
-        let bad_hnsw = CollectionSchema::new("abc").with_field(
+    fn validate_rejects_unsupported_dense_vector_types_like_zvec() {
+        let schema = CollectionSchema::new("abc").with_field(
             FieldSchema::new("b", DataType::VectorBinary32)
-                .with_dimension(8)
-                .with_index(IndexParams::Hnsw(HnswIndexParams::new(MetricType::Hamming))),
-        );
-        let err = bad_hnsw.validate().unwrap_err();
-        assert!(err.message.contains("binary_vector"));
-
-        let bad_metric = CollectionSchema::new("abc").with_field(
-            FieldSchema::new("b", DataType::VectorBinary32)
-                .with_dimension(8)
-                .with_index(IndexParams::Flat(FlatIndexParams::new(MetricType::L2))),
-        );
-        let err = bad_metric.validate().unwrap_err();
-        assert!(err.message.contains("Hamming metric"));
-
-        let bad_quantize = CollectionSchema::new("abc").with_field(
-            FieldSchema::new("b", DataType::VectorBinary64)
-                .with_dimension(8)
-                .with_index(IndexParams::Flat(
-                    FlatIndexParams::new(MetricType::Hamming).with_quantize(QuantizeType::Fp16),
-                )),
-        );
-        let err = bad_quantize.validate().unwrap_err();
-        assert!(err.message.contains("does not support quantize"));
-
-        let ok = CollectionSchema::new("abc").with_field(
-            FieldSchema::new("b", DataType::VectorBinary64)
                 .with_dimension(8)
                 .with_index(IndexParams::Flat(FlatIndexParams::new(MetricType::Hamming))),
         );
-        ok.validate().unwrap();
+        let err = schema.validate().unwrap_err();
+        assert!(err.message.contains("dense_vector's data type"));
     }
 
     #[test]

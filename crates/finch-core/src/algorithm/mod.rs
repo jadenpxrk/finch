@@ -5,8 +5,6 @@ pub mod hnsw_sparse;
 pub mod ivf;
 pub mod cluster;
 
-use finch_types::ZResult;
-
 /// Document filter trait for vector search
 pub trait DocFilter: Send + Sync {
     fn is_valid(&self, doc_id: u64) -> bool;

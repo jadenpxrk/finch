@@ -357,7 +357,7 @@ impl IndexBuilder {
                 if kind != "sparse" {
                     return Err(Status::invalid_argument("HNSW sparse index requires sparse vectors"));
                 }
-                let builder = HnswSparseBuilder::new(hnsw_params.clone());
+                let mut builder = HnswSparseBuilder::new(hnsw_params.clone());
                 forward.scan_large_binary_column_rows(&col_sparse, |doc_id, bytes| {
                     let Some(bytes) = bytes else { return Ok(()); };
                     let (indices, values) = decode_sparse_f32(bytes)?;
@@ -462,7 +462,7 @@ impl IndexBuilder {
                 builder.dump(&mut writer)?;
             }
             IndexParams::HnswSparse(hnsw_params) => {
-                let builder = HnswSparseBuilder::new(hnsw_params.clone());
+                let mut builder = HnswSparseBuilder::new(hnsw_params.clone());
                 for (key, doc) in docs {
                     if let Some((indices, values)) = doc.fields.get(field)
                         .and_then(|v| v.as_sparse_f32())
@@ -481,7 +481,7 @@ impl IndexBuilder {
 
     /// Load a built vector index from disk
     pub fn load_index(
-        field: &str,
+        _field: &str,
         params: &IndexParams,
         index_path: &Path,
     ) -> ZResult<VectorIndex> {

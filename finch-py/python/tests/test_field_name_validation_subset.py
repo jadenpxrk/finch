@@ -20,6 +20,14 @@ class FinchFieldNameValidationSubsetTest(unittest.TestCase):
         path = f"{root}/collection"
         try:
             schema = finch.CollectionSchema("name_test")
+            schema.add_field(
+                finch.VectorSchema(
+                    "dummy_vec",
+                    dim=1,
+                    data_type=finch.DataType.VECTOR_FP32,
+                    nullable=True,
+                )
+            )
             schema.add_field(finch.FieldSchema("id", finch.DataType.INT64, nullable=False))
             col = finch.create_and_open(path, schema, finch.CollectionOption())
 
@@ -37,6 +45,14 @@ class FinchFieldNameValidationSubsetTest(unittest.TestCase):
         path = f"{root}/collection"
         try:
             schema = finch.CollectionSchema("name_test2")
+            schema.add_field(
+                finch.VectorSchema(
+                    "dummy_vec",
+                    dim=1,
+                    data_type=finch.DataType.VECTOR_FP32,
+                    nullable=True,
+                )
+            )
             schema.add_field(finch.FieldSchema("x", finch.DataType.INT32, nullable=True))
             col = finch.create_and_open(path, schema, finch.CollectionOption())
             col.insert(finch.Doc(id="1", fields={"x": 1}))
@@ -52,4 +68,3 @@ class FinchFieldNameValidationSubsetTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-

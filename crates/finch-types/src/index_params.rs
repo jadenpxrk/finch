@@ -16,11 +16,13 @@ pub struct HnswIndexParams {
 
 impl HnswIndexParams {
     pub fn new(metric: MetricType) -> Self {
+        let m = 50;
         HnswIndexParams {
             // zvec defaults: m=50, ef_construction=500
-            m: 50,
+            m,
             ef_construction: 500,
-            scaling_factor: 50,
+            // zvec dense HNSW builder defaults scaling_factor to `m`.
+            scaling_factor: m,
             metric,
             quantize: QuantizeType::Undefined,
         }
@@ -28,11 +30,18 @@ impl HnswIndexParams {
 
     pub fn with_m(mut self, m: usize) -> Self {
         self.m = m;
+        // zvec parity: scaling factor defaults to `m` when not explicitly overridden.
+        self.scaling_factor = m;
         self
     }
 
     pub fn with_ef_construction(mut self, ef: usize) -> Self {
         self.ef_construction = ef;
+        self
+    }
+
+    pub fn with_scaling_factor(mut self, scaling_factor: usize) -> Self {
+        self.scaling_factor = scaling_factor;
         self
     }
 

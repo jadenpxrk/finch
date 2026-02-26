@@ -13,7 +13,6 @@ use memmap2::Mmap;
 const SEGMENT_KEYS: &str = "KEYS";
 const SEGMENT_VECTORS: &str = "FEATURES";
 const SEGMENT_META: &str = "META";
-const SEGMENT_MAPPING: &str = "MAPPING";
 
 #[derive(Clone)]
 pub enum SegmentBytes {

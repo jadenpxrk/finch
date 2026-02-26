@@ -5,6 +5,7 @@ pub mod schema;
 pub mod index_params;
 pub mod query;
 pub mod config;
+pub mod system_columns;
 
 // Re-export most commonly used items
 pub use types::{
@@ -27,3 +28,6 @@ pub use query::{
 };
 pub use config::GlobalConfigData;
 pub use config::LogLevel;
+pub use system_columns::{
+    FINCH_IPC_DOC_ID, FINCH_IPC_PK, ZVEC_GLOBAL_DOC_ID, ZVEC_LOCAL_ROW_ID, ZVEC_USER_ID,
+};

@@ -22,7 +22,7 @@ impl RocksDbIdMap {
     }
 
     pub fn open_read_only(path: &Path) -> ZResult<Self> {
-        let mut opts = Options::default();
+        let opts = Options::default();
         let db = DB::open_for_read_only(&opts, path, false)
             .map_err(|e| Status::io_error(e.to_string()))?;
         Ok(RocksDbIdMap { db, path: path.to_path_buf() })

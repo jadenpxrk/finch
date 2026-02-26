@@ -3,7 +3,7 @@
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use finch_types::{FlatIndexParams, QuantizeType, Status, ZResult};
 use half::f16;
-use std::io::{Cursor, Write as IoWrite};
+use std::io::Cursor;
 use super::{DocFilter, TopkHeap};
 
 /// A sparse vector with sorted indices

@@ -275,7 +275,6 @@ class VectorSchema(FieldSchema):
                 metric_type=_metric_from_int(int(d.get("metric", int(MetricType.InnerProduct)))),
                 m=int(d.get("m", 50)),
                 ef_construction=int(d.get("ef_construction", 500)),
-                scaling_factor=int(d.get("scaling_factor", 50)),
                 quantize_type=_quantize_from_int(int(d.get("quantize", int(QuantizeType.Undefined)))),
             )
         if int(idx_type) == int(IndexType.Ivf):

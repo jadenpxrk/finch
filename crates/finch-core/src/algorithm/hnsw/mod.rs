@@ -4,9 +4,10 @@ use std::cell::RefCell;
 use std::collections::BinaryHeap;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use rand::Rng;
-use finch_types::{HnswIndexParams, QuantizeType, Status, ZResult};
-use crate::metric::{make_metric, Metric};
+use finch_types::{HnswIndexParams, MetricType, QuantizeType, Status, ZResult};
+use crate::metric::normalize_l2;
 use crate::quantizer::{bytes_per_vector, distance_to_quantized, quantize_append, quantize_type_from_u32};
+use crate::simd;
 use super::{DocFilter, TopkHeap};
 use super::flat::{segment_array_f32, segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes, StorageReader, StorageWriter};
 use std::io::Cursor;
@@ -86,12 +87,44 @@ impl VisitedList {
 
 thread_local! {
     static VISITED_LIST: RefCell<VisitedList> = RefCell::new(VisitedList::new());
+    static HNSW_SEARCH_SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new());
+    static HNSW_QUERY_BUF: RefCell<Vec<f32>> = RefCell::new(Vec::new());
+}
+
+struct SearchScratch {
+    candidates: BinaryHeap<MinDistNode>,
+    results: BinaryHeap<DistNode>,
+    out: Vec<(f32, u32)>,
+}
+
+impl SearchScratch {
+    fn new() -> Self {
+        Self {
+            candidates: BinaryHeap::new(),
+            results: BinaryHeap::new(),
+            out: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self, ef: usize) {
+        self.candidates.clear();
+        self.results.clear();
+        self.out.clear();
+        // Keep a little headroom to avoid frequent reallocations.
+        self.candidates.reserve(ef + 8);
+        self.results.reserve(ef + 8);
+        self.out.reserve(ef);
+    }
 }
 
 pub struct HnswBuilder {
     params: HnswIndexParams,
     dim: usize,
     heuristic_dim: usize,
+    vec_stride_floats: usize,
+    normalize_cosine: bool,
+    normalize_buf: Vec<f32>,
     // Flat row-major vector storage: node_id -> vectors[(node_id*dim)..((node_id+1)*dim)]
     vectors: Vec<f32>,
     keys: Vec<u64>,
@@ -103,7 +136,14 @@ pub struct HnswBuilder {
     upper_neighbors: Vec<UpperLevelNeighbors>,
     entry_point: u32,
     max_level: usize,
-    metric: Box<dyn Metric>,
+    metric_type: MetricType,
+    // Scratch space to avoid per-insert allocations during beam search.
+    beam_candidates: BinaryHeap<MinDistNode>,
+    beam_results: BinaryHeap<DistNode>,
+    beam_out: Vec<(f32, u32)>,
+    // Scratch space to avoid per-backlink allocations during pruning.
+    backlink_scored: Vec<(f32, u32)>,
+    backlink_selected: Vec<u32>,
 }
 
 struct UpperLevelNeighbors {
@@ -115,12 +155,16 @@ struct UpperLevelNeighbors {
 
 impl HnswBuilder {
     pub fn new(dim: usize, params: HnswIndexParams) -> Self {
-        let metric = make_metric(params.metric);
+        let metric_type = params.metric;
         let heuristic_dim = std::env::var("FINCH_HNSW_HEURISTIC_DIM")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or_else(|| dim.min(128))
             .min(dim);
+        // zvec parity: align the in-memory vector stride and avoid 1024-byte
+        // multiples which can cause severe cache conflict slowdowns (notably at
+        // 1536-dim f32 = 6144 bytes).
+        let vec_stride_floats = aligned_vector_stride_floats(dim);
         HnswBuilder {
             params,
             dim,
@@ -130,6 +174,9 @@ impl HnswBuilder {
             // This preserves exact search-time distances while dramatically
             // reducing build cost for large embeddings.
             heuristic_dim,
+            vec_stride_floats,
+            normalize_cosine: metric_type == MetricType::Cosine,
+            normalize_buf: Vec::new(),
             vectors: Vec::new(),
             keys: Vec::new(),
             levels: Vec::new(),
@@ -137,7 +184,25 @@ impl HnswBuilder {
             upper_neighbors: Vec::new(),
             entry_point: u32::MAX,
             max_level: 0,
-            metric,
+            metric_type,
+            beam_candidates: BinaryHeap::new(),
+            beam_results: BinaryHeap::new(),
+            beam_out: Vec::new(),
+            backlink_scored: Vec::new(),
+            backlink_selected: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
+        match self.metric_type {
+            MetricType::InnerProduct => -simd::ip_f32(a, b),
+            // zvec parity: cosine uses normalized vectors + inner product.
+            MetricType::Cosine => 1.0 - simd::ip_f32(a, b),
+            MetricType::L2 | MetricType::Undefined | MetricType::MipsL2 | MetricType::Hamming => {
+                // Hamming doesn't make sense for dense f32; treat as L2 for parity with quantized path.
+                simd::l2_f32(a, b)
+            }
         }
     }
 
@@ -154,7 +219,7 @@ impl HnswBuilder {
 
     #[inline]
     fn vec_slice<'a>(&self, vectors: &'a [f32], node_id: u32) -> &'a [f32] {
-        let start = (node_id as usize) * self.dim;
+        let start = (node_id as usize) * self.vec_stride_floats;
         &vectors[start..start + self.dim]
     }
 
@@ -162,9 +227,9 @@ impl HnswBuilder {
     fn heuristic_distance(&self, a: &[f32], b: &[f32]) -> f32 {
         let d = self.heuristic_dim;
         if d == self.dim {
-            self.metric.distance(a, b)
+            self.distance(a, b)
         } else {
-            self.metric.distance(&a[..d], &b[..d])
+            self.distance(&a[..d], &b[..d])
         }
     }
 
@@ -176,9 +241,25 @@ impl HnswBuilder {
         }
 
         let level = self.random_level();
-        let node_id = (self.vectors.len() / self.dim) as u32;
-
-        self.vectors.extend_from_slice(vector);
+        let node_id = (self.vectors.len() / self.vec_stride_floats) as u32;
+        let mut maybe_normalized_query = None;
+        let res = {
+            let query_local: &[f32] = if self.normalize_cosine {
+                let mut buf = std::mem::take(&mut self.normalize_buf);
+                buf.clear();
+                buf.extend_from_slice(vector);
+                normalize_l2(&mut buf);
+                self.vectors.extend_from_slice(&buf);
+                maybe_normalized_query = Some(buf);
+                maybe_normalized_query.as_deref().unwrap_or(vector)
+            } else {
+                self.vectors.extend_from_slice(vector);
+                vector
+            };
+        if self.vec_stride_floats > self.dim {
+            self.vectors
+                .resize(self.vectors.len() + (self.vec_stride_floats - self.dim), 0.0);
+        }
         self.keys.push(key);
         self.levels.push(level as u32);
 
@@ -219,7 +300,7 @@ impl HnswBuilder {
         {
             let vecs = &self.vectors;
             let upper = &self.upper_neighbors;
-            let mut ep_dist = self.metric.distance(vector, self.vec_slice(vecs, ep));
+            let mut ep_dist = self.distance(query_local, self.vec_slice(vecs, ep));
 
             for lv in (level + 1..=current_max_level).rev() {
                 let mut changed = true;
@@ -239,7 +320,7 @@ impl HnswBuilder {
                     };
                     for &nb in neighbors {
                         if nb == u32::MAX { continue; }
-                        let d = self.metric.distance(vector, self.vec_slice(vecs, nb));
+                        let d = self.distance(query_local, self.vec_slice(vecs, nb));
                         if d < ep_dist {
                             ep_dist = d;
                             ep = nb;
@@ -253,11 +334,19 @@ impl HnswBuilder {
         // Phase 2: Beam search at each level from min(level, max_level) down to 0
         let m = self.params.m;
         let ef = self.params.ef_construction;
+        let mut selected: Vec<u32> = Vec::with_capacity(m * 2);
 
         for lv in (0..=level.min(current_max_level)).rev() {
-            let candidates = self.beam_search(vector, ep, ef, lv);
+            self.beam_search_into(query_local, ep, ef, lv);
+            let next_ep = self.beam_out.first().map(|(_, id)| *id);
             // Select best M neighbors
-            let selected = self.select_neighbors(&candidates, if lv == 0 { m * 2 } else { m }, vector, lv);
+            selected.clear();
+            self.select_neighbors_into(
+                &self.beam_out,
+                if lv == 0 { m * 2 } else { m },
+                query_local,
+                &mut selected,
+            );
 
             // Connect new node to selected neighbors
             let new_node = node_id;
@@ -270,8 +359,8 @@ impl HnswBuilder {
                 self.add_backlink(nb, lv, new_node, max_m);
             }
 
-            if !candidates.is_empty() {
-                ep = candidates[0].1;
+            if let Some(next_ep) = next_ep {
+                ep = next_ep;
             }
         }
 
@@ -281,47 +370,56 @@ impl HnswBuilder {
             self.max_level = level;
         }
 
-        Ok(())
+            Ok(())
+        };
+        if let Some(buf) = maybe_normalized_query {
+            self.normalize_buf = buf;
+        }
+        res
     }
 
-    fn beam_search(&self, query: &[f32], entry: u32, ef: usize, level: usize) -> Vec<(f32, u32)> {
-        let vectors = &self.vectors;
-        let l0 = &self.l0_neighbors;
-        let upper = &self.upper_neighbors;
-        let entry_dist = self.metric.distance(query, self.vec_slice(vectors, entry));
-        let count = vectors.len() / self.dim;
+    fn beam_search_into(&mut self, query: &[f32], entry: u32, ef: usize, level: usize) {
+        let entry_dist = self.distance(query, self.vec_slice(&self.vectors, entry));
+        let count = self.vectors.len() / self.vec_stride_floats;
         let l0_m = self.params.m * 2;
 
         VISITED_LIST.with(|visited_cell| {
             let mut visited = visited_cell.borrow_mut();
             visited.reset_for_len(count);
 
-            let mut candidates: BinaryHeap<MinDistNode> = BinaryHeap::with_capacity(ef + 8);
-            let mut results: BinaryHeap<DistNode> = BinaryHeap::with_capacity(ef + 8);
+            self.beam_candidates.clear();
+            self.beam_results.clear();
+            // Ensure capacity for typical ef sizes without reallocating on every call.
+            self.beam_candidates.reserve(ef + 8);
+            self.beam_results.reserve(ef + 8);
 
-            candidates.push(MinDistNode(entry_dist, entry));
-            results.push(DistNode(entry_dist, entry));
+            self.beam_candidates.push(MinDistNode(entry_dist, entry));
+            self.beam_results.push(DistNode(entry_dist, entry));
             visited.insert(entry);
 
-            while let Some(MinDistNode(dist, node)) = candidates.pop() {
-                if let Some(DistNode(worst, _)) = results.peek() {
-                    if dist > *worst && results.len() >= ef {
+            while let Some(MinDistNode(dist, node)) = self.beam_candidates.pop() {
+                if let Some(DistNode(worst, _)) = self.beam_results.peek() {
+                    if dist > *worst && self.beam_results.len() >= ef {
                         break;
                     }
                 }
 
                 let neighbors: &[u32] = if level == 0 {
                     let start = (node as usize) * l0_m;
-                    &l0[start..start + l0_m]
+                    &self.l0_neighbors[start..start + l0_m]
                 } else {
                     let lv_idx = level - 1;
-                    if lv_idx < upper.len() {
-                        let off = upper[lv_idx].offsets.get(node as usize).copied().unwrap_or(u32::MAX);
+                    if lv_idx < self.upper_neighbors.len() {
+                        let off = self.upper_neighbors[lv_idx]
+                            .offsets
+                            .get(node as usize)
+                            .copied()
+                            .unwrap_or(u32::MAX);
                         if off == u32::MAX {
                             &[]
                         } else {
                             let off = off as usize;
-                            &upper[lv_idx].neighbors[off..off + self.params.m]
+                            &self.upper_neighbors[lv_idx].neighbors[off..off + self.params.m]
                         }
                     } else {
                         &[]
@@ -332,22 +430,29 @@ impl HnswBuilder {
                         continue;
                     }
                     visited.insert(nb);
-                    let nb_dist = self.metric.distance(query, self.vec_slice(vectors, nb));
+                    let nb_dist = self.distance(query, self.vec_slice(&self.vectors, nb));
 
-                    let worst = results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
-                    if nb_dist < worst || results.len() < ef {
-                        candidates.push(MinDistNode(nb_dist, nb));
-                        results.push(DistNode(nb_dist, nb));
-                        if results.len() > ef {
-                            results.pop();
+                    let worst = self
+                        .beam_results
+                        .peek()
+                        .map(|d| d.0)
+                        .unwrap_or(f32::INFINITY);
+                    if nb_dist < worst || self.beam_results.len() < ef {
+                        self.beam_candidates.push(MinDistNode(nb_dist, nb));
+                        self.beam_results.push(DistNode(nb_dist, nb));
+                        if self.beam_results.len() > ef {
+                            self.beam_results.pop();
                         }
                     }
                 }
             }
 
-            let mut res: Vec<(f32, u32)> = results.into_iter().map(|d| (d.0, d.1)).collect();
-            res.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            res
+            self.beam_out.clear();
+            self.beam_out.reserve(self.beam_results.len());
+            while let Some(d) = self.beam_results.pop() {
+                self.beam_out.push((d.0, d.1));
+            }
+            self.beam_out.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         })
     }
 
@@ -388,13 +493,19 @@ impl HnswBuilder {
         selected
     }
 
-    fn select_neighbors(&self, candidates: &[(f32, u32)], m: usize, query: &[f32], _level: usize) -> Vec<u32> {
+    fn select_neighbors_into(
+        &self,
+        candidates: &[(f32, u32)],
+        m: usize,
+        query: &[f32],
+        out: &mut Vec<u32>,
+    ) {
         // See comment on `heuristic_dim`: use approximate distances for the
         // heuristic's pairwise comparisons, and also compute dist-to-query
         // using the same approximation so the shadowing condition remains
         // comparable.
         let vecs = &self.vectors;
-        let mut selected: Vec<u32> = Vec::with_capacity(m);
+        out.reserve(m);
         for &(_, cand) in candidates.iter() {
             if cand == u32::MAX {
                 continue;
@@ -403,7 +514,7 @@ impl HnswBuilder {
             let dist_to_query = self.heuristic_distance(cand_vec, query);
 
             let mut ok = true;
-            for &s in selected.iter() {
+            for &s in out.iter() {
                 let s_vec = self.vec_slice(vecs, s);
                 let d = self.heuristic_distance(cand_vec, s_vec);
                 if d < dist_to_query {
@@ -412,13 +523,12 @@ impl HnswBuilder {
                 }
             }
             if ok {
-                selected.push(cand);
-                if selected.len() >= m {
+                out.push(cand);
+                if out.len() >= m {
                     break;
                 }
             }
         }
-        selected
     }
 
     /// Add a backlink to `node` at `level`, pruning to `max_m` when full.
@@ -440,33 +550,43 @@ impl HnswBuilder {
                 return;
             }
 
-            let candidates: Vec<u32> = {
-                let slot = &self.l0_neighbors[start..start + l0_m];
-                let mut out = Vec::with_capacity(max_m + 1);
-                for &nb in slot.iter().take(max_m) {
-                    if nb != u32::MAX {
-                        out.push(nb);
-                    }
-                }
-                out.push(new_node);
-                out
-            };
+            let vecs = &self.vectors;
+            let node_vec = self.vec_slice(vecs, node);
+            self.backlink_scored.clear();
+            self.backlink_scored.reserve(max_m + 1);
 
-            let selected = {
-                let vecs = &self.vectors;
-                let node_vec = self.vec_slice(vecs, node);
-                let mut scored: Vec<(f32, u32)> = candidates
-                    .iter()
-                    .map(|&nb| (self.heuristic_distance(node_vec, self.vec_slice(vecs, nb)), nb))
-                    .collect();
-                scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                self.select_neighbors(&scored, max_m, node_vec, level)
-            };
+            // Existing neighbors (full).
+            let slot = &self.l0_neighbors[start..start + l0_m];
+            for &nb in slot.iter().take(max_m) {
+                if nb == u32::MAX {
+                    continue;
+                }
+                let d = self.heuristic_distance(node_vec, self.vec_slice(vecs, nb));
+                self.backlink_scored.push((d, nb));
+            }
+            // Candidate new node.
+            let d_new = self.heuristic_distance(node_vec, self.vec_slice(vecs, new_node));
+            self.backlink_scored.push((d_new, new_node));
+
+            self.backlink_scored
+                .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            self.backlink_selected.clear();
+            select_neighbors_precomputed_into(
+                self.metric_type,
+                &self.vectors,
+                self.vec_stride_floats,
+                self.dim,
+                self.heuristic_dim,
+                &self.backlink_scored,
+                max_m,
+                &mut self.backlink_selected,
+            );
 
             {
                 let slot = &mut self.l0_neighbors[start..start + l0_m];
                 slot.fill(u32::MAX);
-                for (i, &nb) in selected.iter().enumerate().take(max_m) {
+                for (i, &nb) in self.backlink_selected.iter().enumerate().take(max_m) {
                     slot[i] = nb;
                 }
             }
@@ -501,33 +621,41 @@ impl HnswBuilder {
             return;
         }
 
-        let candidates: Vec<u32> = {
-            let slot = &self.upper_neighbors[lv_idx].neighbors[slot_range.clone()];
-            let mut out = Vec::with_capacity(max_m + 1);
-            for &nb in slot.iter().take(max_m) {
-                if nb != u32::MAX {
-                    out.push(nb);
-                }
-            }
-            out.push(new_node);
-            out
-        };
+        let vecs = &self.vectors;
+        let node_vec = self.vec_slice(vecs, node);
+        self.backlink_scored.clear();
+        self.backlink_scored.reserve(max_m + 1);
 
-        let selected = {
-            let vecs = &self.vectors;
-            let node_vec = self.vec_slice(vecs, node);
-            let mut scored: Vec<(f32, u32)> = candidates
-                .iter()
-                .map(|&nb| (self.heuristic_distance(node_vec, self.vec_slice(vecs, nb)), nb))
-                .collect();
-            scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            self.select_neighbors(&scored, max_m, node_vec, level)
-        };
+        let slot = &self.upper_neighbors[lv_idx].neighbors[slot_range.clone()];
+        for &nb in slot.iter().take(max_m) {
+            if nb == u32::MAX {
+                continue;
+            }
+            let d = self.heuristic_distance(node_vec, self.vec_slice(vecs, nb));
+            self.backlink_scored.push((d, nb));
+        }
+        let d_new = self.heuristic_distance(node_vec, self.vec_slice(vecs, new_node));
+        self.backlink_scored.push((d_new, new_node));
+
+        self.backlink_scored
+            .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        self.backlink_selected.clear();
+        select_neighbors_precomputed_into(
+            self.metric_type,
+            &self.vectors,
+            self.vec_stride_floats,
+            self.dim,
+            self.heuristic_dim,
+            &self.backlink_scored,
+            max_m,
+            &mut self.backlink_selected,
+        );
 
         {
             let slot = &mut self.upper_neighbors[lv_idx].neighbors[slot_range];
             slot.fill(u32::MAX);
-            for (i, &nb) in selected.iter().enumerate().take(m.min(max_m)) {
+            for (i, &nb) in self.backlink_selected.iter().enumerate().take(m.min(max_m)) {
                 slot[i] = nb;
             }
         }
@@ -580,10 +708,16 @@ impl HnswBuilder {
         storage.write_segment(SEG_KEYS, &keys_buf)?;
 
         // Write vectors (either raw f32 or quantized bytes)
-        let vec_bytes = bytes_per_vector(self.params.quantize, self.dim);
-        let mut vec_buf: Vec<u8> = Vec::with_capacity(n * vec_bytes);
-        for v in vectors.chunks_exact(self.dim) {
+        let raw_vec_bytes = bytes_per_vector(self.params.quantize, self.dim);
+        let vec_stride_bytes = aligned_vector_stride_bytes(raw_vec_bytes);
+        let mut vec_buf: Vec<u8> = Vec::with_capacity(n * vec_stride_bytes);
+        for i in 0..n {
+            let start = i * self.vec_stride_floats;
+            let v = &vectors[start..start + self.dim];
             quantize_append(self.params.quantize, v, &mut vec_buf);
+            if vec_stride_bytes > raw_vec_bytes {
+                vec_buf.resize(vec_buf.len() + (vec_stride_bytes - raw_vec_bytes), 0u8);
+            }
         }
         storage.write_segment(SEG_VECTORS, &vec_buf)?;
 
@@ -633,10 +767,105 @@ impl HnswBuilder {
         meta_buf.write_u32::<LittleEndian>(self.params.m as u32).unwrap();
         meta_buf.write_u32::<LittleEndian>(self.params.ef_construction as u32).unwrap();
         meta_buf.write_u32::<LittleEndian>(self.params.quantize as u32).unwrap();
-        meta_buf.write_u32::<LittleEndian>(vec_bytes as u32).unwrap();
+        meta_buf.write_u32::<LittleEndian>(vec_stride_bytes as u32).unwrap();
+        meta_buf
+            .write_u32::<LittleEndian>(if self.normalize_cosine { 1 } else { 0 })
+            .unwrap();
         storage.write_segment(SEG_META, &meta_buf)?;
 
         Ok(())
+    }
+}
+
+#[inline]
+fn align32(bytes: usize) -> usize {
+    (bytes + 31) & !31usize
+}
+
+#[inline]
+fn aligned_vector_stride_bytes(raw_bytes: usize) -> usize {
+    let mut stride = align32(raw_bytes);
+    if stride % 1024 == 0 {
+        stride = align32(stride + 1);
+    }
+    stride
+}
+
+#[inline]
+fn aligned_vector_stride_floats(dim: usize) -> usize {
+    let raw_bytes = dim * 4;
+    let stride_bytes = aligned_vector_stride_bytes(raw_bytes);
+    stride_bytes / 4
+}
+
+/// Candidate selection for backlink pruning.
+///
+/// `candidates` must be sorted by ascending precomputed distance-to-query,
+/// which is stored in `candidates[i].0` (computed using `heuristic_dim`).
+fn select_neighbors_precomputed_into(
+    metric_type: MetricType,
+    vectors: &[f32],
+    vec_stride_floats: usize,
+    dim: usize,
+    heuristic_dim: usize,
+    candidates: &[(f32, u32)],
+    m: usize,
+    out: &mut Vec<u32>,
+) {
+    #[inline]
+    fn distance(metric_type: MetricType, a: &[f32], b: &[f32]) -> f32 {
+        match metric_type {
+            MetricType::InnerProduct => -simd::ip_f32(a, b),
+            // Builder-time cosine uses normalized vectors + inner product.
+            MetricType::Cosine => 1.0 - simd::ip_f32(a, b),
+            MetricType::L2 | MetricType::Undefined | MetricType::MipsL2 | MetricType::Hamming => {
+                simd::l2_f32(a, b)
+            }
+        }
+    }
+
+    #[inline]
+    fn vec_slice<'a>(vectors: &'a [f32], vec_stride_floats: usize, dim: usize, node_id: u32) -> &'a [f32] {
+        let start = (node_id as usize) * vec_stride_floats;
+        &vectors[start..start + dim]
+    }
+
+    #[inline]
+    fn heuristic_distance(
+        metric_type: MetricType,
+        heuristic_dim: usize,
+        dim: usize,
+        a: &[f32],
+        b: &[f32],
+    ) -> f32 {
+        if heuristic_dim >= dim {
+            distance(metric_type, a, b)
+        } else {
+            distance(metric_type, &a[..heuristic_dim], &b[..heuristic_dim])
+        }
+    }
+
+    out.reserve(m);
+    for &(dist_to_query, cand) in candidates.iter() {
+        if cand == u32::MAX {
+            continue;
+        }
+        let cand_vec = vec_slice(vectors, vec_stride_floats, dim, cand);
+        let mut ok = true;
+        for &s in out.iter() {
+            let s_vec = vec_slice(vectors, vec_stride_floats, dim, s);
+            let d = heuristic_distance(metric_type, heuristic_dim, dim, cand_vec, s_vec);
+            if d < dist_to_query {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            out.push(cand);
+            if out.len() >= m {
+                break;
+            }
+        }
     }
 }
 
@@ -650,15 +879,13 @@ pub struct HnswSearcher {
     l0_neighbors: SegmentArray<u32>, // flat: count × (2*m)
     upper_bytes: SegmentBytes,
     upper_index: Vec<UpperLevelIndex>,
-    levels: SegmentArray<u32>,
     entry_point: u32,
     max_level: usize,
     dim: usize,
     count: usize,
     m: usize,
-    ef_construction: usize,
-    metric: Box<dyn Metric>,
-    quantize: QuantizeType,
+    metric_type: MetricType,
+    cosine_normalized: bool,
     vec_stride: usize,
     pub default_ef: usize,
     pub bruteforce_threshold: usize,
@@ -686,13 +913,29 @@ impl HnswSearcher {
             QuantizeType::Undefined
         };
         let vec_stride = if (cur.position() as usize) + 4 <= meta_data.as_slice().len() {
-            cur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize
+            cur.read_u32::<LittleEndian>()
+                .map_err(|e| Status::io_error(e.to_string()))? as usize
         } else {
             bytes_per_vector(QuantizeType::Undefined, dim)
+        };
+        let cosine_normalized = if (cur.position() as usize) + 4 <= meta_data.as_slice().len() {
+            cur.read_u32::<LittleEndian>()
+                .map_err(|e| Status::io_error(e.to_string()))?
+                != 0
+        } else {
+            false
         };
 
         if quantize != params.quantize {
             return Err(Status::invalid_argument("HNSW quantize mismatch between index and params"));
+        }
+        if m != params.m {
+            return Err(Status::invalid_argument("HNSW m mismatch between index and params"));
+        }
+        if ef_construction != params.ef_construction {
+            return Err(Status::invalid_argument(
+                "HNSW ef_construction mismatch between index and params",
+            ));
         }
 
         // Load keys
@@ -705,9 +948,13 @@ impl HnswSearcher {
         // Load vectors
         let vec_data = storage.read_segment(SEG_VECTORS)?;
         let vectors = if quantize == QuantizeType::Undefined {
+            if vec_stride % 4 != 0 {
+                return Err(Status::io_error("HNSW f32 vector stride is not 4-byte aligned"));
+            }
+            let stride_floats = vec_stride / 4;
             let vectors = segment_array_f32(vec_data)?;
-            if vectors.len() != count * dim {
-                return Err(Status::io_error("HNSW vectors length mismatch"));
+            if vectors.len() != count * stride_floats {
+                return Err(Status::io_error("HNSW vectors length mismatch (stride)"));
             }
             HnswVectorStorage::F32(vectors)
         } else {
@@ -720,7 +967,7 @@ impl HnswSearcher {
             HnswVectorStorage::Quantized { bytes: vec_data, quantize, stride: vec_stride }
         };
 
-        // Load levels
+        // Load levels (persisted for compatibility; used only for validation).
         let lev_data = storage.read_segment(SEG_LEVELS)?;
         let levels = segment_array_u32(lev_data)?;
         if levels.len() != count {
@@ -768,7 +1015,6 @@ impl HnswSearcher {
             keys,
             vectors,
             l0_neighbors,
-            levels,
             upper_bytes,
             upper_index,
             entry_point: ep,
@@ -776,9 +1022,8 @@ impl HnswSearcher {
             dim,
             count,
             m,
-            ef_construction,
-            metric: make_metric(params.metric),
-            quantize,
+            metric_type: params.metric,
+            cosine_normalized,
             vec_stride,
             // zvec default ef_search is 300 (independent of ef_construction).
             default_ef: 300,
@@ -786,16 +1031,33 @@ impl HnswSearcher {
         })
     }
 
+    #[inline]
+    fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
+        match self.metric_type {
+            MetricType::InnerProduct => -simd::ip_f32(a, b),
+            MetricType::Cosine => {
+                if self.cosine_normalized {
+                    1.0 - simd::ip_f32(a, b)
+                } else {
+                    simd::cosine_f32(a, b)
+                }
+            }
+            MetricType::L2 | MetricType::Undefined | MetricType::MipsL2 | MetricType::Hamming => {
+                simd::l2_f32(a, b)
+            }
+        }
+    }
+
     fn distance_to(&self, query: &[f32], node: u32) -> f32 {
         match &self.vectors {
             HnswVectorStorage::F32(vectors) => {
-                let start = node as usize * self.dim;
-                self.metric.distance(query, &vectors.as_slice()[start..start + self.dim])
+                let stride_floats = self.vec_stride / 4;
+                let start = node as usize * stride_floats;
+                self.distance(query, &vectors.as_slice()[start..start + self.dim])
             }
             HnswVectorStorage::Quantized { bytes, quantize, stride } => {
-                let mt = self.metric.metric_type();
                 let off = (node as usize) * (*stride);
-                distance_to_quantized(mt, query, &bytes.as_slice()[off..off + *stride], self.dim, *quantize)
+                distance_to_quantized(self.metric_type, query, &bytes.as_slice()[off..off + *stride], self.dim, *quantize)
             }
         }
     }
@@ -831,23 +1093,22 @@ impl HnswSearcher {
         unsafe { std::slice::from_raw_parts(ptr as *const u32, len) }
     }
 
-    fn beam_search(&self, query: &[f32], entry: u32, ef: usize, level: usize) -> Vec<(f32, u32)> {
+    fn beam_search_into(&self, query: &[f32], entry: u32, ef: usize, level: usize, scratch: &mut SearchScratch) {
         let entry_dist = self.distance_to(query, entry);
 
         VISITED_LIST.with(|visited_cell| {
             let mut visited = visited_cell.borrow_mut();
             visited.reset_for_len(self.count as usize);
 
-            let mut candidates: BinaryHeap<MinDistNode> = BinaryHeap::with_capacity(ef + 8);
-            let mut results: BinaryHeap<DistNode> = BinaryHeap::with_capacity(ef + 8);
+            scratch.reset(ef);
 
-            candidates.push(MinDistNode(entry_dist, entry));
-            results.push(DistNode(entry_dist, entry));
+            scratch.candidates.push(MinDistNode(entry_dist, entry));
+            scratch.results.push(DistNode(entry_dist, entry));
             visited.insert(entry);
 
-            while let Some(MinDistNode(dist, node)) = candidates.pop() {
-                let worst = results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
-                if dist > worst && results.len() >= ef {
+            while let Some(MinDistNode(dist, node)) = scratch.candidates.pop() {
+                let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
+                if dist > worst && scratch.results.len() >= ef {
                     break;
                 }
 
@@ -858,20 +1119,25 @@ impl HnswSearcher {
                     visited.insert(nb);
                     let nb_dist = self.distance_to(query, nb);
 
-                    let worst = results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
-                    if nb_dist < worst || results.len() < ef {
-                        candidates.push(MinDistNode(nb_dist, nb));
-                        results.push(DistNode(nb_dist, nb));
-                        if results.len() > ef {
-                            results.pop();
+                    let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
+                    if nb_dist < worst || scratch.results.len() < ef {
+                        scratch.candidates.push(MinDistNode(nb_dist, nb));
+                        scratch.results.push(DistNode(nb_dist, nb));
+                        if scratch.results.len() > ef {
+                            scratch.results.pop();
                         }
                     }
                 }
             }
 
-            let mut res: Vec<(f32, u32)> = results.into_iter().map(|d| (d.0, d.1)).collect();
-            res.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            res
+            scratch.out.clear();
+            scratch.out.reserve(scratch.results.len());
+            while let Some(d) = scratch.results.pop() {
+                scratch.out.push((d.0, d.1));
+            }
+            scratch
+                .out
+                .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         })
     }
 
@@ -892,39 +1158,55 @@ impl HnswSearcher {
         }
 
         let ef = ef.max(topk);
+        let mut heap = TopkHeap::new(topk);
+        HNSW_SEARCH_SCRATCH.with(|scratch_cell| {
+            let mut scratch = scratch_cell.borrow_mut();
+            let mut run = |q: &[f32], scratch: &mut SearchScratch| {
+                let mut ep = self.entry_point;
+                let mut ep_dist = self.distance_to(q, ep);
 
-        let mut ep = self.entry_point;
-        let mut ep_dist = self.distance_to(query, ep);
-
-        // Greedy descent to level 1
-        for lv in (1..=self.max_level).rev() {
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for &nb in self.get_neighbors(ep, lv) {
-                    if nb == u32::MAX { continue; }
-                    let d = self.distance_to(query, nb);
-                    if d < ep_dist {
-                        ep_dist = d;
-                        ep = nb;
-                        changed = true;
+                // Greedy descent to level 1
+                for lv in (1..=self.max_level).rev() {
+                    let mut changed = true;
+                    while changed {
+                        changed = false;
+                        for &nb in self.get_neighbors(ep, lv) {
+                            if nb == u32::MAX { continue; }
+                            let d = self.distance_to(q, nb);
+                            if d < ep_dist {
+                                ep_dist = d;
+                                ep = nb;
+                                changed = true;
+                            }
+                        }
                     }
                 }
-            }
-        }
 
-        // Beam search at level 0
-        let candidates = self.beam_search(query, ep, ef, 0);
+                // Beam search at level 0
+                self.beam_search_into(q, ep, ef, 0, scratch);
 
-        // Apply filter and collect topk
-        let mut heap = TopkHeap::new(topk);
-        for (dist, node) in candidates {
-            let key = self.keys.as_slice()[node as usize];
-            let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
-            if allowed {
-                heap.push(dist, key);
+                // Apply filter and collect topk
+                for (dist, node) in scratch.out.iter().copied() {
+                    let key = self.keys.as_slice()[node as usize];
+                    let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
+                    if allowed {
+                        heap.push(dist, key);
+                    }
+                }
+            };
+
+            if self.metric_type == MetricType::Cosine && self.cosine_normalized {
+                HNSW_QUERY_BUF.with(|buf_cell| {
+                    let mut buf = buf_cell.borrow_mut();
+                    buf.clear();
+                    buf.extend_from_slice(&query[..self.dim]);
+                    normalize_l2(&mut buf);
+                    run(&buf, &mut scratch);
+                });
+            } else {
+                run(query, &mut scratch);
             }
-        }
+        });
 
         Ok(heap.into_sorted())
     }

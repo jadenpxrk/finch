@@ -222,7 +222,11 @@ fn to_pb_segment_meta(seg: &SegmentMeta) -> pb::SegmentMeta {
         seg.persisted_blocks.iter().map(to_pb_block_meta).collect();
 
     let has_scalar_block = persisted_blocks.iter().any(|b| b.block_type == BT_SCALAR);
-    if !has_scalar_block && (seg.doc_count > 0 || seg.min_doc_id > 0 || seg.max_doc_id > 0) {
+    // zvec parity: doc_id ranges are allowed to start at 0, so we must not treat
+    // `min_doc_id == 0` as “missing stats”. Inject a synthetic scalar block
+    // whenever any denormalized segment stats are present.
+    let has_stats = seg.doc_count != 0 || seg.min_doc_id != 0 || seg.max_doc_id != 0;
+    if !has_scalar_block && has_stats {
         persisted_blocks.push(pb::BlockMeta {
             block_id: 0,
             block_type: BT_SCALAR,
@@ -294,10 +298,16 @@ fn from_pb_field_index(index: pb::IndexParams, field_data_type: u32) -> Option<F
         })),
         pb::index_params::Params::Hnsw(p) => {
             let (metric, quantize) = from_pb_base(p.base);
+            let m = i32_to_u32_nonneg(p.m);
+            // zvec parity: Finch's HNSW uses `scaling_factor` as a derived parameter that
+            // defaults to `m`. Protobuf manifests do not persist scaling_factor (zvec doesn't
+            // have it), so on decode we must recompute the derived value from `m` to avoid
+            // reopen-time mismatches.
+            let scaling_factor = if m != 0 { m } else { 50 };
             let v = HnswIndexParams {
-                m: i32_to_u32_nonneg(p.m),
+                m,
                 ef_construction: i32_to_u32_nonneg(p.ef_construction),
-                scaling_factor: 50,
+                scaling_factor,
                 metric,
                 quantize,
             };
@@ -693,5 +703,79 @@ mod tests {
         assert_eq!(seg.min_doc_id, 1000);
         assert_eq!(seg.max_doc_id, 1099);
         assert_eq!(seg.doc_count, 100);
+    }
+
+    #[test]
+    fn protobuf_encode_injects_scalar_block_when_persisted_stats_present_even_if_min_doc_id_is_zero()
+    {
+        let manifest = Manifest {
+            version: 1,
+            schema: None,
+            enable_mmap: false,
+            persisted_segment_metas: vec![SegmentMeta {
+                segment_id: 1,
+                persisted_blocks: vec![],
+                writing_forward_block: None,
+                indexed_vector_fields: vec![],
+                min_doc_id: 0,
+                max_doc_id: 0,
+                doc_count: 1,
+            }],
+            writing_segment_meta: None,
+            id_map_path_suffix: 0,
+            delete_snapshot_path_suffix: 0,
+            next_segment_id: 2,
+        };
+
+        let data = manifest.encode().expect("protobuf encode should work");
+        let decoded = Manifest::decode(&data).expect("protobuf decode should work");
+        let seg = &decoded.persisted_segment_metas[0];
+        assert_eq!(seg.min_doc_id, 0);
+        assert_eq!(seg.max_doc_id, 0);
+        assert_eq!(seg.doc_count, 1);
+    }
+
+    #[test]
+    fn protobuf_decode_recomputes_hnsw_scaling_factor_from_m() {
+        let manifest = Manifest {
+            version: 1,
+            schema: Some(CollectionSchema {
+                name: "test".to_string(),
+                max_doc_count_per_segment: 1000,
+                fields: vec![FieldSchema {
+                    name: "emb".to_string(),
+                    // proto/manifest.proto DataType: VECTOR_FP32 = 23
+                    data_type: 23,
+                    nullable: false,
+                    dimension: 4,
+                    index_params: Some(FieldIndexParams::Hnsw(HnswIndexParams {
+                        m: 16,
+                        ef_construction: 123,
+                        // Intentionally set to a non-default value; protobuf doesn't persist it.
+                        scaling_factor: 999,
+                        // proto/manifest.proto MetricType: MT_IP = 2
+                        metric: 2,
+                        // proto/manifest.proto QuantizeType: QT_UNDEFINED = 0
+                        quantize: 0,
+                    })),
+                }],
+            }),
+            enable_mmap: false,
+            persisted_segment_metas: vec![],
+            writing_segment_meta: None,
+            id_map_path_suffix: 0,
+            delete_snapshot_path_suffix: 0,
+            next_segment_id: 2,
+        };
+
+        let data = manifest.encode().expect("protobuf encode should work");
+        let decoded = Manifest::decode(&data).expect("protobuf decode should work");
+        let schema = decoded.schema.expect("schema should exist");
+        let field = schema.fields.into_iter().next().expect("field should exist");
+        let Some(FieldIndexParams::Hnsw(p)) = field.index_params else {
+            panic!("expected HNSW index params");
+        };
+        assert_eq!(p.m, 16);
+        assert_eq!(p.scaling_factor, 16);
     }
 }

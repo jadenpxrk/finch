@@ -46,15 +46,26 @@ pub fn init_logging() {
     }
 }
 
-/// Initialize global config (can only be set once; subsequent calls error).
+/// Initialize global config (zvec parity: idempotent).
+///
+/// If called more than once in a process, subsequent calls are a no-op and
+/// return `Ok(())` without re-validating `config`. This matches zvec's
+/// `GlobalConfig::Initialize`, which short-circuits after the first successful
+/// initialization.
 ///
 /// Note: `query_thread_count` is applied to Rayon via `build_global()`. This can
 /// only succeed if Rayon hasn't already been initialized in the process.
 pub fn initialize_global_config(config: GlobalConfigData) -> ZResult<()> {
+    // zvec parity: repeated initialization is allowed and becomes a no-op.
+    if GLOBAL_CONFIG.get().is_some() {
+        return Ok(());
+    }
+
     validate_global_config(&config)?;
 
     if GLOBAL_CONFIG.set(config).is_err() {
-        return Err(Status::already_exists("finch global config is already initialized"));
+        // Another thread won the race to initialize. Treat as success.
+        return Ok(());
     }
     // Best-effort: initialize tracing based on the configured log settings.
     init_logging();
@@ -68,33 +79,42 @@ pub fn global_config() -> &'static GlobalConfigData {
 }
 
 pub fn validate_global_config(config: &GlobalConfigData) -> ZResult<()> {
-    if config.memory_limit_bytes != 0 && config.memory_limit_bytes < MIN_MEMORY_LIMIT_BYTES {
+    if config.memory_limit_bytes < MIN_MEMORY_LIMIT_BYTES {
         return Err(Status::invalid_argument(format!(
-            "memory_limit_bytes must be 0 (unlimited) or >= {}",
+            "memory_limit_bytes must be greater than {}",
             MIN_MEMORY_LIMIT_BYTES
         )));
+    }
+
+    if let Some(limit) = finch_types::config::detect_memory_limit_bytes() {
+        if config.memory_limit_bytes > limit {
+            return Err(Status::invalid_argument(format!(
+                "memory_limit_bytes must be less than {}",
+                limit
+            )));
+        }
     }
 
     if config.log_to_file {
         if config.log_dir.trim().is_empty() {
             return Err(Status::invalid_argument(
-                "log_dir cannot be empty when log_to_file=true",
+                "log_dir cannot be empty when set to FileLogger",
             ));
         }
         if config.log_basename.trim().is_empty() {
             return Err(Status::invalid_argument(
-                "log_basename cannot be empty when log_to_file=true",
+                "log_file basename cannot be empty when set to FileLogger",
             ));
         }
         if config.log_file_size_mb < MIN_LOG_FILE_SIZE_MB {
             return Err(Status::invalid_argument(format!(
-                "log_file_size_mb must be >= {} when log_to_file=true",
+                "log file_size must be greater than {} when set to FileLogger",
                 MIN_LOG_FILE_SIZE_MB
             )));
         }
         if config.log_overdue_days == 0 {
             return Err(Status::invalid_argument(
-                "log_overdue_days must be > 0 when log_to_file=true",
+                "log_overdue_days must be greater than 0 when set to FileLogger",
             ));
         }
     }
@@ -286,5 +306,22 @@ impl Write for RotatingFileWriterGuard {
         st.file.flush()?;
         let _ = st.maybe_rotate();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_initialize_global_config_is_idempotent_and_skips_revalidation() {
+        // First init: best effort (may already be initialized by another test).
+        let _ = initialize_global_config(GlobalConfigData::default());
+
+        // zvec parity: once initialized, subsequent init calls are a no-op and
+        // should not fail validation even if provided an invalid config.
+        let mut invalid = GlobalConfigData::default();
+        invalid.query_thread_count = 0;
+        initialize_global_config(invalid).expect("second init should be a no-op");
     }
 }

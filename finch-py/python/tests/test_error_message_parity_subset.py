@@ -20,6 +20,15 @@ class FinchErrorMessageParitySubsetTest(unittest.TestCase):
         path = f"{root}/collection"
         try:
             schema = finch.CollectionSchema("errmsg")
+            # zvec parity: collections must have at least one vector field.
+            schema.add_field(
+                finch.VectorSchema(
+                    "dummy_vec",
+                    dim=1,
+                    data_type=finch.DataType.VECTOR_FP32,
+                    nullable=True,
+                )
+            )
             schema.add_field(finch.FieldSchema("x", finch.DataType.INT32, nullable=True))
             col = finch.create_and_open(path, schema, finch.CollectionOption())
             with self.assertRaises(Exception) as ctx:
@@ -31,4 +40,3 @@ class FinchErrorMessageParitySubsetTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-

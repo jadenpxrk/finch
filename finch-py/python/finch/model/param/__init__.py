@@ -41,7 +41,6 @@ class HnswIndexParam:
         metric_type: MetricType | None = None,
         m: int = 50,
         ef_construction: int = 500,
-        scaling_factor: int = 50,
         quantize: QuantizeType | None = None,
         quantize_type: QuantizeType | None = None,
     ):
@@ -49,7 +48,6 @@ class HnswIndexParam:
             metric=metric if metric is not None else (metric_type if metric_type is not None else MetricType.IP),
             m=int(m),
             ef_construction=int(ef_construction),
-            scaling_factor=int(scaling_factor),
             quantize=quantize if quantize is not None else (quantize_type if quantize_type is not None else QuantizeType.UNDEFINED),
         )
 
@@ -62,7 +60,6 @@ class IVFIndexParam:
         n_list: int = 0,
         n_iters: int = 10,
         use_soar: bool = False,
-        l1_index=None,
         quantize: QuantizeType | None = None,
         quantize_type: QuantizeType | None = None,
     ):
@@ -71,7 +68,6 @@ class IVFIndexParam:
             n_list=int(n_list),
             n_iters=int(n_iters),
             use_soar=bool(use_soar),
-            l1_index=l1_index,
             quantize=quantize if quantize is not None else (quantize_type if quantize_type is not None else QuantizeType.UNDEFINED),
         )
 
@@ -173,7 +169,6 @@ def _patch_param_surfaces() -> None:
     _install_readonly_prop(_CoreHnswIndexParam, "metric_type", lambda self: _metric_from_str(_hnsw_dict(self).get("metric_type", "IP")))
     _install_readonly_prop(_CoreHnswIndexParam, "m", lambda self: int(_hnsw_dict(self).get("m", 50)))
     _install_readonly_prop(_CoreHnswIndexParam, "ef_construction", lambda self: int(_hnsw_dict(self).get("ef_construction", 500)))
-    _install_readonly_prop(_CoreHnswIndexParam, "scaling_factor", lambda self: int(_hnsw_dict(self).get("scaling_factor", 50)))
     _install_readonly_prop(_CoreHnswIndexParam, "quantize_type", lambda self: _quantize_from_str(_hnsw_dict(self).get("quantize_type", "UNDEFINED")))
 
     def _flat_dict(self):

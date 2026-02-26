@@ -761,9 +761,10 @@ impl WritingSegment {
         filter: &FilterExpr,
         deleted: &roaring::RoaringTreemap,
     ) -> Vec<(u64, Arc<Doc>)> {
+        let row_id_base = Some(self.min_doc_id.load(Ordering::Relaxed));
         self.docs.read().iter().filter_map(|(doc_id, doc)| {
             if deleted.contains(*doc_id) { return None; }
-            if DocFilterEvaluator::passes(filter, doc, Some(deleted)) {
+            if DocFilterEvaluator::passes(filter, doc, Some(deleted), row_id_base) {
                 Some((*doc_id, Arc::new(doc.clone())))
             } else {
                 None
@@ -802,6 +803,7 @@ impl WritingSegment {
         let allowlist = plan.allowlist;
         let exact = plan.exact;
         let needs_eval = !exact;
+        let row_id_base = Some(self.min_doc_id.load(Ordering::Relaxed));
 
         let docs_guard = self.docs.read();
         let pos_guard = self.doc_positions.read();
@@ -826,7 +828,7 @@ impl WritingSegment {
                 let Some((_, doc)) = docs_guard.get(pos) else {
                     continue;
                 };
-                if DocFilterEvaluator::passes(expr, doc, Some(deleted)) {
+                if DocFilterEvaluator::passes(expr, doc, Some(deleted), row_id_base) {
                     out.push(doc_id);
                     if out.len() >= limit {
                         break;
@@ -841,7 +843,7 @@ impl WritingSegment {
             if deleted.contains(*doc_id) {
                 continue;
             }
-            if DocFilterEvaluator::passes(expr, doc, Some(deleted)) {
+            if DocFilterEvaluator::passes(expr, doc, Some(deleted), row_id_base) {
                 out.push(*doc_id);
                 if out.len() >= limit {
                     break;
@@ -1273,6 +1275,8 @@ impl WritingSegment {
             }));
         }
 
+        let row_id_base = Some(self.min_doc_id.load(Ordering::Relaxed));
+        let row_id_base = Some(self.min_doc_id.load(Ordering::Relaxed));
         Ok(idx.search(query, topk, |doc_id| {
             if delete_bitmap.contains(doc_id) {
                 return false;
@@ -1291,7 +1295,7 @@ impl WritingSegment {
             let Some((_, doc)) = docs_guard.get(pos) else {
                 return false;
             };
-            DocFilterEvaluator::passes(expr.unwrap(), doc, Some(delete_bitmap))
+            DocFilterEvaluator::passes(expr.unwrap(), doc, Some(delete_bitmap), row_id_base)
         }))
     }
 
@@ -1334,6 +1338,7 @@ impl WritingSegment {
             }));
         }
 
+        let row_id_base = Some(self.min_doc_id.load(Ordering::Relaxed));
         Ok(idx.search(query, topk, |doc_id| {
             if delete_bitmap.contains(doc_id) {
                 return false;
@@ -1352,7 +1357,7 @@ impl WritingSegment {
             let Some((_, doc)) = docs_guard.get(pos) else {
                 return false;
             };
-            DocFilterEvaluator::passes(expr.unwrap(), doc, Some(delete_bitmap))
+            DocFilterEvaluator::passes(expr.unwrap(), doc, Some(delete_bitmap), row_id_base)
         }))
     }
 
@@ -1395,6 +1400,7 @@ impl WritingSegment {
             }));
         }
 
+        let row_id_base = Some(self.min_doc_id.load(Ordering::Relaxed));
         Ok(idx.search(query, topk, |doc_id| {
             if delete_bitmap.contains(doc_id) {
                 return false;
@@ -1413,7 +1419,7 @@ impl WritingSegment {
             let Some((_, doc)) = docs_guard.get(pos) else {
                 return false;
             };
-            DocFilterEvaluator::passes(expr.unwrap(), doc, Some(delete_bitmap))
+            DocFilterEvaluator::passes(expr.unwrap(), doc, Some(delete_bitmap), row_id_base)
         }))
     }
 
@@ -1474,7 +1480,7 @@ impl WritingSegment {
             let Some((_, doc)) = docs_guard.get(pos) else {
                 return false;
             };
-            DocFilterEvaluator::passes(expr.unwrap(), doc, Some(delete_bitmap))
+            DocFilterEvaluator::passes(expr.unwrap(), doc, Some(delete_bitmap), row_id_base)
         }))
     }
 

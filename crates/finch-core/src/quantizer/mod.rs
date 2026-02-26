@@ -1,7 +1,7 @@
 //! Vector quantizers for compressed storage
 
 use half::f16;
-use finch_types::{MetricType, QuantizeType, Status, ZResult};
+use finch_types::{MetricType, QuantizeType};
 
 /// Convert f32 vectors to quantized bytes
 pub trait Converter: Send + Sync {
@@ -491,7 +491,7 @@ impl Converter for NullConverter {
         bytes.to_vec()
     }
 
-    fn convert_batch(&self, input: &[f32], dim: usize, n: usize) -> Vec<u8> {
+    fn convert_batch(&self, input: &[f32], _dim: usize, _n: usize) -> Vec<u8> {
         let bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(input.as_ptr() as *const u8, input.len() * 4)
         };

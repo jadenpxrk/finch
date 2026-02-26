@@ -5,11 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::fs;
-use std::io::{BufWriter, Write, BufRead, BufReader};
 
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
-use serde::{Serialize, Deserialize};
 use fs4::FileExt;
 
 use finch_types::{
@@ -33,6 +31,7 @@ use crate::sqlengine::parser::{
 use crate::sqlengine::executor::DocFilterEvaluator;
 use crate::ddl_expr::{bind_expression, parse_expression, BoundExpr};
 use finch_storage::MmapForwardStore;
+use crate::wal::{Wal, WalEntry, WalOp};
 
 // zvec parity: only rebuild (drop deleted docs) during optimize when the
 // delete ratio is large enough.
@@ -111,111 +110,6 @@ fn ensure_orphan_segment_dir_removed(
     })?;
     let _ = fs::File::open(base_path).and_then(|d| d.sync_all());
     Ok(())
-}
-
-// ── WAL ───────────────────────────────────────────────────────────────────────
-
-#[derive(Serialize, Deserialize, Debug)]
-enum WalOp { Insert, Upsert, Update, Delete }
-
-#[derive(Serialize, Deserialize, Debug)]
-struct WalEntry {
-    op: WalOp,
-    doc_id: u64,
-    /// When replacing an existing document (update/upsert), this is the prior
-    /// doc_id that must be tombstoned in the delete bitmap. This differs from
-    /// `WalOp::Delete`, which also removes the PK mapping.
-    #[serde(default)]
-    prev_doc_id: Option<u64>,
-    pk: String,
-    doc: Option<Doc>,
-}
-
-struct Wal {
-    writer: BufWriter<fs::File>,
-    path: PathBuf,
-    flush_every_docs: u32,
-    fsync_every_docs: u32,
-    docs_since_flush: u32,
-    docs_since_fsync: u32,
-}
-
-impl Wal {
-    fn open(path: PathBuf, flush_every_docs: u32, fsync_every_docs: u32) -> ZResult<Self> {
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| Status::io_error(e.to_string()))?;
-        Ok(Wal {
-            writer: BufWriter::new(file),
-            path,
-            flush_every_docs,
-            fsync_every_docs,
-            docs_since_flush: 0,
-            docs_since_fsync: 0,
-        })
-    }
-
-    fn append(&mut self, entry: &WalEntry) -> ZResult<()> {
-        let json = serde_json::to_string(entry)
-            .map_err(|e| Status::io_error(e.to_string()))?;
-        self.writer.write_all(json.as_bytes())
-            .map_err(|e| Status::io_error(e.to_string()))?;
-        self.writer.write_all(b"\n")
-            .map_err(|e| Status::io_error(e.to_string()))?;
-        self.docs_since_flush = self.docs_since_flush.saturating_add(1);
-        self.docs_since_fsync = self.docs_since_fsync.saturating_add(1);
-
-        if self.flush_every_docs > 0 && self.docs_since_flush >= self.flush_every_docs {
-            self.writer
-                .flush()
-                .map_err(|e| Status::io_error(e.to_string()))?;
-            self.docs_since_flush = 0;
-        }
-
-        if self.fsync_every_docs > 0 && self.docs_since_fsync >= self.fsync_every_docs {
-            self.writer
-                .flush()
-                .map_err(|e| Status::io_error(e.to_string()))?;
-            let _ = self.writer.get_ref().sync_data();
-            self.docs_since_fsync = 0;
-        }
-
-        Ok(())
-    }
-
-    fn replay(path: &Path) -> ZResult<Vec<WalEntry>> {
-        if !path.exists() { return Ok(Vec::new()); }
-        let file = fs::File::open(path).map_err(|e| Status::io_error(e.to_string()))?;
-        let reader = BufReader::new(file);
-        let mut entries = Vec::new();
-        for line in reader.lines() {
-            let line = line.map_err(|e| Status::io_error(e.to_string()))?;
-            if line.trim().is_empty() { continue; }
-            match serde_json::from_str::<WalEntry>(&line) {
-                Ok(entry) => entries.push(entry),
-                Err(e) => tracing::warn!("skipping malformed WAL entry: {}", e),
-            }
-        }
-        Ok(entries)
-    }
-
-    fn switch_to(&mut self, new_path: PathBuf) -> ZResult<PathBuf> {
-        let _ = self.writer.flush();
-        let _ = self.writer.get_ref().sync_data();
-
-        let old = std::mem::replace(&mut self.path, new_path.clone());
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&new_path)
-            .map_err(|e| Status::io_error(e.to_string()))?;
-        self.writer = BufWriter::new(file);
-        self.docs_since_flush = 0;
-        self.docs_since_fsync = 0;
-        Ok(old)
-    }
 }
 
 fn wal_path_for_writing_segment(collection_path: &Path, writing_segment_id: u32) -> PathBuf {
@@ -426,7 +320,7 @@ impl Collection {
                 invert_paths,
             };
 
-            let mut seg = PersistedSegment::open(&meta)?;
+            let seg = PersistedSegment::open(&meta)?;
             max_doc_id = Some(max_doc_id.map_or(seg_version.max_doc_id, |cur| cur.max(seg_version.max_doc_id)));
 
             // Reload vector indexes
@@ -608,6 +502,15 @@ impl Collection {
                         let out: Vec<f32> = items.into_iter().map(|x| x.to_f32()).collect();
                         doc.fields.insert(field.name.clone(), Value::VecF32(out));
                     }
+                    Value::VecF32(items) => {
+                        // zvec parity: VECTOR_FP16 stores fp16 values; round on write even if the
+                        // caller provides fp32 payloads (Python often does and is cast to fp16).
+                        let out: Vec<f32> = items
+                            .into_iter()
+                            .map(|x| half::f16::from_f32(x).to_f32())
+                            .collect();
+                        doc.fields.insert(field.name.clone(), Value::VecF32(out));
+                    }
                     other => {
                         doc.fields.insert(field.name.clone(), other);
                     }
@@ -626,6 +529,27 @@ impl Collection {
                         let out: Vec<f32> = items.into_iter().map(|x| x as f32).collect();
                         doc.fields.insert(field.name.clone(), Value::VecF32(out));
                     }
+                    Value::VecF32(items) => {
+                        // zvec parity: integer vector fields store integer payloads. If callers
+                        // provide fp32 values (common in loosely typed APIs), normalize them by
+                        // truncation + saturation to the integer range.
+                        let out: Vec<f32> = items
+                            .into_iter()
+                            .map(|x| {
+                                let v = if x.is_nan() {
+                                    0i8
+                                } else if x >= i8::MAX as f32 {
+                                    i8::MAX
+                                } else if x <= i8::MIN as f32 {
+                                    i8::MIN
+                                } else {
+                                    x.trunc() as i8
+                                };
+                                v as f32
+                            })
+                            .collect();
+                        doc.fields.insert(field.name.clone(), Value::VecF32(out));
+                    }
                     other => {
                         doc.fields.insert(field.name.clone(), other);
                     }
@@ -635,6 +559,24 @@ impl Collection {
                         let out: Vec<f32> = items.into_iter().map(|x| x as f32).collect();
                         doc.fields.insert(field.name.clone(), Value::VecF32(out));
                     }
+                    Value::VecF32(items) => {
+                        let out: Vec<f32> = items
+                            .into_iter()
+                            .map(|x| {
+                                let v = if x.is_nan() {
+                                    0i16
+                                } else if x >= i16::MAX as f32 {
+                                    i16::MAX
+                                } else if x <= i16::MIN as f32 {
+                                    i16::MIN
+                                } else {
+                                    x.trunc() as i16
+                                };
+                                v as f32
+                            })
+                            .collect();
+                        doc.fields.insert(field.name.clone(), Value::VecF32(out));
+                    }
                     other => {
                         doc.fields.insert(field.name.clone(), other);
                     }
@@ -642,6 +584,24 @@ impl Collection {
                 DataType::VectorInt4 => match v {
                     Value::VecI8(items) => {
                         let out: Vec<f32> = items.into_iter().map(|x| x as f32).collect();
+                        doc.fields.insert(field.name.clone(), Value::VecF32(out));
+                    }
+                    Value::VecF32(items) => {
+                        let out: Vec<f32> = items
+                            .into_iter()
+                            .map(|x| {
+                                let v = if x.is_nan() {
+                                    0i8
+                                } else if x >= i8::MAX as f32 {
+                                    i8::MAX
+                                } else if x <= i8::MIN as f32 {
+                                    i8::MIN
+                                } else {
+                                    x.trunc() as i8
+                                };
+                                v as f32
+                            })
+                            .collect();
                         doc.fields.insert(field.name.clone(), Value::VecF32(out));
                     }
                     other => {
@@ -659,6 +619,28 @@ impl Collection {
                             },
                         );
                     }
+                    Value::SparseF32 { indices, values } => {
+                        if field.data_type == DataType::SparseFp16 {
+                            // zvec parity: SPARSE_VECTOR_FP16 stores fp16 values; round on write
+                            // even if the caller provides fp32 payloads.
+                            let out_vals: Vec<f32> = values
+                                .into_iter()
+                                .map(|x| half::f16::from_f32(x).to_f32())
+                                .collect();
+                            doc.fields.insert(
+                                field.name.clone(),
+                                Value::SparseF32 {
+                                    indices,
+                                    values: out_vals,
+                                },
+                            );
+                        } else {
+                            doc.fields.insert(
+                                field.name.clone(),
+                                Value::SparseF32 { indices, values },
+                            );
+                        }
+                    }
                     other => {
                         doc.fields.insert(field.name.clone(), other);
                     }
@@ -666,6 +648,29 @@ impl Collection {
                 _ => {
                     doc.fields.insert(field.name.clone(), v);
                 }
+            }
+        }
+    }
+
+    fn normalize_binary_fields_for_write(schema: &CollectionSchema, doc: &mut Doc) {
+        for field in &schema.fields {
+            match field.data_type {
+                DataType::Binary | DataType::Bytes => {
+                    let Some(v) = doc.fields.get(&field.name).cloned() else { continue; };
+                    if let Value::String(s) = v {
+                        doc.fields
+                            .insert(field.name.clone(), Value::Bytes(s.into_bytes()));
+                    }
+                }
+                DataType::ArrayBinary => {
+                    let Some(v) = doc.fields.get(&field.name).cloned() else { continue; };
+                    if let Value::ArrayString(items) = v {
+                        let out: Vec<Vec<u8>> =
+                            items.into_iter().map(|s| s.into_bytes()).collect();
+                        doc.fields.insert(field.name.clone(), Value::ArrayBinary(out));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -681,6 +686,7 @@ impl Collection {
         let mut results = Vec::with_capacity(docs.len());
 
         for mut doc in docs {
+            Self::normalize_binary_fields_for_write(&version.schema, &mut doc);
             if let Err(s) = doc.validate(&version.schema, false) {
                 results.push(s);
                 continue;
@@ -718,7 +724,7 @@ impl Collection {
                 self.rotate_segment()?;
             }
 
-            results.push(Status::ok());
+            results.push(Status::OK());
         }
 
         Ok(results)
@@ -736,6 +742,7 @@ impl Collection {
         let mut results = Vec::with_capacity(docs.len());
 
         for mut doc in docs {
+            Self::normalize_binary_fields_for_write(&version.schema, &mut doc);
             if let Err(s) = doc.validate(&version.schema, false) {
                 results.push(s);
                 continue;
@@ -774,7 +781,7 @@ impl Collection {
                 self.rotate_segment()?;
             }
 
-            results.push(Status::ok());
+            results.push(Status::OK());
         }
 
         Ok(results)
@@ -792,6 +799,7 @@ impl Collection {
         let mut results = Vec::with_capacity(docs.len());
 
         for mut doc in docs {
+            Self::normalize_binary_fields_for_write(&version.schema, &mut doc);
             if let Err(s) = doc.validate(&version.schema, true) {
                 results.push(s);
                 continue;
@@ -848,7 +856,7 @@ impl Collection {
                 self.rotate_segment()?;
             }
 
-            results.push(Status::ok());
+            results.push(Status::OK());
         }
 
         Ok(results)
@@ -883,7 +891,7 @@ impl Collection {
                     }
                     delete_store.mark_deleted(*doc_id);
                     self.id_map.delete(pk)?;
-                    results.push(Status::ok());
+                    results.push(Status::OK());
                 }
             }
         }
@@ -906,10 +914,14 @@ impl Collection {
 
     pub fn delete_by_filter(&self, filter_str: &str) -> ZResult<Status> {
         self.check_not_readonly()?;
-        let filter = parse_filter(filter_str)?;
-        validate_filter_expr(&filter, &self.cur_version().schema)?;
+        let version = self.cur_version();
+        // zvec parity: parse failures are surfaced as `Invalid filter: <parser error>`.
+        let filter = parse_filter(filter_str)
+            .map_err(|e| Status::invalid_argument(format!("Invalid filter: {}", e.message)))?;
+        validate_filter_expr(&filter, &version.schema)?;
         let filter = rewrite_for_zvec_parity(filter);
         enforce_max_filter_terms(&filter)?;
+        let filter = crate::sqlengine::normalize_filter_expr_literals(filter, &version.schema)?;
         let _guard = self.write_lock.lock();
         let mut delete_store = self.delete_store.write();
         let delete_bitmap = delete_store.bitmap().clone();
@@ -987,7 +999,7 @@ impl Collection {
             let _ = fs::File::open(&self.path).and_then(|d| d.sync_all());
         }
 
-        Ok(Status::ok())
+        Ok(Status::OK())
     }
 
     // ── DQL ───────────────────────────────────────────────────────────────────
@@ -1019,8 +1031,31 @@ impl Collection {
             }
         }
 
-        let filter_expr = query.filter.as_deref().map(parse_filter).transpose()?;
         let version = self.cur_version();
+
+        // zvec parity: output_fields are validated against the schema and may
+        // include "*" (asterisk). Asterisk means "select all scalar fields";
+        // vector fields are controlled independently by `include_vector`.
+        if let Some(fields) = query.output_fields.as_ref() {
+            for f in fields.iter().filter(|f| f.as_str() != "*") {
+                if !version.schema.has_field(f) {
+                    return Err(Status::invalid_argument(format!("{f} not defined in schema")));
+                }
+            }
+            if fields.iter().any(|f| f == "*") {
+                query.output_fields = None;
+            }
+        }
+
+        // zvec parity: parse failures are surfaced as `Invalid filter: <parser error>`.
+        let filter_expr = query
+            .filter
+            .as_deref()
+            .map(|filter| {
+                parse_filter(filter)
+                    .map_err(|e| Status::invalid_argument(format!("Invalid filter: {}", e.message)))
+            })
+            .transpose()?;
         if let Some(expr) = filter_expr.as_ref() {
             validate_filter_expr(expr, &version.schema)?;
         }
@@ -1028,12 +1063,15 @@ impl Collection {
         if let Some(expr) = filter_expr.as_ref() {
             enforce_max_filter_terms(expr)?;
         }
+        let filter_expr = filter_expr
+            .map(|expr| crate::sqlengine::normalize_filter_expr_literals(expr, &version.schema))
+            .transpose()?;
         let delete_bitmap = Arc::new(self.delete_store.read().bitmap().clone());
 
         let topk = query.topk;
         let field = &query.field_name;
         if field.trim().is_empty() {
-            return self.query_filter_only(query, filter_expr.as_ref(), delete_bitmap.as_ref());
+            return self.query_filter_only(&version.schema, query, filter_expr.as_ref(), delete_bitmap.as_ref());
         }
 
         let ef_or_nprobe = query.query_params.ef.or(query.query_params.n_probe);
@@ -1152,6 +1190,55 @@ impl Collection {
             for x in &mut query.sparse_values {
                 *x = f16::from_f32(*x).to_f32();
             }
+        } else if matches!(
+            field_schema.data_type,
+            DataType::VectorInt8 | DataType::VectorInt16 | DataType::VectorInt4
+        ) {
+            // zvec parity: integer vector fields behave as integer payloads. Finch's public query
+            // surface uses `Vec<f32>` for dense vectors, so normalize to the declared dtype.
+            let cast_i8 = |x: f32| -> i8 {
+                if x.is_nan() {
+                    0
+                } else if x >= i8::MAX as f32 {
+                    i8::MAX
+                } else if x <= i8::MIN as f32 {
+                    i8::MIN
+                } else {
+                    x.trunc() as i8
+                }
+            };
+            let cast_i16 = |x: f32| -> i16 {
+                if x.is_nan() {
+                    0
+                } else if x >= i16::MAX as f32 {
+                    i16::MAX
+                } else if x <= i16::MIN as f32 {
+                    i16::MIN
+                } else {
+                    x.trunc() as i16
+                }
+            };
+
+            match field_schema.data_type {
+                DataType::VectorInt8 => {
+                    for x in &mut query.query_vector {
+                        *x = cast_i8(*x) as f32;
+                    }
+                }
+                DataType::VectorInt16 => {
+                    for x in &mut query.query_vector {
+                        *x = cast_i16(*x) as f32;
+                    }
+                }
+                DataType::VectorInt4 => {
+                    for x in &mut query.query_vector {
+                        let v = cast_i8(*x);
+                        let v = v.clamp(-8, 7);
+                        *x = v as f32;
+                    }
+                }
+                _ => {}
+            }
         }
 
         if let Some(pks) = bf_pks.as_ref() {
@@ -1177,10 +1264,32 @@ impl Collection {
 
             if !ids.is_empty() {
                 let docs = self.fetch_by_ids(&ids)?;
+                let persisted_ranges: Vec<(u64, u64, u64)> = {
+                    let segs = self.persisted_segments.read();
+                    segs.iter().map(|s| (s.min_doc_id, s.max_doc_id, s.min_doc_id)).collect()
+                };
+                let (writing_min, writing_max) = {
+                    let w = self.writing_segment.lock();
+                    (
+                        w.min_doc_id.load(Ordering::Relaxed),
+                        w.max_doc_id.load(Ordering::Relaxed),
+                    )
+                };
+                let row_id_base_for = |id: u64| -> Option<u64> {
+                    for (min, max, base) in &persisted_ranges {
+                        if id >= *min && id <= *max {
+                            return Some(*base);
+                        }
+                    }
+                    if writing_min != u64::MAX && id >= writing_min && id <= writing_max {
+                        return Some(writing_min);
+                    }
+                    None
+                };
                 for id in ids {
                     let Some(doc) = docs.get(&id) else { continue; };
                     if let Some(expr) = &filter_expr {
-                        if !DocFilterEvaluator::passes(expr, doc, Some(&delete_bitmap)) {
+                        if !DocFilterEvaluator::passes(expr, doc, Some(&delete_bitmap), row_id_base_for(id)) {
                             continue;
                         }
                     }
@@ -1504,7 +1613,15 @@ impl Collection {
         }
         if let Some(output_fields) = query.output_fields.as_ref() {
             for doc in &mut output {
-                doc.fields.retain(|k, _| output_fields.contains(k));
+                // zvec parity: output_fields selects scalar fields; vectors are
+                // included iff `include_vector=true` and are not filtered by
+                // output_fields.
+                if output_fields.is_empty() {
+                    doc.fields.retain(|_, v| v.is_vector());
+                } else {
+                    doc.fields
+                        .retain(|k, v| v.is_vector() || output_fields.contains(k));
+                }
             }
         }
 
@@ -1513,10 +1630,25 @@ impl Collection {
 
     fn query_filter_only(
         &self,
+        schema: &CollectionSchema,
         query: VectorQuery,
         filter_expr: Option<&FilterExpr>,
         delete_bitmap: &roaring::RoaringTreemap,
     ) -> ZResult<Vec<Arc<Doc>>> {
+        // zvec parity: validate output_fields against schema for filter-only
+        // queries too (SQL analyzer behavior).
+        let mut query = query;
+        if let Some(fields) = query.output_fields.as_ref() {
+            for f in fields.iter().filter(|f| f.as_str() != "*") {
+                if !schema.has_field(f) {
+                    return Err(Status::invalid_argument(format!("{f} not defined in schema")));
+                }
+            }
+            if fields.iter().any(|f| f == "*") {
+                query.output_fields = None;
+            }
+        }
+
         if !query.query_vector.is_empty()
             || !query.query_vector_u32.is_empty()
             || !query.query_vector_u64.is_empty()
@@ -1596,7 +1728,12 @@ impl Collection {
         }
         if let Some(output_fields) = query.output_fields.as_ref() {
             for doc in &mut output {
-                doc.fields.retain(|k, _| output_fields.contains(k));
+                if output_fields.is_empty() {
+                    doc.fields.retain(|_, v| v.is_vector());
+                } else {
+                    doc.fields
+                        .retain(|k, v| v.is_vector() || output_fields.contains(k));
+                }
             }
         }
 
@@ -1611,6 +1748,25 @@ impl Collection {
 
         if group_count == 0 || group_topk == 0 {
             return Ok(Vec::new());
+        }
+
+        // zvec parity: group-by requires a vector query and the group-by field
+        // must be a non-array scalar field present in the schema.
+        if query.base.field_name.trim().is_empty() {
+            return Err(Status::invalid_argument("group by should has vector query"));
+        }
+        let version = self.cur_version();
+        let Some(group_field_schema) = version.schema.get_field(&group_by_field) else {
+            return Err(Status::invalid_argument(format!("{group_by_field} not defined in schema")));
+        };
+        if group_field_schema.data_type.is_vector() {
+            // zvec's analyzer uses `get_forward_field` so vector fields are treated as "not defined".
+            return Err(Status::invalid_argument(format!("{group_by_field} not defined in schema")));
+        }
+        if group_field_schema.data_type.is_array() {
+            return Err(Status::invalid_argument(
+                "group by fields should not be array data type",
+            ));
         }
 
         // Expand topk to get enough candidates for grouping
@@ -2966,7 +3122,7 @@ impl Collection {
             writing.dump(&self.path)?
         };
 
-        let mut seg = PersistedSegment::open_forward_only(&meta)?;
+        let seg = PersistedSegment::open_forward_only(&meta)?;
 
         let version = self.cur_version();
 
@@ -3347,7 +3503,7 @@ impl Collection {
             let mut next_seg_id: u32 = start_seg_id;
             let mut writing: Option<WritingSegment> = None;
 
-            let mut flush_writing =
+            let flush_writing =
                 |writing: &mut WritingSegment, written: &mut Vec<WrittenSegmentMeta>| -> ZResult<()> {
                     if writing.doc_count.load(Ordering::Relaxed) == 0 {
                         return Ok(());

@@ -38,7 +38,7 @@ pub fn data_type_to_arrow(dt: &DataType) -> Option<ArrowDataType> {
         DataType::Float32 => Some(ArrowDataType::Float32),
         DataType::Float64 => Some(ArrowDataType::Float64),
         DataType::String => Some(ArrowDataType::Utf8),
-        DataType::Bytes => Some(ArrowDataType::Binary),
+        DataType::Bytes | DataType::Binary => Some(ArrowDataType::Binary),
         DataType::ArrayBinary => Some(ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Binary, true)))),
         DataType::ArrayString => Some(ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Utf8, true)))),
         DataType::ArrayBool => Some(ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Boolean, true)))),

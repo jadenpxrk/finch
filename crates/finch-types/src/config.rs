@@ -7,7 +7,7 @@ pub const MIN_LOG_FILE_SIZE_MB: u32 = 128;
 pub const DEFAULT_LOG_FILE_SIZE_MB: u32 = 2048;
 pub const DEFAULT_LOG_OVERDUE_DAYS: u32 = 7;
 pub const DEFAULT_LOG_DIR: &str = "./logs";
-pub const DEFAULT_LOG_BASENAME: &str = "finch.log";
+pub const DEFAULT_LOG_BASENAME: &str = "zvec.log";
 
 pub const DEFAULT_WAL_FLUSH_EVERY_DOCS: u32 = 1;
 pub const DEFAULT_WAL_FSYNC_EVERY_DOCS: u32 = 0;
@@ -32,21 +32,80 @@ fn read_to_string(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
-fn detect_memory_limit_bytes() -> Option<u64> {
+fn normalize_cgroup_memory_limit(v: u64) -> Option<u64> {
+    // Some cgroup implementations use extremely large sentinel values to mean
+    // "unlimited". Treat those as unknown so we can fall back to physical RAM.
+    if v == 0 || v > (1u64 << 60) {
+        return None;
+    }
+    Some(v)
+}
+
+#[cfg(unix)]
+fn detect_physical_memory_bytes_unix() -> Option<u64> {
+    // POSIX-ish physical memory detection via sysconf. Works on Linux and macOS.
+    // If sysconf isn't available or returns -1, we fall back to other methods.
+    unsafe {
+        let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+        let page_size = libc::sysconf(libc::_SC_PAGESIZE);
+        if pages <= 0 || page_size <= 0 {
+            return None;
+        }
+        (pages as u64).checked_mul(page_size as u64)
+    }
+}
+
+#[cfg(windows)]
+fn detect_physical_memory_bytes_windows() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    // SAFETY: Windows API requires the dwLength field to be set.
+    unsafe {
+        let mut st: MEMORYSTATUSEX = std::mem::zeroed();
+        st.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut st as *mut MEMORYSTATUSEX) == 0 {
+            return None;
+        }
+        Some(st.ullTotalPhys)
+    }
+}
+
+/// Best-effort memory limit detection (zvec-style).
+///
+/// Priority:
+/// 1) cgroup memory limit (Linux containers)
+/// 2) OS-reported physical memory
+/// 3) `/proc/meminfo` total as a Unix fallback
+pub fn detect_memory_limit_bytes() -> Option<u64> {
     // cgroup v2
     if let Some(s) = read_to_string("/sys/fs/cgroup/memory.max") {
         if s != "max" {
             if let Ok(v) = s.parse::<u64>() {
-                return Some(v);
+                if let Some(v) = normalize_cgroup_memory_limit(v) {
+                    return Some(v);
+                }
             }
         }
     }
     // cgroup v1
     if let Some(s) = read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
         if let Ok(v) = s.parse::<u64>() {
-            return Some(v);
+            if let Some(v) = normalize_cgroup_memory_limit(v) {
+                return Some(v);
+            }
         }
     }
+
+    #[cfg(unix)]
+    if let Some(v) = detect_physical_memory_bytes_unix() {
+        return Some(v);
+    }
+
+    #[cfg(windows)]
+    if let Some(v) = detect_physical_memory_bytes_windows() {
+        return Some(v);
+    }
+
     // /proc fallback
     if let Some(meminfo) = read_to_string("/proc/meminfo") {
         for line in meminfo.lines() {
@@ -151,8 +210,7 @@ impl Default for GlobalConfigData {
 
         let memory_limit_bytes = detect_memory_limit_bytes()
             .map(|v| ((v as f64) * DEFAULT_MEMORY_LIMIT_RATIO) as u64)
-            .filter(|v| *v >= MIN_MEMORY_LIMIT_BYTES)
-            .unwrap_or(0);
+            .unwrap_or(MIN_MEMORY_LIMIT_BYTES);
         GlobalConfigData {
             memory_limit_bytes,
             log_level: LogLevel::Warn,

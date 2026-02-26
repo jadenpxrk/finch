@@ -144,6 +144,7 @@ pub struct ExprDocFilter {
     expr: FilterExpr,
     doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
     delete_bitmap: Arc<roaring::RoaringTreemap>,
+    row_id_base: Option<u64>,
 }
 
 impl ExprDocFilter {
@@ -151,8 +152,9 @@ impl ExprDocFilter {
         expr: FilterExpr,
         doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
         delete_bitmap: Arc<roaring::RoaringTreemap>,
+        row_id_base: Option<u64>,
     ) -> Self {
-        ExprDocFilter { expr, doc_fetch, delete_bitmap }
+        ExprDocFilter { expr, doc_fetch, delete_bitmap, row_id_base }
     }
 }
 
@@ -160,7 +162,7 @@ impl DocFilter for ExprDocFilter {
     fn is_valid(&self, doc_id: u64) -> bool {
         if self.delete_bitmap.contains(doc_id) { return false; }
         if let Some(doc) = (self.doc_fetch)(doc_id) {
-            DocFilterEvaluator::passes(&self.expr, &doc, None)
+            DocFilterEvaluator::passes(&self.expr, &doc, None, self.row_id_base)
         } else {
             false
         }
@@ -196,6 +198,7 @@ pub struct BitmapExprDocFilter {
     expr: FilterExpr,
     doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
     delete_bitmap: Arc<roaring::RoaringTreemap>,
+    row_id_base: Option<u64>,
 }
 
 impl BitmapExprDocFilter {
@@ -204,8 +207,9 @@ impl BitmapExprDocFilter {
         expr: FilterExpr,
         doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
         delete_bitmap: Arc<roaring::RoaringTreemap>,
+        row_id_base: Option<u64>,
     ) -> Self {
-        BitmapExprDocFilter { allowlist, expr, doc_fetch, delete_bitmap }
+        BitmapExprDocFilter { allowlist, expr, doc_fetch, delete_bitmap, row_id_base }
     }
 }
 
@@ -214,7 +218,7 @@ impl DocFilter for BitmapExprDocFilter {
         if self.delete_bitmap.contains(doc_id) { return false; }
         if !self.allowlist.contains(doc_id) { return false; }
         if let Some(doc) = (self.doc_fetch)(doc_id) {
-            DocFilterEvaluator::passes(&self.expr, &doc, None)
+            DocFilterEvaluator::passes(&self.expr, &doc, None, self.row_id_base)
         } else {
             false
         }
@@ -373,7 +377,7 @@ impl PersistedSegment {
         // Non-exact allowlist: fetch + evaluate only those candidates.
         let mut batch_ids: Vec<u64> = Vec::with_capacity(FETCH_BATCH);
 
-        let mut flush_batch = |ids: &mut Vec<u64>, out: &mut Vec<u64>| -> ZResult<()> {
+        let flush_batch = |ids: &mut Vec<u64>, out: &mut Vec<u64>| -> ZResult<()> {
             if ids.is_empty() || out.len() >= limit {
                 ids.clear();
                 return Ok(());
@@ -388,7 +392,7 @@ impl PersistedSegment {
                 }
                 let Some(doc) = maybe_doc else { continue; };
                 if let Some(expr) = filter {
-                    if !DocFilterEvaluator::passes(expr, doc, Some(deleted)) {
+                    if !DocFilterEvaluator::passes(expr, doc, Some(deleted), Some(self.min_doc_id)) {
                         continue;
                     }
                 }
@@ -903,11 +907,17 @@ impl PersistedSegment {
                             let filter = BitmapDocFilter::new(bm, delete_clone);
                             index.search(query, topk, ef_or_nprobe, Some(&filter))
                         } else {
-                            let filter = BitmapExprDocFilter::new(bm, expr_clone, doc_fetch, delete_clone);
+                            let filter = BitmapExprDocFilter::new(
+                                bm,
+                                expr_clone,
+                                doc_fetch,
+                                delete_clone,
+                                Some(self.min_doc_id),
+                            );
                             index.search(query, topk, ef_or_nprobe, Some(&filter))
                         }
                     } else {
-                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone);
+                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone, Some(self.min_doc_id));
                         index.search(query, topk, ef_or_nprobe, Some(&filter))
                     }
                 } else {
@@ -986,11 +996,17 @@ impl PersistedSegment {
                             let filter = BitmapDocFilter::new(bm, delete_clone);
                             index.search(query, topk, Some(&filter))
                         } else {
-                            let filter = BitmapExprDocFilter::new(bm, expr_clone, doc_fetch, delete_clone);
+                            let filter = BitmapExprDocFilter::new(
+                                bm,
+                                expr_clone,
+                                doc_fetch,
+                                delete_clone,
+                                Some(self.min_doc_id),
+                            );
                             index.search(query, topk, Some(&filter))
                         }
                     } else {
-                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone);
+                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone, Some(self.min_doc_id));
                         index.search(query, topk, Some(&filter))
                     }
                 } else {
@@ -1064,11 +1080,17 @@ impl PersistedSegment {
                             let filter = BitmapDocFilter::new(bm, delete_clone);
                             index.search(query, topk, Some(&filter))
                         } else {
-                            let filter = BitmapExprDocFilter::new(bm, expr_clone, doc_fetch, delete_clone);
+                            let filter = BitmapExprDocFilter::new(
+                                bm,
+                                expr_clone,
+                                doc_fetch,
+                                delete_clone,
+                                Some(self.min_doc_id),
+                            );
                             index.search(query, topk, Some(&filter))
                         }
                     } else {
-                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone);
+                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone, Some(self.min_doc_id));
                         index.search(query, topk, Some(&filter))
                     }
                 } else {
@@ -1119,7 +1141,7 @@ impl PersistedSegment {
             if let Some(doc) = maybe_doc {
                 if !skip_expr_eval {
                     if let Some(expr) = filter_expr {
-                        if !DocFilterEvaluator::passes(expr, doc, None) { continue; }
+                        if !DocFilterEvaluator::passes(expr, doc, None, Some(self.min_doc_id)) { continue; }
                     }
                 }
                 if let Some(vec) = doc.get_vec_u32(field) {
@@ -1173,7 +1195,7 @@ impl PersistedSegment {
             if let Some(doc) = maybe_doc {
                 if !skip_expr_eval {
                     if let Some(expr) = filter_expr {
-                        if !DocFilterEvaluator::passes(expr, doc, None) { continue; }
+                        if !DocFilterEvaluator::passes(expr, doc, None, Some(self.min_doc_id)) { continue; }
                     }
                 }
                 if let Some(vec) = doc.get_vec_u64(field) {
@@ -1246,11 +1268,17 @@ impl PersistedSegment {
                             let filter = BitmapDocFilter::new(bm, delete_clone);
                             index.search_sparse(query, topk, ef_or_nprobe, Some(&filter))
                         } else {
-                            let filter = BitmapExprDocFilter::new(bm, expr_clone, doc_fetch, delete_clone);
+                            let filter = BitmapExprDocFilter::new(
+                                bm,
+                                expr_clone,
+                                doc_fetch,
+                                delete_clone,
+                                Some(self.min_doc_id),
+                            );
                             index.search_sparse(query, topk, ef_or_nprobe, Some(&filter))
                         }
                     } else {
-                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone);
+                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone, Some(self.min_doc_id));
                         index.search_sparse(query, topk, ef_or_nprobe, Some(&filter))
                     }
                 } else {
@@ -1308,7 +1336,7 @@ impl PersistedSegment {
             if let Some(doc) = maybe_doc {
                 if !skip_expr_eval {
                     if let Some(expr) = filter_expr {
-                        if !DocFilterEvaluator::passes(expr, doc, None) { continue; }
+                        if !DocFilterEvaluator::passes(expr, doc, None, Some(self.min_doc_id)) { continue; }
                     }
                 }
                 if let Some(vec) = doc.get_vec_f32(field) {
@@ -1363,7 +1391,7 @@ impl PersistedSegment {
             if let Some(doc) = maybe_doc {
                 if !skip_expr_eval {
                     if let Some(expr) = filter_expr {
-                        if !DocFilterEvaluator::passes(expr, doc, None) { continue; }
+                        if !DocFilterEvaluator::passes(expr, doc, None, Some(self.min_doc_id)) { continue; }
                     }
                 }
                 if let Some((indices, values)) = doc.get_sparse_f32(field) {

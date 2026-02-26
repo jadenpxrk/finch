@@ -25,3 +25,7 @@ python -c "import finch; print(finch.CollectionSchema)"
 ## Benchmark (VectorDBBench)
 
 See `docs/vectordbbench.md`.
+
+## Architecture notes
+
+See `docs/architecture-case-study.md`.

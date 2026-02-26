@@ -248,6 +248,7 @@ impl Collection {
 }
 
 #[napi(js_name = "createAndOpen")]
+#[allow(dead_code)]
 pub fn create_and_open(
     path: String,
     schema: CollectionSchemaOptions,
@@ -268,6 +269,7 @@ pub fn create_and_open(
 }
 
 #[napi(js_name = "open")]
+#[allow(dead_code)]
 pub fn open(
     path: String,
     read_only: Option<bool>,
@@ -286,6 +288,7 @@ pub fn open(
 }
 
 #[napi(object)]
+#[allow(dead_code)]
 pub struct GlobalConfigOptions {
     pub memory_limit_bytes: Option<i64>,
     /// 0=Debug, 1=Info, 2=Warn, 3=Error, 4=Fatal
@@ -304,6 +307,7 @@ pub struct GlobalConfigOptions {
 }
 
 #[napi(js_name = "initGlobalConfig")]
+#[allow(dead_code)]
 pub fn init_global_config(opts: Option<GlobalConfigOptions>) -> Result<()> {
     let mut cfg = finch_types::GlobalConfigData::default();
     if let Some(opts) = opts {

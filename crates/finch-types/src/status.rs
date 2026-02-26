@@ -27,8 +27,8 @@ pub struct Status {
 }
 
 impl Status {
-    pub fn ok() -> Self {
-        Status { code: StatusCode::Ok, message: String::new() }
+    pub fn new(code: StatusCode, msg: impl Into<String>) -> Self {
+        Status { code, message: msg.into() }
     }
 
     pub fn not_found(msg: impl Into<String>) -> Self {
@@ -67,6 +67,26 @@ impl Status {
         Status { code: StatusCode::PermissionDenied, message: msg.into() }
     }
 
+    /// zvec parity: `ok()` method name (C++ Status::ok()).
+    pub fn ok(&self) -> bool {
+        self.code == StatusCode::Ok
+    }
+
+    /// zvec parity: `code()` method name (C++ Status::code()).
+    pub fn code(&self) -> StatusCode {
+        self.code
+    }
+
+    /// zvec parity: `message()` method name (C++ Status::message()).
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// zvec parity: `c_str()` accessor.
+    pub fn c_str(&self) -> &str {
+        &self.message
+    }
+
     pub fn is_ok(&self) -> bool {
         self.code == StatusCode::Ok
     }
@@ -82,14 +102,92 @@ impl Status {
     pub fn is_already_exists(&self) -> bool {
         self.code == StatusCode::AlreadyExists
     }
+
+    /// zvec parity: default status message for a given code.
+    pub fn default_message(code: StatusCode) -> &'static str {
+        match code {
+            StatusCode::Ok => "OK",
+            StatusCode::NotFound => "Not found",
+            StatusCode::AlreadyExists => "Already exists",
+            StatusCode::InvalidArgument => "Invalid argument",
+            StatusCode::PermissionDenied => "Permission denied",
+            StatusCode::ResourceExhausted => "Resource exhausted",
+            StatusCode::Internal => "Internal error",
+            StatusCode::Unimplemented => "Not supported",
+            StatusCode::Unknown => "Unknown error",
+            // Finch-only best-effort messages.
+            StatusCode::IoError => "IO error",
+            StatusCode::OutOfRange => "Out of range",
+            StatusCode::Cancelled => "Cancelled",
+        }
+    }
+
+    // ── zvec-ish factories (Rust naming lint exceptions) ────────────────────
+
+    #[allow(non_snake_case)]
+    pub fn OK() -> Self {
+        Status { code: StatusCode::Ok, message: String::new() }
+    }
+
+    #[allow(non_snake_case)]
+    pub fn InvalidArgument(msg: impl Into<String>) -> Self {
+        Status::invalid_argument(msg)
+    }
+
+    #[allow(non_snake_case)]
+    pub fn NotFound(msg: impl Into<String>) -> Self {
+        Status::not_found(msg)
+    }
+
+    #[allow(non_snake_case)]
+    pub fn AlreadyExists(msg: impl Into<String>) -> Self {
+        Status::already_exists(msg)
+    }
+
+    #[allow(non_snake_case)]
+    pub fn InternalError(msg: impl Into<String>) -> Self {
+        Status::internal(msg)
+    }
+
+    #[allow(non_snake_case)]
+    pub fn PermissionDenied(msg: impl Into<String>) -> Self {
+        Status::permission_denied(msg)
+    }
 }
+
+impl Default for Status {
+    fn default() -> Self {
+        Status::OK()
+    }
+}
+
+impl PartialEq for Status {
+    fn eq(&self, other: &Self) -> bool {
+        if self.code != other.code {
+            return false;
+        }
+        if self.code == StatusCode::Ok {
+            return true;
+        }
+        self.message == other.message
+    }
+}
+
+impl Eq for Status {}
 
 impl fmt::Display for Status {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.message.is_empty() {
-            write!(f, "{:?}", self.code)
+        // zvec parity: stream output prints `OK` for success, otherwise
+        // `Status(<default message>, <message>)`.
+        if self.code == StatusCode::Ok {
+            write!(f, "OK")
         } else {
-            write!(f, "{:?}: {}", self.code, self.message)
+            write!(
+                f,
+                "Status({}, {})",
+                Status::default_message(self.code),
+                self.message
+            )
         }
     }
 }

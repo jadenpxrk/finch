@@ -4,6 +4,7 @@ use std::path::Path;
 use rocksdb::{DB, Options};
 use roaring::RoaringTreemap;
 use finch_types::{DataType, InvertIndexParams, Status, Value, ZResult};
+use half::f16;
 
 const NS_TERMS: u8 = 1;
 const NS_REVERSED_TERMS: u8 = 2;
@@ -94,6 +95,10 @@ fn encode_value_bytes_ordered(dt: DataType, value: &Value, out: &mut Vec<u8>) ->
         D::Float16 => match value {
             Value::F16(v) => {
                 let mut bits = v.to_bits();
+                if bits == 0x8000 {
+                    // Canonicalize -0.0 to +0.0 so equality lookups match float semantics.
+                    bits = 0;
+                }
                 bits = if (bits & 0x8000) != 0 { !bits } else { bits ^ 0x8000 };
                 out.extend_from_slice(&bits.to_be_bytes());
                 Some(())
@@ -103,6 +108,9 @@ fn encode_value_bytes_ordered(dt: DataType, value: &Value, out: &mut Vec<u8>) ->
         D::Float32 => match value {
             Value::F32(v) => {
                 let mut bits = v.to_bits();
+                if bits == 0x8000_0000 {
+                    bits = 0;
+                }
                 bits = if (bits & 0x8000_0000) != 0 { !bits } else { bits ^ 0x8000_0000 };
                 out.extend_from_slice(&bits.to_be_bytes());
                 Some(())
@@ -112,6 +120,9 @@ fn encode_value_bytes_ordered(dt: DataType, value: &Value, out: &mut Vec<u8>) ->
         D::Float64 => match value {
             Value::F64(v) => {
                 let mut bits = v.to_bits();
+                if bits == 0x8000_0000_0000_0000 {
+                    bits = 0;
+                }
                 bits = if (bits & 0x8000_0000_0000_0000) != 0 { !bits } else { bits ^ 0x8000_0000_0000_0000 };
                 out.extend_from_slice(&bits.to_be_bytes());
                 Some(())
@@ -168,7 +179,8 @@ pub struct InvertIndex {
     pub data_type: DataType,
     index_value_type: DataType,
     pub params: InvertIndexParams,
-    enable_range_optimization: bool,
+    enable_range_optimization_terms: bool,
+    enable_range_optimization_array_len: bool,
     enable_extended_wildcard: bool,
 }
 
@@ -179,8 +191,9 @@ impl InvertIndex {
         opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
         let db = DB::open(&opts, path).map_err(|e| Status::io_error(e.to_string()))?;
         let index_value_type = array_element_type(data_type).unwrap_or(data_type);
-        let enable_range_optimization = params.enable_range_optimization
+        let enable_range_optimization_terms = params.enable_range_optimization
             && !matches!(index_value_type, DataType::Bool);
+        let enable_range_optimization_array_len = params.enable_range_optimization && is_array_type(data_type);
         let enable_extended_wildcard = params.enable_extended_wildcard
             && matches!(index_value_type, DataType::String);
         Ok(InvertIndex {
@@ -189,7 +202,8 @@ impl InvertIndex {
             data_type,
             index_value_type,
             params,
-            enable_range_optimization,
+            enable_range_optimization_terms,
+            enable_range_optimization_array_len,
             enable_extended_wildcard,
         })
     }
@@ -204,8 +218,9 @@ impl InvertIndex {
         let db = DB::open_for_read_only(&opts, path, false)
             .map_err(|e| Status::io_error(e.to_string()))?;
         let index_value_type = array_element_type(data_type).unwrap_or(data_type);
-        let enable_range_optimization = params.enable_range_optimization
+        let enable_range_optimization_terms = params.enable_range_optimization
             && !matches!(index_value_type, DataType::Bool);
+        let enable_range_optimization_array_len = params.enable_range_optimization && is_array_type(data_type);
         let enable_extended_wildcard = params.enable_extended_wildcard
             && matches!(index_value_type, DataType::String);
         Ok(InvertIndex {
@@ -214,7 +229,8 @@ impl InvertIndex {
             data_type,
             index_value_type,
             params,
-            enable_range_optimization,
+            enable_range_optimization_terms,
+            enable_range_optimization_array_len,
             enable_extended_wildcard,
         })
     }
@@ -473,9 +489,11 @@ impl InvertIndex {
             D::Int64 => normalize_i64(value).map(Value::I64),
             D::Uint32 => normalize_u32(value).map(Value::U32),
             D::Uint64 => normalize_u64(value).map(Value::U64),
-            // Avoid normalizing floats for invert prefiltering for now: filter
-            // evaluation semantics may not be exact and NaN ordering is tricky.
-            D::Float16 | D::Float32 | D::Float64 => None,
+            // zvec parity: inverted index supports float/double equality and range searches.
+            // Keep normalization strict (finite only) to avoid NaN/Inf ordering surprises.
+            D::Float16 => normalize_f16(value).map(Value::F16),
+            D::Float32 => normalize_f32(value).map(Value::F32),
+            D::Float64 => normalize_f64(value).map(Value::F64),
             D::Bytes | D::Binary => match value {
                 Value::Bytes(b) => Some(Value::Bytes(b.clone())),
                 _ => None,
@@ -502,6 +520,17 @@ impl InvertIndex {
             bitmap.insert(doc_id);
         }
         Ok(bitmap)
+    }
+
+    /// Inequality lookup: return all doc_ids where field != value.
+    ///
+    /// zvec parity: NULL does not match `!=` (SQL NULL semantics), so this
+    /// lookup is anchored on the non-null marker set.
+    pub fn lookup_ne(&self, value: &Value) -> ZResult<RoaringTreemap> {
+        let mut bm = self.lookup_is_not_null()?;
+        let eq = self.lookup_eq(value)?;
+        bm -= &eq;
+        Ok(bm)
     }
 
     pub fn lookup_is_null(&self) -> ZResult<RoaringTreemap> {
@@ -577,7 +606,7 @@ impl InvertIndex {
         max: Option<(&Value, bool)>,
         max_hits: Option<u64>,
     ) -> ZResult<Option<RoaringTreemap>> {
-        if !self.enable_range_optimization {
+        if !self.enable_range_optimization_terms {
             return Err(Status::permission_denied("invert index range optimization is disabled"));
         }
 
@@ -729,6 +758,69 @@ impl InvertIndex {
         Ok(bitmap)
     }
 
+    /// Array membership lookup: `CONTAIN_ANY` / `CONTAIN_ALL` / `NOT_CONTAIN_*`.
+    ///
+    /// zvec parity for empty lists (see `contain_empty_list` behaviors):
+    /// - `contain_any ()` => false (empty result)
+    /// - `contain_all ()` => `is not null`
+    /// - `not contain_all ()` => false (empty result)
+    /// - `not contain_any ()` => `is not null`
+    pub fn lookup_contain_any(&self, values: &[Value]) -> ZResult<RoaringTreemap> {
+        if !is_array_type(self.data_type) {
+            return Err(Status::invalid_argument("contain lookup only valid for array fields"));
+        }
+        if values.is_empty() {
+            return Ok(RoaringTreemap::new());
+        }
+        let mut out = RoaringTreemap::new();
+        for v in values {
+            out |= self.lookup_eq(v)?;
+        }
+        Ok(out)
+    }
+
+    pub fn lookup_contain_all(&self, values: &[Value]) -> ZResult<RoaringTreemap> {
+        if !is_array_type(self.data_type) {
+            return Err(Status::invalid_argument("contain lookup only valid for array fields"));
+        }
+        if values.is_empty() {
+            return self.lookup_is_not_null();
+        }
+        let mut it = values.iter();
+        let first = it.next().expect("values is non-empty");
+        let mut out = self.lookup_eq(first)?;
+        for v in it {
+            out &= self.lookup_eq(v)?;
+        }
+        Ok(out)
+    }
+
+    pub fn lookup_not_contain_any(&self, values: &[Value]) -> ZResult<RoaringTreemap> {
+        if !is_array_type(self.data_type) {
+            return Err(Status::invalid_argument("contain lookup only valid for array fields"));
+        }
+        if values.is_empty() {
+            return self.lookup_is_not_null();
+        }
+        let mut out = self.lookup_is_not_null()?;
+        let any = self.lookup_contain_any(values)?;
+        out -= &any;
+        Ok(out)
+    }
+
+    pub fn lookup_not_contain_all(&self, values: &[Value]) -> ZResult<RoaringTreemap> {
+        if !is_array_type(self.data_type) {
+            return Err(Status::invalid_argument("contain lookup only valid for array fields"));
+        }
+        if values.is_empty() {
+            return Ok(RoaringTreemap::new());
+        }
+        let mut out = self.lookup_is_not_null()?;
+        let all = self.lookup_contain_all(values)?;
+        out -= &all;
+        Ok(out)
+    }
+
     /// Contains substring lookup (linear scan - expensive)
     pub fn lookup_contains(&self, substr: &str) -> ZResult<RoaringTreemap> {
         let mut bitmap = RoaringTreemap::new();
@@ -785,6 +877,16 @@ impl InvertIndex {
         Ok(bitmap)
     }
 
+    pub fn lookup_array_len_ne(&self, len: u32) -> ZResult<RoaringTreemap> {
+        if !is_array_type(self.data_type) {
+            return Err(Status::invalid_argument("array_len lookup only valid for array fields"));
+        }
+        let mut bm = self.lookup_is_not_null()?;
+        let eq = self.lookup_array_len_eq(len)?;
+        bm -= &eq;
+        Ok(bm)
+    }
+
     pub fn lookup_array_len_lt(&self, len: u32, include_eq: bool) -> ZResult<RoaringTreemap> {
         if !is_array_type(self.data_type) {
             return Err(Status::invalid_argument("array_len lookup only valid for array fields"));
@@ -831,7 +933,7 @@ impl InvertIndex {
         max: Option<(u32, bool)>,
         max_hits: Option<u64>,
     ) -> ZResult<Option<RoaringTreemap>> {
-        if !self.enable_range_optimization {
+        if !self.enable_range_optimization_array_len {
             return Err(Status::permission_denied("invert index range optimization is disabled"));
         }
 
@@ -1016,6 +1118,55 @@ fn normalize_u64(v: &Value) -> Option<u64> {
     }
 }
 
+fn normalize_f16(v: &Value) -> Option<f16> {
+    let f = normalize_f64(v)?;
+    if !f.is_finite() {
+        return None;
+    }
+    let f32v = f as f32;
+    if !f32v.is_finite() {
+        return None;
+    }
+    Some(f16::from_f32(f32v))
+}
+
+fn normalize_f32(v: &Value) -> Option<f32> {
+    let f = normalize_f64(v)?;
+    if !f.is_finite() {
+        return None;
+    }
+    let f32v = f as f32;
+    if !f32v.is_finite() {
+        return None;
+    }
+    Some(f32v)
+}
+
+fn normalize_f64(v: &Value) -> Option<f64> {
+    let f = match v {
+        Value::F64(x) => Some(*x),
+        Value::F32(x) => Some(*x as f64),
+        Value::F16(x) => Some(x.to_f32() as f64),
+        Value::I8(x) => Some(*x as f64),
+        Value::I16(x) => Some(*x as f64),
+        Value::I32(x) => Some(*x as f64),
+        Value::I64(x) => Some(*x as f64),
+        Value::U8(x) => Some(*x as f64),
+        Value::U16(x) => Some(*x as f64),
+        Value::U32(x) => Some(*x as f64),
+        Value::U64(x) => Some(*x as f64),
+        _ => None,
+    }?;
+
+    // Canonicalize -0.0 to +0.0. This avoids producing a distinct RocksDB key
+    // for values that are equal under normal float equality semantics.
+    if f == 0.0 {
+        Some(0.0)
+    } else {
+        Some(f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1161,6 +1312,141 @@ mod tests {
         assert!(bm.contains(101));
         assert!(bm.contains(102));
         assert!(!bm.contains(103));
+
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn test_lookup_range_float32_orders_negatives_correctly() {
+        let path = temp_db_dir("lookup_range_f32_neg");
+        fs::create_dir_all(&path).unwrap();
+
+        let idx = InvertIndex::open(
+            &path,
+            "x".to_string(),
+            DataType::Float32,
+            InvertIndexParams {
+                enable_range_optimization: true,
+                enable_extended_wildcard: false,
+            },
+        )
+        .unwrap();
+
+        let vals = [-2.0f32, -1.0, 0.0, 1.0, 2.0];
+        for (doc_id, v) in vals.iter().enumerate() {
+            idx.insert(doc_id as u64, &Value::F32(*v)).unwrap();
+            idx.insert_nonnull_marker(doc_id as u64).unwrap();
+        }
+
+        // x < 0 should match the two negative docs.
+        let bm = idx.lookup_lt(&Value::F32(0.0), false).unwrap();
+        assert!(bm.contains(0));
+        assert!(bm.contains(1));
+        assert!(!bm.contains(2));
+        assert!(!bm.contains(3));
+        assert!(!bm.contains(4));
+
+        // x >= 0 should match 0,1,2.
+        let bm = idx.lookup_gt(&Value::F32(0.0), true).unwrap();
+        assert!(!bm.contains(0));
+        assert!(!bm.contains(1));
+        assert!(bm.contains(2));
+        assert!(bm.contains(3));
+        assert!(bm.contains(4));
+
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn test_float_negative_zero_is_canonicalized_for_equality() {
+        let path = temp_db_dir("float_neg_zero_eq");
+        fs::create_dir_all(&path).unwrap();
+
+        let idx = InvertIndex::open(
+            &path,
+            "x".to_string(),
+            DataType::Float32,
+            InvertIndexParams {
+                enable_range_optimization: true,
+                enable_extended_wildcard: false,
+            },
+        )
+        .unwrap();
+
+        idx.insert(1, &Value::F32(-0.0)).unwrap();
+        idx.insert(2, &Value::F32(0.0)).unwrap();
+
+        let bm = idx.lookup_eq(&Value::F32(0.0)).unwrap();
+        assert!(bm.contains(1));
+        assert!(bm.contains(2));
+
+        let bm = idx.lookup_eq(&Value::F32(-0.0)).unwrap();
+        assert!(bm.contains(1));
+        assert!(bm.contains(2));
+
+        let norm = idx.normalize_value(&Value::F64(-0.0)).unwrap();
+        assert!(matches!(norm, Value::F32(v) if v == 0.0));
+        let bm = idx.lookup_eq(&norm).unwrap();
+        assert!(bm.contains(1));
+        assert!(bm.contains(2));
+
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn test_normalize_value_allows_float_prefilter_literals() {
+        let path = temp_db_dir("normalize_float");
+        fs::create_dir_all(&path).unwrap();
+
+        let idx = InvertIndex::open(
+            &path,
+            "x".to_string(),
+            DataType::Float32,
+            InvertIndexParams {
+                enable_range_optimization: true,
+                enable_extended_wildcard: false,
+            },
+        )
+        .unwrap();
+
+        idx.insert(1, &Value::F32(3.0)).unwrap();
+        idx.insert_nonnull_marker(1).unwrap();
+
+        let norm = idx.normalize_value(&Value::F64(3.0)).unwrap();
+        assert!(matches!(norm, Value::F32(v) if v == 3.0));
+
+        let bm = idx.lookup_eq(&norm).unwrap();
+        assert!(bm.contains(1));
+
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn test_lookup_ne_excludes_nulls_like_sql_semantics() {
+        let path = temp_db_dir("lookup_ne_nulls");
+        fs::create_dir_all(&path).unwrap();
+
+        let idx = InvertIndex::open(
+            &path,
+            "x".to_string(),
+            DataType::Int32,
+            InvertIndexParams {
+                enable_range_optimization: true,
+                enable_extended_wildcard: false,
+            },
+        )
+        .unwrap();
+
+        idx.insert_null_marker(0).unwrap();
+        idx.insert(1, &Value::I32(1)).unwrap();
+        idx.insert_nonnull_marker(1).unwrap();
+        idx.insert(2, &Value::I32(2)).unwrap();
+        idx.insert_nonnull_marker(2).unwrap();
+
+        let bm = idx.lookup_ne(&Value::I32(1)).unwrap();
+        assert!(!bm.contains(0));
+        assert!(!bm.contains(1));
+        assert!(bm.contains(2));
 
         let _ = fs::remove_dir_all(&path);
     }

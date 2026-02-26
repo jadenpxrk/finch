@@ -63,6 +63,16 @@ class FinchAlterColumnTest(unittest.TestCase):
         path = f"{root}/collection"
         try:
             schema = finch.CollectionSchema("alter_rename")
+            # zvec parity: collections must have at least one vector field, even
+            # if the test is scalar-only.
+            schema.add_field(
+                finch.VectorSchema(
+                    "dummy_vec",
+                    dim=1,
+                    data_type=finch.DataType.VECTOR_FP32,
+                    nullable=True,
+                )
+            )
             schema.add_field(finch.FieldSchema("weight", finch.DataType.FLOAT64, nullable=True))
             col = finch.create_and_open(path, schema, finch.CollectionOption())
             col.insert(finch.Doc(id="1", fields={"weight": 80.5}))

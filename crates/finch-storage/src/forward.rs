@@ -14,7 +14,7 @@ use arrow::ipc::reader::{FileDecoder, read_footer_length};
 use arrow::ipc::writer::FileWriter;
 use arrow::record_batch::RecordBatch;
 use finch_types::{CollectionSchema, DataType, Doc, MetricType, Status, Value, ZResult};
-use crate::arrow_schema::{collection_schema_to_arrow, data_type_to_arrow};
+use crate::arrow_schema::data_type_to_arrow;
 
 fn is_persisted_dense_vector(dt: DataType) -> bool {
     matches!(
@@ -84,7 +84,6 @@ pub fn ipc_schema_for_collection(schema: &CollectionSchema) -> Arc<Schema> {
 
 /// In-memory forward store, append-only during write phase
 pub struct MemoryForwardStore {
-    schema: Arc<Schema>,
     collection_schema: CollectionSchema,
     doc_ids: Vec<u64>,
     pks: Vec<String>,
@@ -104,8 +103,6 @@ pub struct MemoryForwardStore {
 
 impl MemoryForwardStore {
     pub fn new(schema: CollectionSchema) -> Self {
-        let arrow_schema = collection_schema_to_arrow(&schema);
-
         let mut scalar_fields = HashMap::new();
         for f in schema.scalar_fields() {
             scalar_fields.insert(f.name.clone(), Vec::new());
@@ -134,7 +131,6 @@ impl MemoryForwardStore {
         }
 
         MemoryForwardStore {
-            schema: Arc::new(arrow_schema),
             collection_schema: schema,
             doc_ids: Vec::new(),
             pks: Vec::new(),
@@ -820,8 +816,10 @@ impl MmapForwardStore {
         let mut batches: Vec<RecordBatch> = Vec::with_capacity(batch_blocks.len());
         let mut batch_doc_id_ranges: Vec<(u64, u64)> = Vec::with_capacity(batch_blocks.len());
         let mut doc_count: usize = 0;
+        let mut prev_max_doc_id: Option<u64> = None;
 
         for block in &batch_blocks {
+            let batch_idx = batches.len();
             let block_len = (block.bodyLength() as usize)
                 .checked_add(block.metaDataLength() as usize)
                 .ok_or_else(|| Status::io_error("Arrow IPC record batch block overflow"))?;
@@ -840,12 +838,41 @@ impl MmapForwardStore {
             let id_col = col.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| {
                 Status::io_error("forward store __doc_id__ column has wrong type".to_string())
             })?;
+            if id_col.null_count() != 0 {
+                return Err(Status::io_error(
+                    "forward store __doc_id__ column must not contain NULLs",
+                ));
+            }
             if id_col.is_empty() {
                 batch_doc_id_ranges.push((0, 0));
             } else {
-                // doc_id is non-nullable; treat first/last as the range.
+                // Finch assumes doc_ids are strictly increasing in the forward store
+                // (within a batch and across batches). This enables O(log B + log R)
+                // locate() without building a per-doc hash map and is consistent with
+                // zvec's monotonic doc_id allocation.
                 let min = id_col.value(0);
-                let max = id_col.value(id_col.len() - 1);
+                let mut prev = min;
+                for row in 1..id_col.len() {
+                    let v = id_col.value(row);
+                    if v <= prev {
+                        return Err(Status::io_error(format!(
+                            "forward store __doc_id__ column must be strictly increasing (batch={}, row={})",
+                            batch_idx,
+                            row
+                        )));
+                    }
+                    prev = v;
+                }
+                let max = prev;
+                if let Some(prev_max) = prev_max_doc_id {
+                    if prev_max >= min {
+                        return Err(Status::io_error(format!(
+                            "forward store record batches must be ordered and non-overlapping (prev_max={}, this_min={})",
+                            prev_max, min
+                        )));
+                    }
+                }
+                prev_max_doc_id = Some(max);
                 batch_doc_id_ranges.push((min, max));
             }
 
@@ -1465,6 +1492,41 @@ mod tests {
         let docs = mmap.get_by_doc_ids(&ids).unwrap();
         let got: Vec<String> = docs.into_iter().map(|d| d.unwrap().pk).collect();
         assert_eq!(got, vec!["d0", "d4095", "d4096", "d4999"]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_mmap_forward_store_rejects_unsorted_doc_ids() {
+        // Construct a minimal Arrow IPC file with an out-of-order __doc_id__ column.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("__doc_id__", ArrowType::UInt64, false),
+            Field::new("__pk__", ArrowType::Utf8, false),
+        ]));
+
+        let doc_ids: UInt64Array = vec![2u64, 1u64].into();
+        let pks: StringArray = vec![Some("a"), Some("b")].into();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(doc_ids), Arc::new(pks)],
+        )
+        .unwrap();
+
+        let path = std::env::temp_dir().join("finch_forward_unsorted_doc_ids.arrow");
+        let _ = std::fs::remove_file(&path);
+        let f = File::create(&path).unwrap();
+        let mut writer = FileWriter::try_new(f, &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+
+        let err = match MmapForwardStore::open(&path) {
+            Ok(_) => panic!("expected open to fail for unsorted doc ids"),
+            Err(e) => e,
+        };
+        assert!(
+            err.message.contains("strictly increasing"),
+            "err={err:?}"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

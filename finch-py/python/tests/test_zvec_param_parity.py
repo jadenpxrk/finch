@@ -38,12 +38,16 @@ class FinchZvecParamParityTest(unittest.TestCase):
         self.assertEqual(param.ef_construction, 500)
         self.assertEqual(param.quantize_type, finch.QuantizeType.UNDEFINED)
         self.assertEqual(param.type, finch.IndexType.HNSW)
+        self.assertFalse(hasattr(param, "scaling_factor"))
 
         param2 = finch.HnswIndexParam(metric_type=finch.MetricType.L2, m=10, ef_construction=1000, quantize_type=finch.QuantizeType.FP16)
         self.assertEqual(param2.metric_type, finch.MetricType.L2)
         self.assertEqual(param2.m, 10)
         self.assertEqual(param2.ef_construction, 1000)
         self.assertEqual(param2.quantize_type, finch.QuantizeType.FP16)
+
+        with self.assertRaises(TypeError):
+            finch.HnswIndexParam(scaling_factor=50)  # type: ignore[call-arg]
 
         with self.assertRaises(AttributeError):
             param.m = 1  # type: ignore[misc]
@@ -53,6 +57,7 @@ class FinchZvecParamParityTest(unittest.TestCase):
         self.assertEqual(param.type, finch.IndexType.FLAT)
         self.assertEqual(param.quantize_type, finch.QuantizeType.UNDEFINED)
         self.assertEqual(param.metric_type, finch.MetricType.IP)
+        self.assertFalse(hasattr(param, "column_major"))
 
         param2 = finch.FlatIndexParam(metric_type=finch.MetricType.L2, quantize_type=finch.QuantizeType.INT8)
         self.assertEqual(param2.metric_type, finch.MetricType.L2)
@@ -67,12 +72,16 @@ class FinchZvecParamParityTest(unittest.TestCase):
         self.assertEqual(param.n_list, 0)
         self.assertEqual(param.quantize_type, finch.QuantizeType.UNDEFINED)
         self.assertEqual(param.type, finch.IndexType.IVF)
+        self.assertFalse(hasattr(param, "l1_index"))
 
         param2 = finch.IVFIndexParam(metric_type=finch.MetricType.L2, n_list=1000, quantize_type=finch.QuantizeType.FP16)
         self.assertEqual(param2.metric_type, finch.MetricType.L2)
         self.assertEqual(param2.n_list, 1000)
         self.assertEqual(param2.quantize_type, finch.QuantizeType.FP16)
         self.assertEqual(param2.type, finch.IndexType.IVF)
+
+        with self.assertRaises(TypeError):
+            finch.IVFIndexParam(l1_index=finch.IVFIndexParam())  # type: ignore[call-arg]
 
         with self.assertRaises(AttributeError):
             param.n_list = 10  # type: ignore[misc]

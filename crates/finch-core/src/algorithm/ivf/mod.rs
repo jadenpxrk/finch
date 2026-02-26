@@ -7,7 +7,7 @@ use crate::quantizer::{bytes_per_vector, distance_to_quantized, quantize_append,
 use super::cluster::KmeansCluster;
 use super::{DocFilter, TopkHeap};
 use super::flat::{segment_array_f32, segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes, StorageReader, StorageWriter};
-use std::io::{Cursor, Write as IoWrite};
+use std::io::Cursor;
 
 const SEG_CENTROIDS: &str = "IVF_CENTROIDS";
 const SEG_LISTS: &str = "IVF_LISTS";
@@ -512,7 +512,7 @@ impl IvfSearcher {
                 let inner_probe = (n_probe / 3).max(1).min(self.l1_n_list);
                 let base = cell_idx * self.l1_n_list * self.dim;
                 let off_base = cell_idx * (self.l1_n_list + 1);
-                let mut dists: Vec<(usize, f32)> = (0..self.l1_n_list)
+                let dists: Vec<(usize, f32)> = (0..self.l1_n_list)
                     .filter_map(|j| {
                         let start = l1_offsets.as_slice()[off_base + j] as usize;
                         let end = l1_offsets.as_slice()[off_base + j + 1] as usize;

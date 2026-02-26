@@ -230,95 +230,139 @@ fn test_insert_vector_fp16_and_int8_are_accepted_and_searchable() {
 }
 
 #[test]
-fn test_insert_vector_fp64_int16_int4_are_accepted_and_searchable() {
+fn test_fp16_fields_round_f32_payloads_on_write_like_zvec() {
+    let path = temp_dir("fp16_rounding_on_write");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb16", DataType::VectorFp16).with_dimension(4))
+        .with_field(FieldSchema::new("sparse16", DataType::SparseFp16).with_dimension(8));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    let emb_in = vec![0.1f32, 0.2, 0.3, 0.4];
+    let emb_expected: Vec<f32> = emb_in
+        .iter()
+        .map(|&x| f16::from_f32(x).to_f32())
+        .collect();
+
+    let sparse_indices = vec![1u32, 3u32, 7u32];
+    let sparse_values_in = vec![0.3333f32, 0.12345, -0.9876];
+    let sparse_values_expected: Vec<f32> = sparse_values_in
+        .iter()
+        .map(|&x| f16::from_f32(x).to_f32())
+        .collect();
+
+    col.insert(vec![Doc::new("d1")
+        .set("emb16", emb_in.clone())
+        .set(
+            "sparse16",
+            Value::SparseF32 {
+                indices: sparse_indices.clone(),
+                values: sparse_values_in.clone(),
+            },
+        )])
+        .unwrap();
+
+    // Validate in-memory write normalization via fetch().
+    let fetched = col.fetch(vec!["d1".to_string()]).unwrap();
+    let d1 = fetched.get("d1").unwrap();
+    match d1.fields.get("emb16") {
+        Some(Value::VecF32(v)) => assert_eq!(v, &emb_expected),
+        other => panic!("expected emb16 VecF32, got {other:?}"),
+    }
+    match d1.fields.get("sparse16") {
+        Some(Value::SparseF32 { indices, values }) => {
+            assert_eq!(indices, &sparse_indices);
+            assert_eq!(values, &sparse_values_expected);
+        }
+        other => panic!("expected sparse16 SparseF32, got {other:?}"),
+    }
+
+    // Validate persisted round-trip.
+    col.flush().unwrap();
+    drop(col);
+
+    let reopened = Collection::open(&path, CollectionOptions::default()).unwrap();
+    let fetched = reopened.fetch(vec!["d1".to_string()]).unwrap();
+    let d1 = fetched.get("d1").unwrap();
+    match d1.fields.get("emb16") {
+        Some(Value::VecF32(v)) => assert_eq!(v, &emb_expected),
+        other => panic!("expected emb16 VecF32, got {other:?}"),
+    }
+    match d1.fields.get("sparse16") {
+        Some(Value::SparseF32 { indices, values }) => {
+            assert_eq!(indices, &sparse_indices);
+            assert_eq!(values, &sparse_values_expected);
+        }
+        other => panic!("expected sparse16 SparseF32, got {other:?}"),
+    }
+
+    drop(reopened);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_integer_vector_fields_normalize_f32_payloads_on_write() {
+    let path = temp_dir("int_vec_normalize_on_write");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("i8v", DataType::VectorInt8).with_dimension(4));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    let statuses = col
+        .insert(vec![Doc::new("d1")
+        .set("i8v", vec![1.9f32, -1.9, 9999.0, f32::NAN])])
+        .unwrap();
+    assert!(statuses.iter().all(|s| s.is_ok()), "statuses={statuses:?}");
+
+    fn assert_doc(doc: &Doc) {
+        match doc.fields.get("i8v") {
+            Some(Value::VecF32(v)) => assert_eq!(v, &vec![1.0, -1.0, i8::MAX as f32, 0.0]),
+            other => panic!("expected i8v VecF32, got {other:?}"),
+        }
+    }
+
+    let fetched = col.fetch(vec!["d1".to_string()]).unwrap();
+    assert_doc(fetched.get("d1").unwrap());
+
+    col.flush().unwrap();
+    drop(col);
+
+    let reopened = Collection::open(&path, CollectionOptions::default()).unwrap();
+    let fetched = reopened.fetch(vec!["d1".to_string()]).unwrap();
+    assert_doc(fetched.get("d1").unwrap());
+
+    drop(reopened);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_schema_rejects_unsupported_dense_vector_dtypes_like_zvec() {
     let path = temp_dir("insert_vec_fp64_int16_int4");
     let schema = CollectionSchema::new("test")
         .with_field(FieldSchema::new("emb64", DataType::VectorFp64).with_dimension(4))
         .with_field(FieldSchema::new("emb16", DataType::VectorInt16).with_dimension(4))
         .with_field(FieldSchema::new("emb4", DataType::VectorInt4).with_dimension(4));
 
-    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
-
-    col.insert(vec![
-        Doc::new("a")
-            .set("emb64", vec![1.0f64, 0.0, 0.0, 0.0])
-            .set("emb16", vec![1i16, 0, 0, 0])
-            .set("emb4", vec![1i8, 0, 0, 0]),
-        Doc::new("b")
-            .set("emb64", vec![0.0f64, 1.0, 0.0, 0.0])
-            .set("emb16", vec![0i16, 1, 0, 0])
-            .set("emb4", vec![0i8, 1, 0, 0]),
-    ])
-    .unwrap();
-
-    let q64 = VectorQuery::new("emb64", vec![1.0f32, 0.0, 0.0, 0.0], 2);
-    let r64 = col.query(q64).unwrap();
-    assert_eq!(r64[0].pk, "a");
-
-    let q16 = VectorQuery::new("emb16", vec![1.0f32, 0.0, 0.0, 0.0], 2);
-    let r16 = col.query(q16).unwrap();
-    assert_eq!(r16[0].pk, "a");
-
-    let q4 = VectorQuery::new("emb4", vec![1.0f32, 0.0, 0.0, 0.0], 2);
-    let r4 = col.query(q4).unwrap();
-    assert_eq!(r4[0].pk, "a");
-
-    col.flush().unwrap();
-
-    let q64 = VectorQuery::new("emb64", vec![1.0f32, 0.0, 0.0, 0.0], 2);
-    let r64 = col.query(q64).unwrap();
-    assert_eq!(r64[0].pk, "a");
-
-    let q16 = VectorQuery::new("emb16", vec![1.0f32, 0.0, 0.0, 0.0], 2);
-    let r16 = col.query(q16).unwrap();
-    assert_eq!(r16[0].pk, "a");
-
-    let q4 = VectorQuery::new("emb4", vec![1.0f32, 0.0, 0.0, 0.0], 2);
-    let r4 = col.query(q4).unwrap();
-    assert_eq!(r4[0].pk, "a");
-
-    drop(col);
+    let err = match Collection::create_and_open(&path, schema, CollectionOptions::default()) {
+        Ok(_) => panic!("expected schema validation error"),
+        Err(err) => err,
+    };
+    assert!(err.message.contains("dense_vector's data type"), "err={err}");
     std::fs::remove_dir_all(&path).ok();
 }
 
 #[test]
-fn test_insert_vector_binary32_and_binary64_are_accepted_and_searchable() {
+fn test_schema_rejects_binary_dense_vectors_like_zvec() {
     let path = temp_dir("insert_vec_binary");
     let schema = CollectionSchema::new("test")
         .with_field(FieldSchema::new("b32", DataType::VectorBinary32).with_dimension(2))
         .with_field(FieldSchema::new("b64", DataType::VectorBinary64).with_dimension(1));
 
-    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
-
-    col.insert(vec![
-        Doc::new("a")
-            .set("b32", vec![0u32, 0])
-            .set("b64", vec![0u64]),
-        Doc::new("b")
-            .set("b32", vec![1u32, 0])
-            .set("b64", vec![1u64]),
-    ])
-    .unwrap();
-
-    let q32 = VectorQuery::new_binary32("b32", vec![0u32, 0], 2);
-    let r32 = col.query(q32).unwrap();
-    assert_eq!(r32[0].pk, "a");
-
-    let q64 = VectorQuery::new_binary64("b64", vec![0u64], 2);
-    let r64 = col.query(q64).unwrap();
-    assert_eq!(r64[0].pk, "a");
-
-    col.flush().unwrap();
-
-    let q32 = VectorQuery::new_binary32("b32", vec![0u32, 0], 2);
-    let r32 = col.query(q32).unwrap();
-    assert_eq!(r32[0].pk, "a");
-
-    let q64 = VectorQuery::new_binary64("b64", vec![0u64], 2);
-    let r64 = col.query(q64).unwrap();
-    assert_eq!(r64[0].pk, "a");
-
-    drop(col);
+    let err = match Collection::create_and_open(&path, schema, CollectionOptions::default()) {
+        Ok(_) => panic!("expected schema validation error"),
+        Err(err) => err,
+    };
+    assert!(err.message.contains("dense_vector's data type"), "err={err}");
     std::fs::remove_dir_all(&path).ok();
 }
 
@@ -468,6 +512,26 @@ fn test_query_output_semantics_match_compat_suite() {
     assert!(default_doc.fields.contains_key("category"));
     assert!(!default_doc.fields.contains_key("emb"));
 
+    // zvec parity: output_fields may include "*" (asterisk) to mean "all scalar fields".
+    let q_star = VectorQuery::new("emb", vec![0.0, 1.0, 0.0, 0.0], 1)
+        .with_output_fields(vec!["*".to_string()]);
+    let star_results = col.query(q_star).unwrap();
+    assert_eq!(star_results.len(), 1);
+    let star_doc = &star_results[0];
+    assert!(star_doc.fields.contains_key("label"));
+    assert!(star_doc.fields.contains_key("category"));
+    assert!(!star_doc.fields.contains_key("emb"));
+
+    // Mixed "*" and explicit fields still acts like "*".
+    let q_star_mixed = VectorQuery::new("emb", vec![0.0, 1.0, 0.0, 0.0], 1)
+        .with_output_fields(vec!["label".to_string(), "*".to_string()]);
+    let star_mixed_results = col.query(q_star_mixed).unwrap();
+    assert_eq!(star_mixed_results.len(), 1);
+    let star_mixed_doc = &star_mixed_results[0];
+    assert!(star_mixed_doc.fields.contains_key("label"));
+    assert!(star_mixed_doc.fields.contains_key("category"));
+    assert!(!star_mixed_doc.fields.contains_key("emb"));
+
     // Explicit include flags should expose vector and internal doc_id.
     let mut q_with_includes = VectorQuery::new("emb", vec![0.0, 1.0, 0.0, 0.0], 1);
     q_with_includes.include_vector = true;
@@ -476,7 +540,8 @@ fn test_query_output_semantics_match_compat_suite() {
     assert_eq!(include_results.len(), 1);
     let include_doc = &include_results[0];
     assert_eq!(include_doc.pk, "d2");
-    assert!(include_doc.doc_id > 0);
+    let fetched = col.fetch(vec!["d2".to_string()]).unwrap();
+    assert_eq!(include_doc.doc_id, fetched.get("d2").unwrap().doc_id);
     assert!(include_doc.fields.contains_key("emb"));
 
     // Compatibility tri-state semantics:
@@ -487,6 +552,18 @@ fn test_query_output_semantics_match_compat_suite() {
     assert_eq!(no_field_results.len(), 1);
     assert!(no_field_results[0].fields.is_empty());
 
+    // zvec parity: include_vector is independent of output_fields. When
+    // output_fields=[] (select nothing) and include_vector=true, zvec still
+    // returns vector fields.
+    let mut q_vec_only = VectorQuery::new("emb", vec![0.0, 1.0, 0.0, 0.0], 1)
+        .with_output_fields(vec![]);
+    q_vec_only.include_vector = true;
+    let vec_only_results = col.query(q_vec_only).unwrap();
+    assert_eq!(vec_only_results.len(), 1);
+    assert!(vec_only_results[0].fields.contains_key("emb"));
+    assert!(!vec_only_results[0].fields.contains_key("label"));
+    assert!(!vec_only_results[0].fields.contains_key("category"));
+
     // Some([...]) => return selected fields only.
     let q_selected = VectorQuery::new("emb", vec![0.0, 1.0, 0.0, 0.0], 1)
         .with_output_fields(vec!["label".to_string()]);
@@ -495,6 +572,28 @@ fn test_query_output_semantics_match_compat_suite() {
     let selected_doc = &selected_results[0];
     assert_eq!(selected_doc.fields.len(), 1);
     assert!(selected_doc.fields.contains_key("label"));
+
+    // Filter-only query: "*" should behave like default-all.
+    let q_filter_star = VectorQuery::new("", Vec::new(), 10)
+        .with_filter("label = 'alpha'")
+        .with_output_fields(vec!["*".to_string()]);
+    let filter_star_results = col.query(q_filter_star).unwrap();
+    assert_eq!(filter_star_results.len(), 1);
+    assert_eq!(filter_star_results[0].pk, "d1");
+    assert!(filter_star_results[0].fields.contains_key("label"));
+    assert!(filter_star_results[0].fields.contains_key("category"));
+
+    // zvec parity: selecting a non-existent output field is an error.
+    let q_bad_out = VectorQuery::new("emb", vec![0.0, 1.0, 0.0, 0.0], 1)
+        .with_output_fields(vec!["label".to_string(), "not_exist_field".to_string()]);
+    let err = col.query(q_bad_out).unwrap_err();
+    assert!(err.message.contains("not defined in schema"));
+
+    // Even when "*" is present, explicit non-existent fields still error.
+    let q_bad_out_star = VectorQuery::new("emb", vec![0.0, 1.0, 0.0, 0.0], 1)
+        .with_output_fields(vec!["*".to_string(), "not_exist_field".to_string()]);
+    let err = col.query(q_bad_out_star).unwrap_err();
+    assert!(err.message.contains("not defined in schema"));
 
     drop(col);
     std::fs::remove_dir_all(&path).ok();
@@ -864,6 +963,93 @@ fn test_query_invalid_filter_unknown_field_errors() {
 }
 
 #[test]
+fn test_query_invalid_filter_parse_errors_are_wrapped_like_zvec() {
+    let path = temp_dir("filter_parse_error_wrapped");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("age", DataType::Int32));
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![Doc::new("d1").set("emb", vec![1.0f32, 0.0, 0.0, 0.0]).set("age", 1i32)])
+        .unwrap();
+
+    // zvec parity: invalid filter strings fail parsing with `Invalid filter: ...`.
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10)
+        .with_filter("age =");
+    let err = col.query(q).unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(err.message.contains("Invalid filter:"), "got: {}", err.message);
+    assert!(err.message.contains("syntax error"), "got: {}", err.message);
+
+    // delete_by_filter uses the same wrapper.
+    let err = col.delete_by_filter("age =").unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(err.message.contains("Invalid filter:"), "got: {}", err.message);
+    assert!(err.message.contains("syntax error"), "got: {}", err.message);
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_query_invalid_filter_sql_standard_quote_doubling_is_rejected_like_zvec() {
+    let path = temp_dir("filter_quote_doubling_rejected");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(1))
+        .with_field(FieldSchema::new("name", DataType::String));
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![Doc::new("d1")
+        .set("emb", vec![1.0f32])
+        .set("name", "it's")])
+        .unwrap();
+
+    // zvec lexer parity: 'it''s' is not a valid string literal (only backslash escaping).
+    let q = VectorQuery::new("emb", vec![1.0], 10)
+        .with_filter("name = 'it''s'");
+    let err = col.query(q).unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(err.message.contains("Invalid filter:"), "got: {}", err.message);
+    assert!(err.message.contains("syntax error"), "got: {}", err.message);
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_query_filter_comments_are_ignored_like_zvec() {
+    let path = temp_dir("filter_comments_ignored");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(1))
+        .with_field(FieldSchema::new("age", DataType::Int32))
+        .with_field(FieldSchema::new("name", DataType::String));
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![
+        Doc::new("d1").set("emb", vec![1.0f32]).set("age", 1i32).set("name", "x"),
+        Doc::new("d2").set("emb", vec![1.0f32]).set("age", 2i32).set("name", "y"),
+    ])
+    .unwrap();
+
+    // zvec lexer parity: comments are ignored; unsupported tokens inside comments must not
+    // trigger filter parse failures.
+    let q = VectorQuery::new("emb", vec![1.0], 10)
+        .with_filter("age = 1 -- comment includes == and `backticks`\nAND name = 'x'");
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].pk, "d1");
+
+    let q = VectorQuery::new("emb", vec![1.0], 10)
+        .with_filter("age = 2 /* comment includes == and `backticks` */ AND name = 'y'");
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].pk, "d2");
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
 fn test_query_invalid_filter_type_mismatch_errors() {
     let path = temp_dir("filter_type_mismatch");
     let schema = CollectionSchema::new("test")
@@ -956,20 +1142,142 @@ fn test_query_invalid_filter_bool_op_errors() {
     let err = col.query(q).unwrap_err();
     assert_eq!(err.code, StatusCode::InvalidArgument);
     assert!(
-        err.message.contains("bool fields"),
+        err.message.contains("bool type") || err.message.contains("bool"),
         "expected bool-op error, got: {}",
         err.message
     );
 
-    let q =
-        VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("flag IN (true, false)");
-    let err = col.query(q).unwrap_err();
-    assert_eq!(err.code, StatusCode::InvalidArgument);
-    assert!(
-        err.message.contains("bool fields") || err.message.contains("bool"),
-        "expected bool-in error, got: {}",
-        err.message
-    );
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_query_bool_in_list_is_supported_like_zvec() {
+    let path = temp_dir("filter_bool_in");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("flag", DataType::Bool));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![
+        Doc::new("t").set("emb", vec![1.0f32, 0.0, 0.0, 0.0]).set("flag", true),
+        Doc::new("f").set("emb", vec![0.9f32, 0.1, 0.0, 0.0]).set("flag", false),
+        Doc::new("n").set("emb", vec![0.8f32, 0.2, 0.0, 0.0]), // missing flag => NULL
+    ])
+    .unwrap();
+
+    // SQL-ish parity: `x IN (true,false)` behaves like `x IS NOT NULL`.
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("flag IN (true, false)");
+    let results = col.query(q).unwrap();
+    let pks: std::collections::HashSet<_> = results.into_iter().map(|d| d.pk.clone()).collect();
+    assert!(pks.contains("t"));
+    assert!(pks.contains("f"));
+    assert!(!pks.contains("n"));
+
+    // zvec parity: NULL does not match NOT IN.
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("flag NOT IN (true, false)");
+    let results = col.query(q).unwrap();
+    assert!(results.is_empty());
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_query_binary_and_array_binary_filters_accept_string_literals_like_zvec() {
+    let path = temp_dir("filter_binary_literals");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("blob", DataType::Binary))
+        .with_field(FieldSchema::new("blobs", DataType::ArrayBinary));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![
+        Doc::new("a")
+            .set("emb", vec![1.0f32, 0.0, 0.0, 0.0])
+            .set("blob", Value::Bytes(b"abc".to_vec()))
+            .set("blobs", Value::ArrayBinary(vec![b"red".to_vec(), b"blue".to_vec()])),
+        Doc::new("b")
+            .set("emb", vec![0.9f32, 0.1, 0.0, 0.0])
+            .set("blob", Value::Bytes(b"xyz".to_vec()))
+            .set("blobs", Value::ArrayBinary(vec![b"green".to_vec()])),
+    ])
+    .unwrap();
+
+    // zvec parity: BINARY/ARRAY_BINARY use string literals in filters (treated as raw bytes).
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("blob = 'abc'");
+    let r = col.query(q).unwrap();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].pk, "a");
+
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("blobs contain_any ('blue')");
+    let r = col.query(q).unwrap();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].pk, "a");
+
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("blobs contain_all ('red', 'blue')");
+    let r = col.query(q).unwrap();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].pk, "a");
+
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("blobs contain_any ('missing')");
+    let r = col.query(q).unwrap();
+    assert!(r.is_empty());
+
+    // zvec parity: `IN (...)` list-values are only supported for string/numeric/bool,
+    // not for BINARY.
+    let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("blob IN ('abc')");
+    assert!(col.query(q).is_err());
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_binary_fields_accept_string_values_on_write_and_round_trip() {
+    let path = temp_dir("binary_write_round_trip");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("blob", DataType::Binary))
+        .with_field(FieldSchema::new("blobs", DataType::ArrayBinary));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    // zvec parity: BINARY/ARRAY_BINARY setters accept string payloads.
+    col.insert(vec![Doc::new("a")
+        .set("emb", vec![1.0f32, 0.0, 0.0, 0.0])
+        .set("blob", "abc")
+        .set("blobs", Value::ArrayString(vec!["red".into(), "blue".into()]))])
+        .unwrap();
+
+    fn assert_round_trip(col: &Collection) {
+        let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10)
+            .with_output_fields(vec!["blob".into(), "blobs".into()]);
+        let r = col.query(q).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].pk, "a");
+        match r[0].fields.get("blob") {
+            Some(Value::Bytes(b)) => assert_eq!(b.as_slice(), b"abc"),
+            other => panic!("expected blob bytes, got: {:?}", other),
+        }
+        match r[0].fields.get("blobs") {
+            Some(Value::ArrayBinary(items)) => {
+                let as_slices: Vec<&[u8]> = items.iter().map(|v| v.as_slice()).collect();
+                assert_eq!(as_slices, vec![b"red".as_slice(), b"blue".as_slice()]);
+            }
+            other => panic!("expected blobs array_binary, got: {:?}", other),
+        }
+    }
+
+    assert_round_trip(&col);
+    col.flush().unwrap();
+    assert_round_trip(&col);
+
+    drop(col);
+    let col = Collection::open(&path, CollectionOptions::default()).unwrap();
+    assert_round_trip(&col);
 
     drop(col);
     std::fs::remove_dir_all(&path).ok();
@@ -981,6 +1289,7 @@ fn test_filter_only_query_like_semantics_match_zvec() {
 
     let path = temp_dir("filter_only_like");
     let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("dummy_vec", DataType::VectorFp32).with_dimension(1))
         .with_field(FieldSchema::new("name", DataType::String).not_null())
         .with_field(
             FieldSchema::new("invert_name", DataType::String)
@@ -1216,7 +1525,61 @@ fn test_filter_only_query_like_semantics_match_zvec() {
         .with_output_fields(vec![]);
     let err = col.query(q).unwrap_err();
     assert_eq!(err.code, StatusCode::InvalidArgument);
-    assert!(err.message.contains("NOT LIKE"));
+    assert!(err.message.contains("syntax error"));
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_query_filter_unsupported_sql_constructs_are_syntax_errors_like_zvec() {
+    let path = temp_dir("filter_unsupported_sql_constructs");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("dummy_vec", DataType::VectorFp32).with_dimension(1))
+        .with_field(FieldSchema::new("name", DataType::String))
+        .with_field(FieldSchema::new("age", DataType::Int32));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    // zvec parity: BETWEEN is not part of the filter grammar.
+    let q = VectorQuery::new("", vec![], 10)
+        .with_filter("age BETWEEN 1 AND 2")
+        .with_output_fields(vec![]);
+    let err = col.query(q).unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(err.message.contains("syntax error"));
+
+    // zvec parity: string concatenation operator `||` is not part of the filter grammar.
+    let q = VectorQuery::new("", vec![], 10)
+        .with_filter("name = 'a' || 'b'")
+        .with_output_fields(vec![]);
+    let err = col.query(q).unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(err.message.contains("syntax error"));
+
+    // zvec parity: compound identifiers (with dot) are rejected.
+    let q = VectorQuery::new("", vec![], 10)
+        .with_filter("t.name = 'x'")
+        .with_output_fields(vec![]);
+    let err = col.query(q).unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(err.message.contains("syntax error"));
+
+    // zvec parity: identifier quoting is not supported.
+    let q = VectorQuery::new("", vec![], 10)
+        .with_filter("`name` = 'x'")
+        .with_output_fields(vec![]);
+    let err = col.query(q).unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(err.message.contains("syntax error"));
+
+    // zvec parity: `==` is not a valid equality operator.
+    let q = VectorQuery::new("", vec![], 10)
+        .with_filter("age == 1")
+        .with_output_fields(vec![]);
+    let err = col.query(q).unwrap_err();
+    assert_eq!(err.code, StatusCode::InvalidArgument);
+    assert!(err.message.contains("syntax error"));
 
     drop(col);
     std::fs::remove_dir_all(&path).ok();
@@ -1226,6 +1589,7 @@ fn test_filter_only_query_like_semantics_match_zvec() {
 fn test_filter_only_query_contain_all_semantics_match_zvec() {
     let path = temp_dir("filter_only_contain_all");
     let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("dummy_vec", DataType::VectorFp32).with_dimension(1))
         .with_field(FieldSchema::new("str_array", DataType::ArrayString))
         .with_field(FieldSchema::new("i32_array", DataType::ArrayInt32))
         .with_field(FieldSchema::new("i64_array", DataType::ArrayInt64))
@@ -1333,11 +1697,51 @@ fn test_filter_only_query_contain_all_semantics_match_zvec() {
 }
 
 #[test]
+fn test_filter_numeric_literals_are_normalized_no_f64_rounding() {
+    let path = temp_dir("filter_normalize_u64");
+
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("dummy_vec", DataType::VectorFp32).with_dimension(1))
+        .with_field(FieldSchema::new("x", DataType::Uint64));
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    // Values around 2^53 to catch precision loss when comparing via f64.
+    let a = 9_007_199_254_740_992u64; // 2^53
+    let b = 9_007_199_254_740_993u64; // 2^53 + 1 (not exactly representable in f64)
+    let c = 9_007_199_254_740_994u64;
+
+    let statuses = col
+        .insert(vec![
+            Doc::new("a").set("x", a),
+            Doc::new("b").set("x", b),
+            Doc::new("c").set("x", c),
+        ])
+        .unwrap();
+    assert!(statuses.iter().all(|s| s.is_ok()));
+
+    fn pks(col: &Collection, filter: &str) -> Vec<String> {
+        let q = VectorQuery::new("", vec![], 10).with_filter(filter).with_output_fields(vec![]);
+        let mut out: Vec<String> = col.query(q).unwrap().iter().map(|d| d.pk.clone()).collect();
+        out.sort();
+        out
+    }
+
+    assert_eq!(pks(&col, "x = 9007199254740993"), vec!["b".to_string()]);
+
+    col.flush().unwrap();
+    assert_eq!(pks(&col, "x = 9007199254740993"), vec!["b".to_string()]);
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
 fn test_filter_only_query_is_null_semantics_match_zvec() {
     use finch_types::{IndexParams, InvertIndexParams};
 
     let path = temp_dir("filter_only_is_null");
     let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("dummy_vec", DataType::VectorFp32).with_dimension(1))
         .with_field(FieldSchema::new("age", DataType::Int32).not_null())
         .with_field(
             FieldSchema::new("optional_age", DataType::Int32)
@@ -1407,6 +1811,7 @@ fn test_filter_only_query_is_null_semantics_match_zvec() {
 fn test_filter_only_query_str_in_and_not_in_semantics_match_zvec() {
     let path = temp_dir("filter_only_str_in_not_in");
     let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("dummy_vec", DataType::VectorFp32).with_dimension(1))
         .with_field(FieldSchema::new("id", DataType::Int64).not_null())
         .with_field(FieldSchema::new("name", DataType::String).not_null());
 
@@ -1472,6 +1877,7 @@ fn test_filter_only_query_str_in_and_not_in_semantics_match_zvec() {
 fn test_filter_only_query_invert_str_in_and_not_in_semantics_match_zvec() {
     let path = temp_dir("filter_only_invert_str_in_not_in");
     let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("dummy_vec", DataType::VectorFp32).with_dimension(1))
         .with_field(FieldSchema::new("id", DataType::Int64).not_null())
         .with_field(
             FieldSchema::new("invert_name", DataType::String)
@@ -1542,7 +1948,9 @@ fn test_filter_only_query_invert_str_in_and_not_in_semantics_match_zvec() {
 #[test]
 fn test_filter_only_query_double_quoted_strings_work() {
     let path = temp_dir("filter_only_double_quote");
-    let schema = CollectionSchema::new("test").with_field(FieldSchema::new("name", DataType::String).not_null());
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("dummy_vec", DataType::VectorFp32).with_dimension(1))
+        .with_field(FieldSchema::new("name", DataType::String).not_null());
 
     let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
 
@@ -1579,6 +1987,7 @@ fn test_filter_only_query_double_quoted_strings_work() {
 fn test_filter_only_query_recall_base_scalar_semantics_match_zvec() {
     let path = temp_dir("filter_only_recall_base");
     let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("dummy_vec", DataType::VectorFp32).with_dimension(1))
         .with_field(FieldSchema::new("id", DataType::Int64).not_null())
         .with_field(
             FieldSchema::new("invert_id", DataType::Int64)
@@ -2063,6 +2472,354 @@ fn test_vector_query_dense_inner_product_score_semantics_match_zvec() {
 }
 
 #[test]
+fn test_vector_column_indexer_style_scores_and_include_vector_across_indexes_like_zvec() {
+    // Port of zvec's `vector_column_indexer_test.cc` at the observable boundary:
+    // - inner-product scores returned as similarity (dot, larger is better),
+    // - duplicate PK upsert replaces prior vector (tombstone semantics),
+    // - `include_vector` round-trips the stored vector values.
+    fn run_case(case_name: &str, index_params: IndexParams) {
+        let path = temp_dir(&format!("vector_column_indexer_{case_name}"));
+        let schema = CollectionSchema::new("test")
+            .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4));
+
+        let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+        col.insert(vec![
+            Doc::new("d1").set("emb", vec![1.0f32, 2.0, 3.0, 0.0]),
+            Doc::new("d2").set("emb", vec![1.0f32, 2000.0, 3.0, 0.0]),
+        ])
+        .unwrap();
+
+        let d2_old_id = col
+            .fetch(vec!["d2".to_string()])
+            .unwrap()
+            .get("d2")
+            .unwrap()
+            .doc_id;
+
+        // zvec's column indexer overwrites by doc_id; Finch overwrites by PK via upsert, producing
+        // a new doc_id and tombstoning the previous version.
+        col.upsert(vec![Doc::new("d2").set("emb", vec![1.0f32, 0.0, 3.0, 0.0])])
+            .unwrap();
+
+        let fetched = col
+            .fetch(vec!["d1".to_string(), "d2".to_string()])
+            .unwrap();
+        let d1_id = fetched.get("d1").unwrap().doc_id;
+        let d2_id = fetched.get("d2").unwrap().doc_id;
+        assert_ne!(d2_old_id, d2_id, "upsert must allocate a new doc_id");
+
+        col.create_index(
+            "emb",
+            index_params.clone(),
+            CreateIndexOptions {
+                rebuild: true,
+                concurrency: None,
+            },
+        )
+        .unwrap();
+        col.flush().unwrap();
+
+        let wants_refiner = index_params.quantize().is_some_and(|q| q != QuantizeType::Undefined);
+
+        let mut qp = QueryParams::default();
+        qp.use_refiner = wants_refiner;
+
+        let mut q = VectorQuery::new("emb", vec![1.0, 2.0, 3.0, 0.0], 10).with_params(qp);
+        q.include_vector = true;
+        q.include_doc_id = true;
+        q.output_fields = None;
+
+        let docs = col.query(q).unwrap();
+        assert_eq!(docs.len(), 2);
+
+        assert_eq!(docs[0].pk, "d1");
+        assert!((docs[0].score - 14.0).abs() < 1e-4, "score={}", docs[0].score);
+        assert_eq!(docs[0].doc_id, d1_id);
+        match docs[0].fields.get("emb") {
+            Some(Value::VecF32(v)) => assert_eq!(v, &vec![1.0, 2.0, 3.0, 0.0]),
+            other => panic!("expected emb VecF32, got {other:?}"),
+        }
+
+        assert_eq!(docs[1].pk, "d2");
+        assert!((docs[1].score - 10.0).abs() < 1e-4, "score={}", docs[1].score);
+        assert_eq!(docs[1].doc_id, d2_id);
+        assert_ne!(docs[0].doc_id, docs[1].doc_id);
+        match docs[1].fields.get("emb") {
+            Some(Value::VecF32(v)) => assert_eq!(v, &vec![1.0, 0.0, 3.0, 0.0]),
+            other => panic!("expected emb VecF32, got {other:?}"),
+        }
+
+        drop(col);
+        std::fs::remove_dir_all(&path).ok();
+    }
+
+    let metric = MetricType::InnerProduct;
+    let quantizes = [
+        QuantizeType::Undefined,
+        QuantizeType::Fp16,
+        QuantizeType::Int8,
+        QuantizeType::Int4,
+    ];
+
+    for q in quantizes {
+        run_case(
+            &format!("flat_{q:?}"),
+            IndexParams::Flat(FlatIndexParams::new(metric).with_quantize(q)),
+        );
+        run_case(
+            &format!("hnsw_{q:?}"),
+            IndexParams::Hnsw(
+                HnswIndexParams::new(metric)
+                    .with_m(10)
+                    .with_ef_construction(100)
+                    .with_quantize(q),
+            ),
+        );
+        run_case(
+            &format!("ivf_{q:?}"),
+            IndexParams::Ivf(
+                IvfIndexParams::new(metric)
+                    .with_n_list(2)
+                    .with_quantize(q),
+            ),
+        );
+    }
+}
+
+#[test]
+fn test_vector_column_indexer_style_fp16_include_vector_like_zvec() {
+    // Mirrors zvec's `DenseDataTypeFP16` behavior (fp16 storage + fetch/search).
+    fn run_case(case_name: &str, index_params: IndexParams) {
+        let path = temp_dir(&format!("vector_column_indexer_fp16_{case_name}"));
+        let schema = CollectionSchema::new("test")
+            .with_field(FieldSchema::new("emb", DataType::VectorFp16).with_dimension(4));
+
+        let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+        // Insert fp32 payloads into an fp16 field (zvec python-style behavior: cast to fp16).
+        col.insert(vec![
+            Doc::new("d1").set("emb", vec![1.0f32, 2.0, 3.0, 0.0]),
+            Doc::new("d2").set("emb", vec![1.0f32, 2000.0, 3.0, 0.0]),
+        ])
+        .unwrap();
+
+        col.upsert(vec![Doc::new("d2").set("emb", vec![1.0f32, 0.0, 3.0, 0.0])])
+            .unwrap();
+
+        col.create_index(
+            "emb",
+            index_params,
+            CreateIndexOptions {
+                rebuild: true,
+                concurrency: None,
+            },
+        )
+        .unwrap();
+        col.flush().unwrap();
+
+        let mut q = VectorQuery::new("emb", vec![1.0, 2.0, 3.0, 0.0], 10);
+        q.include_vector = true;
+        q.include_doc_id = true;
+
+        let docs = col.query(q).unwrap();
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].pk, "d1");
+        assert_eq!(docs[1].pk, "d2");
+        assert!((docs[0].score - 14.0).abs() < 1e-4, "score={}", docs[0].score);
+        assert!((docs[1].score - 10.0).abs() < 1e-4, "score={}", docs[1].score);
+
+        match docs[0].fields.get("emb") {
+            Some(Value::VecF32(v)) => assert_eq!(v, &vec![1.0, 2.0, 3.0, 0.0]),
+            other => panic!("expected emb VecF32, got {other:?}"),
+        }
+        match docs[1].fields.get("emb") {
+            Some(Value::VecF32(v)) => assert_eq!(v, &vec![1.0, 0.0, 3.0, 0.0]),
+            other => panic!("expected emb VecF32, got {other:?}"),
+        }
+
+        drop(col);
+        std::fs::remove_dir_all(&path).ok();
+    }
+
+    let metric = MetricType::InnerProduct;
+    run_case("flat", IndexParams::Flat(FlatIndexParams::new(metric)));
+    run_case(
+        "hnsw",
+        IndexParams::Hnsw(HnswIndexParams::new(metric).with_m(10).with_ef_construction(100)),
+    );
+    run_case("ivf", IndexParams::Ivf(IvfIndexParams::new(metric).with_n_list(2)));
+}
+
+#[test]
+fn test_vector_column_indexer_style_int8_include_vector_like_zvec() {
+    // Mirrors zvec's `DenseDataTypeINT8` behavior at Finch's API boundary.
+    fn run_case(case_name: &str, index_params: IndexParams) {
+        let path = temp_dir(&format!("vector_column_indexer_int8_{case_name}"));
+        let schema = CollectionSchema::new("test")
+            .with_field(FieldSchema::new("emb", DataType::VectorInt8).with_dimension(4));
+
+        let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+        col.insert(vec![
+            Doc::new("d1").set("emb", vec![1i8, 2, 3, 0]),
+            Doc::new("d2").set("emb", vec![1i8, 100, 3, 0]),
+        ])
+        .unwrap();
+
+        col.upsert(vec![Doc::new("d2").set("emb", vec![1i8, 0, 3, 0])])
+            .unwrap();
+
+        col.create_index(
+            "emb",
+            index_params,
+            CreateIndexOptions {
+                rebuild: true,
+                concurrency: None,
+            },
+        )
+        .unwrap();
+        col.flush().unwrap();
+
+        let mut q = VectorQuery::new("emb", vec![1.0, 2.0, 3.0, 0.0], 10);
+        q.include_vector = true;
+        q.include_doc_id = true;
+
+        let docs = col.query(q).unwrap();
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].pk, "d1");
+        assert_eq!(docs[1].pk, "d2");
+        assert!((docs[0].score - 14.0).abs() < 1e-4, "score={}", docs[0].score);
+        assert!((docs[1].score - 10.0).abs() < 1e-4, "score={}", docs[1].score);
+
+        match docs[0].fields.get("emb") {
+            Some(Value::VecF32(v)) => assert_eq!(v, &vec![1.0, 2.0, 3.0, 0.0]),
+            other => panic!("expected emb VecF32, got {other:?}"),
+        }
+        match docs[1].fields.get("emb") {
+            Some(Value::VecF32(v)) => assert_eq!(v, &vec![1.0, 0.0, 3.0, 0.0]),
+            other => panic!("expected emb VecF32, got {other:?}"),
+        }
+
+        drop(col);
+        std::fs::remove_dir_all(&path).ok();
+    }
+
+    let metric = MetricType::InnerProduct;
+    run_case("flat", IndexParams::Flat(FlatIndexParams::new(metric)));
+    run_case(
+        "hnsw",
+        IndexParams::Hnsw(HnswIndexParams::new(metric).with_m(10).with_ef_construction(100)),
+    );
+}
+
+#[test]
+fn test_sparse_vector_column_indexer_style_include_vector_like_zvec() {
+    fn run_case(case_name: &str, index_params: IndexParams) {
+        let path = temp_dir(&format!("vector_column_indexer_sparse_{case_name}"));
+        let schema = CollectionSchema::new("test")
+            .with_field(FieldSchema::new("s", DataType::SparseFp32).with_dimension(8));
+
+        let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+        let q_idx = vec![0u32, 1u32, 2u32];
+        let q_vals = vec![1.0f32, 2.0, 3.0];
+
+        col.insert(vec![
+            Doc::new("d1").set(
+                "s",
+                Value::SparseF32 {
+                    indices: q_idx.clone(),
+                    values: q_vals.clone(),
+                },
+            ),
+            Doc::new("d2").set(
+                "s",
+                Value::SparseF32 {
+                    indices: vec![0u32, 2u32],
+                    values: vec![1.0f32, 3.0],
+                },
+            ),
+        ])
+        .unwrap();
+
+        col.create_index(
+            "s",
+            index_params,
+            CreateIndexOptions {
+                rebuild: true,
+                concurrency: None,
+            },
+        )
+        .unwrap();
+        col.flush().unwrap();
+
+        let mut q = VectorQuery::new("s", Vec::new(), 10);
+        q.sparse_indices = q_idx.clone();
+        q.sparse_values = q_vals.clone();
+        q.include_vector = true;
+        q.include_doc_id = true;
+
+        let docs = col.query(q).unwrap();
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].pk, "d1");
+        assert_eq!(docs[1].pk, "d2");
+        assert!((docs[0].score - 14.0).abs() < 1e-4, "score={}", docs[0].score);
+        assert!((docs[1].score - 10.0).abs() < 1e-4, "score={}", docs[1].score);
+
+        match docs[0].fields.get("s") {
+            Some(Value::SparseF32 { indices, values }) => {
+                assert_eq!(indices, &q_idx);
+                assert_eq!(values, &q_vals);
+            }
+            other => panic!("expected s SparseF32, got {other:?}"),
+        }
+
+        drop(col);
+        std::fs::remove_dir_all(&path).ok();
+    }
+
+    let metric = MetricType::InnerProduct;
+    run_case("flat_sparse", IndexParams::FlatSparse(FlatIndexParams::new(metric)));
+    run_case(
+        "hnsw_sparse",
+        IndexParams::HnswSparse(HnswIndexParams::new(metric).with_m(10).with_ef_construction(100)),
+    );
+}
+
+#[test]
+fn test_int8_query_vector_f32_inputs_are_cast_to_int8_like_zvec() {
+    let path = temp_dir("int8_query_cast");
+    let schema = CollectionSchema::new("test")
+        .with_field(
+            FieldSchema::new("emb", DataType::VectorInt8)
+                .with_dimension(4)
+                .with_index(IndexParams::Flat(FlatIndexParams::new(MetricType::InnerProduct))),
+        );
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    col.insert(vec![
+        Doc::new("d1").set("emb", vec![1i8, 2, 3, 0]),
+        Doc::new("d2").set("emb", vec![1i8, 0, 3, 0]),
+    ])
+    .unwrap();
+    col.flush().unwrap();
+
+    let mut q = VectorQuery::new("emb", vec![1.9f32, 2.1, 3.0, 0.0], 2);
+    q.include_doc_id = true;
+
+    let docs = col.query(q).unwrap();
+    assert_eq!(docs.len(), 2);
+    assert_eq!(docs[0].pk, "d1");
+    // If query floats were not cast to int8, the dot would be 15.1; zvec-style
+    // int8 query semantics require truncation to (1,2,3,0) => dot 14.0.
+    assert!((docs[0].score - 14.0).abs() < 1e-4, "score={}", docs[0].score);
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
 fn test_vector_query_dense_cosine_distance_semantics_match_zvec() {
     let path = temp_dir("vector_dense_cosine_score");
     let schema = CollectionSchema::new("test")
@@ -2100,6 +2857,7 @@ fn test_filter_only_query_forward_and_invert_recall_semantics_match_zvec() {
     let path = temp_dir("filter_only_forward_invert_recall");
 
     let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("dummy_vec", DataType::VectorFp32).with_dimension(1))
         .with_field(FieldSchema::new("id", DataType::Int64).not_null())
         .with_field(
             FieldSchema::new("invert_id", DataType::Int64)
@@ -2845,6 +3603,245 @@ fn test_query_contain_filter_list_size_bound_and_array_op_restrictions() {
 }
 
 #[test]
+fn test_query_array_length_validation_error_messages_match_zvec() {
+    // Mirrors zvec `QueryInfoTest` array_length analyzer cases:
+    // - ArrayLengthNonExistField
+    // - ArrayLengthOnNonArrayField
+    // - ArrayLengthInvalidArgument
+    // - ArrayLengthInvalidOp
+    let path = temp_dir("filter_array_length_validation");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("name", DataType::String))
+        .with_field(FieldSchema::new("tags", DataType::ArrayString));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![Doc::new("a")
+        .set("emb", vec![1.0f32, 0.0, 0.0, 0.0])
+        .set("name", "alice")
+        .set("tags", Value::ArrayString(vec!["red".into(), "small".into()]))])
+    .unwrap();
+
+    let err = col
+        .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter(
+            "array_length(not_exist_field) > 1",
+        ))
+        .unwrap_err();
+    assert!(err.message().contains("array_length argument not found in schema"));
+
+    let err = col
+        .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter(
+            "array_length(name) > 1",
+        ))
+        .unwrap_err();
+    assert!(err.message().contains("array_length only support array"));
+
+    let err = col
+        .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter(
+            "array_length(tags) > '1'",
+        ))
+        .unwrap_err();
+    assert!(err
+        .message()
+        .contains("array_length right side only support integer"));
+
+    // zvec parity: array_length only accepts integer literals (not integer-valued floats).
+    let err = col
+        .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter(
+            "array_length(tags) = 1.0",
+        ))
+        .unwrap_err();
+    assert!(err
+        .message()
+        .contains("array_length right side only support integer"));
+
+    // zvec parity: array_length compares are u32-like; negatives are rejected.
+    let err = col
+        .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter(
+            "array_length(tags) = -1",
+        ))
+        .unwrap_err();
+    assert!(err
+        .message()
+        .contains("array_length right side only support integer"));
+
+    // zvec parity: array_length RHS must be an integer literal token (functions are rejected).
+    let err = col
+        .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter(
+            "array_length(tags) > array_length(tags)",
+        ))
+        .unwrap_err();
+    assert!(err
+        .message()
+        .contains("array_length right side only support integer"));
+
+    let err = col
+        .query(
+            VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10)
+                .with_filter("array_length(tags) like '%'"),
+        )
+        .unwrap_err();
+    assert!(err.message().contains("syntax error"));
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_query_relation_expr_shape_validation_matches_zvec() {
+    let path = temp_dir("filter_relation_expr_shape_validation");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("rank", DataType::Int32))
+        .with_field(FieldSchema::new("name", DataType::String));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![Doc::new("a")
+        .set("emb", vec![1.0f32, 0.0, 0.0, 0.0])
+        .set("rank", 1i32)
+        .set("name", "alice")])
+    .unwrap();
+
+    // zvec parity: relation expr requires identifier on LHS (no `value = field`).
+    let err = col
+        .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("1 = rank"))
+        .unwrap_err();
+    assert!(err.message().contains("syntax error"));
+
+    // zvec parity: RHS cannot be another field identifier (value_expr is CONST or FUNC).
+    let err = col
+        .query(
+            VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10)
+                .with_filter("rank = name"),
+        )
+        .unwrap_err();
+    assert!(err.message().contains("syntax error"));
+
+    // zvec parity: arithmetic operators are not supported in the filter grammar.
+    let err = col
+        .query(
+            VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10)
+                .with_filter("rank = rank + 1"),
+        )
+        .unwrap_err();
+    assert!(err.message().contains("syntax error"));
+
+    // zvec parity: `+` is not part of numeric tokens in the filter grammar.
+    let err = col
+        .query(
+            VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("rank = +1"),
+        )
+        .unwrap_err();
+    assert!(err.message().contains("syntax error"));
+
+    // zvec parity: `- 1` is a syntax error (negative numbers must be a single token: `-1`).
+    let err = col
+        .query(
+            VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("rank = - 1"),
+        )
+        .unwrap_err();
+    assert!(err.message().contains("syntax error"));
+
+    // zvec parity: parentheses are not allowed around values/identifiers in relation exprs.
+    let err = col
+        .query(
+            VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("rank = (1)"),
+        )
+        .unwrap_err();
+    assert!(err.message().contains("syntax error"));
+
+    let err = col
+        .query(
+            VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("(rank) = 1"),
+        )
+        .unwrap_err();
+    assert!(err.message().contains("syntax error"));
+
+    // zvec parity: `-1` is accepted as an integer literal token (even if it doesn't match any rows).
+    let results = col
+        .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("rank = -1"))
+        .unwrap();
+    assert!(results.is_empty());
+
+    // zvec parity: only array_length(...) is supported as a function in relation exprs.
+    let err = col
+        .query(
+            VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10)
+                .with_filter("abs(rank) = 1"),
+        )
+        .unwrap_err();
+    assert!(err.message().contains("Function is not supported. abs"));
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_query_filter_scientific_notation_float_literals_are_supported_like_zvec() {
+    let path = temp_dir("filter_scientific_notation_floats");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("score", DataType::Float64));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![Doc::new("a")
+        .set("emb", vec![1.0f32, 0.0, 0.0, 0.0])
+        .set("score", 1000.0f64)])
+        .unwrap();
+
+    for filter in ["score = 1e3", "score = 1e+3", "score = 1E3", "score = 1E+3"] {
+        let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter(filter);
+        let out = col.query(q).unwrap();
+        assert_eq!(out.len(), 1, "filter={filter}");
+        assert_eq!(out[0].pk, "a");
+    }
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_query_filter_null_literal_and_empty_in_list_are_syntax_errors_like_zvec() {
+    let path = temp_dir("filter_null_and_empty_in");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("rank", DataType::Int32));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+
+    col.insert(vec![Doc::new("a")
+        .set("emb", vec![1.0f32, 0.0, 0.0, 0.0])
+        .set("rank", 1i32)])
+        .unwrap();
+
+    // zvec grammar parity: NULL is not a valid constant in relation expressions.
+    let err = col
+        .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("rank = NULL"))
+        .unwrap_err();
+    assert!(err.message().contains("syntax error"));
+
+    let err = col
+        .query(
+            VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10)
+                .with_filter("rank IN (NULL)"),
+        )
+        .unwrap_err();
+    assert!(err.message().contains("syntax error"));
+
+    // zvec grammar parity: `IN ()` is a syntax error.
+    let err = col
+        .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("rank IN ()"))
+        .unwrap_err();
+    assert!(err.message().contains("syntax error"));
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
 fn test_query_with_like_wildcards() {
     let path = temp_dir("filter_like");
     let schema = CollectionSchema::new("test")
@@ -3195,6 +4192,65 @@ fn test_group_by_query() {
     assert_eq!(results[1].docs.len(), 2);
     assert_eq!(results[1].docs[0].pk, "d3");
     assert_eq!(results[1].docs[1].pk, "d4");
+
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_group_by_validation_matches_zvec() {
+    let path = temp_dir("group_by_validation");
+    let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
+        .with_field(FieldSchema::new("category", DataType::String))
+        .with_field(FieldSchema::new("tags", DataType::ArrayString));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    col.insert(vec![Doc::new("d1")
+        .set("emb", vec![1.0f32, 0.0, 0.0, 0.0])
+        .set("category", "A")
+        .set("tags", vec!["x".to_string()])])
+        .unwrap();
+
+    // Missing vector query.
+    let group_query = GroupByVectorQuery {
+        base: VectorQuery::new("", Vec::new(), 10).with_filter("category = 'A'"),
+        group_by_field: "category".to_string(),
+        group_count: 1,
+        group_topk: 1,
+    };
+    let err = col.group_by_query(group_query).unwrap_err();
+    assert!(err.message.contains("group by should has vector query"));
+
+    // Missing group-by field.
+    let group_query = GroupByVectorQuery {
+        base: VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10),
+        group_by_field: "missing".to_string(),
+        group_count: 1,
+        group_topk: 1,
+    };
+    let err = col.group_by_query(group_query).unwrap_err();
+    assert!(err.message.contains("not defined in schema"));
+
+    // Array group-by field is rejected.
+    let group_query = GroupByVectorQuery {
+        base: VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10),
+        group_by_field: "tags".to_string(),
+        group_count: 1,
+        group_topk: 1,
+    };
+    let err = col.group_by_query(group_query).unwrap_err();
+    assert!(err.message.contains("group by fields should not be array data type"));
+
+    // Vector group-by field is treated as "not defined in schema" (zvec analyzer behavior).
+    let group_query = GroupByVectorQuery {
+        base: VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10),
+        group_by_field: "emb".to_string(),
+        group_count: 1,
+        group_topk: 1,
+    };
+    let err = col.group_by_query(group_query).unwrap_err();
+    assert!(err.message.contains("not defined in schema"));
 
     drop(col);
     std::fs::remove_dir_all(&path).ok();
@@ -3577,6 +4633,7 @@ fn test_sql_filter_allows_keyword_field_names_like_zvec() {
     let path = temp_dir("keyword_fields_filter");
 
     let schema = CollectionSchema::new("test")
+        .with_field(FieldSchema::new("dummy_vec", DataType::VectorFp32).with_dimension(1))
         .with_field(FieldSchema::new("and", DataType::Int64))
         .with_field(FieldSchema::new("or", DataType::String))
         .with_field(FieldSchema::new("select", DataType::Int64));

@@ -164,26 +164,13 @@ impl StorageSegment for MemStorage {
 /// Memory-mapped file storage (read-only after open)
 pub struct MmapStorage {
     base_path: PathBuf,
-    maps: HashMap<String, Mmap>,
 }
 
 impl MmapStorage {
     pub fn open(base_path: impl AsRef<Path>) -> ZResult<Self> {
         Ok(MmapStorage {
             base_path: base_path.as_ref().to_path_buf(),
-            maps: HashMap::new(),
         })
-    }
-
-    fn load_segment(&mut self, segment_id: &str) -> ZResult<()> {
-        if self.maps.contains_key(segment_id) {
-            return Ok(());
-        }
-        let path = self.base_path.join(segment_id);
-        let file = fs::File::open(&path).map_err(|e| Status::io_error(e.to_string()))?;
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| Status::io_error(e.to_string()))?;
-        self.maps.insert(segment_id.to_string(), mmap);
-        Ok(())
     }
 }
 
@@ -191,9 +178,6 @@ impl StorageSegment for MmapStorage {
     fn read(&self, segment_id: &str) -> ZResult<Vec<u8>> {
         // For mmap, we return a copy. True zero-copy would need different API.
         let path = self.base_path.join(segment_id);
-        if let Some(mmap) = self.maps.get(segment_id) {
-            return Ok(mmap.to_vec());
-        }
         let file = fs::File::open(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 Status::not_found(format!("segment '{}' not found", segment_id))

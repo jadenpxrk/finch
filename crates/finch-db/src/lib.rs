@@ -8,6 +8,7 @@ pub mod version;
 pub mod collection;
 pub mod config;
 mod ddl_expr;
+mod wal;
 
 pub use collection::Collection;
 pub use config::{init_logging, initialize_global_config, global_config, ensure_rayon_initialized};

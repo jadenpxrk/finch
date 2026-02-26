@@ -582,7 +582,6 @@ pub struct PyVectorQuery {
     pub inner: finch_types::VectorQuery,
     // Extra caches for zvec-like set_vector/get_vector round-trips.
     dense_i8: Option<Vec<i8>>,
-    dense_i16: Option<Vec<i16>>,
     dense_f64: Option<Vec<f64>>,
 }
 
@@ -607,7 +606,6 @@ impl PyVectorQuery {
                 query_params: finch_types::QueryParams::default(),
             },
             dense_i8: None,
-            dense_i16: None,
             dense_f64: None,
         }
     }
@@ -631,7 +629,6 @@ impl PyVectorQuery {
                 query_params: finch_types::QueryParams::default(),
             },
             dense_i8: None,
-            dense_i16: None,
             dense_f64: None,
         }
     }
@@ -655,7 +652,6 @@ impl PyVectorQuery {
                 query_params: finch_types::QueryParams::default(),
             },
             dense_i8: None,
-            dense_i16: None,
             dense_f64: None,
         }
     }
@@ -694,7 +690,6 @@ impl PyVectorQuery {
         use finch_types::DataType as D;
 
         self.dense_i8 = None;
-        self.dense_i16 = None;
         self.dense_f64 = None;
         self.inner.query_vector_u32.clear();
         self.inner.query_vector_u64.clear();
@@ -702,6 +697,13 @@ impl PyVectorQuery {
         self.inner.sparse_values.clear();
 
         let dt = schema.inner.data_type;
+        if !dt.is_vector() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "Unsupported vector field type for field: {}",
+                schema.inner.name
+            )));
+        }
+
         let v = if value.hasattr("tolist")? {
             value.call_method0("tolist")?
         } else {
@@ -709,14 +711,6 @@ impl PyVectorQuery {
         };
 
         match dt {
-            D::VectorBinary32 => {
-                self.inner.query_vector.clear();
-                self.inner.query_vector_u32 = v.extract::<Vec<u32>>()?;
-            }
-            D::VectorBinary64 => {
-                self.inner.query_vector.clear();
-                self.inner.query_vector_u64 = v.extract::<Vec<u64>>()?;
-            }
             D::SparseFp32 | D::SparseFp16 => {
                 self.inner.query_vector.clear();
                 let dict = v.downcast::<PyDict>()?;
@@ -761,21 +755,11 @@ impl PyVectorQuery {
                 self.dense_i8 = Some(out.clone());
                 self.inner.query_vector = out.into_iter().map(|x| x as f32).collect();
             }
-            D::VectorInt16 => {
-                let raw: Vec<i64> = v.extract()?;
-                let mut out: Vec<i16> = Vec::with_capacity(raw.len());
-                for x in raw {
-                    out.push(i16::try_from(x).map_err(|_| {
-                        pyo3::exceptions::PyValueError::new_err("int16 out of range")
-                    })?);
-                }
-                self.dense_i16 = Some(out.clone());
-                self.inner.query_vector = out.into_iter().map(|x| x as f32).collect();
-            }
             _ => {
-                // Best-effort: accept list/array-like numeric input.
-                let raw: Vec<f64> = v.extract()?;
-                self.inner.query_vector = raw.into_iter().map(|x| x as f32).collect();
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "Unsupported dense vector type for ndarray input: {}",
+                    dt as u32
+                )));
             }
         }
         Ok(())
@@ -784,9 +768,13 @@ impl PyVectorQuery {
     fn get_vector(&self, py: Python<'_>, schema: &PyFieldSchema) -> PyResult<PyObject> {
         use finch_types::DataType as D;
         let dt = schema.inner.data_type;
+        if !dt.is_vector() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "Unsupported vector field type for field: {}",
+                schema.inner.name
+            )));
+        }
         match dt {
-            D::VectorBinary32 => Ok(self.inner.query_vector_u32.clone().into_py(py)),
-            D::VectorBinary64 => Ok(self.inner.query_vector_u64.clone().into_py(py)),
             D::SparseFp32 | D::SparseFp16 => {
                 let d = PyDict::new_bound(py);
                 for (i, v) in self.inner.sparse_indices.iter().zip(self.inner.sparse_values.iter()) {
@@ -806,19 +794,23 @@ impl PyVectorQuery {
                 }
                 Ok(self.inner.query_vector.iter().map(|x| *x as i64).collect::<Vec<_>>().into_py(py))
             }
-            D::VectorInt16 => {
-                if let Some(v) = &self.dense_i16 {
-                    return Ok(v.iter().map(|x| *x as i64).collect::<Vec<_>>().into_py(py));
-                }
-                Ok(self.inner.query_vector.iter().map(|x| *x as i64).collect::<Vec<_>>().into_py(py))
-            }
-            _ => Ok(self.inner.query_vector.iter().map(|x| *x as f64).collect::<Vec<_>>().into_py(py)),
+            D::VectorFp16 | D::VectorFp32 => Ok(
+                self.inner
+                    .query_vector
+                    .iter()
+                    .map(|x| *x as f64)
+                    .collect::<Vec<_>>()
+                    .into_py(py),
+            ),
+            _ => Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "Unsupported dense vector type for get_vector: {}",
+                dt as u32
+            ))),
         }
     }
 
     fn set_sparse(&mut self, indices: Vec<u32>, values: Vec<f32>) {
         self.dense_i8 = None;
-        self.dense_i16 = None;
         self.dense_f64 = None;
         self.inner.sparse_indices = indices;
         self.inner.sparse_values = values;
@@ -826,7 +818,6 @@ impl PyVectorQuery {
 
     fn set_query_vector_u32(&mut self, v: Vec<u32>) {
         self.dense_i8 = None;
-        self.dense_i16 = None;
         self.dense_f64 = None;
         self.inner.query_vector.clear();
         self.inner.query_vector_u64.clear();
@@ -835,7 +826,6 @@ impl PyVectorQuery {
 
     fn set_query_vector_u64(&mut self, v: Vec<u64>) {
         self.dense_i8 = None;
-        self.dense_i16 = None;
         self.dense_f64 = None;
         self.inner.query_vector.clear();
         self.inner.query_vector_u32.clear();
@@ -997,7 +987,6 @@ impl PyVectorQuery {
         ) = state.extract()?;
 
         self.dense_i8 = None;
-        self.dense_i16 = None;
         self.dense_f64 = None;
 
         self.inner.field_name = field_name;

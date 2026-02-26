@@ -47,7 +47,6 @@ class HnswIndexParam:
     metric_type: MetricType
     m: int
     ef_construction: int
-    scaling_factor: int
     quantize_type: QuantizeType
     def __init__(
         self,
@@ -55,7 +54,6 @@ class HnswIndexParam:
         metric_type: Optional[MetricType] = ...,
         m: int = ...,
         ef_construction: int = ...,
-        scaling_factor: int = ...,
         quantize: Optional[QuantizeType] = ...,
         quantize_type: Optional[QuantizeType] = ...,
     ) -> None: ...
@@ -90,7 +88,6 @@ class IVFIndexParam:
         n_list: int = ...,
         n_iters: int = ...,
         use_soar: bool = ...,
-        l1_index: Any = ...,
         quantize: Optional[QuantizeType] = ...,
         quantize_type: Optional[QuantizeType] = ...,
     ) -> None: ...
@@ -135,4 +132,3 @@ SegmentOption: ClassVar[type[CollectionOption]]
 
 # Backward/bench compatibility alias.
 IvfIndexParam: ClassVar[type[IVFIndexParam]]
-
