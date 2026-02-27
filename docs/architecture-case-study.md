@@ -1180,6 +1180,90 @@ This matches the spirit of zvec’s `lexer error [...]`/`syntax error [...]` spl
 
 Added `test_parse_filter_unterminated_strings_and_comments_are_rejected_like_zvec` to `crates/finch-db/src/sqlengine/parser.rs`.
 
+## 6.41) Case Study: Full zvec SQL `SELECT` — Why Finch Uses a Custom Parser (Not `sqlparser`)
+
+### Problem statement
+
+zvec’s SQL surface is not “general SQL”. It is a narrow, zvec-specific subset driven by an ANTLR lexer/parser:
+
+- `SELECT ... FROM ... WHERE ... ORDER BY ... LIMIT ...`
+- a `VECTOR` token (`[1,2,3]`) and `matrix` form (`[[...],[...]]`) exist in the grammar
+- comments are lexed and ignored
+- a vector condition has an **explicit semantic constraint**: it must not have an `OR` ancestor
+
+`sqlparser` can parse some of this, but:
+
+- it does **not** understand zvec’s `VECTOR` / matrix literals as first-class tokens
+- it does not match zvec’s tokenization choices (keyword-vs-identifier handling, C-style string escapes, etc.)
+- its error messages and accepted syntax vary by version/dialect, which is the opposite of what we want for long-lived parity
+
+### Decision
+
+Finch implements a small Rust-native tokenizer + recursive-descent parser for the **zvec SQL subset** in:
+
+- `crates/finch-db/src/sqlengine/query.rs`
+
+Key properties:
+
+- **Stable failure mode:** lex/parse errors surface as a stable `syntax error`.
+- **Grammar fidelity:** matches zvec’s `SQLLexer.g4` / `SQLParser.g4` shape for `SELECT`.
+- **Keyword-as-identifier parity:** zvec’s `regular_id` permits certain keywords (e.g. `OR`, `SELECT`, `WHERE`, `LIMIT`) to appear in identifier positions. Finch models this the same way: the lexer still recognizes keywords, but the parser can accept them as identifiers depending on context and preserves the *original* source spelling for schema matching.
+- **Vector-condition rule:** `LogicExpr::split_vector_condition()` enforces “no `OR` ancestor” and returns:
+  - optional `VectorCond` (`<vector_field> = [..]`)
+  - remaining scalar predicate as a zvec-style filter string
+
+Execution reuses Finch’s existing filter engine for the scalar remainder (so we don’t fork semantics).
+
+Current limitations (explicitly enforced for stable behavior):
+
+- Matrix query vectors (`field = [[...],[...]]`) are parsed (for grammar fidelity) but currently rejected at execution time with `UNIMPLEMENTED`, because zvec’s public behavior for matrix-in-SQL is not clearly specified and Finch does not want to guess semantics.
+
+### Validation
+
+Added unit tests in `crates/finch-db/src/sqlengine/query.rs` and end-to-end coverage in `crates/finch-db/tests/integration_test.rs`.
+
+## 6.42) Case Study: System/Internal Columns — `_zvec_uid_`, `_zvec_row_id_`, `_zvec_g_doc_id_`
+
+### Problem statement
+
+zvec treats a few “system columns” as always-present metadata that can be referenced in filters and queries:
+
+- `_zvec_uid_` (primary key)
+- `_zvec_row_id_` (segment-local row id)
+- `_zvec_g_doc_id_` (global doc id)
+
+Finch stores primary key and global doc id as dedicated fields on `Doc` (`pk`, `doc_id`) and does not persist a `_zvec_row_id_` column.
+
+### Decision
+
+Finch models zvec system columns as **virtual columns** at the query/filter boundary:
+
+1) **Schema reservation**
+   - `finch-types` rejects user-defined fields named:
+     - `_zvec_uid_`, `_zvec_row_id_`, `_zvec_g_doc_id_`
+     - any `__*` column (reserved for Arrow IPC storage like `__doc_id__`, `__pk__`, and vector payload columns)
+
+2) **Filter semantics**
+   - `crates/finch-db/src/sqlengine/parser.rs` validation/normalization treats the system columns as typed fields:
+     - `_zvec_uid_` → `STRING`
+     - `_zvec_row_id_`, `_zvec_g_doc_id_` → `UINT64`
+   - `crates/finch-db/src/sqlengine/executor.rs` evaluates them without needing them in `doc.fields`.
+   - `_zvec_row_id_` is computed as `doc_id - row_id_base` where `row_id_base` is the owning segment’s `min_doc_id`.
+     - persisted segments pass `Some(seg.min_doc_id)`
+     - writing segment passes `Some(writing.min_doc_id)`
+
+3) **SQL projection**
+   - `Collection::query_sql()` injects requested system columns into `doc.fields` *after* running the base query, so projection rules don’t accidentally drop them.
+   - `Collection::query()` supports selecting `_zvec_*` system columns via `VectorQuery.output_fields` as well, using the same post-projection injection strategy.
+
+### Validation
+
+Added end-to-end tests in `crates/finch-db/tests/integration_test.rs`:
+
+- reserved-name rejection
+- `_zvec_*` system columns in filter-only queries
+- `_zvec_*` projection via SQL `SELECT`
+
 ## 9) “Index of the Indexes”: zvec ↔ Finch mapping
 
 This table is a quick mental map for “where a concept lives”:

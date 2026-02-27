@@ -1276,7 +1276,6 @@ impl WritingSegment {
         }
 
         let row_id_base = Some(self.min_doc_id.load(Ordering::Relaxed));
-        let row_id_base = Some(self.min_doc_id.load(Ordering::Relaxed));
         Ok(idx.search(query, topk, |doc_id| {
             if delete_bitmap.contains(doc_id) {
                 return false;
@@ -1462,6 +1461,7 @@ impl WritingSegment {
             }));
         }
 
+        let row_id_base = Some(self.min_doc_id.load(Ordering::Relaxed));
         Ok(idx.search(query, topk, |doc_id| {
             if delete_bitmap.contains(doc_id) {
                 return false;
