@@ -107,6 +107,24 @@ pub fn distance_to_quantized(
     dim: usize,
     quantize: QuantizeType,
 ) -> f32 {
+    let q_sq_norm = if matches!(metric, MetricType::Cosine | MetricType::MipsL2) {
+        query.iter().take(dim).map(|v| v * v).sum::<f32>()
+    } else {
+        0.0
+    };
+    distance_to_quantized_with_query_sq_norm(metric, query, q_sq_norm, data, dim, quantize)
+}
+
+/// Like `distance_to_quantized`, but allows callers to precompute `query_sq_norm`
+/// (sum of squares over the first `dim` elements) to avoid O(dim) work per candidate.
+pub fn distance_to_quantized_with_query_sq_norm(
+    metric: MetricType,
+    query: &[f32],
+    query_sq_norm: f32,
+    data: &[u8],
+    dim: usize,
+    quantize: QuantizeType,
+) -> f32 {
     match metric {
         MetricType::InnerProduct => {
             let mut dot = 0.0f32;
@@ -118,10 +136,7 @@ pub fn distance_to_quantized(
         MetricType::Cosine => {
             let mut dot = 0.0f32;
             let mut norm_x = 0.0f32;
-            let mut norm_q = 0.0f32;
-            for &v in query.iter().take(dim) {
-                norm_q += v * v;
-            }
+            let norm_q = query_sq_norm;
             accumulate_quantized(dim, quantize, data, |i, x| {
                 dot += x * query[i];
                 norm_x += x * x;
@@ -133,7 +148,20 @@ pub fn distance_to_quantized(
                 1.0 - (dot / denom)
             }
         }
-        MetricType::L2 | MetricType::Undefined | MetricType::MipsL2 | MetricType::Hamming => {
+        MetricType::MipsL2 => {
+            // zvec parity: localized spherical injection (e2=0.0)
+            //   dist = 2 - 2 * ip(a,b) / max(||a||^2, ||b||^2)
+            let mut dot = 0.0f32;
+            let mut norm_x = 0.0f32;
+            let norm_q = query_sq_norm;
+            accumulate_quantized(dim, quantize, data, |i, x| {
+                dot += x * query[i];
+                norm_x += x * x;
+            });
+            let denom = norm_x.max(norm_q);
+            2.0 - 2.0 * dot / denom
+        }
+        MetricType::L2 | MetricType::Undefined | MetricType::Hamming => {
             // Hamming doesn't really make sense for these encodings; treat it as L2.
             let mut sum = 0.0f32;
             accumulate_quantized(dim, quantize, data, |i, x| {
@@ -520,5 +548,39 @@ impl Reformer for NullReformer {
             std::slice::from_raw_parts(input.as_ptr() as *const f32, dim * n)
         };
         floats.to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use half::f16;
+
+    #[test]
+    fn test_distance_to_quantized_mips_l2_matches_zvec_localized_spherical_injection() {
+        let query = vec![1.0f32, 2.0];
+        let v = vec![3.0f32, 4.0];
+
+        // Encode `v` as fp16 bytes (exact for these small integers).
+        let mut bytes = Vec::new();
+        for x in v.iter() {
+            bytes.extend_from_slice(&f16::from_f32(*x).to_bits().to_le_bytes());
+        }
+
+        let ip = 1.0f32 * 3.0 + 2.0 * 4.0;
+        let u2 = 3.0f32 * 3.0 + 4.0 * 4.0;
+        let v2 = 1.0f32 * 1.0 + 2.0 * 2.0;
+        let expected = 2.0 - 2.0 * ip / u2.max(v2);
+
+        let q2 = query.iter().map(|x| x * x).sum::<f32>();
+        let got = distance_to_quantized_with_query_sq_norm(
+            MetricType::MipsL2,
+            &query,
+            q2,
+            &bytes,
+            2,
+            QuantizeType::Fp16,
+        );
+        assert!((got - expected).abs() < 1e-6, "got={got} expected={expected}");
     }
 }

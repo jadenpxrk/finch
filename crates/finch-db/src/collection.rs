@@ -29,12 +29,15 @@ use crate::sqlengine::parser::{
     FilterExpr, enforce_max_filter_terms, parse_filter, rewrite_for_zvec_parity, validate_filter_expr,
 };
 use crate::sqlengine::executor::DocFilterEvaluator;
-use crate::sqlengine::query::{SelectItem as SqlSelectItem, SqlSelect, VectorLiteral as SqlVectorLiteral};
+use crate::sqlengine::query::{
+    CmpOp, LogicExpr, RelExpr, SelectItem as SqlSelectItem, SqlSelect, ValueExpr,
+    VectorLiteral as SqlVectorLiteral,
+};
 use crate::ddl_expr::{bind_expression, parse_expression, BoundExpr};
 use finch_storage::MmapForwardStore;
 use crate::wal::{Wal, WalEntry, WalOp};
 use finch_types::system_columns::is_zvec_system_column;
-use finch_types::{ZVEC_GLOBAL_DOC_ID, ZVEC_LOCAL_ROW_ID, ZVEC_USER_ID};
+use finch_types::{ZVEC_GLOBAL_DOC_ID, ZVEC_LOCAL_ROW_ID, ZVEC_SCORE, ZVEC_USER_ID};
 
 // zvec parity: only rebuild (drop deleted docs) during optimize when the
 // delete ratio is large enough.
@@ -165,6 +168,52 @@ fn validate_collection_path(path: &Path) -> ZResult<()> {
 }
 
 fn parse_vector_literal_f32(lit: &str) -> ZResult<Vec<f32>> {
+    fn is_zvec_vector_number_token(t: &str) -> bool {
+        // zvec lexer parity: VECTOR token is built from:
+        // - MINUS_SIGN
+        // - UNSIGNED_INTEGER_FRAGMENT ([0-9]+)
+        // - FLOAT_FRAGMENT (UNSIGNED_INTEGER* '.'? UNSIGNED_INTEGER+)
+        //
+        // This means:
+        // - no '+' sign
+        // - no exponent
+        // - '.' must have digits after it (disallow `1.` / `-.`)
+        // - either digits, or digits '.' digits, or '.' digits, with optional leading '-'
+        let t = t.trim();
+        if t.is_empty() {
+            return false;
+        }
+        if t.starts_with('+') {
+            return false;
+        }
+        if t.bytes().any(|b| matches!(b, b'e' | b'E' | b'd' | b'D' | b'f' | b'F')) {
+            return false;
+        }
+
+        let t = t.strip_prefix('-').unwrap_or(t);
+        if t.is_empty() {
+            return false;
+        }
+        let dot_count = t.bytes().filter(|b| *b == b'.').count();
+        if dot_count > 1 {
+            return false;
+        }
+        if dot_count == 0 {
+            return t.bytes().all(|b| b.is_ascii_digit());
+        }
+        let (left, right) = t.split_once('.').unwrap_or(("", ""));
+        if right.is_empty() {
+            return false;
+        }
+        if !right.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if !left.is_empty() && !left.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        true
+    }
+
     let s = lit.trim();
     if !s.starts_with('[') || !s.ends_with(']') {
         return Err(Status::invalid_argument("vector format error"));
@@ -180,7 +229,74 @@ fn parse_vector_literal_f32(lit: &str) -> ZResult<Vec<f32>> {
         if t.is_empty() {
             return Err(Status::invalid_argument("vector format error"));
         }
+        if !is_zvec_vector_number_token(t) {
+            return Err(Status::invalid_argument("vector format error"));
+        }
         let v: f32 = t.parse().map_err(|_| Status::invalid_argument("vector format error"))?;
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn parse_vector_literal_u32(lit: &str) -> ZResult<Vec<u32>> {
+    let s = lit.trim();
+    if !s.starts_with('[') || !s.ends_with(']') {
+        return Err(Status::invalid_argument("vector format error"));
+    }
+    let inner = &s[1..s.len().saturating_sub(1)];
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Err(Status::invalid_argument("vector format error"));
+    }
+    let mut out: Vec<u32> = Vec::new();
+    for part in inner.split(',') {
+        let t = part.trim();
+        if t.is_empty() {
+            return Err(Status::invalid_argument("vector format error"));
+        }
+        // zvec lexer parity: VECTOR disallows '+', exponent, and requires digits.
+        // For u32 payloads, additionally disallow '-' and '.'.
+        if t.starts_with('+') || t.starts_with('-') {
+            return Err(Status::invalid_argument("vector format error"));
+        }
+        if t.bytes().any(|b| matches!(b, b'.' | b'e' | b'E' | b'd' | b'D' | b'f' | b'F')) {
+            return Err(Status::invalid_argument("vector format error"));
+        }
+        if !t.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Status::invalid_argument("vector format error"));
+        }
+        let v: u32 = t.parse().map_err(|_| Status::invalid_argument("vector format error"))?;
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn parse_vector_literal_u64(lit: &str) -> ZResult<Vec<u64>> {
+    let s = lit.trim();
+    if !s.starts_with('[') || !s.ends_with(']') {
+        return Err(Status::invalid_argument("vector format error"));
+    }
+    let inner = &s[1..s.len().saturating_sub(1)];
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Err(Status::invalid_argument("vector format error"));
+    }
+    let mut out: Vec<u64> = Vec::new();
+    for part in inner.split(',') {
+        let t = part.trim();
+        if t.is_empty() {
+            return Err(Status::invalid_argument("vector format error"));
+        }
+        if t.starts_with('+') || t.starts_with('-') {
+            return Err(Status::invalid_argument("vector format error"));
+        }
+        if t.bytes().any(|b| matches!(b, b'.' | b'e' | b'E' | b'd' | b'D' | b'f' | b'F')) {
+            return Err(Status::invalid_argument("vector format error"));
+        }
+        if !t.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Status::invalid_argument("vector format error"));
+        }
+        let v: u64 = t.parse().map_err(|_| Status::invalid_argument("vector format error"))?;
         out.push(v);
     }
     Ok(out)
@@ -1035,9 +1151,11 @@ impl Collection {
     /// `SELECT <fields|*> FROM <table> [WHERE <expr>] [ORDER BY ...] [LIMIT n]`
     ///
     /// Notes:
-    /// - `ORDER BY` is parsed but currently not applied (matches zvec's current planner behavior).
+    /// - `ORDER BY` is applied to the returned result set (after vector recall, if any).
     /// - Vector search is supported via a single vector condition in WHERE:
-    ///   `<vector_field> = [1,2,3]`, which must not be under an `OR` ancestor.
+    ///   `<vector_field> = [1,2,3]` (or `[[1,2,3]]`), which must not be under an `OR` ancestor.
+    ///   Multi-row matrix literals (e.g. `[[...],[...]]`) are interpreted as a single
+    ///   flattened query vector by concatenating the inner vectors (row-major).
     pub fn query_sql(&self, sql: &str) -> ZResult<Vec<Arc<Doc>>> {
         const DEFAULT_TOPN: usize = 20; // zvec QueryAnalyzer::DEFAULT_TOPN
 
@@ -1053,12 +1171,216 @@ impl Collection {
             )));
         }
 
-        let topk = select.limit.map(|v| v as usize).unwrap_or(DEFAULT_TOPN);
+        let topk = match select.limit {
+            Some(n) if n > 0 => n as usize,
+            _ => DEFAULT_TOPN,
+        };
 
         // ── WHERE: split vector condition vs scalar filter ──────────────────
+        fn split_vector_condition_with_schema(
+            expr: LogicExpr,
+            schema: &CollectionSchema,
+        ) -> ZResult<(Option<crate::sqlengine::query::VectorCond>, Option<LogicExpr>)> {
+            fn field_is_vector(schema: &CollectionSchema, field: &str) -> bool {
+                schema
+                    .get_field(field)
+                    .is_some_and(|fs| fs.data_type.is_vector())
+            }
+
+            fn field_exists(schema: &CollectionSchema, field: &str) -> bool {
+                schema.get_field(field).is_some()
+            }
+
+            fn is_vector_lit(v: &ValueExpr) -> bool {
+                matches!(v, ValueExpr::VectorLiteral(_) | ValueExpr::MatrixLiteral(_))
+            }
+
+            fn invalid_more_than_one(first: &str, second: &str) -> Status {
+                // zvec parity: SearchCondCheckWalker::relation_expr_check(...)
+                // "more than one vector search is not supported."
+                Status::invalid_argument(format!(
+                    "more than one vector search is not supported. {first} {second}"
+                ))
+            }
+
+            fn remove(
+                expr: LogicExpr,
+                schema: &CollectionSchema,
+                or_ancestor: bool,
+                first_vector_text: &mut Option<String>,
+            ) -> ZResult<(Option<crate::sqlengine::query::VectorCond>, Option<LogicExpr>)> {
+                match expr {
+                    LogicExpr::Or(a, b) => {
+                        // Children are under an OR ancestor.
+                        let (va, ra) = remove(*a, schema, true, first_vector_text)?;
+                        let (vb, rb) = remove(*b, schema, true, first_vector_text)?;
+                        // Any vector condition under OR is invalid.
+                        if va.is_some() || vb.is_some() {
+                            return Err(Status::invalid_argument(
+                                "vector condition must NOT be OR ancestor.",
+                            ));
+                        }
+                        let rem = match (ra, rb) {
+                            (None, None) => None,
+                            (Some(x), None) | (None, Some(x)) => Some(x),
+                            (Some(x), Some(y)) => Some(LogicExpr::Or(Box::new(x), Box::new(y))),
+                        };
+                        Ok((None, rem))
+                    }
+                    LogicExpr::And(a, b) => {
+                        let (va, ra) = remove(*a, schema, or_ancestor, first_vector_text)?;
+                        let (vb, rb) = remove(*b, schema, or_ancestor, first_vector_text)?;
+
+                        if let (Some(v1), Some(v2)) = (va.as_ref(), vb.as_ref()) {
+                            return Err(invalid_more_than_one(
+                                first_vector_text
+                                    .as_deref()
+                                    .unwrap_or(v1.field.as_str()),
+                                v2.field.as_str(),
+                            ));
+                        }
+                        let v = va.or(vb);
+                        let rem = match (ra, rb) {
+                            (None, None) => None,
+                            (Some(x), None) | (None, Some(x)) => Some(x),
+                            (Some(x), Some(y)) => Some(LogicExpr::And(Box::new(x), Box::new(y))),
+                        };
+                        Ok((v, rem))
+                    }
+                    LogicExpr::Rel(rel) => {
+                        let rel_text = rel.to_filter_string();
+                        match &rel {
+                            RelExpr::Compare { lhs, op, rhs } => {
+                                // zvec parity: vector conditions are recognized by vector-field
+                                // schema + '='. Reject misuse early so we never forward a VECTOR
+                                // literal into the scalar filter parser (which can't parse it).
+                                if let ValueExpr::Ident(field) = lhs {
+                                    if field_is_vector(schema, field.as_str()) {
+                                        if or_ancestor {
+                                            return Err(Status::invalid_argument(
+                                                "vector condition must NOT be OR ancestor.",
+                                            ));
+                                        }
+                                        if *op != CmpOp::Eq {
+                                            return Err(Status::invalid_argument(format!(
+                                                "vector field only support EQ. {}",
+                                                rel_text
+                                            )));
+                                        }
+                                        match rhs {
+                                            ValueExpr::VectorLiteral(v) => {
+                                                first_vector_text
+                                                    .get_or_insert_with(|| rel_text.clone());
+                                                return Ok((
+                                                    Some(crate::sqlengine::query::VectorCond {
+                                                        field: field.clone(),
+                                                        literal:
+                                                            crate::sqlengine::query::VectorLiteral::Vector(
+                                                                v.clone(),
+                                                            ),
+                                                    }),
+                                                    None,
+                                                ));
+                                            }
+                                            ValueExpr::MatrixLiteral(rows) => {
+                                                first_vector_text
+                                                    .get_or_insert_with(|| rel_text.clone());
+                                                return Ok((
+                                                    Some(crate::sqlengine::query::VectorCond {
+                                                        field: field.clone(),
+                                                        literal:
+                                                            crate::sqlengine::query::VectorLiteral::Matrix(
+                                                                rows.clone(),
+                                                            ),
+                                                    }),
+                                                    None,
+                                                ));
+                                            }
+                                            _ => {
+                                                return Err(Status::invalid_argument(
+                                                    "invalid vector value node.",
+                                                ));
+                                            }
+                                        }
+                                    }
+
+                                    // Non-vector field compared to VECTOR/MATRIX literal:
+                                    if is_vector_lit(rhs) {
+                                        if field_exists(schema, field.as_str()) {
+                                            return Err(Status::invalid_argument(format!(
+                                                "field type and value type not match in relation expr. {}",
+                                                rel_text
+                                            )));
+                                        }
+                                        return Err(Status::invalid_argument(format!(
+                                            "vector vector not supported for schema free field in relation expr: {}",
+                                            rel_text
+                                        )));
+                                    }
+                                } else if is_vector_lit(rhs) {
+                                    // Should never happen with zvec grammar (lhs must be ID or function call).
+                                    return Err(Status::invalid_argument(format!(
+                                        "left side in relation expr must be single field name or function call. {}",
+                                        rel_text
+                                    )));
+                                }
+                            }
+                            RelExpr::Like { field, pattern } => {
+                                // zvec parity: LIKE only supports string patterns. If someone
+                                // writes `name LIKE [1,2]`, zvec returns an error during LIKE
+                                // phrase check.
+                                if is_vector_lit(pattern) {
+                                    return Err(Status::invalid_argument(
+                                        "like phrase only support string now.",
+                                    ));
+                                }
+                                // Also reject LIKE on vector fields (zvec: vector only supports EQ).
+                                if let ValueExpr::Ident(name) = field {
+                                    if field_is_vector(schema, name.as_str()) {
+                                        if or_ancestor {
+                                            return Err(Status::invalid_argument(
+                                                "vector condition must NOT be OR ancestor.",
+                                            ));
+                                        }
+                                        return Err(Status::invalid_argument(format!(
+                                            "vector field only support EQ. {}",
+                                            rel_text
+                                        )));
+                                    }
+                                }
+                            }
+                            RelExpr::InList { field, .. }
+                            | RelExpr::Contain { field, .. }
+                            | RelExpr::IsNull { field, .. } => {
+                                // zvec parity: vector fields only support EQ.
+                                if let ValueExpr::Ident(name) = field {
+                                    if field_is_vector(schema, name.as_str()) {
+                                        if or_ancestor {
+                                            return Err(Status::invalid_argument(
+                                                "vector condition must NOT be OR ancestor.",
+                                            ));
+                                        }
+                                        return Err(Status::invalid_argument(format!(
+                                            "vector field only support EQ. {}",
+                                            rel_text
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+
+                        Ok((None, Some(LogicExpr::Rel(rel))))
+                    }
+                }
+            }
+
+            let mut first_vector_text: Option<String> = None;
+            remove(expr, schema, false, &mut first_vector_text)
+        }
+
         let (vector_cond, scalar_expr) = match select.where_expr {
             None => (None, None),
-            Some(expr) => expr.split_vector_condition()?,
+            Some(expr) => split_vector_condition_with_schema(expr, &version.schema)?,
         };
         let filter = scalar_expr
             .as_ref()
@@ -1072,6 +1394,72 @@ impl Collection {
                 }
             });
 
+        // ── ORDER BY (validation + fetch requirements) ─────────────────────
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum OrderBySystem {
+            Uid,
+            RowId,
+            GlobalDocId,
+            Score,
+        }
+
+        #[derive(Clone, Debug)]
+        enum OrderByField {
+            System(OrderBySystem),
+            Scalar { name: String, dt: DataType },
+        }
+
+        let mut order_by: Vec<(OrderByField, bool)> = Vec::new(); // (field, desc)
+        let mut order_by_scalar_fetch: Vec<String> = Vec::new();
+        let mut needs_row_id_base = false;
+        let mut needs_doc_id_for_order_by = false;
+        for item in &select.order_by {
+            let field = item.field.as_str();
+            let (f, dt_opt) = match field {
+                ZVEC_USER_ID => (OrderByField::System(OrderBySystem::Uid), None),
+                ZVEC_LOCAL_ROW_ID => {
+                    needs_row_id_base = true;
+                    needs_doc_id_for_order_by = true;
+                    (OrderByField::System(OrderBySystem::RowId), None)
+                }
+                ZVEC_GLOBAL_DOC_ID => {
+                    needs_doc_id_for_order_by = true;
+                    (OrderByField::System(OrderBySystem::GlobalDocId), None)
+                }
+                ZVEC_SCORE => (OrderByField::System(OrderBySystem::Score), None),
+                _ => {
+                    let fs = version
+                        .schema
+                        .get_field(field)
+                        .ok_or_else(|| Status::invalid_argument(format!("{field} not defined in schema")))?;
+                    if fs.data_type.is_vector() {
+                        // zvec parity: ORDER BY fields are validated using `get_forward_field`,
+                        // so vector fields are treated as "not defined in schema".
+                        return Err(Status::invalid_argument(format!("{field} not defined in schema")));
+                    }
+                    if fs.data_type.is_array() {
+                        // zvec parity: QueryAnalyzer order-by validation.
+                        return Err(Status::invalid_argument(
+                            "order by fields should not be array data type",
+                        ));
+                    }
+                    (
+                        OrderByField::Scalar {
+                            name: field.to_string(),
+                            dt: fs.data_type,
+                        },
+                        Some(field.to_string()),
+                    )
+                }
+            };
+            if let Some(n) = dt_opt {
+                order_by_scalar_fetch.push(n);
+            }
+            order_by.push((f, item.desc));
+        }
+        order_by_scalar_fetch.sort();
+        order_by_scalar_fetch.dedup();
+
         // ── SELECT list → output controls / projection ─────────────────────
         let mut saw_asterisk = false;
         let mut scalar_sources: Vec<String> = Vec::new();
@@ -1084,6 +1472,7 @@ impl Collection {
         let mut uid_outputs: Vec<String> = Vec::new();
         let mut row_id_outputs: Vec<String> = Vec::new();
         let mut global_doc_id_outputs: Vec<String> = Vec::new();
+        let mut score_outputs: Vec<String> = Vec::new();
 
         for item in &select.selected {
             match item {
@@ -1096,6 +1485,7 @@ impl Collection {
                         ZVEC_USER_ID => uid_outputs.push(out_name),
                         ZVEC_LOCAL_ROW_ID => row_id_outputs.push(out_name),
                         ZVEC_GLOBAL_DOC_ID => global_doc_id_outputs.push(out_name),
+                        ZVEC_SCORE => score_outputs.push(out_name),
                         _ => {
                             let fs = version
                                 .schema
@@ -1127,8 +1517,24 @@ impl Collection {
         vector_sources.sort();
         vector_sources.dedup();
 
+        // Ensure ORDER BY scalar fields are fetched even if not selected.
+        for f in &order_by_scalar_fetch {
+            if !scalar_sources.iter().any(|s| s == f) {
+                scalar_sources.push(f.clone());
+            }
+        }
+        scalar_sources.sort();
+        scalar_sources.dedup();
+
         let include_vector = !vector_sources.is_empty();
-        let include_doc_id = !global_doc_id_outputs.is_empty() || !row_id_outputs.is_empty();
+        // SQL execution uses `doc_id` internally for system columns and ordering,
+        // but only exposes it on the returned `Doc` when `_zvec_g_doc_id_` is
+        // selected.
+        let expose_doc_id_member = !global_doc_id_outputs.is_empty();
+        let include_doc_id = expose_doc_id_member
+            || !row_id_outputs.is_empty()
+            || needs_row_id_base
+            || needs_doc_id_for_order_by;
 
         let output_fields: Option<Vec<String>> = if saw_asterisk {
             None
@@ -1168,12 +1574,56 @@ impl Collection {
             match vc.literal {
                 SqlVectorLiteral::Vector(v) => {
                     query.field_name = vc.field;
-                    query.query_vector = parse_vector_literal_f32(v.as_str())?;
+                    match vector_fs.data_type {
+                        DataType::VectorBinary32 => {
+                            query.query_vector_u32 = parse_vector_literal_u32(v.as_str())?;
+                        }
+                        DataType::VectorBinary64 => {
+                            query.query_vector_u64 = parse_vector_literal_u64(v.as_str())?;
+                        }
+                        dt if dt.is_sparse() => {
+                            let values = parse_vector_literal_f32(v.as_str())?;
+                            query.sparse_indices = (0..values.len() as u32).collect();
+                            query.sparse_values = values;
+                        }
+                        _ => {
+                            query.query_vector = parse_vector_literal_f32(v.as_str())?;
+                        }
+                    }
                 }
-                SqlVectorLiteral::Matrix(_) => {
-                    return Err(Status::unimplemented(
-                        "matrix query vectors are not supported",
-                    ));
+                SqlVectorLiteral::Matrix(rows) => {
+                    query.field_name = vc.field;
+                    match vector_fs.data_type {
+                        DataType::VectorBinary32 => {
+                            let mut v: Vec<u32> = Vec::new();
+                            for r in &rows {
+                                v.extend(parse_vector_literal_u32(r.as_str())?);
+                            }
+                            query.query_vector_u32 = v;
+                        }
+                        DataType::VectorBinary64 => {
+                            let mut v: Vec<u64> = Vec::new();
+                            for r in &rows {
+                                v.extend(parse_vector_literal_u64(r.as_str())?);
+                            }
+                            query.query_vector_u64 = v;
+                        }
+                        dt if dt.is_sparse() => {
+                            let mut values: Vec<f32> = Vec::new();
+                            for r in &rows {
+                                values.extend(parse_vector_literal_f32(r.as_str())?);
+                            }
+                            query.sparse_indices = (0..values.len() as u32).collect();
+                            query.sparse_values = values;
+                        }
+                        _ => {
+                            let mut v: Vec<f32> = Vec::new();
+                            for r in &rows {
+                                v.extend(parse_vector_literal_f32(r.as_str())?);
+                            }
+                            query.query_vector = v;
+                        }
+                    }
                 }
             }
         }
@@ -1184,6 +1634,8 @@ impl Collection {
             || !uid_outputs.is_empty()
             || !row_id_outputs.is_empty()
             || !global_doc_id_outputs.is_empty()
+            || !score_outputs.is_empty()
+            || !order_by.is_empty()
             || scalar_selects.iter().any(|(s, o)| s != o)
             || vector_selects.iter().any(|(s, o)| s != o);
 
@@ -1192,14 +1644,72 @@ impl Collection {
         // - select specific vector fields (VectorQuery's include_vector returns all vectors)
         // - project system columns into `doc.fields` only when explicitly selected
         if needs_projection {
-            // Precompute persisted segment doc-id ranges for row-id derivation (only used when
-            // row-id is selected).
-            let persisted_ranges: Vec<(u64, u64, u64)> = {
+            #[derive(Clone, Debug)]
+            enum OrderKey {
+                Null,
+                Bool(bool),
+                I64(i64),
+                U64(u64),
+                F64(f64),
+                String(String),
+                Bytes(Vec<u8>),
+            }
+
+            fn cmp_key(a: &OrderKey, b: &OrderKey, desc: bool) -> std::cmp::Ordering {
+                use std::cmp::Ordering;
+                // Stable, deterministic ordering:
+                // - NULL always sorts last (regardless of ASC/DESC).
+                let a_null = matches!(a, OrderKey::Null);
+                let b_null = matches!(b, OrderKey::Null);
+                if a_null && b_null {
+                    return Ordering::Equal;
+                }
+                if a_null {
+                    return Ordering::Greater;
+                }
+                if b_null {
+                    return Ordering::Less;
+                }
+
+                let ord = match (a, b) {
+                    (OrderKey::Bool(x), OrderKey::Bool(y)) => x.cmp(y),
+                    (OrderKey::I64(x), OrderKey::I64(y)) => x.cmp(y),
+                    (OrderKey::U64(x), OrderKey::U64(y)) => x.cmp(y),
+                    (OrderKey::F64(x), OrderKey::F64(y)) => x
+                        .partial_cmp(y)
+                        .unwrap_or_else(|| if x.is_nan() && y.is_nan() { Ordering::Equal } else if x.is_nan() { Ordering::Greater } else { Ordering::Less }),
+                    (OrderKey::String(x), OrderKey::String(y)) => x.cmp(y),
+                    (OrderKey::Bytes(x), OrderKey::Bytes(y)) => x.cmp(y),
+                    // Mismatched types should not occur if schema validation is correct.
+                    // Define an arbitrary but stable order anyway.
+                    _ => {
+                        fn rank(k: &OrderKey) -> u8 {
+                            match k {
+                                OrderKey::Null => 0,
+                                OrderKey::Bool(_) => 1,
+                                OrderKey::I64(_) => 2,
+                                OrderKey::U64(_) => 3,
+                                OrderKey::F64(_) => 4,
+                                OrderKey::String(_) => 5,
+                                OrderKey::Bytes(_) => 6,
+                            }
+                        }
+                        rank(a).cmp(&rank(b))
+                    }
+                };
+                if desc { ord.reverse() } else { ord }
+            }
+
+            // Precompute segment ranges for `_zvec_row_id_` derivation:
+            // - persisted segments: segment-local row index within the forward store
+            // - writing segment: doc_id - writing_min_doc_id (append-order row index)
+            let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> = {
                 let segs = self.persisted_segments.read();
                 segs.iter()
-                    .map(|s| (s.min_doc_id, s.max_doc_id, s.min_doc_id))
+                    .map(|s| (s.min_doc_id, s.max_doc_id, s.clone()))
                     .collect()
             };
+            persisted_ranges.sort_by_key(|(min, _, _)| *min);
             let (writing_min, writing_max) = {
                 let w = self.writing_segment.lock();
                 (
@@ -1207,14 +1717,27 @@ impl Collection {
                     w.max_doc_id.load(Ordering::Relaxed),
                 )
             };
-            let row_id_base_for = |id: u64| -> Option<u64> {
-                for (min, max, base) in &persisted_ranges {
+            let row_id_for_doc_id = |id: u64| -> Option<u64> {
+                // Binary-search by max doc_id (ranges are ordered, non-overlapping).
+                let mut lo = 0usize;
+                let mut hi = persisted_ranges.len();
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let (_min, max, _seg) = &persisted_ranges[mid];
+                    if *max < id {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo < persisted_ranges.len() {
+                    let (min, max, seg) = &persisted_ranges[lo];
                     if id >= *min && id <= *max {
-                        return Some(*base);
+                        return seg.forward_store.read().row_index_of_doc_id(id);
                     }
                 }
                 if writing_min != u64::MAX && id >= writing_min && id <= writing_max {
-                    return Some(writing_min);
+                    return Some(id.saturating_sub(writing_min));
                 }
                 None
             };
@@ -1222,9 +1745,104 @@ impl Collection {
             let vector_source_set: std::collections::HashSet<&str> =
                 vector_sources.iter().map(|s| s.as_str()).collect();
 
-            let mut out: Vec<Arc<Doc>> = Vec::with_capacity(docs.len());
+            let mut out: Vec<(Vec<OrderKey>, Arc<Doc>)> = Vec::with_capacity(docs.len());
             for doc in docs.drain(..) {
                 let mut d = (*doc).clone();
+                let order_keys: Vec<OrderKey> = if order_by.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut keys: Vec<OrderKey> = Vec::with_capacity(order_by.len());
+                    for (field, _desc) in &order_by {
+                        let k = match field {
+                            OrderByField::System(sys) => match sys {
+                                OrderBySystem::Uid => OrderKey::String(d.pk.clone()),
+                                OrderBySystem::GlobalDocId => OrderKey::U64(d.doc_id),
+                                OrderBySystem::Score => OrderKey::F64(d.score as f64),
+                                OrderBySystem::RowId => {
+                                    let row_id = row_id_for_doc_id(d.doc_id).ok_or_else(|| {
+                                        Status::internal(format!(
+                                            "failed to resolve segment for doc_id={}",
+                                            d.doc_id
+                                        ))
+                                    })?;
+                                    OrderKey::U64(row_id)
+                                }
+                            },
+                            OrderByField::Scalar { name, dt } => {
+                                let Some(v) = d.fields.get(name) else {
+                                    keys.push(OrderKey::Null);
+                                    continue;
+                                };
+                                if v.is_null() {
+                                    keys.push(OrderKey::Null);
+                                    continue;
+                                }
+                                let key = match *dt {
+                                    DataType::Bool => match v {
+                                        Value::Bool(x) => OrderKey::Bool(*x),
+                                        _ => OrderKey::Null,
+                                    },
+                                    DataType::Int8 => match v {
+                                        Value::I8(x) => OrderKey::I64(*x as i64),
+                                        _ => OrderKey::Null,
+                                    },
+                                    DataType::Int16 => match v {
+                                        Value::I16(x) => OrderKey::I64(*x as i64),
+                                        _ => OrderKey::Null,
+                                    },
+                                    DataType::Int32 => match v {
+                                        Value::I32(x) => OrderKey::I64(*x as i64),
+                                        _ => OrderKey::Null,
+                                    },
+                                    DataType::Int64 => match v {
+                                        Value::I64(x) => OrderKey::I64(*x),
+                                        _ => OrderKey::Null,
+                                    },
+                                    DataType::Uint8 => match v {
+                                        Value::U8(x) => OrderKey::U64(*x as u64),
+                                        _ => OrderKey::Null,
+                                    },
+                                    DataType::Uint16 => match v {
+                                        Value::U16(x) => OrderKey::U64(*x as u64),
+                                        _ => OrderKey::Null,
+                                    },
+                                    DataType::Uint32 => match v {
+                                        Value::U32(x) => OrderKey::U64(*x as u64),
+                                        _ => OrderKey::Null,
+                                    },
+                                    DataType::Uint64 => match v {
+                                        Value::U64(x) => OrderKey::U64(*x),
+                                        _ => OrderKey::Null,
+                                    },
+                                    DataType::Float16 => match v {
+                                        Value::F16(x) => OrderKey::F64(x.to_f32() as f64),
+                                        _ => OrderKey::Null,
+                                    },
+                                    DataType::Float32 => match v {
+                                        Value::F32(x) => OrderKey::F64(*x as f64),
+                                        _ => OrderKey::Null,
+                                    },
+                                    DataType::Float64 => match v {
+                                        Value::F64(x) => OrderKey::F64(*x),
+                                        _ => OrderKey::Null,
+                                    },
+                                    DataType::String => match v {
+                                        Value::String(s) => OrderKey::String(s.clone()),
+                                        _ => OrderKey::Null,
+                                    },
+                                    DataType::Bytes | DataType::Binary => match v {
+                                        Value::Bytes(b) => OrderKey::Bytes(b.clone()),
+                                        _ => OrderKey::Null,
+                                    },
+                                    _ => OrderKey::Null,
+                                };
+                                key
+                            }
+                        };
+                        keys.push(k);
+                    }
+                    keys
+                };
 
                 // Vector projection first (so alias copies read from canonical source keys).
                 if include_vector {
@@ -1263,22 +1881,44 @@ impl Collection {
                 for out_name in &global_doc_id_outputs {
                     d.fields.insert(out_name.clone(), Value::U64(d.doc_id));
                 }
+                for out_name in &score_outputs {
+                    d.fields.insert(out_name.clone(), Value::F32(d.score));
+                }
                 if !row_id_outputs.is_empty() {
-                    let base = row_id_base_for(d.doc_id).ok_or_else(|| {
+                    let row_id = row_id_for_doc_id(d.doc_id).ok_or_else(|| {
                         Status::internal(format!(
                             "failed to resolve segment for doc_id={}",
                             d.doc_id
                         ))
                     })?;
-                    let row_id = d.doc_id.saturating_sub(base);
                     for out_name in &row_id_outputs {
                         d.fields.insert(out_name.clone(), Value::U64(row_id));
                     }
                 }
 
-                out.push(Arc::new(d));
+                if !expose_doc_id_member {
+                    d.doc_id = 0;
+                }
+
+                out.push((order_keys, Arc::new(d)));
             }
-            return Ok(out);
+
+            if !order_by.is_empty() {
+                out.sort_by(|(ka, da), (kb, db)| {
+                    use std::cmp::Ordering;
+                    for (i, (_f, desc)) in order_by.iter().enumerate() {
+                        let a = ka.get(i).unwrap_or(&OrderKey::Null);
+                        let b = kb.get(i).unwrap_or(&OrderKey::Null);
+                        let ord = cmp_key(a, b, *desc);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    da.pk.cmp(&db.pk)
+                });
+            }
+
+            return Ok(out.into_iter().map(|(_, d)| d).collect());
         }
 
         Ok(docs)
@@ -1310,7 +1950,16 @@ impl Collection {
             .output_fields
             .as_ref()
             .is_some_and(|v| v.iter().any(|f| f == ZVEC_GLOBAL_DOC_ID));
+        let wants_score = query
+            .output_fields
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|f| f == ZVEC_SCORE));
+        let original_include_doc_id = query.include_doc_id;
+        let expose_doc_id_member = original_include_doc_id || wants_global_doc_id;
         if wants_row_id || wants_global_doc_id {
+            // Keep doc_id available internally for system column injection; we
+            // may still hide it on the returned Doc depending on
+            // `expose_doc_id_member`.
             query.include_doc_id = true;
         }
 
@@ -1336,7 +1985,7 @@ impl Collection {
         // vector fields are controlled independently by `include_vector`.
         if let Some(fields) = query.output_fields.as_ref() {
             for f in fields.iter().filter(|f| f.as_str() != "*") {
-                if is_zvec_system_column(f.as_str()) {
+                if is_zvec_system_column(f.as_str()) || f.as_str() == ZVEC_SCORE {
                     continue;
                 }
                 if !version.schema.has_field(f) {
@@ -1370,9 +2019,24 @@ impl Collection {
         let delete_bitmap = Arc::new(self.delete_store.read().bitmap().clone());
 
         let topk = query.topk;
-        let field = &query.field_name;
-        if field.trim().is_empty() {
+        let field = query.field_name.trim();
+        let has_query_vector_payload = !query.query_vector.is_empty()
+            || !query.query_vector_u32.is_empty()
+            || !query.query_vector_u64.is_empty()
+            || !query.sparse_indices.is_empty()
+            || !query.sparse_values.is_empty();
+
+        // zvec parity: treat the query as filter-only unless it includes an
+        // actual query-vector payload. This mirrors zvec's `VectorQuery::validate`
+        // behavior, which allows field_name to be set while query_vector is empty.
+        if !has_query_vector_payload {
             return self.query_filter_only(&version.schema, query, filter_expr.as_ref(), delete_bitmap.as_ref());
+        }
+        if field.is_empty() {
+            return Err(Status::invalid_argument(format!(
+                "query validate failed: vector_field[{}] not defined in the collection schema",
+                query.field_name
+            )));
         }
 
         let ef_or_nprobe = query.query_params.ef.or(query.query_params.n_probe);
@@ -1565,10 +2229,13 @@ impl Collection {
 
             if !ids.is_empty() {
                 let docs = self.fetch_by_ids(&ids)?;
-                let persisted_ranges: Vec<(u64, u64, u64)> = {
+                let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> = {
                     let segs = self.persisted_segments.read();
-                    segs.iter().map(|s| (s.min_doc_id, s.max_doc_id, s.min_doc_id)).collect()
+                    segs.iter()
+                        .map(|s| (s.min_doc_id, s.max_doc_id, s.clone()))
+                        .collect()
                 };
+                persisted_ranges.sort_by_key(|(min, _, _)| *min);
                 let (writing_min, writing_max) = {
                     let w = self.writing_segment.lock();
                     (
@@ -1576,21 +2243,34 @@ impl Collection {
                         w.max_doc_id.load(Ordering::Relaxed),
                     )
                 };
-                let row_id_base_for = |id: u64| -> Option<u64> {
-                    for (min, max, base) in &persisted_ranges {
+                let row_id_for_doc_id = |id: u64| -> Option<u64> {
+                    let mut lo = 0usize;
+                    let mut hi = persisted_ranges.len();
+                    while lo < hi {
+                        let mid = (lo + hi) / 2;
+                        let (_min, max, _seg) = &persisted_ranges[mid];
+                        if *max < id {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    if lo < persisted_ranges.len() {
+                        let (min, max, seg) = &persisted_ranges[lo];
                         if id >= *min && id <= *max {
-                            return Some(*base);
+                            return seg.forward_store.read().row_index_of_doc_id(id);
                         }
                     }
                     if writing_min != u64::MAX && id >= writing_min && id <= writing_max {
-                        return Some(writing_min);
+                        return Some(id.saturating_sub(writing_min));
                     }
                     None
                 };
                 for id in ids {
                     let Some(doc) = docs.get(&id) else { continue; };
                     if let Some(expr) = &filter_expr {
-                        if !DocFilterEvaluator::passes(expr, doc, Some(&delete_bitmap), row_id_base_for(id)) {
+                        let row_id = row_id_for_doc_id(id);
+                        if !DocFilterEvaluator::passes(expr, doc, Some(&delete_bitmap), row_id) {
                             continue;
                         }
                     }
@@ -1928,13 +2608,14 @@ impl Collection {
 
         // ── Virtual system columns (selected via output_fields) ─────────────
         if wants_uid || wants_row_id || wants_global_doc_id {
-            // Precompute persisted segment doc-id ranges for row-id derivation.
-            let persisted_ranges: Vec<(u64, u64, u64)> = {
+            // Precompute segment ranges for `_zvec_row_id_` derivation.
+            let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> = {
                 let segs = self.persisted_segments.read();
                 segs.iter()
-                    .map(|s| (s.min_doc_id, s.max_doc_id, s.min_doc_id))
+                    .map(|s| (s.min_doc_id, s.max_doc_id, s.clone()))
                     .collect()
             };
+            persisted_ranges.sort_by_key(|(min, _, _)| *min);
             let (writing_min, writing_max) = {
                 let w = self.writing_segment.lock();
                 (
@@ -1942,14 +2623,26 @@ impl Collection {
                     w.max_doc_id.load(Ordering::Relaxed),
                 )
             };
-            let row_id_base_for = |id: u64| -> Option<u64> {
-                for (min, max, base) in &persisted_ranges {
+            let row_id_for_doc_id = |id: u64| -> Option<u64> {
+                let mut lo = 0usize;
+                let mut hi = persisted_ranges.len();
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let (_min, max, _seg) = &persisted_ranges[mid];
+                    if *max < id {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo < persisted_ranges.len() {
+                    let (min, max, seg) = &persisted_ranges[lo];
                     if id >= *min && id <= *max {
-                        return Some(*base);
+                        return seg.forward_store.read().row_index_of_doc_id(id);
                     }
                 }
                 if writing_min != u64::MAX && id >= writing_min && id <= writing_max {
-                    return Some(writing_min);
+                    return Some(id.saturating_sub(writing_min));
                 }
                 None
             };
@@ -1964,16 +2657,25 @@ impl Collection {
                         .insert(ZVEC_GLOBAL_DOC_ID.to_string(), Value::U64(doc.doc_id));
                 }
                 if wants_row_id {
-                    let base = row_id_base_for(doc.doc_id).ok_or_else(|| {
+                    let row_id = row_id_for_doc_id(doc.doc_id).ok_or_else(|| {
                         Status::internal(format!(
                             "failed to resolve segment for doc_id={}",
                             doc.doc_id
                         ))
                     })?;
-                    let row_id = doc.doc_id.saturating_sub(base);
                     doc.fields
                         .insert(ZVEC_LOCAL_ROW_ID.to_string(), Value::U64(row_id));
                 }
+                if !expose_doc_id_member {
+                    doc.doc_id = 0;
+                }
+            }
+        }
+
+        if wants_score {
+            for doc in &mut output {
+                doc.fields
+                    .insert(ZVEC_SCORE.to_string(), Value::F32(doc.score));
             }
         }
 
@@ -2003,13 +2705,19 @@ impl Collection {
             .output_fields
             .as_ref()
             .is_some_and(|v| v.iter().any(|f| f == ZVEC_GLOBAL_DOC_ID));
+        let wants_score = query
+            .output_fields
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|f| f == ZVEC_SCORE));
+        let original_include_doc_id = query.include_doc_id;
+        let expose_doc_id_member = original_include_doc_id || wants_global_doc_id;
         if wants_row_id || wants_global_doc_id {
             query.include_doc_id = true;
         }
 
         if let Some(fields) = query.output_fields.as_ref() {
             for f in fields.iter().filter(|f| f.as_str() != "*") {
-                if is_zvec_system_column(f.as_str()) {
+                if is_zvec_system_column(f.as_str()) || f.as_str() == ZVEC_SCORE {
                     continue;
                 }
                 if !schema.has_field(f) {
@@ -2110,13 +2818,14 @@ impl Collection {
         }
 
         if wants_uid || wants_row_id || wants_global_doc_id {
-            // Precompute persisted segment doc-id ranges for row-id derivation.
-            let persisted_ranges: Vec<(u64, u64, u64)> = {
+            // Precompute segment ranges for `_zvec_row_id_` derivation.
+            let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> = {
                 let segs = self.persisted_segments.read();
                 segs.iter()
-                    .map(|s| (s.min_doc_id, s.max_doc_id, s.min_doc_id))
+                    .map(|s| (s.min_doc_id, s.max_doc_id, s.clone()))
                     .collect()
             };
+            persisted_ranges.sort_by_key(|(min, _, _)| *min);
             let (writing_min, writing_max) = {
                 let w = self.writing_segment.lock();
                 (
@@ -2124,14 +2833,26 @@ impl Collection {
                     w.max_doc_id.load(Ordering::Relaxed),
                 )
             };
-            let row_id_base_for = |id: u64| -> Option<u64> {
-                for (min, max, base) in &persisted_ranges {
+            let row_id_for_doc_id = |id: u64| -> Option<u64> {
+                let mut lo = 0usize;
+                let mut hi = persisted_ranges.len();
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let (_min, max, _seg) = &persisted_ranges[mid];
+                    if *max < id {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo < persisted_ranges.len() {
+                    let (min, max, seg) = &persisted_ranges[lo];
                     if id >= *min && id <= *max {
-                        return Some(*base);
+                        return seg.forward_store.read().row_index_of_doc_id(id);
                     }
                 }
                 if writing_min != u64::MAX && id >= writing_min && id <= writing_max {
-                    return Some(writing_min);
+                    return Some(id.saturating_sub(writing_min));
                 }
                 None
             };
@@ -2146,16 +2867,25 @@ impl Collection {
                         .insert(ZVEC_GLOBAL_DOC_ID.to_string(), Value::U64(doc.doc_id));
                 }
                 if wants_row_id {
-                    let base = row_id_base_for(doc.doc_id).ok_or_else(|| {
+                    let row_id = row_id_for_doc_id(doc.doc_id).ok_or_else(|| {
                         Status::internal(format!(
                             "failed to resolve segment for doc_id={}",
                             doc.doc_id
                         ))
                     })?;
-                    let row_id = doc.doc_id.saturating_sub(base);
                     doc.fields
                         .insert(ZVEC_LOCAL_ROW_ID.to_string(), Value::U64(row_id));
                 }
+                if !expose_doc_id_member {
+                    doc.doc_id = 0;
+                }
+            }
+        }
+
+        if wants_score {
+            for doc in &mut output {
+                doc.fields
+                    .insert(ZVEC_SCORE.to_string(), Value::F32(doc.score));
             }
         }
 
@@ -2165,39 +2895,101 @@ impl Collection {
     /// Group-by vector query: returns groups of nearest neighbors, one group per distinct value
     pub fn group_by_query(&self, query: GroupByVectorQuery) -> ZResult<Vec<GroupResult>> {
         let group_by_field = query.group_by_field.clone();
-        let group_count = query.group_count;
-        let group_topk = query.group_topk;
+        // zvec parity:
+        // - `group_topk` is the max number of groups to return (top groups).
+        // - `group_count` is the max number of docs per group.
+        let docs_per_group = query.group_count;
+        let group_limit = query.group_topk;
 
-        if group_count == 0 || group_topk == 0 {
+        if docs_per_group == 0 || group_limit == 0 {
             return Ok(Vec::new());
         }
 
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        enum GroupByKind {
+            SchemaScalar,
+            SystemUid,
+            SystemRowId,
+            SystemGlobalDocId,
+        }
+
+        let group_by_kind = match group_by_field.as_str() {
+            ZVEC_USER_ID => GroupByKind::SystemUid,
+            ZVEC_LOCAL_ROW_ID => GroupByKind::SystemRowId,
+            ZVEC_GLOBAL_DOC_ID => GroupByKind::SystemGlobalDocId,
+            _ => GroupByKind::SchemaScalar,
+        };
+
         // zvec parity: group-by requires a vector query and the group-by field
         // must be a non-array scalar field present in the schema.
-        if query.base.field_name.trim().is_empty() {
+        let has_query_vector_payload = !query.base.query_vector.is_empty()
+            || !query.base.query_vector_u32.is_empty()
+            || !query.base.query_vector_u64.is_empty()
+            || !query.base.sparse_indices.is_empty()
+            || !query.base.sparse_values.is_empty();
+        if query.base.field_name.trim().is_empty() || !has_query_vector_payload {
             return Err(Status::invalid_argument("group by should has vector query"));
         }
         let version = self.cur_version();
-        let Some(group_field_schema) = version.schema.get_field(&group_by_field) else {
-            return Err(Status::invalid_argument(format!("{group_by_field} not defined in schema")));
-        };
-        if group_field_schema.data_type.is_vector() {
-            // zvec's analyzer uses `get_forward_field` so vector fields are treated as "not defined".
-            return Err(Status::invalid_argument(format!("{group_by_field} not defined in schema")));
-        }
-        if group_field_schema.data_type.is_array() {
-            return Err(Status::invalid_argument(
-                "group by fields should not be array data type",
-            ));
+
+        if matches!(group_by_kind, GroupByKind::SchemaScalar) {
+            let Some(group_field_schema) = version.schema.get_field(&group_by_field) else {
+                return Err(Status::invalid_argument(format!(
+                    "{group_by_field} not defined in schema"
+                )));
+            };
+            if group_field_schema.data_type.is_vector() {
+                // zvec's analyzer uses `get_forward_field` so vector fields are treated as "not defined".
+                return Err(Status::invalid_argument(format!(
+                    "{group_by_field} not defined in schema"
+                )));
+            }
+            if group_field_schema.data_type.is_array() {
+                return Err(Status::invalid_argument(
+                    "group by fields should not be array data type",
+                ));
+            }
         }
 
         // Expand topk to get enough candidates for grouping
-        let expanded_topk = group_count
-            .saturating_mul(group_topk)
+        let expanded_topk = group_limit
+            .saturating_mul(docs_per_group)
             .saturating_mul(2)
             .max(query.base.topk);
         let mut base_query = query.base;
         base_query.topk = expanded_topk;
+
+        // Ensure the group-by field is available for grouping even when the
+        // user did not select it (zvec fetches it as an internal dependency).
+        let original_output_fields = base_query.output_fields.clone();
+        let selects_all_scalars = original_output_fields
+            .as_ref()
+            .map(|v| v.iter().any(|f| f == "*"))
+            .unwrap_or(true);
+        let mut added_group_by_field = false;
+        if matches!(group_by_kind, GroupByKind::SchemaScalar) && !selects_all_scalars {
+            if let Some(fields) = base_query.output_fields.as_mut() {
+                if !fields.iter().any(|f| f == &group_by_field) {
+                    fields.push(group_by_field.clone());
+                    added_group_by_field = true;
+                }
+            }
+        }
+
+        // Grouping by row-id/doc-id requires internal doc_id access. Keep it
+        // available for grouping and then restore the original output behavior
+        // before returning.
+        let original_include_doc_id = base_query.include_doc_id;
+        let user_wants_global_doc_id = original_output_fields
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|f| f == ZVEC_GLOBAL_DOC_ID));
+        let expose_doc_id_member = original_include_doc_id || user_wants_global_doc_id;
+        if matches!(
+            group_by_kind,
+            GroupByKind::SystemRowId | GroupByKind::SystemGlobalDocId
+        ) {
+            base_query.include_doc_id = true;
+        }
 
         let results = self.query(base_query)?;
 
@@ -2209,12 +3001,98 @@ impl Collection {
         let mut groups: HashMap<String, (Value, Vec<Doc>)> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
 
+        // Precompute segment ranges for `_zvec_row_id_` derivation when needed.
+        let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> =
+            if matches!(group_by_kind, GroupByKind::SystemRowId) {
+                let segs = self.persisted_segments.read();
+                segs.iter()
+                    .map(|s| (s.min_doc_id, s.max_doc_id, s.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        persisted_ranges.sort_by_key(|(min, _, _)| *min);
+        let (writing_min, writing_max) = if matches!(group_by_kind, GroupByKind::SystemRowId) {
+            let w = self.writing_segment.lock();
+            (
+                w.min_doc_id.load(Ordering::Relaxed),
+                w.max_doc_id.load(Ordering::Relaxed),
+            )
+        } else {
+            (u64::MAX, u64::MAX)
+        };
+        let row_id_for_doc_id = |id: u64| -> Option<u64> {
+            let mut lo = 0usize;
+            let mut hi = persisted_ranges.len();
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let (_min, max, _seg) = &persisted_ranges[mid];
+                if *max < id {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo < persisted_ranges.len() {
+                let (min, max, seg) = &persisted_ranges[lo];
+                if id >= *min && id <= *max {
+                    return seg.forward_store.read().row_index_of_doc_id(id);
+                }
+            }
+            if writing_min != u64::MAX && id >= writing_min && id <= writing_max {
+                return Some(id.saturating_sub(writing_min));
+            }
+            None
+        };
+
+        // If we added the group-by field to satisfy grouping, remove it from
+        // returned docs unless the user selected all fields.
+        let user_selected_group_by_field = original_output_fields
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|f| f == &group_by_field));
+        let should_strip_group_by_field = added_group_by_field && !user_selected_group_by_field;
+
+        let mut full_groups = 0usize;
+
         for doc in results.into_iter() {
-            let group_val = doc.fields.get(&group_by_field).cloned().unwrap_or(Value::Null);
+            let mut d = (*doc).clone();
+
+            let group_val: Value = match group_by_kind {
+                GroupByKind::SystemUid => Value::String(d.pk.clone()),
+                GroupByKind::SystemGlobalDocId => Value::U64(d.doc_id),
+                GroupByKind::SystemRowId => {
+                    let row_id = row_id_for_doc_id(d.doc_id).ok_or_else(|| {
+                        Status::internal(format!(
+                            "failed to resolve segment for doc_id={}",
+                            d.doc_id
+                        ))
+                    })?;
+                    Value::U64(row_id)
+                }
+                GroupByKind::SchemaScalar => d
+                    .fields
+                    .get(&group_by_field)
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            };
+
+            // zvec parity: NULL group-by keys are ignored (no "NULL group").
+            if group_val.is_null() {
+                continue;
+            }
+
+            // Restore output behavior before emitting docs.
+            if should_strip_group_by_field {
+                d.fields.remove(&group_by_field);
+            }
+            if !expose_doc_id_member {
+                d.doc_id = 0;
+            }
+
             let key = format!("{:?}", &group_val);
 
             if !groups.contains_key(&key) {
-                if order.len() >= group_count {
+                if order.len() >= group_limit {
                     continue;
                 }
                 order.push(key.clone());
@@ -2222,11 +3100,14 @@ impl Collection {
             }
 
             let Some((_, docs)) = groups.get_mut(&key) else { continue; };
-            if docs.len() < group_topk {
-                docs.push((*doc).clone());
+            if docs.len() < docs_per_group {
+                docs.push(d);
+                if docs.len() == docs_per_group {
+                    full_groups += 1;
+                }
             }
 
-            if order.len() == group_count && order.iter().all(|k| groups.get(k).map(|(_, d)| d.len()).unwrap_or(0) >= group_topk) {
+            if order.len() == group_limit && full_groups == group_limit {
                 break;
             }
         }

@@ -15,7 +15,9 @@ pub struct SqlSelect {
     pub selected: Vec<SelectItem>,
     pub where_expr: Option<LogicExpr>,
     pub order_by: Vec<OrderByItem>,
-    pub limit: Option<u32>,
+    /// zvec parity: LIMIT accepts a signed integer; values <= 0 behave as "unset"
+    /// (QueryAnalyzer defaults topN when limit <= 0).
+    pub limit: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,7 +109,7 @@ pub enum VectorLiteral {
 
 impl SqlSelect {
     pub fn parse(sql: &str) -> ZResult<Self> {
-        Parser::new(sql).parse_select()
+        Parser::new(sql).parse_compilation_unit_first_select()
     }
 }
 
@@ -725,10 +727,37 @@ impl<'a> Parser<'a> {
         Parser { input, tokens, pos: 0 }
     }
 
-    fn parse_select(mut self) -> ZResult<SqlSelect> {
+    fn parse_compilation_unit_first_select(mut self) -> ZResult<SqlSelect> {
         // Re-lex with proper error surfacing.
         self.tokens = Lexer::new(self.input).lex_all()?;
 
+        // compilation_unit : (unit_statement (SOLIDUS | SEMI)?)+ EOF
+        // unit_statement   : dql_statement
+        // dql_statement    : select_statement
+        let first = self.parse_select_statement()?;
+
+        // Optional delimiter(s): ';' or '/'
+        while self.consume_symbol(Symbol::Semi) || self.consume_symbol(Symbol::Solidus) {
+            // allow multiple
+        }
+
+        // Parse and ignore any remaining statements (zvec parser returns the first SQLInfo).
+        while self.pos < self.tokens.len() {
+            // Delimiters between statements are optional in zvec's grammar.
+            // The next statement must begin with SELECT.
+            if !matches!(self.peek(), Some(TokenKind::Keyword(Keyword::Select))) {
+                return Err(Status::invalid_argument("syntax error"));
+            }
+            let _ = self.parse_select_statement()?;
+            while self.consume_symbol(Symbol::Semi) || self.consume_symbol(Symbol::Solidus) {
+                // allow multiple
+            }
+        }
+
+        Ok(first)
+    }
+
+    fn parse_select_statement(&mut self) -> ZResult<SqlSelect> {
         self.expect_keyword(Keyword::Select)?;
         let selected = self.parse_selected_elements()?;
         self.expect_keyword(Keyword::From)?;
@@ -748,19 +777,11 @@ impl<'a> Parser<'a> {
         };
 
         let limit = if self.consume_keyword(Keyword::Limit) {
-            let n = self.parse_int_u32()?;
+            let n = self.parse_int_i32()?;
             Some(n)
         } else {
             None
         };
-
-        // Optional delimiter(s): ';' or '/'
-        while self.consume_symbol(Symbol::Semi) || self.consume_symbol(Symbol::Solidus) {
-            // allow multiple
-        }
-        if self.pos != self.tokens.len() {
-            return Err(Status::invalid_argument("syntax error"));
-        }
 
         Ok(SqlSelect {
             table,
@@ -859,6 +880,10 @@ impl<'a> Parser<'a> {
 
         // IS [NOT] NULL
         if self.consume_keyword(Keyword::Is) {
+            // zvec grammar: identifier IS NOT? NULL (function_call is not allowed here).
+            if matches!(left, ValueExpr::FunctionCall { .. }) {
+                return Err(Status::invalid_argument("syntax error"));
+            }
             let negated = self.consume_keyword(Keyword::Not);
             self.expect_keyword(Keyword::Null)?;
             return Ok(RelExpr::IsNull { field: left, negated });
@@ -866,6 +891,10 @@ impl<'a> Parser<'a> {
 
         // LIKE
         if self.consume_keyword(Keyword::Like) {
+            // zvec grammar: identifier LIKE value_expr (function_call is not allowed here).
+            if matches!(left, ValueExpr::FunctionCall { .. }) {
+                return Err(Status::invalid_argument("syntax error"));
+            }
             let pat = self.parse_value_expr()?;
             return Ok(RelExpr::Like { field: left, pattern: pat });
         }
@@ -873,6 +902,10 @@ impl<'a> Parser<'a> {
         // NOT? IN (...)
         let negated = self.consume_keyword(Keyword::Not);
         if self.consume_keyword(Keyword::In) {
+            // zvec grammar: identifier NOT? IN (...) (function_call is not allowed here).
+            if matches!(left, ValueExpr::FunctionCall { .. }) {
+                return Err(Status::invalid_argument("syntax error"));
+            }
             self.expect_symbol(Symbol::LParen)?;
             let values = self.parse_in_list_values()?;
             self.expect_symbol(Symbol::RParen)?;
@@ -888,6 +921,10 @@ impl<'a> Parser<'a> {
             None
         };
         if let Some(op) = op {
+            // zvec grammar: identifier NOT? CONTAIN_* (...) (function_call is not allowed here).
+            if matches!(left, ValueExpr::FunctionCall { .. }) {
+                return Err(Status::invalid_argument("syntax error"));
+            }
             self.expect_symbol(Symbol::LParen)?;
             let values = if self.peek_symbol(Symbol::RParen) {
                 Vec::new()
@@ -1089,9 +1126,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_int_u32(&mut self) -> ZResult<u32> {
+    fn parse_int_i32(&mut self) -> ZResult<i32> {
         match self.next() {
-            Some(TokenKind::Int(s)) => s.parse::<u32>().map_err(|_| Status::invalid_argument("syntax error")),
+            Some(TokenKind::Int(s)) => s
+                .parse::<i32>()
+                .map_err(|_| Status::invalid_argument("syntax error")),
             _ => Err(Status::invalid_argument("syntax error")),
         }
     }
@@ -1143,6 +1182,27 @@ mod tests {
     }
 
     #[test]
+    fn test_limit_accepts_signed_integers_like_zvec_lexer() {
+        let q = SqlSelect::parse("SELECT * FROM t LIMIT 0").unwrap();
+        assert_eq!(q.limit, Some(0));
+
+        let q = SqlSelect::parse("SELECT * FROM t LIMIT -1").unwrap();
+        assert_eq!(q.limit, Some(-1));
+    }
+
+    #[test]
+    fn test_compilation_unit_multiple_statements_returns_first_like_zvec() {
+        let q = SqlSelect::parse("SELECT * FROM t LIMIT 1; SELECT * FROM t LIMIT 2").unwrap();
+        assert_eq!(q.limit, Some(1));
+    }
+
+    #[test]
+    fn test_compilation_unit_multiple_statements_without_delimiter_is_accepted_like_zvec() {
+        let q = SqlSelect::parse("SELECT * FROM t LIMIT 1 SELECT * FROM t LIMIT 2").unwrap();
+        assert_eq!(q.limit, Some(1));
+    }
+
+    #[test]
     fn test_split_vector_condition_requires_no_or_ancestor() {
         let q = SqlSelect::parse("SELECT * FROM t WHERE vec = [1,2] OR a = 1").unwrap();
         let err = q.where_expr.unwrap().split_vector_condition().unwrap_err();
@@ -1156,6 +1216,17 @@ mod tests {
         assert!(vc.is_some());
         let s = scalar.unwrap().to_filter_string();
         // Ensure we can reuse the filter engine for the scalar remainder.
+        parse_filter(s.as_str()).unwrap();
+    }
+
+    #[test]
+    fn test_parse_single_row_matrix_vector_literal() {
+        let q = SqlSelect::parse("SELECT * FROM t WHERE vec = [[1,2]] AND a = 1 LIMIT 10").unwrap();
+        let (vc, scalar) = q.where_expr.unwrap().split_vector_condition().unwrap();
+        let vc = vc.expect("expected vector condition");
+        assert_eq!(vc.field, "vec");
+        assert!(matches!(vc.literal, VectorLiteral::Matrix(rows) if rows == vec!["[1,2]".to_string()]));
+        let s = scalar.unwrap().to_filter_string();
         parse_filter(s.as_str()).unwrap();
     }
 }

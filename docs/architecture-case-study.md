@@ -712,7 +712,7 @@ Extended `crates/finch-db/tests/integration_test.rs` (`test_query_output_semanti
 
 - `output_fields=["*"]` returns the same scalar fields as the default query,
 - mixed `["label", "*"]` also behaves like wildcard,
-- the same behavior holds for filter-only queries (`field_name=""`).
+- the same behavior holds for filter-only queries (i.e. **no query-vector payload**; `field_name` may be empty or non-empty).
 
 ## 6.25) Case Study: HNSW `scaling_factor` as a Derived Parameter (Manifest Decode)
 
@@ -830,6 +830,44 @@ Finch now enforces zvec-style group-by validation in `Collection::group_by_query
 ### Validation
 
 Added `test_group_by_validation_matches_zvec` to `crates/finch-db/tests/integration_test.rs`.
+
+## 6.28.1) Case Study: Group-By Result Semantics + System Columns (zvec Runtime Parity)
+
+### Problem statement
+
+zvec’s public `GroupByVectorQuery` API is slightly counterintuitive:
+
+- `group_topk_` controls **how many groups** are returned (the “top groups”),
+- `group_count_` controls **how many docs per group** are returned.
+
+This is observable in zvec’s SQL engine runtime (`SQLEngineImpl::fill_group_by_result`), which:
+
+- appends each row into its group until `group_docs.size() < group_count`,
+- then truncates the *number of groups* to `group_topk`.
+
+Finch originally implemented the more “obvious” meaning (`group_count = groups`, `group_topk = docs per group`), but that diverges from zvec behavior and leads to mismatched paging and result-shaping.
+
+Separately, zvec’s group-by implementation has two more user-visible behaviors:
+
+1. **NULL group keys are ignored** (no “NULL group” is produced).
+2. System columns like `_zvec_uid_`, `_zvec_row_id_`, and `_zvec_g_doc_id_` behave like forward fields in analyzer-driven code paths, so grouping by them should be supported.
+
+Finally, zvec’s analyzer ensures the group-by field is fetched even when it is not explicitly selected, while the returned docs still honor the user’s `output_fields` projection.
+
+### Decision
+
+Finch’s `Collection::group_by_query` now matches zvec’s observable semantics:
+
+- Interpret `GroupByVectorQuery.group_topk` as **max groups** (top groups),
+- interpret `GroupByVectorQuery.group_count` as **max docs per group**,
+- ignore NULL/missing group keys (skip those docs for grouping),
+- allow grouping by `_zvec_uid_`, `_zvec_row_id_`, `_zvec_g_doc_id_` by deriving values from `Doc.pk` / `Doc.doc_id` / segment-local row-id,
+- ensure the group-by field is fetched as an internal dependency even if the user doesn’t select it, then strip it back out of returned docs when necessary (so projection remains correct).
+
+### Validation
+
+- Updated `test_group_by_query` to assert the zvec meaning of `group_topk` vs `group_count` and to cover “NULL key is ignored”.
+- Added `test_group_by_system_column_does_not_leak_doc_id_by_default` to ensure grouping by `_zvec_g_doc_id_` works while still honoring `include_doc_id=false`.
 
 ## 6.29) Case Study: `array_length(...)` Error-Surface Parity + Dialect “Syntax Error” Shaping
 
@@ -1208,21 +1246,31 @@ Key properties:
 - **Stable failure mode:** lex/parse errors surface as a stable `syntax error`.
 - **Grammar fidelity:** matches zvec’s `SQLLexer.g4` / `SQLParser.g4` shape for `SELECT`.
 - **Keyword-as-identifier parity:** zvec’s `regular_id` permits certain keywords (e.g. `OR`, `SELECT`, `WHERE`, `LIMIT`) to appear in identifier positions. Finch models this the same way: the lexer still recognizes keywords, but the parser can accept them as identifiers depending on context and preserves the *original* source spelling for schema matching.
-- **Vector-condition rule:** `LogicExpr::split_vector_condition()` enforces “no `OR` ancestor” and returns:
-  - optional `VectorCond` (`<vector_field> = [..]`)
-  - remaining scalar predicate as a zvec-style filter string
+- **Vector-condition rule (schema-aware):** Finch performs vector-condition extraction at SQL execution time (in `Collection::query_sql`) so it can consult the collection schema:
+  - only **vector fields** may bind to zvec `VECTOR` / matrix literals
+  - vector fields only support `=` (all other operators are rejected with the same “vector only supports EQ” constraint)
+  - a vector condition must not have an `OR` ancestor
+  - the SQL vector literal is interpreted according to the **declared vector dtype**:
+    - dense numeric vectors: parsed as `Vec<f32>` (with zvec `VECTOR` token numeric rules)
+    - binary vectors: parsed as unsigned integer lanes (`Vec<u32>` / `Vec<u64>`)
+    - sparse vectors: `[...]` / `[[...], ...]` is treated as a dense value list and converted to a sparse query payload with indices `0..N-1`
+  - the scalar remainder is rendered back into a zvec-style filter string and executed via the existing filter engine
+
+  This design intentionally prevents accidental “leaking” of vector literals into the scalar filter parser (which does not accept zvec `VECTOR` tokens) and produces zvec-style semantic errors for common misuse like `label = [1,2,3]` or `emb != [1,2,3]`.
+- **LIMIT parity:** zvec’s lexer accepts signed integers for `LIMIT`, and zvec’s analyzer treats `LIMIT <= 0` as “unset” (falling back to `DEFAULT_TOPN`). Finch matches this behavior by parsing signed limits and deferring the “<= 0 defaults” rule to execution.
 
 Execution reuses Finch’s existing filter engine for the scalar remainder (so we don’t fork semantics).
 
-Current limitations (explicitly enforced for stable behavior):
+Vector literal behavior (zvec grammar fidelity):
 
-- Matrix query vectors (`field = [[...],[...]]`) are parsed (for grammar fidelity) but currently rejected at execution time with `UNIMPLEMENTED`, because zvec’s public behavior for matrix-in-SQL is not clearly specified and Finch does not want to guess semantics.
+- Matrix query vectors are accepted as a convenience syntax and are treated as a **single** query vector by concatenating the inner vectors (row-major): `field = [[...],[...]]` behaves like `field = [...]` with all numbers joined in order.
+- Vector literal lexing matches zvec’s `VECTOR` token shape: numbers must be of the form `-?\d+`, `-?\d*\.\d+`, or `-?\.\d+`. In particular, `1.` is rejected (digits are required after `.`).
 
 ### Validation
 
-Added unit tests in `crates/finch-db/src/sqlengine/query.rs` and end-to-end coverage in `crates/finch-db/tests/integration_test.rs`.
+Added unit tests in `crates/finch-db/src/sqlengine/query.rs` and end-to-end coverage in `crates/finch-db/tests/integration_test.rs` (including schema-aware vector-condition validation and vector-literal lexing constraints).
 
-## 6.42) Case Study: System/Internal Columns — `_zvec_uid_`, `_zvec_row_id_`, `_zvec_g_doc_id_`
+## 6.42) Case Study: System/Internal Columns — `_zvec_uid_`, `_zvec_row_id_`, `_zvec_g_doc_id_`, `_zvec_score`
 
 ### Problem statement
 
@@ -1231,6 +1279,7 @@ zvec treats a few “system columns” as always-present metadata that can be re
 - `_zvec_uid_` (primary key)
 - `_zvec_row_id_` (segment-local row id)
 - `_zvec_g_doc_id_` (global doc id)
+- `_zvec_score` (vector distance/similarity score; produced by vector recall)
 
 Finch stores primary key and global doc id as dedicated fields on `Doc` (`pk`, `doc_id`) and does not persist a `_zvec_row_id_` column.
 
@@ -1240,21 +1289,26 @@ Finch models zvec system columns as **virtual columns** at the query/filter boun
 
 1) **Schema reservation**
    - `finch-types` rejects user-defined fields named:
-     - `_zvec_uid_`, `_zvec_row_id_`, `_zvec_g_doc_id_`
+     - `_zvec_uid_`, `_zvec_row_id_`, `_zvec_g_doc_id_`, `_zvec_score`
      - any `__*` column (reserved for Arrow IPC storage like `__doc_id__`, `__pk__`, and vector payload columns)
+   - Finch also reserves zvec’s **SQL-engine internal** column names (planner record-batch columns) to prevent schema collisions:
+     - `_zvec_vector`, `_zvec_sindices`, `_zvec_svalues`, `_zvec_is_valid`, `_zvec_group_id`
 
 2) **Filter semantics**
    - `crates/finch-db/src/sqlengine/parser.rs` validation/normalization treats the system columns as typed fields:
      - `_zvec_uid_` → `STRING`
      - `_zvec_row_id_`, `_zvec_g_doc_id_` → `UINT64`
    - `crates/finch-db/src/sqlengine/executor.rs` evaluates them without needing them in `doc.fields`.
-   - `_zvec_row_id_` is computed as `doc_id - row_id_base` where `row_id_base` is the owning segment’s `min_doc_id`.
-     - persisted segments pass `Some(seg.min_doc_id)`
-     - writing segment passes `Some(writing.min_doc_id)`
+   - `_zvec_row_id_` is computed as a **segment-local row index** (0-based), matching zvec’s segment storage semantics:
+     - **persisted segments:** computed as the row ordinal within the Arrow IPC forward store by locating `doc_id` in the `__doc_id__` column and converting `(batch,row)` → `row_index` (via `MmapForwardStore::row_index_of_doc_id`).
+     - **writing segment:** computed as append-order `doc_id - writing.min_doc_id`.
+
+     This distinction matters after **rebuild compaction** (optimize with a high delete ratio): global doc IDs are preserved but can become *sparse* inside the rebuilt segment, so `doc_id - min_doc_id` would no longer match zvec’s dense row-id semantics.
 
 3) **SQL projection**
    - `Collection::query_sql()` injects requested system columns into `doc.fields` *after* running the base query, so projection rules don’t accidentally drop them.
    - `Collection::query()` supports selecting `_zvec_*` system columns via `VectorQuery.output_fields` as well, using the same post-projection injection strategy.
+   - `_zvec_score` is treated as an **output-only virtual column** backed by `Doc.score`. Finch intentionally does **not** treat `_zvec_score` as a typed/filterable column in the WHERE filter engine, because filter evaluation happens before final score materialization (and allowing it would create surprising “always 0.0” behaviors in filter-only paths).
 
 ### Validation
 
@@ -1263,6 +1317,81 @@ Added end-to-end tests in `crates/finch-db/tests/integration_test.rs`:
 - reserved-name rejection
 - `_zvec_*` system columns in filter-only queries
 - `_zvec_*` projection via SQL `SELECT`
+ - `_zvec_row_id_` remains dense after optimize rebuild compaction
+
+## 6.43) Case Study: Filter-Only Query Detection — `field_name` vs Query-Vector Payload
+
+### Problem statement
+
+Finch originally treated “filter-only” vs “vector recall” as a function of `VectorQuery.field_name`:
+
+- `field_name == ""` → filter-only
+- otherwise → vector search
+
+zvec’s behavior is more permissive: a request is treated as vector search only when a **query-vector payload** is present. In zvec, `VectorQuery::validate(schema=null)` returns OK for queries without vectors (even if `field_name` is set), and returns an error only when a query-vector payload exists but the vector field schema is missing.
+
+This matters for robustness and parity: callers can accidentally set `field_name` while intending a filter-only query, and Finch should not fail with “dimension is invalid” in that case.
+
+### Decision
+
+Finch determines whether a request is a vector query using the presence of any query-vector payload:
+
+- dense: `query_vector` / `query_vector_u32` / `query_vector_u64`
+- sparse: `sparse_indices` / `sparse_values`
+
+If **no** payload is present, Finch executes the query as filter-only and ignores `field_name` for recall selection. If a payload is present but `field_name` is empty, Finch returns the zvec-style “vector_field not defined” validation error.
+
+For group-by queries, Finch tightens validation further: group-by now requires both a non-empty `field_name` **and** a query-vector payload, so an empty-vector request cannot silently degrade into a filter-only scan.
+
+### Validation
+
+Added `test_query_empty_query_vector_is_treated_as_filter_only_like_zvec` in `crates/finch-db/tests/integration_test.rs` and extended `test_group_by_validation_matches_zvec`.
+
+## 6.44) Case Study: Bindings and “Virtual Columns” — Don’t Drop `_zvec_*` at the Last Mile
+
+### Problem statement
+
+Finch models several zvec “system/internal columns” as *virtual* at the DB boundary (e.g. `_zvec_uid_`, `_zvec_row_id_`, `_zvec_g_doc_id_`, `_zvec_score`). Internally, Finch computes/injects them during query execution rather than storing them as user schema fields.
+
+The Python wrapper layer (`finch-py/python/finch/model/convert.py`) originally enforced a strict zvec-style rule:
+
+- any column not present in the user schema is dropped when converting core docs → Python `Doc`
+
+That is reasonable for zvec parity in the general case, but it accidentally defeats the purpose of virtual columns: even if the Rust core returns `_zvec_*` fields (because the user explicitly requested them via `output_fields` or SQL), the Python conversion would silently discard them.
+
+### Decision
+
+1) **Keep schema-based dropping as the default** for normal query results, but **whitelist `_zvec_*` virtual columns** so that explicitly requested system columns are preserved in Python `Doc.fields`.
+
+2) For SQL SELECT (`Collection.query_sql(...)`), introduce a separate conversion path (`convert_to_py_doc_sql`) that preserves **all projected scalar fields**, including aliases and virtual columns, while still classifying known vector fields into `Doc.vectors`.
+
+This preserves zvec-like ergonomics for the common query API while keeping Finch’s SQL projection semantics correct and unsurprising.
+
+### Validation
+
+Added `finch-py/python/tests/test_sql_query_and_system_columns.py` to assert:
+
+- requested `_zvec_*` fields survive Python conversion
+- SQL aliases and `_zvec_score` survive SQL conversion
+
+### Node.js note: 64-bit integer JSON encoding
+
+Node’s `DocObject.fields` is JSON, and JavaScript cannot represent all `u64`
+values exactly as numbers. Finch therefore encodes `u64` scalars (including
+system columns like `_zvec_g_doc_id_` / `_zvec_row_id_`) as **decimal strings**
+in Node results. This matches the existing `queryVectorU64` and `VecU64`
+conventions in the Node binding and avoids silent precision loss.
+
+For inserts/updates from Node, Finch performs **schema-aware decoding** of
+incoming JSON into typed `Value` variants (e.g. `Uint64` fields accept decimal
+strings). This mirrors the zvec/Python `set_any(field_schema, value)` approach:
+typed conversion happens at the binding boundary, not “best-effort” inside the
+DB.
+
+Validated by `cargo test -p finch-node` unit test:
+
+- `finch-node/src/doc.rs` (`test_docobject_preserves_system_u64_columns_as_strings`)
+- `finch-node/src/doc.rs` (`test_docobject_to_doc_converts_uint64_from_decimal_string`)
 
 ## 9) “Index of the Indexes”: zvec ↔ Finch mapping
 
@@ -1332,3 +1461,37 @@ This section is a “filenames-first” cross-index so you can jump from a zvec 
 **Vector indexer semantics (score + include vector)**
 
 - zvec `zvec/tests/db/index/column/vector_column_indexer_test.cc` → Finch `finch/crates/finch-db/tests/integration_test.rs` (`test_vector_column_indexer_style_scores_and_include_vector_across_indexes_like_zvec`).
+
+## 10) Case Study: `MetricType::MipsL2` — Localized Spherical Injection (Not Plain L2)
+
+### Problem statement
+
+zvec’s `MetricType::MIPSL2` is **not** Euclidean (L2) distance. It is implemented as *Mips SphericalInjection Squared Euclidean Distance* with **localized spherical injection** (`e2 == 0.0`), computed from the inner product and the vectors’ squared norms:
+
+- `dist = 2 - 2 * ip(a,b) / max(||a||^2, ||b||^2)`
+
+If Finch treats `MipsL2` as plain L2 (squared Euclidean), the ranking and scores diverge from zvec even on tiny examples, and those divergences cascade through:
+
+- ANN indexes (FLAT/HNSW/IVF),
+- quantized distance paths,
+- brute-force fallback and refiner reranking.
+
+### Decision
+
+Finch implements the zvec formula everywhere dense distances are computed, and treats the result as a **distance-like score** where **smaller is better** (same ordering direction as L2/Cosine).
+
+Important boundary rule (parity): only `InnerProduct` is converted at the public API boundary (distance-like negative dot → positive similarity). `MipsL2` remains a distance and is not inverted.
+
+### Where it is wired
+
+- Core metric (`finch-core`):
+  - `MipsL2Metric` calls the localized spherical injection distance.
+  - HNSW builder/searcher had explicit `MetricType` branches and now handles `MipsL2` explicitly (not via L2 fallthrough).
+- Quantized vectors:
+  - `distance_to_quantized` implements the same formula by accumulating `dot` and `||x||^2`, and uses a caller-provided `query_sq_norm` to avoid an extra O(dim) pass per candidate.
+- Persisted storage brute-force/refiner:
+  - Arrow IPC forward-store distance computation implements the same formula when the metric is `MipsL2`.
+
+### Validation
+
+Finch adds explicit tests that lock the formula and the end-to-end query ordering for both non-quantized and fp16-quantized FLAT indexes.

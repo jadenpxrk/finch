@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use finch_types::{Doc, MetricType, Status, Value, ZResult};
+use finch_types::{Doc, MetricType, Status, Value, ZResult, ZVEC_LOCAL_ROW_ID};
 use parking_lot::Mutex;
 use finch_storage::MmapForwardStore;
 use finch_core::algorithm::flat::{
@@ -19,6 +19,28 @@ use crate::invert::InvertIndex;
 use crate::sqlengine::parser::FilterExpr;
 use crate::sqlengine::executor::DocFilterEvaluator;
 use super::writing::WrittenSegmentMeta;
+
+type RowIdFn = Arc<dyn Fn(u64) -> Option<u64> + Send + Sync>;
+
+fn filter_expr_uses_local_row_id(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::AlwaysTrue | FilterExpr::AlwaysFalse => false,
+        FilterExpr::And(a, b) | FilterExpr::Or(a, b) => {
+            filter_expr_uses_local_row_id(a) || filter_expr_uses_local_row_id(b)
+        }
+        FilterExpr::Not(inner) => filter_expr_uses_local_row_id(inner),
+        FilterExpr::Compare { field, .. }
+        | FilterExpr::IsNull(field)
+        | FilterExpr::IsNotNull(field)
+        | FilterExpr::ArrayLengthCompare { field, .. }
+        | FilterExpr::InList { field, .. }
+        | FilterExpr::HasPrefix { field, .. }
+        | FilterExpr::HasSuffix { field, .. }
+        | FilterExpr::LikePattern { field, .. }
+        | FilterExpr::ContainAll { field, .. }
+        | FilterExpr::ContainAny { field, .. } => field == ZVEC_LOCAL_ROW_ID,
+    }
+}
 
 /// A concrete vector index loaded from disk
 pub enum VectorIndex {
@@ -144,7 +166,7 @@ pub struct ExprDocFilter {
     expr: FilterExpr,
     doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
     delete_bitmap: Arc<roaring::RoaringTreemap>,
-    row_id_base: Option<u64>,
+    row_id_for_doc_id: Option<RowIdFn>,
 }
 
 impl ExprDocFilter {
@@ -152,9 +174,9 @@ impl ExprDocFilter {
         expr: FilterExpr,
         doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
         delete_bitmap: Arc<roaring::RoaringTreemap>,
-        row_id_base: Option<u64>,
+        row_id_for_doc_id: Option<RowIdFn>,
     ) -> Self {
-        ExprDocFilter { expr, doc_fetch, delete_bitmap, row_id_base }
+        ExprDocFilter { expr, doc_fetch, delete_bitmap, row_id_for_doc_id }
     }
 }
 
@@ -162,7 +184,8 @@ impl DocFilter for ExprDocFilter {
     fn is_valid(&self, doc_id: u64) -> bool {
         if self.delete_bitmap.contains(doc_id) { return false; }
         if let Some(doc) = (self.doc_fetch)(doc_id) {
-            DocFilterEvaluator::passes(&self.expr, &doc, None, self.row_id_base)
+            let row_id = self.row_id_for_doc_id.as_ref().and_then(|f| f(doc_id));
+            DocFilterEvaluator::passes(&self.expr, &doc, None, row_id)
         } else {
             false
         }
@@ -198,7 +221,7 @@ pub struct BitmapExprDocFilter {
     expr: FilterExpr,
     doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
     delete_bitmap: Arc<roaring::RoaringTreemap>,
-    row_id_base: Option<u64>,
+    row_id_for_doc_id: Option<RowIdFn>,
 }
 
 impl BitmapExprDocFilter {
@@ -207,9 +230,9 @@ impl BitmapExprDocFilter {
         expr: FilterExpr,
         doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
         delete_bitmap: Arc<roaring::RoaringTreemap>,
-        row_id_base: Option<u64>,
+        row_id_for_doc_id: Option<RowIdFn>,
     ) -> Self {
-        BitmapExprDocFilter { allowlist, expr, doc_fetch, delete_bitmap, row_id_base }
+        BitmapExprDocFilter { allowlist, expr, doc_fetch, delete_bitmap, row_id_for_doc_id }
     }
 }
 
@@ -218,7 +241,8 @@ impl DocFilter for BitmapExprDocFilter {
         if self.delete_bitmap.contains(doc_id) { return false; }
         if !self.allowlist.contains(doc_id) { return false; }
         if let Some(doc) = (self.doc_fetch)(doc_id) {
-            DocFilterEvaluator::passes(&self.expr, &doc, None, self.row_id_base)
+            let row_id = self.row_id_for_doc_id.as_ref().and_then(|f| f(doc_id));
+            DocFilterEvaluator::passes(&self.expr, &doc, None, row_id)
         } else {
             false
         }
@@ -376,6 +400,12 @@ impl PersistedSegment {
 
         // Non-exact allowlist: fetch + evaluate only those candidates.
         let mut batch_ids: Vec<u64> = Vec::with_capacity(FETCH_BATCH);
+        let needs_row_id = filter.is_some_and(filter_expr_uses_local_row_id);
+        let forward_for_row_id = if needs_row_id {
+            Some(self.forward_store.read().clone())
+        } else {
+            None
+        };
 
         let flush_batch = |ids: &mut Vec<u64>, out: &mut Vec<u64>| -> ZResult<()> {
             if ids.is_empty() || out.len() >= limit {
@@ -392,7 +422,10 @@ impl PersistedSegment {
                 }
                 let Some(doc) = maybe_doc else { continue; };
                 if let Some(expr) = filter {
-                    if !DocFilterEvaluator::passes(expr, doc, Some(deleted), Some(self.min_doc_id)) {
+                    let row_id = forward_for_row_id
+                        .as_ref()
+                        .and_then(|f| f.row_index_of_doc_id(*doc_id));
+                    if !DocFilterEvaluator::passes(expr, doc, Some(deleted), row_id) {
                         continue;
                     }
                 }
@@ -898,6 +931,13 @@ impl PersistedSegment {
                     let forward = self.forward_store.read().clone();
                     let delete_clone = delete_bitmap.clone();
                     let expr_clone = expr.clone();
+                    let needs_row_id = filter_expr_uses_local_row_id(expr);
+                    let forward_for_row_id = forward.clone();
+                    let row_id_for_doc_id: Option<RowIdFn> = if needs_row_id {
+                        Some(Arc::new(move |id: u64| forward_for_row_id.row_index_of_doc_id(id)))
+                    } else {
+                        None
+                    };
                     let doc_fetch = Arc::new(move |id: u64| {
                         forward.get_by_doc_ids(&[id]).ok()?.into_iter().next().flatten()
                     });
@@ -912,12 +952,12 @@ impl PersistedSegment {
                                 expr_clone,
                                 doc_fetch,
                                 delete_clone,
-                                Some(self.min_doc_id),
+                                row_id_for_doc_id.clone(),
                             );
                             index.search(query, topk, ef_or_nprobe, Some(&filter))
                         }
                     } else {
-                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone, Some(self.min_doc_id));
+                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone, row_id_for_doc_id);
                         index.search(query, topk, ef_or_nprobe, Some(&filter))
                     }
                 } else {
@@ -987,6 +1027,13 @@ impl PersistedSegment {
                     let forward = self.forward_store.read().clone();
                     let delete_clone = delete_bitmap.clone();
                     let expr_clone = expr.clone();
+                    let needs_row_id = filter_expr_uses_local_row_id(expr);
+                    let forward_for_row_id = forward.clone();
+                    let row_id_for_doc_id: Option<RowIdFn> = if needs_row_id {
+                        Some(Arc::new(move |id: u64| forward_for_row_id.row_index_of_doc_id(id)))
+                    } else {
+                        None
+                    };
                     let doc_fetch = Arc::new(move |id: u64| {
                         forward.get_by_doc_ids(&[id]).ok()?.into_iter().next().flatten()
                     });
@@ -1001,12 +1048,12 @@ impl PersistedSegment {
                                 expr_clone,
                                 doc_fetch,
                                 delete_clone,
-                                Some(self.min_doc_id),
+                                row_id_for_doc_id.clone(),
                             );
                             index.search(query, topk, Some(&filter))
                         }
                     } else {
-                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone, Some(self.min_doc_id));
+                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone, row_id_for_doc_id);
                         index.search(query, topk, Some(&filter))
                     }
                 } else {
@@ -1071,6 +1118,13 @@ impl PersistedSegment {
                     let forward = self.forward_store.read().clone();
                     let delete_clone = delete_bitmap.clone();
                     let expr_clone = expr.clone();
+                    let needs_row_id = filter_expr_uses_local_row_id(expr);
+                    let forward_for_row_id = forward.clone();
+                    let row_id_for_doc_id: Option<RowIdFn> = if needs_row_id {
+                        Some(Arc::new(move |id: u64| forward_for_row_id.row_index_of_doc_id(id)))
+                    } else {
+                        None
+                    };
                     let doc_fetch = Arc::new(move |id: u64| {
                         forward.get_by_doc_ids(&[id]).ok()?.into_iter().next().flatten()
                     });
@@ -1085,12 +1139,12 @@ impl PersistedSegment {
                                 expr_clone,
                                 doc_fetch,
                                 delete_clone,
-                                Some(self.min_doc_id),
+                                row_id_for_doc_id.clone(),
                             );
                             index.search(query, topk, Some(&filter))
                         }
                     } else {
-                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone, Some(self.min_doc_id));
+                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone, row_id_for_doc_id);
                         index.search(query, topk, Some(&filter))
                     }
                 } else {
@@ -1134,6 +1188,8 @@ impl PersistedSegment {
         };
 
         let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
+        let needs_row_id = filter_expr.is_some_and(filter_expr_uses_local_row_id);
+        let forward_for_row_id = self.forward_store.read().clone();
 
         let mut candidates: Vec<(u64, f32)> = Vec::new();
         for (id, maybe_doc) in ids.iter().zip(docs.iter()) {
@@ -1141,7 +1197,12 @@ impl PersistedSegment {
             if let Some(doc) = maybe_doc {
                 if !skip_expr_eval {
                     if let Some(expr) = filter_expr {
-                        if !DocFilterEvaluator::passes(expr, doc, None, Some(self.min_doc_id)) { continue; }
+                        let row_id = if needs_row_id {
+                            forward_for_row_id.row_index_of_doc_id(*id)
+                        } else {
+                            None
+                        };
+                        if !DocFilterEvaluator::passes(expr, doc, None, row_id) { continue; }
                     }
                 }
                 if let Some(vec) = doc.get_vec_u32(field) {
@@ -1188,6 +1249,8 @@ impl PersistedSegment {
         };
 
         let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
+        let needs_row_id = filter_expr.is_some_and(filter_expr_uses_local_row_id);
+        let forward_for_row_id = self.forward_store.read().clone();
 
         let mut candidates: Vec<(u64, f32)> = Vec::new();
         for (id, maybe_doc) in ids.iter().zip(docs.iter()) {
@@ -1195,7 +1258,12 @@ impl PersistedSegment {
             if let Some(doc) = maybe_doc {
                 if !skip_expr_eval {
                     if let Some(expr) = filter_expr {
-                        if !DocFilterEvaluator::passes(expr, doc, None, Some(self.min_doc_id)) { continue; }
+                        let row_id = if needs_row_id {
+                            forward_for_row_id.row_index_of_doc_id(*id)
+                        } else {
+                            None
+                        };
+                        if !DocFilterEvaluator::passes(expr, doc, None, row_id) { continue; }
                     }
                 }
                 if let Some(vec) = doc.get_vec_u64(field) {
@@ -1259,6 +1327,13 @@ impl PersistedSegment {
                     let forward = self.forward_store.read().clone();
                     let delete_clone = delete_bitmap.clone();
                     let expr_clone = expr.clone();
+                    let needs_row_id = filter_expr_uses_local_row_id(expr);
+                    let forward_for_row_id = forward.clone();
+                    let row_id_for_doc_id: Option<RowIdFn> = if needs_row_id {
+                        Some(Arc::new(move |id: u64| forward_for_row_id.row_index_of_doc_id(id)))
+                    } else {
+                        None
+                    };
                     let doc_fetch = Arc::new(move |id: u64| {
                         forward.get_by_doc_ids(&[id]).ok()?.into_iter().next().flatten()
                     });
@@ -1273,12 +1348,12 @@ impl PersistedSegment {
                                 expr_clone,
                                 doc_fetch,
                                 delete_clone,
-                                Some(self.min_doc_id),
+                                row_id_for_doc_id.clone(),
                             );
                             index.search_sparse(query, topk, ef_or_nprobe, Some(&filter))
                         }
                     } else {
-                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone, Some(self.min_doc_id));
+                        let filter = ExprDocFilter::new(expr_clone, doc_fetch, delete_clone, row_id_for_doc_id);
                         index.search_sparse(query, topk, ef_or_nprobe, Some(&filter))
                     }
                 } else {
@@ -1329,6 +1404,8 @@ impl PersistedSegment {
         };
 
         let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
+        let needs_row_id = filter_expr.is_some_and(filter_expr_uses_local_row_id);
+        let forward_for_row_id = self.forward_store.read().clone();
 
         let mut candidates: Vec<(u64, f32)> = Vec::new();
         for (id, maybe_doc) in ids.iter().zip(docs.iter()) {
@@ -1336,7 +1413,12 @@ impl PersistedSegment {
             if let Some(doc) = maybe_doc {
                 if !skip_expr_eval {
                     if let Some(expr) = filter_expr {
-                        if !DocFilterEvaluator::passes(expr, doc, None, Some(self.min_doc_id)) { continue; }
+                        let row_id = if needs_row_id {
+                            forward_for_row_id.row_index_of_doc_id(*id)
+                        } else {
+                            None
+                        };
+                        if !DocFilterEvaluator::passes(expr, doc, None, row_id) { continue; }
                     }
                 }
                 if let Some(vec) = doc.get_vec_f32(field) {
@@ -1384,6 +1466,8 @@ impl PersistedSegment {
         };
 
         let docs = self.forward_store.read().get_by_doc_ids(&ids)?;
+        let needs_row_id = filter_expr.is_some_and(filter_expr_uses_local_row_id);
+        let forward_for_row_id = self.forward_store.read().clone();
 
         let mut candidates: Vec<(u64, f32)> = Vec::new();
         for (id, maybe_doc) in ids.iter().zip(docs.iter()) {
@@ -1391,7 +1475,12 @@ impl PersistedSegment {
             if let Some(doc) = maybe_doc {
                 if !skip_expr_eval {
                     if let Some(expr) = filter_expr {
-                        if !DocFilterEvaluator::passes(expr, doc, None, Some(self.min_doc_id)) { continue; }
+                        let row_id = if needs_row_id {
+                            forward_for_row_id.row_index_of_doc_id(*id)
+                        } else {
+                            None
+                        };
+                        if !DocFilterEvaluator::passes(expr, doc, None, row_id) { continue; }
                     }
                 }
                 if let Some((indices, values)) = doc.get_sparse_f32(field) {
@@ -1422,6 +1511,20 @@ pub fn compute_distance(a: &[f32], b: &[f32], metric: MetricType) -> f32 {
             // Neg inner product so smaller = more similar
             -a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f32>()
         }
+        MetricType::MipsL2 => {
+            // zvec parity: localized spherical injection (e2=0.0)
+            //   dist = 2 - 2 * ip(a,b) / max(||a||^2, ||b||^2)
+            let mut ip = 0.0f32;
+            let mut u2 = 0.0f32;
+            let mut v2 = 0.0f32;
+            for (x, y) in a.iter().zip(b.iter()) {
+                ip += x * y;
+                u2 += x * x;
+                v2 += y * y;
+            }
+            let denom = u2.max(v2);
+            2.0 - 2.0 * ip / denom
+        }
         MetricType::Cosine => {
             let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
             let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -1444,7 +1547,7 @@ pub fn compute_distance(a: &[f32], b: &[f32], metric: MetricType) -> f32 {
             }
             acc as f32
         }
-        // L2 (default), MipsL2, Undefined all fall back to L2
+        // L2 (default) and Undefined fall back to squared Euclidean.
         _ => a.iter().zip(b.iter()).map(|(x, y)| (x - y) * (x - y)).sum(),
     }
 }

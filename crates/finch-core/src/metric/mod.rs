@@ -83,11 +83,14 @@ impl Metric for HammingMetric {
 
 impl Metric for MipsL2Metric {
     fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
-        // For MIPS: use inner product on the spherically-projected vectors
-        simd::l2_f32(a, b)
+        // zvec parity: MetricType::MipsL2 is *not* plain L2. zvec implements
+        // "Mips SphericalInjection Squared Euclidean Distance" with
+        // localized spherical injection (e2=0.0):
+        //   dist = 2 - 2 * ip(a,b) / max(||a||^2, ||b||^2)
+        simd::mips_l2_f32(a, b)
     }
     fn batch_distance(&self, matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
-        simd::l2_batch_f32(matrix, query, m, dim, out);
+        simd::mips_l2_batch_f32(matrix, query, m, dim, out);
     }
     fn metric_type(&self) -> MetricType { MetricType::MipsL2 }
     fn lower_is_better(&self) -> bool { true }
@@ -123,4 +126,24 @@ pub fn normalize_l2(v: &mut [f32]) {
 /// Compute L2 norm
 pub fn l2_norm(v: &[f32]) -> f32 {
     v.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mips_l2_distance_matches_zvec_localized_spherical_injection_formula() {
+        // zvec: 2 - 2*ip/max(u2,v2)
+        let a = [1.0f32, 2.0, 0.0];
+        let b = [3.0f32, 4.0, 0.0];
+        let ip: f32 = 1.0f32 * 3.0 + 2.0 * 4.0;
+        let u2: f32 = 1.0f32 * 1.0 + 2.0 * 2.0;
+        let v2: f32 = 3.0f32 * 3.0 + 4.0 * 4.0;
+        let expected = 2.0 - 2.0 * ip / u2.max(v2);
+
+        let metric = MipsL2Metric;
+        let got = metric.distance(&a, &b);
+        assert!((got - expected).abs() < 1e-6, "got={got} expected={expected}");
+    }
 }

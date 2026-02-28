@@ -52,7 +52,7 @@ class FinchZvecTypingParityTest(unittest.TestCase):
         for m in ["HNSW", "IVF", "FLAT", "INVERT"]:
             self.assertIn(m, finch.IndexType.__members__)
 
-        for m in ["L2", "IP", "COSINE"]:
+        for m in ["L2", "IP", "COSINE", "MIPS_L2", "HAMMING"]:
             self.assertIn(m, finch.MetricType.__members__)
 
         for m in ["FP16", "INT8", "INT4", "UNDEFINED"]:
@@ -86,4 +86,3 @@ class FinchZvecTypingParityTest(unittest.TestCase):
 
         self.assertTrue(finch.Status.OK().ok())
         self.assertEqual(finch.Status.NotFound("x").code(), finch.StatusCode.NOT_FOUND)
-

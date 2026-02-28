@@ -6,7 +6,12 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use rand::Rng;
 use finch_types::{HnswIndexParams, MetricType, QuantizeType, Status, ZResult};
 use crate::metric::normalize_l2;
-use crate::quantizer::{bytes_per_vector, distance_to_quantized, quantize_append, quantize_type_from_u32};
+use crate::quantizer::{
+    bytes_per_vector,
+    distance_to_quantized_with_query_sq_norm,
+    quantize_append,
+    quantize_type_from_u32,
+};
 use crate::simd;
 use super::{DocFilter, TopkHeap};
 use super::flat::{segment_array_f32, segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes, StorageReader, StorageWriter};
@@ -199,7 +204,8 @@ impl HnswBuilder {
             MetricType::InnerProduct => -simd::ip_f32(a, b),
             // zvec parity: cosine uses normalized vectors + inner product.
             MetricType::Cosine => 1.0 - simd::ip_f32(a, b),
-            MetricType::L2 | MetricType::Undefined | MetricType::MipsL2 | MetricType::Hamming => {
+            MetricType::MipsL2 => simd::mips_l2_f32(a, b),
+            MetricType::L2 | MetricType::Undefined | MetricType::Hamming => {
                 // Hamming doesn't make sense for dense f32; treat as L2 for parity with quantized path.
                 simd::l2_f32(a, b)
             }
@@ -802,7 +808,7 @@ fn aligned_vector_stride_floats(dim: usize) -> usize {
 ///
 /// `candidates` must be sorted by ascending precomputed distance-to-query,
 /// which is stored in `candidates[i].0` (computed using `heuristic_dim`).
-fn select_neighbors_precomputed_into(
+    fn select_neighbors_precomputed_into(
     metric_type: MetricType,
     vectors: &[f32],
     vec_stride_floats: usize,
@@ -811,16 +817,15 @@ fn select_neighbors_precomputed_into(
     candidates: &[(f32, u32)],
     m: usize,
     out: &mut Vec<u32>,
-) {
+    ) {
     #[inline]
     fn distance(metric_type: MetricType, a: &[f32], b: &[f32]) -> f32 {
         match metric_type {
             MetricType::InnerProduct => -simd::ip_f32(a, b),
             // Builder-time cosine uses normalized vectors + inner product.
             MetricType::Cosine => 1.0 - simd::ip_f32(a, b),
-            MetricType::L2 | MetricType::Undefined | MetricType::MipsL2 | MetricType::Hamming => {
-                simd::l2_f32(a, b)
-            }
+            MetricType::MipsL2 => simd::mips_l2_f32(a, b),
+            MetricType::L2 | MetricType::Undefined | MetricType::Hamming => simd::l2_f32(a, b),
         }
     }
 
@@ -1042,13 +1047,13 @@ impl HnswSearcher {
                     simd::cosine_f32(a, b)
                 }
             }
-            MetricType::L2 | MetricType::Undefined | MetricType::MipsL2 | MetricType::Hamming => {
-                simd::l2_f32(a, b)
-            }
+            MetricType::MipsL2 => simd::mips_l2_f32(a, b),
+            MetricType::L2 | MetricType::Undefined | MetricType::Hamming => simd::l2_f32(a, b),
         }
     }
 
-    fn distance_to(&self, query: &[f32], node: u32) -> f32 {
+    #[inline]
+    fn distance_to_with_query_sq_norm(&self, query: &[f32], query_sq_norm: f32, node: u32) -> f32 {
         match &self.vectors {
             HnswVectorStorage::F32(vectors) => {
                 let stride_floats = self.vec_stride / 4;
@@ -1057,7 +1062,14 @@ impl HnswSearcher {
             }
             HnswVectorStorage::Quantized { bytes, quantize, stride } => {
                 let off = (node as usize) * (*stride);
-                distance_to_quantized(self.metric_type, query, &bytes.as_slice()[off..off + *stride], self.dim, *quantize)
+                distance_to_quantized_with_query_sq_norm(
+                    self.metric_type,
+                    query,
+                    query_sq_norm,
+                    &bytes.as_slice()[off..off + *stride],
+                    self.dim,
+                    *quantize,
+                )
             }
         }
     }
@@ -1093,8 +1105,16 @@ impl HnswSearcher {
         unsafe { std::slice::from_raw_parts(ptr as *const u32, len) }
     }
 
-    fn beam_search_into(&self, query: &[f32], entry: u32, ef: usize, level: usize, scratch: &mut SearchScratch) {
-        let entry_dist = self.distance_to(query, entry);
+    fn beam_search_into(
+        &self,
+        query: &[f32],
+        query_sq_norm: f32,
+        entry: u32,
+        ef: usize,
+        level: usize,
+        scratch: &mut SearchScratch,
+    ) {
+        let entry_dist = self.distance_to_with_query_sq_norm(query, query_sq_norm, entry);
 
         VISITED_LIST.with(|visited_cell| {
             let mut visited = visited_cell.borrow_mut();
@@ -1117,7 +1137,7 @@ impl HnswSearcher {
                         continue;
                     }
                     visited.insert(nb);
-                    let nb_dist = self.distance_to(query, nb);
+                    let nb_dist = self.distance_to_with_query_sq_norm(query, query_sq_norm, nb);
 
                     let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                     if nb_dist < worst || scratch.results.len() < ef {
@@ -1162,8 +1182,13 @@ impl HnswSearcher {
         HNSW_SEARCH_SCRATCH.with(|scratch_cell| {
             let mut scratch = scratch_cell.borrow_mut();
             let mut run = |q: &[f32], scratch: &mut SearchScratch| {
+                let q2 = if matches!(self.metric_type, MetricType::Cosine | MetricType::MipsL2) {
+                    q.iter().take(self.dim).map(|v| v * v).sum::<f32>()
+                } else {
+                    0.0
+                };
                 let mut ep = self.entry_point;
-                let mut ep_dist = self.distance_to(q, ep);
+                let mut ep_dist = self.distance_to_with_query_sq_norm(q, q2, ep);
 
                 // Greedy descent to level 1
                 for lv in (1..=self.max_level).rev() {
@@ -1172,7 +1197,7 @@ impl HnswSearcher {
                         changed = false;
                         for &nb in self.get_neighbors(ep, lv) {
                             if nb == u32::MAX { continue; }
-                            let d = self.distance_to(q, nb);
+                            let d = self.distance_to_with_query_sq_norm(q, q2, nb);
                             if d < ep_dist {
                                 ep_dist = d;
                                 ep = nb;
@@ -1183,7 +1208,7 @@ impl HnswSearcher {
                 }
 
                 // Beam search at level 0
-                self.beam_search_into(q, ep, ef, 0, scratch);
+                self.beam_search_into(q, q2, ep, ef, 0, scratch);
 
                 // Apply filter and collect topk
                 for (dist, node) in scratch.out.iter().copied() {

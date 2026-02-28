@@ -228,9 +228,14 @@ pub struct GroupByVectorQuery {
     pub base: VectorQuery,
     /// Field to group results by
     pub group_by_field: String,
-    /// Number of distinct groups to return
+    /// zvec parity: maximum number of docs to return *per group*.
+    ///
+    /// Note: zvec's public API names this `group_count_` even though it is a
+    /// per-group cap; Finch matches that behavior for compatibility.
     pub group_count: usize,
-    /// Results per group
+    /// zvec parity: maximum number of distinct groups to return ("top groups").
+    ///
+    /// Note: zvec's public API names this `group_topk_`.
     pub group_topk: usize,
 }
 

@@ -513,6 +513,32 @@ Goal: close the highest-impact zvec vs finch parity gaps in strict sequence.
    - Validation:
      - `cargo test -p finch-db --tests` (pass)
 
+28. [x] `MetricType::MipsL2` parity (localized spherical injection) (`P1`)
+   - Problem:
+     - Finch previously treated `MipsL2` as plain L2 in multiple code paths (core metric, HNSW distance branches, quantized distance, and brute-force/refiner fallbacks).
+     - This breaks parity with zvec, which defines `MIPSL2` via *localized spherical injection* distance (not Euclidean).
+   - zvec reference:
+     - `src/ailego/math/mips_euclidean_distance_matrix.h` (`ComputeSphericalInjection`, `e2 == 0.0` branch)
+     - `src/core/metric/mips_euclidean_metric.cc` (`Injection::kLocalizedSpherical` uses `e2=0.0f`)
+   - Implementation notes:
+     - Implemented the zvec distance formula everywhere a dense distance is computed:
+       - `dist = 2 - 2 * ip(a,b) / max(||a||^2, ||b||^2)`
+     - Updated quantized distance callers (Flat/HNSW/IVF) to pass a precomputed `query_sq_norm` for Cosine/MipsL2 so we don’t pay an extra O(dim) pass per candidate.
+   - Touch points:
+     - `crates/finch-core/src/metric/mod.rs`
+     - `crates/finch-core/src/simd/mod.rs`
+     - `crates/finch-core/src/simd/scalar.rs`
+     - `crates/finch-core/src/quantizer/mod.rs`
+     - `crates/finch-core/src/algorithm/flat/mod.rs`
+     - `crates/finch-core/src/algorithm/hnsw/mod.rs`
+     - `crates/finch-core/src/algorithm/ivf/mod.rs`
+     - `crates/finch-storage/src/forward.rs`
+     - `crates/finch-db/src/segment/persisted.rs`
+     - `crates/finch-db/tests/integration_test.rs`
+     - `crates/finch-storage/src/forward.rs` (tests)
+   - Validation:
+     - `cargo test --workspace --all-targets` (pass)
+
 ## Status
 
 - Current: `DONE`

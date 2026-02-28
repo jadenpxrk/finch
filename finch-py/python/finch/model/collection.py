@@ -13,8 +13,9 @@ from ..extension import ReRanker
 from ..executor import QueryContext, QueryExecutorFactory
 from ..typing import DataType, Status
 from ..typing import StatusCode
-from .convert import convert_to_core_doc, convert_to_py_doc
+from .convert import convert_to_core_doc, convert_to_py_doc, convert_to_py_doc_sql
 from .doc import Doc
+from .group_result import GroupResult
 from .param import (
     AddColumnOption,
     AlterColumnOption,
@@ -374,3 +375,72 @@ class Collection:
             reranker=reranker,
         )
         return self._querier.execute(ctx, self)
+
+    def query_sql(self, sql: str) -> list[Doc]:
+        """Execute a zvec-style SQL SELECT statement.
+
+        Finch supports a strict subset:
+        `SELECT <fields|*> FROM <table> [WHERE ...] [ORDER BY ...] [LIMIT n]`
+
+        This is a Finch extension (zvec does not expose SQL strings as a public API).
+        """
+        if not isinstance(sql, str):
+            raise TypeError("sql must be str")
+        if not hasattr(self._obj, "query_sql"):
+            raise RuntimeError("query_sql is not available in this build")
+        core_docs = self._obj.query_sql(sql)
+        return [convert_to_py_doc_sql(d, self.schema) for d in core_docs]
+
+    def group_by_query(
+        self,
+        vector: VectorQuery,
+        *,
+        group_by_field: str,
+        group_count: int = 2,
+        group_topk: int = 3,
+        topk: int = 10,
+        filter: str | None = None,
+        include_vector: bool = False,
+        output_fields: list[str] | None = None,
+    ) -> list[GroupResult]:
+        """
+        Execute a zvec-style group-by vector query.
+
+        Parity notes (zvec API semantics):
+        - `group_topk` controls the number of groups to return (top groups)
+        - `group_count` controls the max docs per group
+        """
+        if not isinstance(vector, VectorQuery):
+            raise TypeError("vector must be VectorQuery")
+        if not isinstance(group_by_field, str) or not group_by_field:
+            raise TypeError("group_by_field must be non-empty str")
+
+        ctx = QueryContext(
+            topk=topk,
+            filter=filter,
+            include_vector=include_vector,
+            queries=[vector],
+            output_fields=output_fields,
+            reranker=None,
+        )
+        # Reuse the existing schema-aware builder to resolve vectors-by-id,
+        # dtype conversions (dense/binary/sparse), and per-query params.
+        self._querier._do_validate(ctx)  # type: ignore[attr-defined]
+        core_queries = self._querier._do_build(ctx, self)  # type: ignore[attr-defined]
+        if len(core_queries) != 1:
+            raise RuntimeError("group_by_query expects exactly one built query")
+        core_q = core_queries[0]
+
+        core_groups = self._obj.group_by_query(
+            core_q,
+            group_by_field,
+            int(group_count),
+            int(group_topk),
+        )
+        return [
+            GroupResult(
+                group_value=g.group_value,
+                docs=[convert_to_py_doc(d, self.schema) for d in g.docs],
+            )
+            for g in core_groups
+        ]

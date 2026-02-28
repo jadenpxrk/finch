@@ -4,7 +4,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use finch_db::Collection as RustCollection;
 use crate::schema::{CollectionSchemaOptions, FieldSchemaOptions};
-use crate::doc::{DocObject, VectorQueryOptions, GroupResultObject};
+use crate::doc::{DocObject, VectorQueryOptions, GroupResultObject, docobject_to_doc};
 
 fn to_napi_err(e: finch_types::Status) -> napi::Error {
     napi::Error::from_reason(e.to_string())
@@ -29,8 +29,10 @@ impl Collection {
 
     #[napi]
     pub fn insert(&self, docs: Vec<DocObject>) -> Result<Vec<bool>> {
-        let rust_docs: std::result::Result<Vec<_>, _> = docs.into_iter()
-            .map(finch_types::Doc::try_from)
+        let schema = self.inner_arc()?.schema_info();
+        let rust_docs: std::result::Result<Vec<_>, _> = docs
+            .into_iter()
+            .map(|d| docobject_to_doc(d, &schema))
             .collect();
         let rust_docs = rust_docs?;
         let results = self.inner_arc()?.insert(rust_docs).map_err(to_napi_err)?;
@@ -39,8 +41,10 @@ impl Collection {
 
     #[napi]
     pub fn upsert(&self, docs: Vec<DocObject>) -> Result<Vec<bool>> {
-        let rust_docs: std::result::Result<Vec<_>, _> = docs.into_iter()
-            .map(finch_types::Doc::try_from)
+        let schema = self.inner_arc()?.schema_info();
+        let rust_docs: std::result::Result<Vec<_>, _> = docs
+            .into_iter()
+            .map(|d| docobject_to_doc(d, &schema))
             .collect();
         let rust_docs = rust_docs?;
         let results = self.inner_arc()?.upsert(rust_docs).map_err(to_napi_err)?;
@@ -49,8 +53,10 @@ impl Collection {
 
     #[napi]
     pub fn update(&self, docs: Vec<DocObject>) -> Result<Vec<bool>> {
-        let rust_docs: std::result::Result<Vec<_>, _> = docs.into_iter()
-            .map(finch_types::Doc::try_from)
+        let schema = self.inner_arc()?.schema_info();
+        let rust_docs: std::result::Result<Vec<_>, _> = docs
+            .into_iter()
+            .map(|d| docobject_to_doc(d, &schema))
             .collect();
         let rust_docs = rust_docs?;
         let results = self.inner_arc()?.update(rust_docs).map_err(to_napi_err)?;
@@ -76,6 +82,12 @@ impl Collection {
     pub fn query(&self, opts: VectorQueryOptions) -> Result<Vec<DocObject>> {
         let query = finch_types::VectorQuery::try_from(opts)?;
         let results = self.inner_arc()?.query(query).map_err(to_napi_err)?;
+        Ok(results.into_iter().map(|doc| DocObject::from((*doc).clone())).collect())
+    }
+
+    #[napi]
+    pub fn query_sql(&self, sql: String) -> Result<Vec<DocObject>> {
+        let results = self.inner_arc()?.query_sql(&sql).map_err(to_napi_err)?;
         Ok(results.into_iter().map(|doc| DocObject::from((*doc).clone())).collect())
     }
 

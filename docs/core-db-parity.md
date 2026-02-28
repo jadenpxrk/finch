@@ -26,6 +26,12 @@ These counts are directional and only used to estimate remaining port surface.
   - [x] filter-only queries (no vector field) for scalar-only collections
   - [x] filter validation for unknown fields and literal type mismatch
   - [x] max filter term count (4096) guard
+  - [x] zvec-style SQL `SELECT` execution (Finch extension):
+    - `Collection::query_sql("SELECT ...")` parses zvec’s SELECT subset and routes to the same query/filter engine.
+    - Supports `_zvec_uid_`, `_zvec_row_id_`, `_zvec_g_doc_id_`, `_zvec_score` projection and ORDER BY.
+    - Matrix literals are accepted in vector conditions:
+      - `[[...]]` is treated as a single vector literal.
+      - Multi-row matrices (e.g. `[[a...],[b...]]`) are flattened into one query vector by concatenating rows (row-major).
   - [~] parser/analyzer/planner behavior parity for remaining WHERE/filter edge cases
     - [x] reject general unary `NOT` (only `NOT IN` / `NOT CONTAIN_*`)
     - [x] allow keyword field names in filters (`and`, `or`, `select`, ...) via identifier-quoting normalization
@@ -45,6 +51,9 @@ These counts are directional and only used to estimate remaining port surface.
   - [x] explicit fallback parity tests (indexed vs brute-force)
 - [x] Output semantics parity:
   - include vector/doc id and output field-selection behavior
+- [~] Group-by parity:
+  - [x] zvec-style group-by validation (requires vector query; group-by field must be a non-array scalar forward field)
+  - [x] group-by semantics match zvec runtime: `group_topk` = number of groups, `group_count` = docs per group; NULL keys are ignored; system columns can be group keys
 - [x] Robustness parity:
   - [x] WAL crash recovery + replay correctness (versioned `wal_{writing_segment_id}.log`)
   - [x] WAL replay validated under subprocess abrupt-exit (kill/restart-style)

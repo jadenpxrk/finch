@@ -3,7 +3,12 @@
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use finch_types::{FlatIndexParams, QuantizeType, Status, ZResult};
 use crate::metric::{make_metric, Metric};
-use crate::quantizer::{bytes_per_vector, distance_to_quantized, quantize_append, quantize_type_from_u32};
+use crate::quantizer::{
+    bytes_per_vector,
+    distance_to_quantized_with_query_sq_norm,
+    quantize_append,
+    quantize_type_from_u32,
+};
 use super::{DocFilter, TopkHeap};
 use std::io::Cursor;
 use std::marker::PhantomData;
@@ -658,6 +663,11 @@ impl FlatSearcher {
             }
             FlatVectorStorage::Quantized { bytes, quantize, stride } => {
                 let mt = self.metric.metric_type();
+                let q2 = if matches!(mt, finch_types::MetricType::Cosine | finch_types::MetricType::MipsL2) {
+                    query.iter().take(self.dim).map(|v| v * v).sum::<f32>()
+                } else {
+                    0.0
+                };
                 for i in 0..self.count {
                     let key = self.keys.as_slice()[i];
                     let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
@@ -665,7 +675,14 @@ impl FlatSearcher {
                         continue;
                     }
                     let off = i * (*stride);
-                    let d = distance_to_quantized(mt, query, &bytes.as_slice()[off..off + *stride], self.dim, *quantize);
+                    let d = distance_to_quantized_with_query_sq_norm(
+                        mt,
+                        query,
+                        q2,
+                        &bytes.as_slice()[off..off + *stride],
+                        self.dim,
+                        *quantize,
+                    );
                     heap.push(d, key);
                 }
             }

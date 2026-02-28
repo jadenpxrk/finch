@@ -13,7 +13,7 @@ impl DocFilterEvaluator {
         filter: &FilterExpr,
         doc: &Doc,
         delete_bitmap: Option<&RoaringTreemap>,
-        row_id_base: Option<u64>,
+        row_id: Option<u64>,
     ) -> bool {
         // Check delete first
         if let Some(bitmap) = delete_bitmap {
@@ -21,7 +21,7 @@ impl DocFilterEvaluator {
                 return false;
             }
         }
-        eval_expr(filter, doc, row_id_base).is_true()
+        eval_expr(filter, doc, row_id).is_true()
     }
 
     /// Evaluate a filter against a bitmap of candidates (within-segment u32 doc_ids)
@@ -30,7 +30,7 @@ impl DocFilterEvaluator {
         candidates: &RoaringBitmap,
         doc_fetch: &impl Fn(u64) -> Option<Doc>,
         delete_bitmap: Option<&RoaringTreemap>,
-        row_id_base: Option<u64>,
+        row_id_for_doc_id: Option<&dyn Fn(u64) -> Option<u64>>,
     ) -> RoaringBitmap {
         let mut result = RoaringBitmap::new();
         for doc_id in candidates.iter() {
@@ -42,7 +42,8 @@ impl DocFilterEvaluator {
             }
 
             if let Some(doc) = doc_fetch(doc_id_u64) {
-                if eval_expr(filter, &doc, row_id_base).is_true() {
+                let row_id = row_id_for_doc_id.and_then(|f| f(doc_id_u64));
+                if eval_expr(filter, &doc, row_id).is_true() {
                     result.insert(doc_id);
                 }
             }
@@ -96,7 +97,7 @@ fn truth_or(a: Truth, b: Truth) -> Truth {
 // - predicates on NULL/missing values evaluate to Unknown
 // - Unknown is treated as non-matching at the top level
 // - NOT Unknown stays Unknown
-fn eval_expr(filter: &FilterExpr, doc: &Doc, row_id_base: Option<u64>) -> Truth {
+fn eval_expr(filter: &FilterExpr, doc: &Doc, row_id: Option<u64>) -> Truth {
     match filter {
         FilterExpr::AlwaysTrue => Truth::True,
         FilterExpr::AlwaysFalse => Truth::False,
@@ -118,8 +119,7 @@ fn eval_expr(filter: &FilterExpr, doc: &Doc, row_id_base: Option<u64>) -> Truth 
                     _ => Truth::False,
                 },
                 ZVEC_LOCAL_ROW_ID => {
-                    let Some(base) = row_id_base else { return Truth::Unknown; };
-                    let row_id = doc.doc_id.saturating_sub(base);
+                    let Some(row_id) = row_id else { return Truth::Unknown; };
                     match value {
                         Value::U64(rhs) => truth_from_bool(compare_u64(row_id, op, *rhs)),
                         Value::U32(rhs) => truth_from_bool(compare_u64(row_id, op, *rhs as u64)),
@@ -137,13 +137,13 @@ fn eval_expr(filter: &FilterExpr, doc: &Doc, row_id_base: Option<u64>) -> Truth 
                 }
             }
         }
-        FilterExpr::And(a, b) => truth_and(eval_expr(a, doc, row_id_base), eval_expr(b, doc, row_id_base)),
-        FilterExpr::Or(a, b) => truth_or(eval_expr(a, doc, row_id_base), eval_expr(b, doc, row_id_base)),
-        FilterExpr::Not(inner) => truth_not(eval_expr(inner, doc, row_id_base)),
+        FilterExpr::And(a, b) => truth_and(eval_expr(a, doc, row_id), eval_expr(b, doc, row_id)),
+        FilterExpr::Or(a, b) => truth_or(eval_expr(a, doc, row_id), eval_expr(b, doc, row_id)),
+        FilterExpr::Not(inner) => truth_not(eval_expr(inner, doc, row_id)),
         FilterExpr::IsNull(field) => {
             match field.as_str() {
                 ZVEC_USER_ID | ZVEC_GLOBAL_DOC_ID => Truth::False,
-                ZVEC_LOCAL_ROW_ID => if row_id_base.is_some() { Truth::False } else { Truth::Unknown },
+                ZVEC_LOCAL_ROW_ID => if row_id.is_some() { Truth::False } else { Truth::Unknown },
                 _ => {
                     if doc.fields.get(field).map(|v| v.is_null()).unwrap_or(true) {
                         Truth::True
@@ -156,7 +156,7 @@ fn eval_expr(filter: &FilterExpr, doc: &Doc, row_id_base: Option<u64>) -> Truth 
         FilterExpr::IsNotNull(field) => {
             match field.as_str() {
                 ZVEC_USER_ID | ZVEC_GLOBAL_DOC_ID => Truth::True,
-                ZVEC_LOCAL_ROW_ID => if row_id_base.is_some() { Truth::True } else { Truth::Unknown },
+                ZVEC_LOCAL_ROW_ID => if row_id.is_some() { Truth::True } else { Truth::Unknown },
                 _ => {
                     if doc.fields.get(field).map(|v| !v.is_null()).unwrap_or(false) {
                         Truth::True
@@ -195,8 +195,8 @@ fn eval_expr(filter: &FilterExpr, doc: &Doc, row_id_base: Option<u64>) -> Truth 
                 ZVEC_USER_ID => Value::String(doc.pk.clone()),
                 ZVEC_GLOBAL_DOC_ID => Value::U64(doc.doc_id),
                 ZVEC_LOCAL_ROW_ID => {
-                    let Some(base) = row_id_base else { return Truth::Unknown; };
-                    Value::U64(doc.doc_id.saturating_sub(base))
+                    let Some(row_id) = row_id else { return Truth::Unknown; };
+                    Value::U64(row_id)
                 }
                 _ => {
                     let Some(v) = doc.fields.get(field) else { return Truth::Unknown; };

@@ -10,6 +10,23 @@ pub fn ip_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
+/// Scalar MIPS-L2 distance (zvec's localized spherical injection, e2=0.0).
+///
+/// zvec computes a "Mips SphericalInjection Squared Euclidean Distance" using:
+/// `2 - 2 * ip(a,b) / max(||a||^2, ||b||^2)`.
+pub fn mips_l2_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let mut ip = 0.0f32;
+    let mut u2 = 0.0f32;
+    let mut v2 = 0.0f32;
+    for (x, y) in a.iter().zip(b.iter()) {
+        ip += x * y;
+        u2 += x * x;
+        v2 += y * y;
+    }
+    let denom = u2.max(v2);
+    2.0 - 2.0 * ip / denom
+}
+
 /// Scalar cosine distance (1 - cosine_similarity)
 pub fn cosine_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut dot = 0.0f32;
@@ -48,5 +65,24 @@ pub fn ip_batch_f32_scalar(matrix: &[f32], query: &[f32], m: usize, dim: usize, 
     for i in 0..m {
         let row = &matrix[i * dim..(i + 1) * dim];
         out[i] = ip_f32_scalar(row, query);
+    }
+}
+
+/// Scalar batch MIPS-L2 (row-major matrix).
+pub fn mips_l2_batch_f32_scalar(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+    let mut v2 = 0.0f32;
+    for &q in query.iter().take(dim) {
+        v2 += q * q;
+    }
+    for i in 0..m {
+        let row = &matrix[i * dim..(i + 1) * dim];
+        let mut ip = 0.0f32;
+        let mut u2 = 0.0f32;
+        for (x, y) in row.iter().zip(query.iter()) {
+            ip += x * y;
+            u2 += x * x;
+        }
+        let denom = u2.max(v2);
+        out[i] = 2.0 - 2.0 * ip / denom;
     }
 }

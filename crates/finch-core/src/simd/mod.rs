@@ -50,6 +50,13 @@ pub fn ip_f32(a: &[f32], b: &[f32]) -> f32 {
     scalar::ip_f32_scalar(a, b)
 }
 
+/// MIPS-L2 distance (zvec's localized spherical injection, e2=0.0).
+pub fn mips_l2_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    // No specialized SIMD implementation yet; keep behavior centralized here.
+    scalar::mips_l2_f32_scalar(a, b)
+}
+
 /// Cosine distance (1 - cosine_similarity) between two f32 vectors
 pub fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
@@ -105,4 +112,12 @@ pub fn ip_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &m
         }
     }
     scalar::ip_batch_f32_scalar(matrix, query, m, dim, out);
+}
+
+/// Batch MIPS-L2 distances.
+pub fn mips_l2_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+    debug_assert_eq!(matrix.len(), m * dim);
+    debug_assert_eq!(query.len(), dim);
+    debug_assert_eq!(out.len(), m);
+    scalar::mips_l2_batch_f32_scalar(matrix, query, m, dim, out);
 }

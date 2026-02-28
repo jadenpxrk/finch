@@ -756,6 +756,12 @@ pub struct MmapForwardStore {
     /// increasing in practice; we can locate the right batch by range and
     /// then locate the row within the batch via a fast guess + binary search.
     batch_doc_id_ranges: Vec<(u64, u64)>,
+    /// For each record batch, the starting row index within the logical
+    /// concatenated stream of all batches.
+    ///
+    /// This enables O(1) conversion from (batch,row) to a segment-local row id
+    /// without scanning earlier batches.
+    batch_row_offsets: Vec<usize>,
     /// Total doc rows across all batches.
     doc_count: usize,
 }
@@ -815,6 +821,7 @@ impl MmapForwardStore {
 
         let mut batches: Vec<RecordBatch> = Vec::with_capacity(batch_blocks.len());
         let mut batch_doc_id_ranges: Vec<(u64, u64)> = Vec::with_capacity(batch_blocks.len());
+        let mut batch_row_offsets: Vec<usize> = Vec::with_capacity(batch_blocks.len());
         let mut doc_count: usize = 0;
         let mut prev_max_doc_id: Option<u64> = None;
 
@@ -829,6 +836,7 @@ impl MmapForwardStore {
                 .map_err(|e| Status::io_error(e.to_string()))?
                 .ok_or_else(|| Status::io_error("unexpected empty record batch"))?;
 
+            batch_row_offsets.push(doc_count);
             let len = batch.num_rows();
             doc_count = doc_count.saturating_add(len);
 
@@ -882,8 +890,17 @@ impl MmapForwardStore {
         Ok(MmapForwardStore {
             batches,
             batch_doc_id_ranges,
+            batch_row_offsets,
             doc_count,
         })
+    }
+
+    /// Return the segment-local row index for `doc_id` (0-based), or `None` if
+    /// the doc_id is not present in this forward store.
+    pub fn row_index_of_doc_id(&self, doc_id: u64) -> Option<u64> {
+        let (batch_idx, row) = self.locate(doc_id)?;
+        let base = *self.batch_row_offsets.get(batch_idx)?;
+        Some(base.saturating_add(row) as u64)
     }
 
     /// Visit every row in doc-id order, exposing the raw `RecordBatch` and row offset.
@@ -984,8 +1001,13 @@ impl MmapForwardStore {
     ) -> ZResult<Vec<Option<f32>>> {
         let col_name = format!("__vec__{}", field);
 
+        let q_sq_norm = if matches!(metric, MetricType::Cosine | MetricType::MipsL2) {
+            Some(query.iter().map(|x| x * x).sum::<f32>())
+        } else {
+            None
+        };
         let q_norm = if matches!(metric, MetricType::Cosine) {
-            Some(query.iter().map(|x| x * x).sum::<f32>().sqrt())
+            Some(q_sq_norm.unwrap_or(0.0).sqrt())
         } else {
             None
         };
@@ -1004,7 +1026,7 @@ impl MmapForwardStore {
                 if bytes.len() != query.len() * 4 {
                     return None;
                 }
-                Some(compute_distance_bytes(bytes, query, metric, q_norm))
+                Some(compute_distance_bytes(bytes, query, metric, q_norm, q_sq_norm))
             })
             .collect())
     }
@@ -1221,6 +1243,7 @@ fn compute_distance_bytes(
     query: &[f32],
     metric: MetricType,
     q_norm: Option<f32>,
+    q_sq_norm: Option<f32>,
 ) -> f32 {
     // Fast path: aligned little-endian f32 slice.
     if cfg!(target_endian = "little") && (bytes.as_ptr() as usize) % std::mem::align_of::<f32>() == 0 {
@@ -1229,6 +1252,17 @@ fn compute_distance_bytes(
         let v = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, n) };
         return match metric {
             MetricType::InnerProduct => -v.iter().zip(query.iter()).map(|(x, y)| x * y).sum::<f32>(),
+            MetricType::MipsL2 => {
+                let mut ip = 0.0f32;
+                let mut u2 = 0.0f32;
+                for (x, y) in v.iter().zip(query.iter()) {
+                    ip += x * y;
+                    u2 += x * x;
+                }
+                let v2 = q_sq_norm.unwrap_or_else(|| query.iter().map(|x| x * x).sum::<f32>());
+                let denom = u2.max(v2);
+                2.0 - 2.0 * ip / denom
+            }
             MetricType::Cosine => {
                 let dot = v.iter().zip(query.iter()).map(|(x, y)| x * y).sum::<f32>();
                 let nv = v.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -1250,6 +1284,19 @@ fn compute_distance_bytes(
                 dot += x * q;
             }
             -dot
+        }
+        MetricType::MipsL2 => {
+            let mut ip = 0.0f32;
+            let mut u2 = 0.0f32;
+            for (i, &q) in query.iter().enumerate() {
+                let off = i * 4;
+                let x = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+                ip += x * q;
+                u2 += x * x;
+            }
+            let v2 = q_sq_norm.unwrap_or_else(|| query.iter().map(|x| x * x).sum::<f32>());
+            let denom = u2.max(v2);
+            2.0 - 2.0 * ip / denom
         }
         MetricType::Cosine => {
             let mut dot = 0.0f32;
@@ -1452,7 +1499,7 @@ pub fn decode_sparse_f32(bytes: &[u8]) -> ZResult<(Vec<u32>, Vec<f32>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use finch_types::{CollectionSchema, DataType, Doc, FieldSchema};
+    use finch_types::{CollectionSchema, DataType, Doc, FieldSchema, MetricType};
 
     #[test]
     fn test_forward_ipc_is_chunked_and_mmap_lookup_works_across_batches() {
@@ -1527,6 +1574,49 @@ mod tests {
             err.message.contains("strictly increasing"),
             "err={err:?}"
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_mmap_forward_store_compute_dense_distance_mips_l2_matches_zvec_formula() {
+        let schema = CollectionSchema::new("test")
+            .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(2));
+
+        let mut store = MemoryForwardStore::new(schema);
+        store
+            .insert(0, &Doc::new("d0").set("emb", vec![3.0f32, 4.0]))
+            .unwrap();
+        store
+            .insert(1, &Doc::new("d1").set("emb", vec![1.0f32, 0.0]))
+            .unwrap();
+
+        let path = std::env::temp_dir().join("finch_forward_mips_l2.arrow");
+        let _ = std::fs::remove_file(&path);
+        store.dump_to_ipc(&path).unwrap();
+
+        let mmap = MmapForwardStore::open(&path).unwrap();
+        let query = vec![1.0f32, 2.0];
+        let ids = vec![0u64, 1u64];
+        let dists = mmap
+            .compute_dense_distance_by_doc_ids("emb", &query, MetricType::MipsL2, &ids)
+            .unwrap();
+
+        let expected0 = {
+            let ip = 1.0f32 * 3.0 + 2.0 * 4.0;
+            let u2 = 3.0f32 * 3.0 + 4.0 * 4.0;
+            let v2 = 1.0f32 * 1.0 + 2.0 * 2.0;
+            2.0 - 2.0 * ip / u2.max(v2)
+        };
+        let expected1 = {
+            let ip = 1.0f32 * 1.0 + 2.0 * 0.0;
+            let u2 = 1.0f32 * 1.0 + 0.0 * 0.0;
+            let v2 = 1.0f32 * 1.0 + 2.0 * 2.0;
+            2.0 - 2.0 * ip / u2.max(v2)
+        };
+
+        assert!((dists[0].unwrap() - expected0).abs() < 1e-6);
+        assert!((dists[1].unwrap() - expected1).abs() < 1e-6);
 
         let _ = std::fs::remove_file(&path);
     }

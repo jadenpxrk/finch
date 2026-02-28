@@ -102,6 +102,14 @@ impl PyCollection {
         Ok(results.into_iter().map(|doc| PyDoc { inner: (*doc).clone() }).collect())
     }
 
+    fn query_sql(&self, sql: &str) -> PyResult<Vec<PyDoc>> {
+        let results = self.inner_arc()?.query_sql(sql).map_err(to_py_err)?;
+        Ok(results
+            .into_iter()
+            .map(|doc| PyDoc { inner: (*doc).clone() })
+            .collect())
+    }
+
     fn fetch(&self, pks: Vec<String>) -> PyResult<std::collections::HashMap<String, PyDoc>> {
         let results = self.inner_arc()?.fetch(pks).map_err(to_py_err)?;
         Ok(results.into_iter().map(|(pk, doc)| (pk, PyDoc { inner: (*doc).clone() })).collect())

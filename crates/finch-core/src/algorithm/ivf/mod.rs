@@ -3,7 +3,12 @@
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use finch_types::{IndexParams, IvfIndexParams, QuantizeType, Status, ZResult};
 use crate::metric::{make_metric, Metric};
-use crate::quantizer::{bytes_per_vector, distance_to_quantized, quantize_append, quantize_type_from_u32};
+use crate::quantizer::{
+    bytes_per_vector,
+    distance_to_quantized_with_query_sq_norm,
+    quantize_append,
+    quantize_type_from_u32,
+};
 use super::cluster::KmeansCluster;
 use super::{DocFilter, TopkHeap};
 use super::flat::{segment_array_f32, segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes, StorageReader, StorageWriter};
@@ -448,7 +453,7 @@ impl IvfSearcher {
         &self.centroids.as_slice()[i * self.dim..(i + 1) * self.dim]
     }
 
-    fn distance_to_vector(&self, query: &[f32], i: usize) -> f32 {
+    fn distance_to_vector(&self, query: &[f32], query_sq_norm: f32, i: usize) -> f32 {
         match &self.vectors {
             IvfVectorStorage::F32(vectors) => {
                 let start = i * self.dim;
@@ -457,7 +462,14 @@ impl IvfSearcher {
             IvfVectorStorage::Quantized { bytes, quantize, stride } => {
                 let mt = self.metric.metric_type();
                 let off = i * (*stride);
-                distance_to_quantized(mt, query, &bytes.as_slice()[off..off + *stride], self.dim, *quantize)
+                distance_to_quantized_with_query_sq_norm(
+                    mt,
+                    query,
+                    query_sq_norm,
+                    &bytes.as_slice()[off..off + *stride],
+                    self.dim,
+                    *quantize,
+                )
             }
         }
     }
@@ -502,6 +514,13 @@ impl IvfSearcher {
             )));
         }
 
+        let mt = self.metric.metric_type();
+        let q2 = if matches!(mt, finch_types::MetricType::Cosine | finch_types::MetricType::MipsL2) {
+            query.iter().take(self.dim).map(|v| v * v).sum::<f32>()
+        } else {
+            0.0
+        };
+
         let probe_cells = self.nearest_centroids(query, n_probe);
         let mut heap = TopkHeap::new(topk);
 
@@ -538,7 +557,7 @@ impl IvfSearcher {
                         let key = self.keys.as_slice()[node_idx];
                         let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
                         if !allowed { continue; }
-                        let d = self.distance_to_vector(query, node_idx);
+                        let d = self.distance_to_vector(query, q2, node_idx);
                         heap.push(d, key);
                     }
                 }
@@ -547,7 +566,7 @@ impl IvfSearcher {
                     let key = self.keys.as_slice()[node_idx];
                     let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
                     if !allowed { continue; }
-                    let d = self.distance_to_vector(query, node_idx);
+                    let d = self.distance_to_vector(query, q2, node_idx);
                     heap.push(d, key);
                 }
             } else {
@@ -558,7 +577,7 @@ impl IvfSearcher {
                     let key = self.keys.as_slice()[node_idx as usize];
                     let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
                     if !allowed { continue; }
-                    let d = self.distance_to_vector(query, node_idx as usize);
+                    let d = self.distance_to_vector(query, q2, node_idx as usize);
                     heap.push(d, key);
                 }
             }

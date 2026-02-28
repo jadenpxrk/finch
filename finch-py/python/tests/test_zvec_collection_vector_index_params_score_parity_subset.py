@@ -64,6 +64,22 @@ def _distance_dense(
             return float(sum(np.float16(a) * np.float16(b) for a, b in zip(vec1, vec2)))  # type: ignore[arg-type]
         return float(sum(float(a) * float(b) for a, b in zip(vec1, vec2)))
 
+    if metric == finch.MetricType.MIPS_L2:
+        # zvec parity: localized spherical injection (e2 == 0.0)
+        #   dist = 2 - 2 * ip(a,b) / max(||a||^2, ||b||^2)
+        if wants_fp16:
+            v1 = [np.float16(x) for x in vec1]  # type: ignore[list-item]
+            v2 = [np.float16(x) for x in vec2]  # type: ignore[list-item]
+            ip = float(sum(a * b for a, b in zip(v1, v2)))
+            u2 = float(sum(a * a for a in v1))
+            v2s = float(sum(b * b for b in v2))
+        else:
+            ip = float(sum(float(a) * float(b) for a, b in zip(vec1, vec2)))
+            u2 = float(sum(float(a) * float(a) for a in vec1))
+            v2s = float(sum(float(b) * float(b) for b in vec2))
+        denom = max(u2, v2s)
+        return float(2 - 2 * ip / denom)
+
     raise ValueError(f"unsupported metric: {metric}")
 
 
@@ -147,14 +163,18 @@ class FinchZvecCollectionVectorIndexParamsScoreParitySubsetTest(unittest.TestCas
             (finch.DataType.VECTOR_FP32, finch.HnswIndexParam(metric_type=finch.MetricType.IP, m=16, ef_construction=100, quantize_type=finch.QuantizeType.INT8)),
             (finch.DataType.VECTOR_FP32, finch.HnswIndexParam(metric_type=finch.MetricType.COSINE, m=24, ef_construction=150, quantize_type=finch.QuantizeType.INT4)),
             (finch.DataType.VECTOR_FP32, finch.HnswIndexParam(metric_type=finch.MetricType.L2, m=32, ef_construction=200, quantize_type=finch.QuantizeType.FP16)),
+            (finch.DataType.VECTOR_FP32, finch.HnswIndexParam(metric_type=finch.MetricType.MIPS_L2, m=32, ef_construction=200, quantize_type=finch.QuantizeType.FP16)),
             (finch.DataType.VECTOR_FP32, finch.FlatIndexParam()),
             (finch.DataType.VECTOR_FP32, finch.FlatIndexParam(metric_type=finch.MetricType.IP, quantize_type=finch.QuantizeType.INT4)),
             (finch.DataType.VECTOR_FP32, finch.FlatIndexParam(metric_type=finch.MetricType.L2, quantize_type=finch.QuantizeType.INT8)),
             (finch.DataType.VECTOR_FP32, finch.FlatIndexParam(metric_type=finch.MetricType.COSINE, quantize_type=finch.QuantizeType.FP16)),
+            (finch.DataType.VECTOR_FP32, finch.FlatIndexParam(metric_type=finch.MetricType.MIPS_L2, quantize_type=finch.QuantizeType.UNDEFINED)),
+            (finch.DataType.VECTOR_FP32, finch.FlatIndexParam(metric_type=finch.MetricType.MIPS_L2, quantize_type=finch.QuantizeType.FP16)),
             (finch.DataType.VECTOR_FP32, finch.IVFIndexParam()),
             (finch.DataType.VECTOR_FP32, finch.IVFIndexParam(metric_type=finch.MetricType.IP, quantize_type=finch.QuantizeType.INT4, n_list=100, n_iters=10, use_soar=False)),
             (finch.DataType.VECTOR_FP32, finch.IVFIndexParam(metric_type=finch.MetricType.L2, quantize_type=finch.QuantizeType.INT8, n_list=200, n_iters=20, use_soar=True)),
             (finch.DataType.VECTOR_FP32, finch.IVFIndexParam(metric_type=finch.MetricType.COSINE, quantize_type=finch.QuantizeType.FP16, n_list=150, n_iters=15, use_soar=False)),
+            (finch.DataType.VECTOR_FP32, finch.IVFIndexParam(metric_type=finch.MetricType.MIPS_L2, quantize_type=finch.QuantizeType.FP16, n_list=150, n_iters=15, use_soar=False)),
             # VECTOR_FP16
             (finch.DataType.VECTOR_FP16, finch.HnswIndexParam()),
             (finch.DataType.VECTOR_FP16, finch.FlatIndexParam()),
@@ -253,4 +273,3 @@ class FinchZvecCollectionVectorIndexParamsScoreParitySubsetTest(unittest.TestCas
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-

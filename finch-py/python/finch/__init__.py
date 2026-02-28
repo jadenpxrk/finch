@@ -41,6 +41,7 @@ from .typing.enum import LogLevel, LogType
 # —— Core data structures ——
 from .model.collection import Collection
 from .model.doc import Doc
+from .model.group_result import GroupResult
 
 # —— Query & index parameters ——
 from .model import param as param
@@ -78,6 +79,7 @@ __all__ = [
     # Core classes
     "Collection",
     "Doc",
+    "GroupResult",
     # Schema
     "CollectionSchema",
     "FieldSchema",
