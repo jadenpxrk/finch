@@ -11,7 +11,7 @@ from .sentence_transformer_function import SentenceTransformerFunctionBase
 
 
 class DefaultLocalDenseEmbedding(SentenceTransformerFunctionBase, DenseEmbeddingFunction[TEXT]):
-    # zvec parity: model ids
+    # reference parity: model ids
     _DEFAULT_HF_MODEL: ClassVar[str] = "all-MiniLM-L6-v2"
     _DEFAULT_MS_MODEL: ClassVar[str] = "iic/nlp_gte_sentence-embedding_chinese-small"
 
@@ -29,7 +29,7 @@ class DefaultLocalDenseEmbedding(SentenceTransformerFunctionBase, DenseEmbedding
         self._batch_size = int(batch_size)
         self._extra_params = kwargs
 
-        # zvec parity: load model during init to derive embedding dimension.
+        # reference parity: load model during init to derive embedding dimension.
         model = self._get_model()
         self._dimension = int(model.get_sentence_embedding_dimension())
 
@@ -50,19 +50,25 @@ class DefaultLocalDenseEmbedding(SentenceTransformerFunctionBase, DenseEmbedding
         s = input.strip()
         if not s:
             raise ValueError("Input text cannot be empty or whitespace only")
-
-        model = self._get_model()
-        vec = model.encode(
-            s,
-            normalize_embeddings=self._normalize,
-            batch_size=self._batch_size,
-            convert_to_numpy=True,
-        )
-        if hasattr(vec, "tolist"):
-            vec = vec.tolist()
-        if len(vec) != self.dimension:
-            raise ValueError(f"Dimension mismatch: expected {self.dimension}, got {len(vec)}")
-        return vec
+        try:
+            model = self._get_model()
+            vec = model.encode(
+                s,
+                normalize_embeddings=self._normalize,
+                batch_size=self._batch_size,
+                convert_to_numpy=True,
+            )
+            if hasattr(vec, "tolist"):
+                vec = vec.tolist()
+            else:
+                vec = list(vec)
+            if len(vec) != self.dimension:
+                raise ValueError(f"Dimension mismatch: expected {self.dimension}, got {len(vec)}")
+            return vec
+        except Exception as e:
+            if isinstance(e, (TypeError, ValueError)):
+                raise
+            raise RuntimeError(f"Failed to generate embedding: {e!s}") from e
 
 
 class DefaultLocalSparseEmbedding(SentenceTransformerFunctionBase, SparseEmbeddingFunction[TEXT]):
@@ -118,23 +124,40 @@ class DefaultLocalSparseEmbedding(SentenceTransformerFunctionBase, SparseEmbeddi
         if not s:
             raise ValueError("Input text cannot be empty or whitespace only")
 
-        model = self._get_sparse_model()
+        try:
+            model = self._get_sparse_model()
 
-        if self._encoding_type == "document" and hasattr(model, "encode_document"):
-            out = model.encode_document(s)
-        elif hasattr(model, "encode_query"):
-            out = model.encode_query(s)
-        else:
-            out = model.encode(s)
+            # reference parity: sentence-transformers sparse encoders commonly accept
+            # list inputs and return a matrix-like structure.
+            if self._encoding_type == "document" and hasattr(model, "encode_document"):
+                out = model.encode_document([s])
+            elif hasattr(model, "encode_query"):
+                out = model.encode_query([s])
+            else:
+                try:
+                    out = model.encode([s])
+                except Exception:
+                    out = model.encode(s)
 
-        if hasattr(out, "tolist"):
-            out = out.tolist()
+            if isinstance(out, dict):
+                sparse = {int(k): float(v) for k, v in out.items() if float(v) > 0.0}
+                return dict(sorted(sparse.items(), key=lambda kv: kv[0]))
 
-        # SPLADE outputs either a dict-like sparse repr or a dense vector; convert to {idx: weight}.
-        if isinstance(out, dict):
-            sparse = {int(k): float(v) for k, v in out.items() if float(v) != 0.0}
+            # Sparse matrix (CSR/CSC/etc.) duck typing.
+            if hasattr(out, "toarray"):
+                arr = np.asarray(out[0].toarray()).flatten()
+            else:
+                arr = out
+                if hasattr(arr, "tolist"):
+                    arr = arr.tolist()
+                arr = np.asarray(arr)
+                if arr.ndim > 1:
+                    arr = arr[0]
+                arr = arr.flatten()
+
+            sparse = {int(i): float(v) for i, v in enumerate(arr.tolist()) if float(v) > 0.0}
             return dict(sorted(sparse.items(), key=lambda kv: kv[0]))
-
-        arr = np.asarray(out)
-        sparse = {int(i): float(v) for i, v in enumerate(arr.tolist()) if float(v) != 0.0}
-        return dict(sorted(sparse.items(), key=lambda kv: kv[0]))
+        except Exception as e:
+            if isinstance(e, (TypeError, ValueError)):
+                raise
+            raise RuntimeError(f"Failed to generate sparse embedding: {e!s}") from e

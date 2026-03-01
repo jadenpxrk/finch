@@ -63,7 +63,7 @@ class FinchAlterColumnTest(unittest.TestCase):
         path = f"{root}/collection"
         try:
             schema = finch.CollectionSchema("alter_rename")
-            # zvec parity: collections must have at least one vector field, even
+            # reference parity: collections must have at least one vector field, even
             # if the test is scalar-only.
             schema.add_field(
                 finch.VectorSchema(

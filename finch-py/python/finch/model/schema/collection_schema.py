@@ -44,7 +44,7 @@ class CollectionSchema:
         for f in field_items + vector_items:
             self.add_field(f)
 
-        # zvec parity: validate uniqueness early.
+        # reference parity: validate uniqueness early.
         all_names = [f.name for f in self.fields] + [v.name for v in self.vectors]
         if len(all_names) != len(set(all_names)):
             raise ValueError("schema validate failed: duplicate field name: field names must be unique")

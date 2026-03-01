@@ -18,10 +18,10 @@ impl HnswIndexParams {
     pub fn new(metric: MetricType) -> Self {
         let m = 50;
         HnswIndexParams {
-            // zvec defaults: m=50, ef_construction=500
+            // reference defaults: m=50, ef_construction=500
             m,
             ef_construction: 500,
-            // zvec dense HNSW builder defaults scaling_factor to `m`.
+            // reference dense HNSW builder defaults scaling_factor to `m`.
             scaling_factor: m,
             metric,
             quantize: QuantizeType::Undefined,
@@ -30,7 +30,7 @@ impl HnswIndexParams {
 
     pub fn with_m(mut self, m: usize) -> Self {
         self.m = m;
-        // zvec parity: scaling factor defaults to `m` when not explicitly overridden.
+        // reference parity: scaling factor defaults to `m` when not explicitly overridden.
         self.scaling_factor = m;
         self
     }
@@ -60,7 +60,7 @@ pub struct IvfIndexParams {
     pub n_iters: usize,
     /// Enable SOAR (Stable Orderings for Approximate Recall)
     pub use_soar: bool,
-    /// Optional nested L1 sub-index (zvec/Proxima composite IVF parity).
+    /// Optional nested L1 sub-index (reference/Proxima composite IVF parity).
     ///
     /// When set to `Some(IndexParams::Ivf(_))`, finch-core may build a two-level
     /// IVF layout (outer IVF partitions, inner IVF partitions within each cell).
@@ -129,7 +129,7 @@ pub struct InvertIndexParams {
 impl Default for InvertIndexParams {
     fn default() -> Self {
         InvertIndexParams {
-            // zvec defaults: range optimization disabled unless requested.
+            // reference defaults: range optimization disabled unless requested.
             enable_range_optimization: false,
             enable_extended_wildcard: false,
         }

@@ -216,27 +216,14 @@ fn load_latest_valid_version(path: &Path) -> ZResult<(Version, u64)> {
         let max_id = *ids.last().unwrap();
         let next_id = max_id + 1;
 
-        // Try newest -> oldest until one decodes. This handles the crash window
-        // where a new manifest file was created but is corrupt/truncated, while
-        // the previous manifest is still present on disk.
-        for &id in ids.iter().rev() {
-            let manifest_path = manifest_path_for_id(path, id);
-            let data = match fs::read(&manifest_path) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-            let manifest = match Manifest::decode(&data) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let version = match decode_manifest(manifest) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            return Ok((version, next_id));
-        }
-
-        return Err(Status::io_error("no valid manifest file found".to_string()));
+        // reference parity: load only the latest (max-id) manifest.
+        // If it is corrupt/truncated, open fails even if older manifest files exist.
+        let manifest_path = manifest_path_for_id(path, max_id);
+        let data = fs::read(&manifest_path).map_err(|e| Status::io_error(e.to_string()))?;
+        let manifest =
+            Manifest::decode(&data).map_err(|e| Status::io_error(format!("manifest decode error: {}", e)))?;
+        let version = decode_manifest(manifest)?;
+        return Ok((version, next_id));
     }
 
     // Backward compatibility with legacy finch manifest names.
@@ -322,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn load_skips_corrupt_latest_manifest_when_previous_exists() {
+    fn load_fails_on_corrupt_latest_manifest_even_if_previous_exists() {
         let dir = test_dir("corrupt_latest");
 
         let manager = VersionManager::create(&dir, test_schema(), false).expect("create should work");
@@ -343,11 +330,7 @@ mod tests {
 
         drop(manager);
 
-        let loaded = VersionManager::load(&dir).expect("load should skip corrupt manifest.1");
-        assert_eq!(loaded.current().next_segment_id, v0.next_segment_id);
-        assert_eq!(*loaded.next_manifest_id.lock(), 2);
-
-        drop(loaded);
+        assert!(VersionManager::load(&dir).is_err());
         fs::remove_dir_all(&dir).expect("test temp dir should be removed");
     }
 

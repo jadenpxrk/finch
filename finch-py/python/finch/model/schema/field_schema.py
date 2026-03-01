@@ -55,9 +55,26 @@ def _quantize_from_int(v: int) -> QuantizeType:
     return _QUANTIZE_BY_VALUE.get(int(v), QuantizeType.Undefined)
 
 
-@dataclass(frozen=True)
+@dataclass
 class FieldSchema:
     _core: _CoreFieldSchema
+
+    def __setattr__(self, name: str, value: object) -> None:
+        # reference parity: mutation should raise AttributeError with messages that
+        # match upstream tests ("can't set attribute" / "has no setter").
+        raise AttributeError("can't set attribute")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("can't delete attribute")
+
+    def __repr__(self) -> str:  # pragma: no cover
+        try:
+            return json.dumps(self.__dict__(), indent=2, ensure_ascii=False)
+        except Exception as e:
+            return f"<FieldSchema error during repr: {e}>"
+
+    def __str__(self) -> str:  # pragma: no cover
+        return self.__repr__()
 
     def _eq_key(self) -> tuple:
         idx_type = self._core.index_type()
@@ -92,7 +109,7 @@ class FieldSchema:
         index_param: Optional[object] = None,
         *,
         dtype: Optional[DataType] = None,  # compatibility alias
-        is_primary: bool = False,  # accepted for zvec parity; not used by finch
+        is_primary: bool = False,  # accepted for reference parity; not used by finch
     ):
         if name is None or not isinstance(name, str):
             raise ValueError(
@@ -251,7 +268,7 @@ class VectorSchema(FieldSchema):
         elif isinstance(index_param, _CoreFlatIndexParam):
             core = core.with_flat_index(index_param)
         elif isinstance(index_param, _CoreInvertIndexParam):
-            # zvec parity: allow constructing invalid schemas (e.g. vector + INVERT)
+            # reference parity: allow constructing invalid schemas (e.g. vector + INVERT)
             # and defer validation to create/open.
             core = core.with_invert_index(index_param)
         else:

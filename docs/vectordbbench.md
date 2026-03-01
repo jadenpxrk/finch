@@ -1,6 +1,6 @@
 # Finch ↔ VectorDBBench
 
-Finch is intended to be “zvec in Rust”, but **it does not depend on zvec**. The recommended way to benchmark Finch is via the Finch backend in the local `VectorDBBench/` checkout.
+Finch is intended to be “reference in Rust”, but **it does not depend on reference**. The recommended way to benchmark Finch is via the Finch backend in the local `VectorDBBench/` checkout.
 
 ## Prereqs
 
@@ -14,8 +14,11 @@ Finch is intended to be “zvec in Rust”, but **it does not depend on zvec**. 
 From the Finch repo:
 
 ```bash
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install --upgrade pip maturin
 cd finch/finch-py
-python -m maturin develop
+maturin develop
 ```
 
 ## Run a Finch-only smoke benchmark (offline)
@@ -28,7 +31,7 @@ python run_finch_bench.py --smoke --index hnsw
 
 This generates a tiny local dataset and runs load + index build + search without downloading any public datasets.
 
-Note: Finch’s VectorDBBench client declares the requested index params in the collection schema up front (zvec-style),
+Note: Finch’s VectorDBBench client declares the requested index params in the collection schema up front (reference-style),
 so `optimize()` is the primary “build/compact” step. If you change index type/params between runs, use `--path` to
 separate runs or delete the old collection directory.
 
@@ -49,21 +52,23 @@ Default behavior uses `min(dim, 128)` (highest quality).
 From `VectorDBBench/`:
 
 ```bash
-python -m unittest tests.test_finch_zvec_conformance -q
+python -m unittest tests.test_finch_reference_conformance -q
 ```
 
-This does not require upstream zvec; it’s a deterministic “zvec-semantics conformance” check for the Finch VectorDBBench client + SQL filter handling across FLAT/HNSW/IVF.
+This does not require upstream reference; it’s a deterministic “reference-semantics conformance” check for the Finch VectorDBBench client + SQL filter handling across FLAT/HNSW/IVF.
 
-## Run Finch-vs-upstream zvec parity checks (optional)
+Note: Finch’s GitHub CI runs this conformance suite against a **pinned** upstream VectorDBBench revision to keep CI deterministic. If you run against a newer VectorDBBench checkout locally, update the pin intentionally once Finch parity is confirmed.
 
-Finch ships an optional `import zvec` compatibility shim. That shim can shadow an installed upstream `zvec` package, so the parity test supports a subprocess mode that compares Finch and zvec using **two separate Python interpreters**.
+## Run Finch-vs-upstream reference parity checks (optional)
+
+The parity test compares Finch vs upstream reference using **two separate Python interpreters** when you have both installed.
 
 From `VectorDBBench/`:
 
 ```bash
 export FINCH_PYTHON="/abs/path/to/finch-venv/bin/python"
-export ZVEC_PYTHON="/abs/path/to/zvec-venv/bin/python"
-python -m unittest tests.test_finch_zvec_parity -q
+export REFERENCE_PYTHON="/abs/path/to/reference-venv/bin/python"
+python -m unittest tests.test_finch_reference_parity -q
 ```
 
 ## Run a larger case (requires dataset download)

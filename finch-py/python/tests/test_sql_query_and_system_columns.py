@@ -11,7 +11,7 @@ class TestSqlQueryAndSystemColumns(unittest.TestCase):
     def setUpClass(cls) -> None:
         import finch
 
-        # zvec parity: init is a one-shot global initializer.
+        # reference parity: init is a one-shot global initializer.
         try:
             finch.init()
         except RuntimeError:
@@ -40,14 +40,14 @@ class TestSqlQueryAndSystemColumns(unittest.TestCase):
             res = col.query(
                 vectors=finch.VectorQuery("emb", vector=[1.0, 0.0, 0.0, 0.0]),
                 topk=1,
-                output_fields=["_zvec_uid_", "_zvec_g_doc_id_", "_zvec_row_id_", "_zvec_score"],
+                output_fields=["_finch_uid_", "_finch_g_doc_id_", "_finch_row_id_", "_finch_score"],
             )
             self.assertEqual(len(res), 1)
             doc = res[0]
-            self.assertEqual(doc.fields.get("_zvec_uid_"), "d0")
-            self.assertIsInstance(doc.fields.get("_zvec_g_doc_id_"), int)
-            self.assertIsInstance(doc.fields.get("_zvec_row_id_"), int)
-            self.assertIsInstance(doc.fields.get("_zvec_score"), float)
+            self.assertEqual(doc.fields.get("_finch_uid_"), "d0")
+            self.assertIsInstance(doc.fields.get("_finch_g_doc_id_"), int)
+            self.assertIsInstance(doc.fields.get("_finch_row_id_"), int)
+            self.assertIsInstance(doc.fields.get("_finch_score"), float)
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
@@ -75,7 +75,7 @@ class TestSqlQueryAndSystemColumns(unittest.TestCase):
                 self.skipTest("query_sql is not available in this build")
 
             res = col.query_sql(
-                "SELECT _zvec_uid_ AS u, _zvec_score AS s, label AS l FROM test WHERE emb = [1,0,0,0] LIMIT 1"
+                "SELECT _finch_uid_ AS u, _finch_score AS s, label AS l FROM test WHERE emb = [1,0,0,0] LIMIT 1"
             )
             self.assertEqual(len(res), 1)
             doc = res[0]

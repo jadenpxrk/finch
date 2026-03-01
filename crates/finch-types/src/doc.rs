@@ -201,7 +201,7 @@ pub struct Doc {
 }
 
 fn is_valid_doc_pk(pk: &str) -> bool {
-    // Mirrors zvec `DOC_PK_REGEX`: `^[a-zA-Z0-9_!@#$%+=.-]{1,64}$`
+    // Mirrors reference `DOC_PK_REGEX`: `^[a-zA-Z0-9_!@#$%+=.-]{1,64}$`
     let b = pk.as_bytes();
     if b.is_empty() || b.len() > 64 {
         return false;
@@ -410,7 +410,7 @@ impl Doc {
 
                 if field_schema.data_type == DataType::VectorInt4 {
                     // Finch represents int4 vectors using i8/f32 values but must
-                    // keep the zvec-ish range constraint [-8, 7].
+                    // keep the reference-ish range constraint [-8, 7].
                     let ok = match value {
                         Value::VecI8(items) => items.iter().all(|&x| (-8..=7).contains(&x)),
                         Value::VecF32(items) => items.iter().all(|&x| x.is_finite() && x >= -8.0 && x <= 7.0),

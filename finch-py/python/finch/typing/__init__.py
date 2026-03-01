@@ -16,7 +16,7 @@ __all__ = [
     "StatusCode",
 ]
 
-def _install_zvec_enum_compat(enum_cls, members: dict[str, object]) -> None:
+def _install_enum_surface(enum_cls, members: dict[str, object]) -> None:
     for n, v in members.items():
         if not hasattr(enum_cls, n):
             setattr(enum_cls, n, v)
@@ -37,7 +37,7 @@ def _install_zvec_enum_compat(enum_cls, members: dict[str, object]) -> None:
     enum_cls.value = property(_value)
 
 
-_install_zvec_enum_compat(
+_install_enum_surface(
     DataType,
     {
         "UNDEFINED": DataType.Undefined,
@@ -79,7 +79,7 @@ _install_zvec_enum_compat(
     },
 )
 
-_install_zvec_enum_compat(
+_install_enum_surface(
     IndexType,
     {
         "UNDEFINED": IndexType.Undefined,
@@ -93,7 +93,7 @@ _install_zvec_enum_compat(
     },
 )
 
-_install_zvec_enum_compat(
+_install_enum_surface(
     MetricType,
     {
         "UNDEFINED": MetricType.Undefined,
@@ -105,7 +105,7 @@ _install_zvec_enum_compat(
     },
 )
 
-_install_zvec_enum_compat(
+_install_enum_surface(
     QuantizeType,
     {
         "UNDEFINED": QuantizeType.Undefined,
@@ -115,7 +115,7 @@ _install_zvec_enum_compat(
     },
 )
 
-_install_zvec_enum_compat(
+_install_enum_surface(
     StatusCode,
     {
         "OK": StatusCode.Ok,
@@ -123,7 +123,7 @@ _install_zvec_enum_compat(
         "ALREADY_EXISTS": StatusCode.AlreadyExists,
         "INVALID_ARGUMENT": StatusCode.InvalidArgument,
         "PERMISSION_DENIED": StatusCode.PermissionDenied,
-        # Finch matches some but not all zvec codes; map missing ones to closest equivalents.
+        # Finch matches some but not all status codes; map missing ones to closest equivalents.
         "FAILED_PRECONDITION": StatusCode.Internal,
         "RESOURCE_EXHAUSTED": StatusCode.ResourceExhausted,
         "UNAVAILABLE": StatusCode.Unknown,
@@ -140,8 +140,8 @@ _install_zvec_enum_compat(
 )
 
 
-def _install_zvec_status_compat() -> None:
-    # Add zvec-like methods without changing the underlying type.
+def _install_status_surface() -> None:
+    # Add compatibility methods without changing the underlying type.
     if not hasattr(Status, "ok"):
         Status.ok = Status.is_ok  # type: ignore[attr-defined]
 
@@ -163,7 +163,12 @@ def _install_zvec_status_compat() -> None:
     Status.AlreadyExists = staticmethod(lambda msg: Status(StatusCode.ALREADY_EXISTS, msg))  # type: ignore[attr-defined]
     Status.InvalidArgument = staticmethod(lambda msg: Status(StatusCode.INVALID_ARGUMENT, msg))  # type: ignore[attr-defined]
     Status.PermissionDenied = staticmethod(lambda msg: Status(StatusCode.PERMISSION_DENIED, msg))  # type: ignore[attr-defined]
+    Status.FailedPrecondition = staticmethod(lambda msg: Status(StatusCode.FAILED_PRECONDITION, msg))  # type: ignore[attr-defined]
+    Status.ResourceExhausted = staticmethod(lambda msg: Status(StatusCode.RESOURCE_EXHAUSTED, msg))  # type: ignore[attr-defined]
+    Status.Unavailable = staticmethod(lambda msg: Status(StatusCode.UNAVAILABLE, msg))  # type: ignore[attr-defined]
     Status.InternalError = staticmethod(lambda msg: Status(StatusCode.INTERNAL_ERROR, msg))  # type: ignore[attr-defined]
+    Status.NotSupported = staticmethod(lambda msg: Status(StatusCode.NOT_SUPPORTED, msg))  # type: ignore[attr-defined]
+    Status.Unknown = staticmethod(lambda msg: Status(StatusCode.UNKNOWN, msg))  # type: ignore[attr-defined]
 
 
-_install_zvec_status_compat()
+_install_status_surface()

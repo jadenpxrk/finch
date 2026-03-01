@@ -40,17 +40,35 @@ class SentenceTransformerFunctionBase:
         if self._model is not None:
             return self._model
 
-        sentence_transformers = require_module("sentence_transformers")
-        if self._model_source == "modelscope":
-            require_module("modelscope")
-            from modelscope.hub.snapshot_download import snapshot_download
+        try:
+            sentence_transformers = require_module("sentence_transformers")
 
-            model_dir = snapshot_download(self._model_name)
-            self._model = sentence_transformers.SentenceTransformer(
-                model_dir, device=self._device, trust_remote_code=True
-            )
-        else:
-            self._model = sentence_transformers.SentenceTransformer(
-                self._model_name, device=self._device, trust_remote_code=True
-            )
-        return self._model
+            if self._model_source == "modelscope":
+                require_module("modelscope")
+                from modelscope.hub.snapshot_download import snapshot_download
+
+                model_dir = snapshot_download(self._model_name)
+                self._model = sentence_transformers.SentenceTransformer(
+                    model_dir, device=self._device, trust_remote_code=True
+                )
+            else:
+                self._model = sentence_transformers.SentenceTransformer(
+                    self._model_name, device=self._device, trust_remote_code=True
+                )
+            return self._model
+        except ImportError as e:
+            if "modelscope" in str(e) and self._model_source == "modelscope":
+                raise ImportError(
+                    "ModelScope support requires the 'modelscope' package. "
+                    "Please install it with: pip install modelscope"
+                ) from e
+            raise
+        except Exception as e:
+            raise ValueError(
+                f"Failed to load Sentence Transformer model '{self._model_name}' "
+                f"from {self._model_source}: {e!s}"
+            ) from e
+
+    def _is_sparse_model(self) -> bool:
+        model = self._get_model()
+        return hasattr(model, "encode_query") or hasattr(model, "encode_document")

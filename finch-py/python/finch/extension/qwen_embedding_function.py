@@ -46,17 +46,22 @@ class QwenDenseEmbedding(QwenFunctionBase, DenseEmbeddingFunction[TEXT]):
             text_type=self._extra_params.get("text_type"),
         )
         embeddings = output.get("embeddings")
-        if not isinstance(embeddings, list) or len(embeddings) != 1:
-            raise ValueError("Invalid DashScope response: embeddings")
+        if not isinstance(embeddings, list):
+            raise ValueError("Invalid API response: 'embeddings' field is missing or not a list")
+        if len(embeddings) != 1:
+            raise ValueError(f"Expected exactly 1 embedding in response, got {len(embeddings)}")
+
         first = embeddings[0]
         if not isinstance(first, dict):
-            raise ValueError("Invalid DashScope response: embedding item")
+            raise ValueError("Invalid API response: embedding item is not a dictionary")
+
         dense = first.get("embedding")
         if not isinstance(dense, list):
-            raise ValueError("Invalid DashScope response: embedding")
+            raise ValueError("Invalid API response: 'embedding' field is missing or not a list")
+
         if len(dense) != self.dimension:
             raise ValueError(f"Dimension mismatch: expected {self.dimension}, got {len(dense)}")
-        return dense
+        return list(dense)
 
 
 class QwenSparseEmbedding(QwenFunctionBase, SparseEmbeddingFunction[TEXT]):
@@ -97,22 +102,28 @@ class QwenSparseEmbedding(QwenFunctionBase, SparseEmbeddingFunction[TEXT]):
             text_type=self._extra_params.get("encoding_type", "query"),
         )
         embeddings = output.get("embeddings")
-        if not isinstance(embeddings, list) or len(embeddings) != 1:
-            raise ValueError("Invalid DashScope response: embeddings")
+        if not isinstance(embeddings, list):
+            raise ValueError("Invalid API response: 'embeddings' field is missing or not a list")
+        if len(embeddings) != 1:
+            raise ValueError(f"Expected exactly 1 embedding in response, got {len(embeddings)}")
+
         first = embeddings[0]
         if not isinstance(first, dict):
-            raise ValueError("Invalid DashScope response: embedding item")
+            raise ValueError("Invalid API response: embedding item is not a dictionary")
+
         sparse_embedding = first.get("sparse_embedding")
         if not isinstance(sparse_embedding, list):
-            raise ValueError("Invalid DashScope response: sparse_embedding")
+            raise ValueError("Invalid API response: 'sparse_embedding' field is missing or not a list")
 
         out: dict[int, float] = {}
         for item in sparse_embedding:
             if not isinstance(item, dict):
-                raise ValueError("Invalid DashScope response: sparse_embedding item")
+                raise ValueError("Invalid API response: sparse_embedding item is not a dictionary")
             idx = item.get("index")
             val = item.get("value")
             if idx is None or val is None:
-                continue
-            out[int(idx)] = float(val)
+                raise ValueError("Invalid API response: sparse_embedding item missing 'index' or 'value'")
+            f = float(val)
+            if f > 0.0:
+                out[int(idx)] = f
         return dict(sorted(out.items(), key=lambda kv: kv[0]))

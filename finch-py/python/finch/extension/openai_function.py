@@ -34,20 +34,32 @@ class OpenAIFunctionBase:
         return openai.OpenAI(api_key=self._api_key)
 
     def _call_text_embedding_api(self, input: TEXT, dimension: Optional[int] = None) -> list:
-        client = self._get_client()
-        params = {"model": self.model, "input": input}
-        if dimension is not None:
-            params["dimensions"] = dimension
         try:
-            resp = client.embeddings.create(**params)
+            client = self._get_client()
+            params = {"model": self.model, "input": input}
+            if dimension is not None:
+                params["dimensions"] = dimension
+            response = client.embeddings.create(**params)
         except Exception as e:
-            raise RuntimeError(f"Failed to call OpenAI API: {e!s}") from e
+            # reference parity: distinguish OpenAI API errors from unexpected ones.
+            openai = require_module("openai")
+            api_error = getattr(openai, "APIError", None)
+            api_conn_error = getattr(openai, "APIConnectionError", None)
+            api_error_types = tuple(t for t in (api_error, api_conn_error) if isinstance(t, type))
+            if api_error_types and isinstance(e, api_error_types):
+                raise RuntimeError(f"Failed to call OpenAI API: {e!s}") from e
+            raise RuntimeError(f"Unexpected error during API call: {e!s}") from e
 
-        data = getattr(resp, "data", None)
-        if not data:
-            raise ValueError("Invalid OpenAI response: missing data")
-        embedding = getattr(data[0], "embedding", None)
-        if not isinstance(embedding, list):
-            raise ValueError("Invalid OpenAI response: embedding is not a list")
-        return embedding
+        try:
+            data = getattr(response, "data", None)
+            if not data:
+                raise ValueError("Invalid API response: no embedding data returned")
 
+            embedding_vector = data[0].embedding
+            if not isinstance(embedding_vector, list):
+                raise ValueError("Invalid API response: embedding is not a list of numbers")
+            return embedding_vector
+        except ValueError:
+            raise
+        except (AttributeError, IndexError, TypeError) as e:
+            raise ValueError(f"Failed to parse API response: {e!s}") from e

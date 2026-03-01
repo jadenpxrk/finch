@@ -7,7 +7,7 @@ pub const MIN_LOG_FILE_SIZE_MB: u32 = 128;
 pub const DEFAULT_LOG_FILE_SIZE_MB: u32 = 2048;
 pub const DEFAULT_LOG_OVERDUE_DAYS: u32 = 7;
 pub const DEFAULT_LOG_DIR: &str = "./logs";
-pub const DEFAULT_LOG_BASENAME: &str = "zvec.log";
+pub const DEFAULT_LOG_BASENAME: &str = "reference.log";
 
 pub const DEFAULT_WAL_FLUSH_EVERY_DOCS: u32 = 1;
 pub const DEFAULT_WAL_FSYNC_EVERY_DOCS: u32 = 0;
@@ -70,7 +70,7 @@ fn detect_physical_memory_bytes_windows() -> Option<u64> {
     }
 }
 
-/// Best-effort memory limit detection (zvec-style).
+/// Best-effort memory limit detection (reference-style).
 ///
 /// Priority:
 /// 1) cgroup memory limit (Linux containers)
@@ -146,7 +146,7 @@ fn detect_cpu_limit() -> Option<u32> {
     None
 }
 
-/// zvec-parity global configuration data.
+/// reference-parity global configuration data.
 ///
 /// Finch uses these values as process-wide defaults. Most knobs can also be
 /// overridden per-operation via options structs.

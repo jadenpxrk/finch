@@ -185,7 +185,7 @@ impl IndexBuilder {
                         let Some(bytes) = bytes else { return Ok(()); };
                         let (indices, values) = decode_sparse_f32(bytes)?;
                         if indices.is_empty() {
-                            // zvec parity: treat empty sparse vectors as NULL; skip for indexing.
+                            // reference parity: treat empty sparse vectors as NULL; skip for indexing.
                             return Ok(());
                         }
                         let sv = SparseVector::new(indices, values);

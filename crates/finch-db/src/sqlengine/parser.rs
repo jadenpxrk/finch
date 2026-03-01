@@ -4,8 +4,8 @@ use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value as SqlValue};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use finch_types::{
-    CollectionSchema, CompareOp, DataType, Status, Value, ZResult, ZVEC_GLOBAL_DOC_ID,
-    ZVEC_LOCAL_ROW_ID, ZVEC_USER_ID,
+    CollectionSchema, CompareOp, DataType, Status, Value, ZResult, SYS_GLOBAL_DOC_ID,
+    SYS_LOCAL_ROW_ID, SYS_USER_ID,
 };
 use regex::RegexBuilder;
 
@@ -50,16 +50,16 @@ pub fn parse_filter(sql: &str) -> ZResult<FilterExpr> {
         return Ok(FilterExpr::AlwaysTrue);
     }
 
-    reject_zvec_unsupported_syntax(sql)?;
+    reject_unsupported_syntax(sql)?;
 
     let normalized_sql =
-        normalize_zvec_string_escapes(&rewrite_contain_ops(&normalize_zvec_identifier_quoting(sql)));
+        normalize_reference_string_escapes(&rewrite_contain_ops(&normalize_reference_identifier_quoting(sql)));
 
     // Wrap in a full SELECT statement so sqlparser can parse it
     let stmt = format!("SELECT * FROM t WHERE {}", normalized_sql);
     let dialect = MySqlDialect {};
     let ast = Parser::parse_sql(&dialect, &stmt)
-        // zvec parity: syntax that can't be parsed by zvec is surfaced as a syntax error;
+        // reference parity: syntax that can't be parsed by reference is surfaced as a syntax error;
         // avoid leaking sqlparser's dialect-specific message text.
         .map_err(|_| Status::invalid_argument("syntax error"))?;
 
@@ -78,8 +78,8 @@ pub fn parse_filter(sql: &str) -> ZResult<FilterExpr> {
     Ok(FilterExpr::AlwaysTrue)
 }
 
-/// zvec dialect parity: reject syntax that sqlparser accepts but zvec's lexer/parser does not.
-fn reject_zvec_unsupported_syntax(sql: &str) -> ZResult<()> {
+/// reference dialect parity: reject syntax that sqlparser accepts but reference's lexer/parser does not.
+fn reject_unsupported_syntax(sql: &str) -> ZResult<()> {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     enum Mode {
         Normal,
@@ -98,13 +98,13 @@ fn reject_zvec_unsupported_syntax(sql: &str) -> ZResult<()> {
         match mode {
             Mode::Normal => match c {
                 '-' => {
-                    // zvec lexer parity: `--` starts a single-line comment and must be ignored.
+                    // reference lexer parity: `--` starts a single-line comment and must be ignored.
                     if i + 1 < chars.len() && chars[i + 1] == '-' {
                         mode = Mode::LineComment;
                         i += 2;
                         continue;
                     }
-                    // zvec dialect parity: '-' is only valid inside identifiers (REGULAR_ID includes '-')
+                    // reference dialect parity: '-' is only valid inside identifiers (REGULAR_ID includes '-')
                     // or as part of a numeric token (`-1`, `-1.2`, `-1e-3`). The parser grammar does
                     // not accept a standalone MINUS_SIGN token, so `- 1` / `-(1)` are syntax errors.
                     if square_depth == 0 {
@@ -116,7 +116,7 @@ fn reject_zvec_unsupported_syntax(sql: &str) -> ZResult<()> {
                     }
                 }
                 '/' => {
-                    // zvec lexer parity: `/* ... */` is a multi-line comment and must be ignored.
+                    // reference lexer parity: `/* ... */` is a multi-line comment and must be ignored.
                     if i + 1 < chars.len() && chars[i + 1] == '*' {
                         mode = Mode::BlockComment;
                         i += 2;
@@ -145,7 +145,7 @@ fn reject_zvec_unsupported_syntax(sql: &str) -> ZResult<()> {
                     return Err(Status::invalid_argument("syntax error"));
                 }
                 '+' => {
-                    // zvec dialect parity: `+` is not an operator in filters; the only valid
+                    // reference dialect parity: `+` is not an operator in filters; the only valid
                     // use is as part of an exponent token (e.g. `1e+3`).
                     let is_exponent_plus = i >= 2
                         && matches!(chars[i - 1], 'e' | 'E')
@@ -165,7 +165,7 @@ fn reject_zvec_unsupported_syntax(sql: &str) -> ZResult<()> {
                     }
                 }
                 _ => {
-                    // zvec dialect parity: CONTAIN_* is an infix operator, not a function call.
+                    // reference dialect parity: CONTAIN_* is an infix operator, not a function call.
                     // Reject `contain_any(...)` / `contain_all(...)` in user input.
                     if c.is_ascii_alphabetic() || c == '_' {
                         let start = i;
@@ -178,7 +178,7 @@ fn reject_zvec_unsupported_syntax(sql: &str) -> ZResult<()> {
                         let word: String = chars[start..end].iter().collect();
                         let word = word.to_ascii_lowercase();
                         if word == "in" {
-                            // zvec grammar parity: `IN ()` is a syntax error.
+                            // reference grammar parity: `IN ()` is a syntax error.
                             // (in_value_expr_list is non-empty; sqlparser may accept empty lists.)
                             let mut k = end;
                             while k < chars.len() && chars[k].is_ascii_whitespace() {
@@ -213,7 +213,7 @@ fn reject_zvec_unsupported_syntax(sql: &str) -> ZResult<()> {
                                     Some(ch) if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
                                 );
                                 if looks_like_infix {
-                                    // Infix operator form is supported by zvec; Finch rewrites it later.
+                                    // Infix operator form is supported by reference; Finch rewrites it later.
                                     i = end;
                                     continue;
                                 }
@@ -233,7 +233,7 @@ fn reject_zvec_unsupported_syntax(sql: &str) -> ZResult<()> {
                     continue;
                 }
                 if c == '\'' {
-                    // zvec lexer parity: string literals only support backslash escapes
+                    // reference lexer parity: string literals only support backslash escapes
                     // (SQUOTA_STRING does not accept SQL-standard `''`).
                     if i + 1 < chars.len() && chars[i + 1] == '\'' {
                         return Err(Status::invalid_argument("syntax error"));
@@ -247,7 +247,7 @@ fn reject_zvec_unsupported_syntax(sql: &str) -> ZResult<()> {
                     continue;
                 }
                 if c == '"' {
-                    // zvec lexer parity: string literals only support backslash escapes
+                    // reference lexer parity: string literals only support backslash escapes
                     // (DQUOTA_STRING does not accept SQL-standard `""`).
                     if i + 1 < chars.len() && chars[i + 1] == '"' {
                         return Err(Status::invalid_argument("syntax error"));
@@ -271,7 +271,7 @@ fn reject_zvec_unsupported_syntax(sql: &str) -> ZResult<()> {
         i += 1;
     }
 
-    // zvec lexer parity: unterminated tokens are lexer errors. Surface them
+    // reference lexer parity: unterminated tokens are lexer errors. Surface them
     // as a stable `syntax error` rather than depending on sqlparser behavior.
     match mode {
         Mode::Normal | Mode::LineComment => Ok(()),
@@ -322,12 +322,12 @@ fn rewrite_contain_ops(input: &str) -> String {
     .to_string()
 }
 
-/// zvec parity: allow "loose" field identifiers in filters (not strict SQL identifiers),
+/// reference parity: allow "loose" field identifiers in filters (not strict SQL identifiers),
 /// notably leading digits and `-` (dash) characters.
 ///
 /// sqlparser parses these as arithmetic unless quoted, so we normalize them to
 /// backtick-quoted identifiers (MySQL-style) outside of string literals.
-fn normalize_zvec_identifier_quoting(sql: &str) -> String {
+fn normalize_reference_identifier_quoting(sql: &str) -> String {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     enum Mode {
         Normal,
@@ -340,13 +340,13 @@ fn normalize_zvec_identifier_quoting(sql: &str) -> String {
         c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
     }
 
-    fn scan_zvec_numeric_token(chars: &[char], start: usize) -> Option<usize> {
-        // zvec token parity (SQLLexer.g4):
+    fn scan_reference_numeric_token(chars: &[char], start: usize) -> Option<usize> {
+        // reference token parity (SQLLexer.g4):
         // - INTEGER: MINUS_SIGN? UNSIGNED_INTEGER
         // - FLOAT:   MINUS_SIGN? FLOAT_FRAGMENT ('E' ('+'|'-')? (FLOAT_FRAGMENT | UNSIGNED_INTEGER_FRAGMENT))? ('D' | 'F')?
         //
         // Important: REGULAR_ID also matches digits/letters/'_'/'-' and wins on *longer match*.
-        // To match zvec's lexer behavior, only treat `start..end` as numeric if the token is not
+        // To match reference's lexer behavior, only treat `start..end` as numeric if the token is not
         // immediately followed by a REGULAR_ID character.
 
         fn is_regular_id_char(c: char) -> bool {
@@ -438,7 +438,7 @@ fn normalize_zvec_identifier_quoting(sql: &str) -> String {
             // Integer tokens cannot contain exponent/suffix/dot; we've already excluded dot/exp/suffix.
         }
 
-        // Boundary: if followed by REGULAR_ID char, zvec would have lexed the whole thing as REGULAR_ID.
+        // Boundary: if followed by REGULAR_ID char, reference would have lexed the whole thing as REGULAR_ID.
         if i < chars.len() && is_regular_id_char(chars[i]) {
             return None;
         }
@@ -446,9 +446,9 @@ fn normalize_zvec_identifier_quoting(sql: &str) -> String {
         Some(i)
     }
 
-    fn is_zvec_keyword_ident(token: &str) -> bool {
-        // zvec's SQL lexer/parser allows SQL keywords to be used as identifiers
-        // (see `regular_id` alternatives in zvec's SQLParser.g4). sqlparser does
+    fn is_reference_keyword_ident(token: &str) -> bool {
+        // reference's SQL lexer/parser allows SQL keywords to be used as identifiers
+        // (see `regular_id` alternatives in reference's SQLParser.g4). sqlparser does
         // not, so we selectively quote these only when they appear in identifier
         // positions (LHS of relation expr, or function-arg identifiers).
         matches!(
@@ -598,7 +598,7 @@ fn normalize_zvec_identifier_quoting(sql: &str) -> String {
                     continue;
                 }
 
-                if let Some(end) = scan_zvec_numeric_token(&chars, i) {
+                if let Some(end) = scan_reference_numeric_token(&chars, i) {
                     for ch in &chars[i..end] {
                         out.push(*ch);
                     }
@@ -615,7 +615,7 @@ fn normalize_zvec_identifier_quoting(sql: &str) -> String {
                     let token: String = chars[start..end].iter().collect();
                     let quote = if should_quote_ident(&token) {
                         true
-                    } else if is_zvec_keyword_ident(&token) {
+                    } else if is_reference_keyword_ident(&token) {
                         looks_like_identifier_context(&chars, start, end)
                     } else {
                         false
@@ -676,13 +676,13 @@ fn normalize_zvec_identifier_quoting(sql: &str) -> String {
     out
 }
 
-/// zvec parity: allow C-style escaping for quotes inside SQL string literals:
+/// reference parity: allow C-style escaping for quotes inside SQL string literals:
 /// - in single-quoted strings: `\'` is treated as a literal `'` (rewritten as `''`)
 /// - in double-quoted strings: `\"` is treated as a literal `"` and the string is
-///   normalized to a single-quoted SQL string (zvec accepts `"`-quoted strings)
+///   normalized to a single-quoted SQL string (reference accepts `"`-quoted strings)
 ///
 /// Other backslash sequences (notably `\%` / `\_` for LIKE) are preserved.
-fn normalize_zvec_string_escapes(sql: &str) -> String {
+fn normalize_reference_string_escapes(sql: &str) -> String {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     enum Mode {
         Normal,
@@ -706,7 +706,7 @@ fn normalize_zvec_string_escapes(sql: &str) -> String {
                     continue;
                 }
                 if c == '"' {
-                    // zvec parity: treat `"`-quoted strings as string literals, but normalize to
+                    // reference parity: treat `"`-quoted strings as string literals, but normalize to
                     // single quotes so sqlparser's GenericDialect can parse them as values.
                     out.push('\'');
                     mode = Mode::DoubleToSingle;
@@ -724,11 +724,11 @@ fn normalize_zvec_string_escapes(sql: &str) -> String {
                         i += 2;
                         continue;
                     }
-                    // zvec parity: preserve backslashes in string values (except for explicit quote escapes).
+                    // reference parity: preserve backslashes in string values (except for explicit quote escapes).
                     // MySqlDialect will unescape backslashes in string literals, so emit `\\` to keep a
                     // literal `\` in the parsed value.
                     if i + 1 < chars.len() && chars[i + 1] == '"' {
-                        // Allow \" -> " (zvec parity; used in tests).
+                        // Allow \" -> " (reference parity; used in tests).
                         out.push('\\');
                     } else {
                         out.push('\\');
@@ -761,7 +761,7 @@ fn normalize_zvec_string_escapes(sql: &str) -> String {
                         continue;
                     }
                     if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                        // Treat `\'` as a literal `'` in the source (zvec parity), but escape it
+                        // Treat `\'` as a literal `'` in the source (reference parity), but escape it
                         // for SQL single-quoted output.
                         out.push('\'');
                         out.push('\'');
@@ -803,12 +803,12 @@ fn normalize_zvec_string_escapes(sql: &str) -> String {
     out
 }
 
-/// zvec parity: apply analyzer-style rewrites/simplifications after schema
+/// reference parity: apply analyzer-style rewrites/simplifications after schema
 /// validation.
 ///
 /// Important: call this *after* `validate_filter_expr()` so we don't erase field
 /// references that validation depends on.
-pub fn rewrite_for_zvec_parity(expr: FilterExpr) -> FilterExpr {
+pub fn rewrite_for_parity(expr: FilterExpr) -> FilterExpr {
     fn simplify_not(inner: FilterExpr) -> FilterExpr {
         match inner {
             FilterExpr::AlwaysTrue => FilterExpr::AlwaysFalse,
@@ -853,11 +853,11 @@ pub fn rewrite_for_zvec_parity(expr: FilterExpr) -> FilterExpr {
         }
     }
 
-    /// zvec parity (EqualOrRewriteRule): rewrite sequences of `field = v` or
+    /// reference parity (EqualOrRewriteRule): rewrite sequences of `field = v` or
     /// `field != v` under OR into `IN` / `NOT IN` forms.
     ///
     /// This is implemented as a *top-level OR flatten + single sequential pass*
-    /// to match zvec's DFS behavior across nested OR nodes.
+    /// to match reference's DFS behavior across nested OR nodes.
     fn rewrite_eq_or(expr: FilterExpr) -> FilterExpr {
         fn push_unique(dst: &mut Vec<Value>, v: &Value) {
             if !dst.contains(v) {
@@ -865,7 +865,7 @@ pub fn rewrite_for_zvec_parity(expr: FilterExpr) -> FilterExpr {
             }
         }
 
-        fn merge_terms_zvec_style(terms: Vec<FilterExpr>) -> Vec<FilterExpr> {
+        fn merge_terms_reference_style(terms: Vec<FilterExpr>) -> Vec<FilterExpr> {
             let mut out: Vec<FilterExpr> = Vec::with_capacity(terms.len());
             let mut cur_pos: Option<usize> = None;
 
@@ -879,7 +879,7 @@ pub fn rewrite_for_zvec_parity(expr: FilterExpr) -> FilterExpr {
                     }
                     _ => {
                         out.push(term);
-                        // zvec behavior: do not reset accumulator for non =/!= nodes.
+                        // reference behavior: do not reset accumulator for non =/!= nodes.
                         continue;
                     }
                 };
@@ -946,7 +946,7 @@ pub fn rewrite_for_zvec_parity(expr: FilterExpr) -> FilterExpr {
                 collect_or_terms(FilterExpr::Or(a, b), &mut terms);
                 // Recurse into non-OR subtrees, then do the OR merge once.
                 let terms = terms.into_iter().map(rewrite_eq_or).collect::<Vec<_>>();
-                let terms = merge_terms_zvec_style(terms);
+                let terms = merge_terms_reference_style(terms);
                 fold_or(terms)
             }
             other => other,
@@ -965,7 +965,7 @@ pub fn rewrite_for_zvec_parity(expr: FilterExpr) -> FilterExpr {
             ),
             FilterExpr::Not(inner) => {
                 match *inner {
-                    // zvec parity (ContainRewriteRule):
+                    // reference parity (ContainRewriteRule):
                     // `not contain_all ()` evaluates to false
                     FilterExpr::ContainAll { values, .. } if values.is_empty() => FilterExpr::AlwaysFalse,
                     // `not contain_any ()` rewrites to `is not null`
@@ -973,9 +973,9 @@ pub fn rewrite_for_zvec_parity(expr: FilterExpr) -> FilterExpr {
                     other => simplify_not(rewrite_contain_and_simplify(other)),
                 }
             }
-            // zvec parity (ContainRewriteRule): `contain_any()` evaluates to false.
+            // reference parity (ContainRewriteRule): `contain_any()` evaluates to false.
             FilterExpr::ContainAny { values, .. } if values.is_empty() => FilterExpr::AlwaysFalse,
-            // zvec parity (ContainRewriteRule): `contain_all()` rewrites to `is not null`.
+            // reference parity (ContainRewriteRule): `contain_all()` rewrites to `is not null`.
             FilterExpr::ContainAll { field, values } if values.is_empty() => FilterExpr::IsNotNull(field),
             other => other,
         }
@@ -1040,7 +1040,7 @@ fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
     match expr {
         Expr::BinaryOp { left, op, right } => convert_binary_op(left, op, right),
         Expr::UnaryOp { op: UnaryOperator::Not, expr } => {
-            // zvec parity: the SQL dialect used by zvec does not support a general
+            // reference parity: the SQL dialect used by reference does not support a general
             // unary `NOT` operator; negation is only supported via:
             // - `NOT IN`
             // - `NOT CONTAIN_*`
@@ -1063,7 +1063,7 @@ fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
         }
         Expr::IsNull(e) => {
             let Expr::Identifier(_) = e.as_ref() else {
-                // zvec dialect only permits `ID IS NULL`.
+                // reference dialect only permits `ID IS NULL`.
                 return Err(Status::invalid_argument("syntax error"));
             };
             let field = extract_field_name(e)?;
@@ -1071,7 +1071,7 @@ fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
         }
         Expr::IsNotNull(e) => {
             let Expr::Identifier(_) = e.as_ref() else {
-                // zvec dialect only permits `ID IS NOT NULL`.
+                // reference dialect only permits `ID IS NOT NULL`.
                 return Err(Status::invalid_argument("syntax error"));
             };
             let field = extract_field_name(e)?;
@@ -1079,11 +1079,11 @@ fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
         }
         Expr::Like { expr, pattern, negated, .. } => {
             if *negated {
-                // zvec parity: upstream grammar does not support `NOT LIKE`.
+                // reference parity: upstream grammar does not support `NOT LIKE`.
                 return Err(Status::invalid_argument("syntax error"));
             }
             let Expr::Identifier(_) = expr.as_ref() else {
-                // zvec parity: treat non-identifier LIKE operands as syntax errors.
+                // reference parity: treat non-identifier LIKE operands as syntax errors.
                 // Example: `array_length(tags) like '%'`.
                 return Err(Status::invalid_argument("syntax error"));
             };
@@ -1103,12 +1103,12 @@ fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
         }
         Expr::InList { expr, list, negated } => {
             let Expr::Identifier(_) = expr.as_ref() else {
-                // zvec dialect only permits `ID [NOT] IN (...)`.
+                // reference dialect only permits `ID [NOT] IN (...)`.
                 return Err(Status::invalid_argument("syntax error"));
             };
             let field = extract_field_name(expr)?;
-            const MAX_IN_LIST_LEN: usize = 20_000; // zvec parity: MAX_IN_LIST_LEN
-            // zvec grammar parity: `IN ()` is a syntax error (in_value_expr_list is non-empty).
+            const MAX_IN_LIST_LEN: usize = 20_000; // reference parity: MAX_IN_LIST_LEN
+            // reference grammar parity: `IN ()` is a syntax error (in_value_expr_list is non-empty).
             if list.is_empty() {
                 return Err(Status::invalid_argument("syntax error"));
             }
@@ -1185,7 +1185,7 @@ fn try_extract_array_length_field(expr: &Expr) -> ZResult<Option<String>> {
         ));
     };
     let Expr::Identifier(_) = inner else {
-        // zvec parity: include the stable prefix, but avoid leaking a sqlparser AST debug dump.
+        // reference parity: include the stable prefix, but avoid leaking a sqlparser AST debug dump.
         return Err(Status::invalid_argument(
             "array_length function argument must be a field name",
         ));
@@ -1194,7 +1194,7 @@ fn try_extract_array_length_field(expr: &Expr) -> ZResult<Option<String>> {
 }
 
 fn parse_array_length_rhs_u32(expr: &Expr) -> Option<u32> {
-    // zvec parity: array_length RHS must be an integer literal token.
+    // reference parity: array_length RHS must be an integer literal token.
     // Treat everything else (floats, functions, identifiers, negative numbers) as invalid.
     match expr {
         Expr::Value(SqlValue::Number(raw, _)) => {
@@ -1211,7 +1211,7 @@ fn parse_array_length_rhs_u32(expr: &Expr) -> Option<u32> {
 }
 
 fn compare_expr(left: &Expr, right: &Expr, op: CompareOp) -> ZResult<FilterExpr> {
-    // zvec grammar parity: parentheses are only valid around whole sub-expressions
+    // reference grammar parity: parentheses are only valid around whole sub-expressions
     // (`(a = 1) AND (b = 2)`), not around identifiers/values inside relation exprs.
     if matches!(left, Expr::Nested(_)) || matches!(right, Expr::Nested(_)) {
         return Err(Status::invalid_argument("syntax error"));
@@ -1220,7 +1220,7 @@ fn compare_expr(left: &Expr, right: &Expr, op: CompareOp) -> ZResult<FilterExpr>
     // array_length(field) op <int>
     if let Some(field) = try_extract_array_length_field(left)? {
         let Some(len) = parse_array_length_rhs_u32(right) else {
-            // zvec parity: `QueryInfoTest.ArrayLengthInvalidArgument`
+            // reference parity: `QueryInfoTest.ArrayLengthInvalidArgument`
             return Err(Status::invalid_argument(
                 "array_length right side only support integer",
             ));
@@ -1228,7 +1228,7 @@ fn compare_expr(left: &Expr, right: &Expr, op: CompareOp) -> ZResult<FilterExpr>
         return Ok(FilterExpr::ArrayLengthCompare { field, op, len });
     }
 
-    // zvec grammar parity: relation expr LHS is either a bare identifier or a function call.
+    // reference grammar parity: relation expr LHS is either a bare identifier or a function call.
     let field = match left {
         Expr::Identifier(id) => id.value.clone(),
         Expr::Function(func) => {
@@ -1255,7 +1255,7 @@ fn compare_expr(left: &Expr, right: &Expr, op: CompareOp) -> ZResult<FilterExpr>
             op: UnaryOperator::Minus,
             expr,
         } => {
-            // zvec parity: numeric tokens can include a leading '-' (INTEGER/FLOAT). sqlparser
+            // reference parity: numeric tokens can include a leading '-' (INTEGER/FLOAT). sqlparser
             // represents `-1` as a unary op, so accept `-(number)` as a numeric literal.
             let Expr::Value(SqlValue::Number(_, _)) = expr.as_ref() else {
                 return Err(Status::invalid_argument("syntax error"));
@@ -1272,9 +1272,9 @@ fn compare_expr(left: &Expr, right: &Expr, op: CompareOp) -> ZResult<FilterExpr>
 fn extract_field_name(expr: &Expr) -> ZResult<String> {
     match expr {
         Expr::Identifier(id) => {
-            // zvec dialect: identifiers cannot contain '.' (dot) characters.
+            // reference dialect: identifiers cannot contain '.' (dot) characters.
             // Dots must not be permitted even if sqlparser treats them as a single
-            // identifier (e.g. backtick-quoted) because zvec has no identifier-quoting.
+            // identifier (e.g. backtick-quoted) because reference has no identifier-quoting.
             if id.value.contains('.') {
                 return Err(Status::invalid_argument("syntax error"));
             }
@@ -1288,7 +1288,7 @@ fn convert_value(expr: &Expr) -> ZResult<Value> {
     match expr {
         Expr::Value(v) => match v {
             SqlValue::Number(n, _) => {
-                // zvec lexer parity:
+                // reference lexer parity:
                 // - INT tokens: digits with optional leading '-'
                 // - FLOAT tokens: decimal and/or scientific notation, optionally suffixed with 'D'/'F'
                 let is_float = n.contains('.') || n.contains('e') || n.contains('E')
@@ -1313,12 +1313,12 @@ fn convert_value(expr: &Expr) -> ZResult<Value> {
                 }
             }
             SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => {
-                // zvec parity: treat \" and \' inside SQL strings as escaped quotes.
+                // reference parity: treat \" and \' inside SQL strings as escaped quotes.
                 let s = s.replace("\\\"", "\"").replace("\\'", "'");
                 Ok(Value::String(s))
             }
             SqlValue::Boolean(b) => Ok(Value::Bool(*b)),
-            // zvec grammar parity: NULL is not a constant in relation expressions; only
+            // reference grammar parity: NULL is not a constant in relation expressions; only
             // `IS NULL` / `IS NOT NULL` are supported for NULL checks.
             SqlValue::Null => Err(Status::invalid_argument("syntax error")),
             _ => Err(Status::invalid_argument(format!("unsupported value type: {:?}", v))),
@@ -1335,7 +1335,7 @@ fn convert_value(expr: &Expr) -> ZResult<Value> {
 }
 
 fn like_pattern_to_filter_expr(field: String, pattern: String) -> FilterExpr {
-    // zvec parity: treat `\` as an escape inside LIKE patterns (notably for `\%` / `\_`).
+    // reference parity: treat `\` as an escape inside LIKE patterns (notably for `\%` / `\_`).
     fn scan_unescaped_wildcards(pat: &str) -> (Vec<usize>, Vec<usize>) {
         let bytes = pat.as_bytes();
         let mut percents: Vec<usize> = Vec::new();
@@ -1410,8 +1410,8 @@ fn like_pattern_to_filter_expr(field: String, pattern: String) -> FilterExpr {
 }
 
 pub fn validate_filter_expr(filter: &FilterExpr, schema: &CollectionSchema) -> ZResult<()> {
-    const MAX_ARRAY_FIELD_LEN: usize = 32; // zvec parity: MAX_ARRAY_FIELD_LEN
-    const MAX_IN_LIST_LEN: usize = 20_000; // zvec parity: MAX_IN_LIST_LEN
+    const MAX_ARRAY_FIELD_LEN: usize = 32; // reference parity: MAX_ARRAY_FIELD_LEN
+    const MAX_IN_LIST_LEN: usize = 20_000; // reference parity: MAX_IN_LIST_LEN
     match filter {
         FilterExpr::AlwaysTrue | FilterExpr::AlwaysFalse => Ok(()),
         FilterExpr::And(a, b) | FilterExpr::Or(a, b) => {
@@ -1423,7 +1423,7 @@ pub fn validate_filter_expr(filter: &FilterExpr, schema: &CollectionSchema) -> Z
             require_field_dtype(schema, field).map(|_| ())
         }
         FilterExpr::ArrayLengthCompare { field, .. } => {
-            // zvec parity: SearchCondCheckWalker::array_length_func_check(...)
+            // reference parity: SearchCondCheckWalker::array_length_func_check(...)
             let Some(fs) = schema.get_field(field) else {
                 return Err(Status::invalid_argument(format!(
                     "array_length argument not found in schema, with {}",
@@ -1433,7 +1433,7 @@ pub fn validate_filter_expr(filter: &FilterExpr, schema: &CollectionSchema) -> Z
             if !fs.data_type.is_array() {
                 return Err(Status::invalid_argument(format!(
                     "array_length only support array, got {}",
-                    fs.data_type.as_zvec_str()
+                    fs.data_type.as_codebook_str()
                 )));
             }
             Ok(())
@@ -1513,7 +1513,7 @@ pub fn validate_filter_expr(filter: &FilterExpr, schema: &CollectionSchema) -> Z
             if dt == DataType::Bool
                 && !matches!(op, CompareOp::Equal | CompareOp::NotEqual)
             {
-                // zvec parity: SearchCondCheckWalker bool operator check.
+                // reference parity: SearchCondCheckWalker bool operator check.
                 return Err(Status::invalid_argument("bool type only support EQ and NQ"));
             }
             Ok(())
@@ -1545,7 +1545,7 @@ pub fn validate_filter_expr(filter: &FilterExpr, schema: &CollectionSchema) -> Z
                     MAX_IN_LIST_LEN
                 )));
             }
-            // zvec parity: list-values only support string/numeric/bool, not BINARY.
+            // reference parity: list-values only support string/numeric/bool, not BINARY.
             if matches!(dt, DataType::Binary | DataType::Bytes) {
                 return Err(Status::invalid_argument(format!(
                     "invalid filter: type mismatch for field '{}'",
@@ -1568,8 +1568,8 @@ pub fn validate_filter_expr(filter: &FilterExpr, schema: &CollectionSchema) -> Z
 
 fn system_column_dtype(field: &str) -> Option<DataType> {
     match field {
-        ZVEC_USER_ID => Some(DataType::String),
-        ZVEC_LOCAL_ROW_ID | ZVEC_GLOBAL_DOC_ID => Some(DataType::Uint64),
+        SYS_USER_ID => Some(DataType::String),
+        SYS_LOCAL_ROW_ID | SYS_GLOBAL_DOC_ID => Some(DataType::Uint64),
         _ => None,
     }
 }
@@ -1601,7 +1601,7 @@ fn array_element_type(dt: DataType) -> Option<DataType> {
 }
 
 fn is_value_compatible_for_field(dtype: DataType, value: &Value) -> bool {
-    // zvec parity: NULL constants are only valid via `IS NULL` / `IS NOT NULL`.
+    // reference parity: NULL constants are only valid via `IS NULL` / `IS NOT NULL`.
     if matches!(value, Value::Null) {
         return false;
     }
@@ -1615,10 +1615,10 @@ fn is_value_compatible_for_field(dtype: DataType, value: &Value) -> bool {
     match dtype {
         D::String => matches!(value, Value::String(_)),
         D::Bool => matches!(value, Value::Bool(_)),
-        // zvec parity: BINARY uses string literals in the SQL dialect (treated as raw bytes).
+        // reference parity: BINARY uses string literals in the SQL dialect (treated as raw bytes).
         D::Bytes | D::Binary => matches!(value, Value::Bytes(_) | Value::String(_)),
 
-        // zvec parity: integer fields only accept integer literals (not floats).
+        // reference parity: integer fields only accept integer literals (not floats).
         D::Int8 => match value {
             Value::I64(v) => *v >= i8::MIN as i64 && *v <= i8::MAX as i64,
             Value::I32(v) => *v >= i8::MIN as i32 && *v <= i8::MAX as i32,
@@ -1679,7 +1679,7 @@ fn is_value_compatible_for_field(dtype: DataType, value: &Value) -> bool {
             _ => false,
         },
 
-        // zvec parity: float fields accept INT or FLOAT literals.
+        // reference parity: float fields accept INT or FLOAT literals.
         D::Float16 | D::Float32 => match value {
             Value::I64(_) | Value::I32(_) | Value::I16(_) | Value::I8(_) => true,
             Value::F64(v) => v.is_finite() && *v >= f32::MIN as f64 && *v <= f32::MAX as f64,
@@ -1718,7 +1718,7 @@ pub fn count_filter_terms(expr: &FilterExpr) -> usize {
 }
 
 pub fn enforce_max_filter_terms(expr: &FilterExpr) -> ZResult<()> {
-    // zvec parity: kMaxNumOfFilters = 4096 (SearchCondCheckWalker in query_analyzer.cc).
+    // reference parity: kMaxNumOfFilters = 4096 (SearchCondCheckWalker in query_analyzer.cc).
     const MAX_NUM_FILTERS: usize = 4096;
     let n = count_filter_terms(expr);
     if n > MAX_NUM_FILTERS {
@@ -1776,14 +1776,14 @@ mod tests {
     }
 
     #[test]
-    fn test_general_unary_not_is_rejected_like_zvec_dialect() {
+    fn test_general_unary_not_is_rejected_like_reference_dialect() {
         let err = parse_filter("NOT (age = 10)").unwrap_err();
         assert!(err.to_string().contains("syntax error"));
     }
 
     #[test]
-    fn test_keyword_identifiers_parse_in_identifier_positions_like_zvec() {
-        // zvec dialect allows keywords to be used as identifiers; ensure we
+    fn test_keyword_identifiers_parse_in_identifier_positions_like_reference() {
+        // reference dialect allows keywords to be used as identifiers; ensure we
         // normalize them so sqlparser accepts them.
         let expr = parse_filter("or = 1").unwrap();
         assert!(matches!(expr, FilterExpr::Compare { field, op: CompareOp::Equal, .. } if field == "or"));
@@ -1801,7 +1801,7 @@ mod tests {
     }
 
     #[test]
-    fn test_enforce_max_filter_terms_matches_zvec_limit() {
+    fn test_enforce_max_filter_terms_matches_reference_limit() {
         // Build a balanced AND tree with 4097 leaf predicates, which should be rejected.
         fn leaf(i: i64) -> FilterExpr {
             FilterExpr::Compare {
@@ -1831,7 +1831,7 @@ mod tests {
 
     #[test]
     fn test_parse_double_quoted_string_literals_are_accepted() {
-        // zvec accepts "..." as string literals; normalize_zvec_string_escapes rewrites them so
+        // reference accepts "..." as string literals; normalize_reference_string_escapes rewrites them so
         // sqlparser can parse under GenericDialect.
         let expr = parse_filter(r#"name IN ("user_1", "user_2")"#).unwrap();
         match expr {
@@ -1871,23 +1871,23 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_contain_empty_list_matches_zvec_semantics() {
-        let expr = rewrite_for_zvec_parity(parse_filter("tags contain_any ()").unwrap());
+    fn test_rewrite_contain_empty_list_matches_reference_semantics() {
+        let expr = rewrite_for_parity(parse_filter("tags contain_any ()").unwrap());
         assert!(matches!(expr, FilterExpr::AlwaysFalse));
 
-        let expr = rewrite_for_zvec_parity(parse_filter("tags contain_all ()").unwrap());
+        let expr = rewrite_for_parity(parse_filter("tags contain_all ()").unwrap());
         assert!(matches!(expr, FilterExpr::IsNotNull(field) if field == "tags"));
 
-        let expr = rewrite_for_zvec_parity(parse_filter("tags NOT CONTAIN_ANY ()").unwrap());
+        let expr = rewrite_for_parity(parse_filter("tags NOT CONTAIN_ANY ()").unwrap());
         assert!(matches!(expr, FilterExpr::IsNotNull(field) if field == "tags"));
 
-        let expr = rewrite_for_zvec_parity(parse_filter("tags NOT CONTAIN_ALL ()").unwrap());
+        let expr = rewrite_for_parity(parse_filter("tags NOT CONTAIN_ALL ()").unwrap());
         assert!(matches!(expr, FilterExpr::AlwaysFalse));
     }
 
     #[test]
     fn test_rewrite_eq_or_becomes_in_list() {
-        let expr = rewrite_for_zvec_parity(parse_filter("age = 10 OR age = 20").unwrap());
+        let expr = rewrite_for_parity(parse_filter("age = 10 OR age = 20").unwrap());
         assert!(matches!(
             expr,
             FilterExpr::InList { field, values, negated: false }
@@ -1897,7 +1897,7 @@ mod tests {
 
     #[test]
     fn test_rewrite_ne_or_becomes_not_in_list() {
-        let expr = rewrite_for_zvec_parity(parse_filter("age != 10 OR age != 20").unwrap());
+        let expr = rewrite_for_parity(parse_filter("age != 10 OR age != 20").unwrap());
         assert!(matches!(
             expr,
             FilterExpr::InList { field, values, negated: true }
@@ -1907,8 +1907,8 @@ mod tests {
 
     #[test]
     fn test_rewrite_eq_and_ne_or_becomes_or_of_lists() {
-        let expr = rewrite_for_zvec_parity(parse_filter("age != 10 OR age != 20 OR age = 30 OR age = 40").unwrap());
-        // Order matters (zvec-style): NOT IN list first, then IN list.
+        let expr = rewrite_for_parity(parse_filter("age != 10 OR age != 20 OR age = 30 OR age = 40").unwrap());
+        // Order matters (reference-style): NOT IN list first, then IN list.
         assert!(matches!(
             expr,
             FilterExpr::Or(a, b)
@@ -1919,14 +1919,14 @@ mod tests {
 
     #[test]
     fn test_rewrite_does_not_merge_preexisting_in() {
-        let expr = rewrite_for_zvec_parity(parse_filter("age IN (10, 20) OR age = 30").unwrap());
+        let expr = rewrite_for_parity(parse_filter("age IN (10, 20) OR age = 30").unwrap());
         assert!(matches!(expr, FilterExpr::Or(_, _)));
     }
 
     #[test]
-    fn test_rewrite_mixed_or_and_matches_zvec_examples() {
-        // zvec simple_rewriter_test: "gender =1 and age = 10 or age = 20 or age = 30 or age = 40"
-        let expr = rewrite_for_zvec_parity(parse_filter("gender = 1 AND age = 10 OR age = 20 OR age = 30 OR age = 40").unwrap());
+    fn test_rewrite_mixed_or_and_matches_reference_examples() {
+        // reference simple_rewriter_test: "gender =1 and age = 10 or age = 20 or age = 30 or age = 40"
+        let expr = rewrite_for_parity(parse_filter("gender = 1 AND age = 10 OR age = 20 OR age = 30 OR age = 40").unwrap());
         assert!(matches!(
             expr,
             FilterExpr::Or(a, b)
@@ -1934,8 +1934,8 @@ mod tests {
                 && matches!(&*b, FilterExpr::InList { field, negated: false, values } if field == "age" && values.len() == 3)
         ));
 
-        // zvec simple_rewriter_test: "age = 10 or age = 20 or age = 30 or age = 40 and gender = 1"
-        let expr = rewrite_for_zvec_parity(parse_filter("age = 10 OR age = 20 OR age = 30 OR age = 40 AND gender = 1").unwrap());
+        // reference simple_rewriter_test: "age = 10 or age = 20 or age = 30 or age = 40 and gender = 1"
+        let expr = rewrite_for_parity(parse_filter("age = 10 OR age = 20 OR age = 30 OR age = 40 AND gender = 1").unwrap());
         assert!(matches!(
             expr,
             FilterExpr::Or(a, b)
@@ -1944,8 +1944,78 @@ mod tests {
         ));
     }
 
+    fn contains_in_list(expr: &FilterExpr) -> bool {
+        match expr {
+            FilterExpr::InList { .. } => true,
+            FilterExpr::And(a, b) | FilterExpr::Or(a, b) => {
+                contains_in_list(a.as_ref()) || contains_in_list(b.as_ref())
+            }
+            FilterExpr::Not(inner) => contains_in_list(inner.as_ref()),
+            _ => false,
+        }
+    }
+
     #[test]
-    fn test_parse_string_backslash_quote_escape_matches_zvec() {
+    fn test_rewrite_eq_or_flattens_parenthesized_or_groups_like_reference() {
+        // reference simple_rewriter_test: parenthesized OR groups are still merged into a single IN list.
+        let expr = rewrite_for_parity(parse_filter("age = 1 OR (age = 2 OR age = 3)").unwrap());
+        assert!(matches!(
+            expr,
+            FilterExpr::InList { field, negated: false, values }
+            if field == "age" && values.len() == 3
+        ));
+    }
+
+    #[test]
+    fn test_rewrite_eq_or_does_not_merge_non_consecutive_same_field_like_reference() {
+        // reference simple_rewriter_test: interleaved different-field EQ terms do not cause a non-local merge.
+        let expr = rewrite_for_parity(parse_filter("a = 1 OR b = 2 OR a = 3").unwrap());
+        assert!(matches!(expr, FilterExpr::Or(_, _)));
+        assert!(!contains_in_list(&expr), "did not expect an IN-list rewrite: {expr:?}");
+    }
+
+    #[test]
+    fn test_rewrite_eq_or_merges_empty_string_literals_like_reference_user_case() {
+        // reference user case: (strAttr ='' or strAttr = 'prd') and ...
+        let expr = rewrite_for_parity(parse_filter("strAttr = '' OR strAttr = 'prd'").unwrap());
+        assert!(matches!(
+            expr,
+            FilterExpr::InList { field, negated: false, values }
+            if field == "strAttr"
+                && values.len() == 2
+                && values.iter().any(|v| matches!(v, Value::String(s) if s.is_empty()))
+                && values.iter().any(|v| matches!(v, Value::String(s) if s == "prd"))
+        ));
+    }
+
+    #[test]
+    fn test_rewrite_eq_or_does_not_merge_mixed_eq_and_ne_like_reference() {
+        // reference NotChanged4: (a = 1 or a != 2) should not be rewritten.
+        let expr = rewrite_for_parity(parse_filter("a = 1 OR a != 2").unwrap());
+        assert!(matches!(expr, FilterExpr::Or(_, _)));
+        assert!(!contains_in_list(&expr), "did not expect an IN-list rewrite: {expr:?}");
+    }
+
+    #[test]
+    fn test_rewrite_contain_empty_list_simplifies_away_in_or_like_reference_misc_or() {
+        // reference MiscOr: `... OR contain_any ()` simplifies away (contain_any() == false).
+        let expr = rewrite_for_parity(parse_filter("a = 1 OR a = 2 OR a = 3 OR tags contain_any ()").unwrap());
+        assert!(matches!(
+            expr,
+            FilterExpr::InList { field, negated: false, values }
+            if field == "a" && values.len() == 3
+        ));
+    }
+
+    #[test]
+    fn test_rewrite_contain_empty_list_makes_and_unsatisfiable_like_reference_misc_and() {
+        // reference MiscAnd: `(a=... OR ...) AND contain_any()` is unsatisfiable.
+        let expr = rewrite_for_parity(parse_filter("(a = 1 OR a = 2 OR a = 3) AND tags contain_any ()").unwrap());
+        assert!(matches!(expr, FilterExpr::AlwaysFalse));
+    }
+
+    #[test]
+    fn test_parse_string_backslash_quote_escape_matches_reference() {
         let expr = parse_filter("name = 'it\\'s'").unwrap();
         assert!(matches!(
             expr,
@@ -1962,8 +2032,8 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_string_sql_standard_quote_doubling_is_rejected_like_zvec() {
-        // zvec lexer parity: only backslash escapes are supported inside strings.
+    fn test_parse_string_sql_standard_quote_doubling_is_rejected_like_reference() {
+        // reference lexer parity: only backslash escapes are supported inside strings.
         // SQL-standard quote doubling (e.g. 'it''s') is not accepted by the lexer.
         let err = parse_filter("name = 'it''s'").unwrap_err();
         assert!(err.to_string().contains("syntax error"));
@@ -1973,8 +2043,8 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_filter_ignores_single_line_comments_like_zvec() {
-        // zvec lexer parity: `-- ...` comments are ignored, and any dialect-shaper
+    fn test_parse_filter_ignores_single_line_comments_like_reference() {
+        // reference lexer parity: `-- ...` comments are ignored, and any dialect-shaper
         // checks must not fire on tokens that appear only inside comments.
         let expr = parse_filter("age = 1 -- this contains == and `backticks`\nAND name = 'x'")
             .unwrap();
@@ -1986,15 +2056,15 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_filter_ignores_block_comments_like_zvec() {
+    fn test_parse_filter_ignores_block_comments_like_reference() {
         let expr = parse_filter("age = 1 /* this contains == and `backticks` */ AND name = 'x'")
             .unwrap();
         assert!(matches!(expr, FilterExpr::And(_, _)));
     }
 
     #[test]
-    fn test_parse_filter_unterminated_strings_and_comments_are_rejected_like_zvec() {
-        // zvec lexer parity: unterminated quote/comment is a lexer error; surface as syntax error.
+    fn test_parse_filter_unterminated_strings_and_comments_are_rejected_like_reference() {
+        // reference lexer parity: unterminated quote/comment is a lexer error; surface as syntax error.
         let err = parse_filter("name = 'unterminated").unwrap_err();
         assert!(err.to_string().contains("syntax error"));
 
@@ -2096,31 +2166,31 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_backtick_quoted_dot_identifier_is_rejected_like_zvec() {
+    fn test_parse_backtick_quoted_dot_identifier_is_rejected_like_reference() {
         let err = parse_filter("`a.b` is null").unwrap_err();
         assert_eq!(err.code, StatusCode::InvalidArgument);
     }
 
     #[test]
-    fn test_parse_angle_bracket_not_equal_is_rejected_like_zvec() {
+    fn test_parse_angle_bracket_not_equal_is_rejected_like_reference() {
         let err = parse_filter("age <> 1").unwrap_err();
         assert_eq!(err.code, StatusCode::InvalidArgument);
     }
 
     #[test]
-    fn test_parse_double_equals_is_rejected_like_zvec() {
+    fn test_parse_double_equals_is_rejected_like_reference() {
         let err = parse_filter("age == 1").unwrap_err();
         assert_eq!(err.code, StatusCode::InvalidArgument);
     }
 
     #[test]
-    fn test_parse_contain_any_function_call_is_rejected_like_zvec() {
+    fn test_parse_contain_any_function_call_is_rejected_like_reference() {
         let err = parse_filter("contain_any(tags, 'x')").unwrap_err();
         assert_eq!(err.code, StatusCode::InvalidArgument);
     }
 
     #[test]
-    fn test_in_list_size_limit_matches_zvec() {
+    fn test_in_list_size_limit_matches_reference() {
         let schema = CollectionSchema::new("test")
             .with_field(FieldSchema::new("age", DataType::Int32))
             .with_field(FieldSchema::new("name", DataType::String));

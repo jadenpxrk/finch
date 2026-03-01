@@ -9,7 +9,7 @@ from .schema import CollectionSchema
 
 __all__ = [
     "convert_to_core_doc",
-    "convert_to_cpp_doc",  # zvec compatibility alias
+    "convert_to_cpp_doc",  # legacy alias
     "convert_to_py_doc",
     "convert_to_py_doc_sql",
 ]
@@ -25,8 +25,8 @@ def _maybe_numpy_to_list(v: Any) -> Any:
 
 
 def convert_to_core_doc(doc: Doc, schema: CollectionSchema) -> _CoreDoc:
-    # zvec parity: do not coerce doc IDs to strings (e.g. `None` should not
-    # become `"None"`). Invalid IDs will fail later with a validate error.
+    # Do not coerce doc IDs to strings (e.g. `None` should not become `"None"`).
+    # Invalid IDs will fail later with a validate error.
     pk = doc.id if isinstance(doc.id, str) else ""
     core = _CoreDoc(pk, float(doc.score or 0.0))
 
@@ -35,7 +35,7 @@ def convert_to_core_doc(doc: Doc, schema: CollectionSchema) -> _CoreDoc:
         v = _maybe_numpy_to_list(v)
         fs = schema._core.get_field(k)  # type: ignore[attr-defined]
         if fs is None:
-            raise ValueError(f"field[{k}] is not in schema")
+            raise ValueError(f"schema validate failed: {k} not found in collection schema")
         core.set_any(k, fs, v)
 
     # Vector fields.
@@ -43,13 +43,13 @@ def convert_to_core_doc(doc: Doc, schema: CollectionSchema) -> _CoreDoc:
         v = _maybe_numpy_to_list(v)
         fs = schema._core.get_field(k)  # type: ignore[attr-defined]
         if fs is None:
-            raise ValueError(f"field[{k}] is not in schema")
+            raise ValueError(f"schema validate failed: {k} not found in collection schema")
         core.set_any(k, fs, v)
 
     return core
 
 
-def convert_to_cpp_doc(doc: Doc, *, collection_schema: CollectionSchema) -> _CoreDoc:
+def convert_to_cpp_doc(doc: Doc, collection_schema: CollectionSchema) -> _CoreDoc:
     return convert_to_core_doc(doc, collection_schema)
 
 
@@ -64,14 +64,13 @@ def convert_to_py_doc(core_doc: _CoreDoc, schema: CollectionSchema) -> Doc:
         elif schema.field(name) is not None:
             fields[name] = value
         else:
-            # zvec parity: surfaced system/internal columns even though they are
-            # not part of the user schema.
-            if name in ("_zvec_uid_", "_zvec_row_id_", "_zvec_g_doc_id_", "_zvec_score"):
+            # Preserve system/internal columns even though they are not part of
+            # the user schema.
+            if name in ("_finch_uid_", "_finch_row_id_", "_finch_g_doc_id_", "_finch_score"):
                 fields[name] = value
                 continue
-            # zvec parity: dropped/unknown columns are not surfaced through docs.
+            # Dropped/unknown columns are not surfaced through docs.
             continue
-    # zvec-style core doc API uses pk()/score() methods.
     pk = core_doc.pk() if hasattr(core_doc, "pk") and callable(core_doc.pk) else getattr(core_doc, "pk")  # type: ignore[truthy-function]
     score = core_doc.score() if hasattr(core_doc, "score") and callable(core_doc.score) else getattr(core_doc, "score")  # type: ignore[truthy-function]
     return Doc(id=str(pk), score=float(score), vectors=vectors, fields=fields)

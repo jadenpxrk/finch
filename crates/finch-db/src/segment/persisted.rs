@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use finch_types::{Doc, MetricType, Status, Value, ZResult, ZVEC_LOCAL_ROW_ID};
+use finch_types::{Doc, MetricType, Status, Value, ZResult, SYS_LOCAL_ROW_ID};
 use parking_lot::Mutex;
 use finch_storage::MmapForwardStore;
 use finch_core::algorithm::flat::{
@@ -38,7 +38,7 @@ fn filter_expr_uses_local_row_id(expr: &FilterExpr) -> bool {
         | FilterExpr::HasSuffix { field, .. }
         | FilterExpr::LikePattern { field, .. }
         | FilterExpr::ContainAll { field, .. }
-        | FilterExpr::ContainAny { field, .. } => field == ZVEC_LOCAL_ROW_ID,
+        | FilterExpr::ContainAny { field, .. } => field == SYS_LOCAL_ROW_ID,
     }
 }
 
@@ -71,7 +71,7 @@ impl VectorIndex {
                 s.search(query, topk, ef, filter)
             }
             VectorIndex::Ivf(s) => {
-                // zvec default nprobe is 10.
+                // reference default nprobe is 10.
                 let n_probe = ef_or_nprobe.unwrap_or(10) as usize;
                 s.search(query, topk, n_probe, filter)
             }
@@ -91,7 +91,7 @@ impl VectorIndex {
         match self {
             VectorIndex::FlatSparse(s) => s.search(query, topk, filter),
             VectorIndex::HnswSparse(s) => {
-                // zvec default ef_search is 300.
+                // reference default ef_search is 300.
                 let ef = ef_or_nprobe.unwrap_or(300) as usize;
                 s.search(query, topk, ef, filter)
             }
@@ -670,7 +670,7 @@ impl PersistedSegment {
                     }
                 }
                 FilterExpr::LikePattern { field, pattern } => {
-                    // zvec parity: invert supports at most one '%' and no '_' for pushdown.
+                    // reference parity: invert supports at most one '%' and no '_' for pushdown.
                     // Without extended wildcard, '%' must be at the end (prefix match).
                     fn scan_like(pat: &str) -> (usize, usize, Option<usize>) {
                         let mut percent_count = 0usize;
@@ -779,14 +779,13 @@ impl PersistedSegment {
             idx.lookup_eq(&norm).map(Some)
         };
 
-        // zvec parity: if a range prefilter would match a very large portion of
+        // reference parity: if a range prefilter would match a very large portion of
         // the segment, skip building the allowlist and fall back to forward
         // filtering instead.
         let cfg = crate::config::global_config();
-        let total_docs = self
-            .max_doc_id
-            .saturating_sub(self.min_doc_id)
-            .saturating_add(1);
+        // reference parity: use the segment's logical row count, not the doc_id span
+        // (doc_ids may be sparse after deletes / compaction).
+        let total_docs = self.doc_count;
         let threshold_hits =
             ((total_docs as f64) * (cfg.invert_to_forward_scan_ratio as f64)).ceil() as u64;
         let max_range_hits = Some(threshold_hits.saturating_sub(1));
@@ -830,10 +829,12 @@ impl PersistedSegment {
             let Some(idx) = invert.get(field) else { return Ok(None); };
             match op {
                 finch_types::CompareOp::Equal => idx.lookup_array_len_eq(len).map(Some),
-                finch_types::CompareOp::LessThan => idx.lookup_array_len_lt_bounded(len, false, max_range_hits).or(Ok(None)),
-                finch_types::CompareOp::LessEqual => idx.lookup_array_len_lt_bounded(len, true, max_range_hits).or(Ok(None)),
-                finch_types::CompareOp::GreaterThan => idx.lookup_array_len_gt_bounded(len, false, max_range_hits).or(Ok(None)),
-                finch_types::CompareOp::GreaterEqual => idx.lookup_array_len_gt_bounded(len, true, max_range_hits).or(Ok(None)),
+                // reference parity: ratio_rule does not apply to function-call LHS like
+                // `array_length(field) <op> N`; keep the inverted lookup unbounded.
+                finch_types::CompareOp::LessThan => idx.lookup_array_len_lt_bounded(len, false, None).or(Ok(None)),
+                finch_types::CompareOp::LessEqual => idx.lookup_array_len_lt_bounded(len, true, None).or(Ok(None)),
+                finch_types::CompareOp::GreaterThan => idx.lookup_array_len_gt_bounded(len, false, None).or(Ok(None)),
+                finch_types::CompareOp::GreaterEqual => idx.lookup_array_len_gt_bounded(len, true, None).or(Ok(None)),
                 finch_types::CompareOp::NotEqual => Ok(None),
             }
         };
@@ -895,14 +896,11 @@ impl PersistedSegment {
                 if let Some(expr) = filter_expr {
                     let plan = self.invert_prefilter_plan(expr)?;
 
-                    // zvec parity: if the inverted allowlist is very small, bypass the
+                    // reference parity: if the inverted allowlist is very small, bypass the
                     // ANN index and brute-force only over those doc IDs.
                     let cfg = crate::config::global_config();
-                    let total_docs = self
-                        .max_doc_id
-                        .saturating_sub(self.min_doc_id)
-                        .saturating_add(1);
-                    let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+                    // reference parity: use logical row count (doc_count), not doc_id span.
+                    let bf_threshold = (self.doc_count as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
                     if plan.exact {
                         if let Some(al) = plan.allowlist.as_ref() {
                             if al.len() <= bf_threshold {
@@ -994,11 +992,8 @@ impl PersistedSegment {
                     let plan = self.invert_prefilter_plan(expr)?;
 
                     let cfg = crate::config::global_config();
-                    let total_docs = self
-                        .max_doc_id
-                        .saturating_sub(self.min_doc_id)
-                        .saturating_add(1);
-                    let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+                    // reference parity: use logical row count (doc_count), not doc_id span.
+                    let bf_threshold = (self.doc_count as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
                     if plan.exact {
                         if let Some(al) = plan.allowlist.as_ref() {
                             if al.len() <= bf_threshold {
@@ -1085,11 +1080,8 @@ impl PersistedSegment {
                     let plan = self.invert_prefilter_plan(expr)?;
 
                     let cfg = crate::config::global_config();
-                    let total_docs = self
-                        .max_doc_id
-                        .saturating_sub(self.min_doc_id)
-                        .saturating_add(1);
-                    let bf_threshold = (total_docs as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
+                    // reference parity: use logical row count (doc_count), not doc_id span.
+                    let bf_threshold = (self.doc_count as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
                     if plan.exact {
                         if let Some(al) = plan.allowlist.as_ref() {
                             if al.len() <= bf_threshold {
@@ -1512,7 +1504,7 @@ pub fn compute_distance(a: &[f32], b: &[f32], metric: MetricType) -> f32 {
             -a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f32>()
         }
         MetricType::MipsL2 => {
-            // zvec parity: localized spherical injection (e2=0.0)
+            // reference parity: localized spherical injection (e2=0.0)
             //   dist = 2 - 2 * ip(a,b) / max(||a||^2, ||b||^2)
             let mut ip = 0.0f32;
             let mut u2 = 0.0f32;
@@ -1575,7 +1567,25 @@ pub fn compute_hamming_u64(a: &[u64], b: &[u64]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use finch_types::{CompareOp};
+    use crate::segment::WritingSegment;
+    use finch_core::algorithm::flat::{FlatBuilder, MemoryStorage};
+    use finch_types::{
+        CollectionSchema, CompareOp, DataType, Doc, FieldSchema, FlatIndexParams, IndexParams,
+        InvertIndexParams,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_base_dir(name: &str) -> std::path::PathBuf {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut p = std::env::temp_dir();
+        p.push(format!("finch_persisted_{name}_{}_{}", std::process::id(), ts));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).expect("create temp dir");
+        p
+    }
 
     #[test]
     fn test_invert_prefilter_plan_and_or_semantics() {
@@ -1653,5 +1663,170 @@ mod tests {
         assert!(bm_or.contains(1));
         assert!(bm_or.contains(2));
         assert!(bm_or.contains(3));
+    }
+
+    #[test]
+    fn test_invert_prefilter_plan_ratio_uses_doc_count_and_array_length_is_unbounded() {
+        let cfg = crate::config::global_config();
+        if cfg.invert_to_forward_scan_ratio == 0.0 {
+            // Ratio=0 degenerates into "always forward"; this test asserts the
+            // doc_count-vs-span boundary behavior and is meaningless under 0.
+            return;
+        }
+
+        let base = temp_base_dir("ratio_doc_count");
+
+        let inv = InvertIndexParams { enable_range_optimization: true, enable_extended_wildcard: false };
+        let schema = CollectionSchema::new("test")
+            .with_field(FieldSchema::new("x", DataType::Int64).with_index(IndexParams::Invert(inv.clone())))
+            .with_field(FieldSchema::new("arr", DataType::ArrayInt32).with_index(IndexParams::Invert(inv)));
+
+        // Insert a small number of docs with a deliberately sparse doc_id span.
+        // We choose the max doc_id span so that (span * ratio) comfortably exceeds
+        // the number of matching docs, ensuring the span-based heuristic would
+        // keep the inverted allowlist.
+        let doc_count: u64 = 10;
+        let hits: u64 = doc_count;
+        let ratio = cfg.invert_to_forward_scan_ratio as f64;
+        let span_docs = (((hits + 1) as f64) / ratio).ceil() as u64 + 100;
+        let sparse_max_doc_id = span_docs.saturating_sub(1);
+
+        let mut seg = WritingSegment::new_with_invert(1, schema, &base).unwrap();
+        for i in 0..(doc_count - 1) {
+            seg.insert(
+                i,
+                Doc::new(format!("pk{i}"))
+                    .set("x", i as i64)
+                    .set("arr", Value::ArrayI32(vec![0i32; (i as usize) % 3])),
+            )
+            .unwrap();
+        }
+        seg.insert(
+            sparse_max_doc_id,
+            Doc::new("pk_last")
+                .set("x", (doc_count - 1) as i64)
+                .set("arr", Value::ArrayI32(vec![1i32, 2, 3])),
+        )
+        .unwrap();
+
+        let meta = seg.dump(&base).unwrap();
+        drop(seg); // close RocksDB handles before opening persisted indexes
+
+        assert_eq!(meta.doc_count, doc_count);
+        assert_eq!(meta.min_doc_id, 0);
+        assert_eq!(meta.max_doc_id, sparse_max_doc_id);
+
+        let persisted = PersistedSegment::open(&meta).unwrap();
+
+        // Scalar range: doc_count-based ratio rule should skip building an allowlist
+        // for a large hit set (falls back to forward scan).
+        let plan_x = persisted
+            .invert_prefilter_plan(&FilterExpr::Compare {
+                field: "x".to_string(),
+                op: CompareOp::GreaterEqual,
+                value: Value::I64(0),
+            })
+            .unwrap();
+        assert!(plan_x.allowlist.is_none(), "expected forward-scan fallback for range prefilter");
+        assert!(!plan_x.exact);
+
+        // array_length(...) comparisons should not be subject to the ratio bound (reference parity).
+        let plan_arr = persisted
+            .invert_prefilter_plan(&FilterExpr::ArrayLengthCompare {
+                field: "arr".to_string(),
+                op: CompareOp::GreaterEqual,
+                len: 0,
+            })
+            .unwrap();
+        assert!(plan_arr.exact);
+        let al = plan_arr.allowlist.expect("expected unbounded allowlist for array_length");
+        assert_eq!(al.len(), doc_count);
+
+        drop(persisted);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn test_brute_force_by_keys_threshold_uses_doc_count_not_doc_id_span() {
+        let cfg = crate::config::global_config();
+        if cfg.brute_force_by_keys_ratio == 0.0 {
+            // Ratio=0 disables bf-by-keys, so doc_count vs span can't be observed.
+            return;
+        }
+
+        let base = temp_base_dir("bf_by_keys_doc_count");
+
+        let schema = CollectionSchema::new("test")
+            .with_field(FieldSchema::new("x", DataType::Int64).with_index(IndexParams::Invert(
+                InvertIndexParams::default(),
+            )))
+            .with_field(FieldSchema::new("v", DataType::VectorFp32).with_dimension(1));
+
+        // Sparse span to make (doc_id span * ratio) much larger than (doc_count * ratio).
+        let doc_count: u64 = 10;
+        let sparse_max_doc_id: u64 = 1000;
+
+        let mut seg = WritingSegment::new_with_invert(1, schema, &base).unwrap();
+        for i in 0..(doc_count - 1) {
+            seg.insert(
+                i,
+                Doc::new(format!("pk{i}"))
+                    .set("x", i as i64)
+                    .set("v", vec![i as f32]),
+            )
+            .unwrap();
+        }
+        seg.insert(
+            sparse_max_doc_id,
+            Doc::new("pk_last")
+                .set("x", (doc_count - 1) as i64)
+                .set("v", vec![(doc_count - 1) as f32]),
+        )
+        .unwrap();
+
+        let meta = seg.dump(&base).unwrap();
+        drop(seg);
+
+        let persisted = PersistedSegment::open(&meta).unwrap();
+
+        // Attach a FLAT index with dim=1, then issue a query with dim=2.
+        // If bf-by-keys triggers, we return `Ok([])` (forward distance returns None on dim mismatch).
+        // If bf-by-keys does NOT trigger, the index search path is taken and returns an error.
+        let params = FlatIndexParams::new(MetricType::L2);
+        let builder = FlatBuilder::new(1, params.clone());
+        let mut storage = MemoryStorage::new();
+        builder.dump(&mut storage).unwrap();
+        let searcher = FlatSearcher::load(&storage, &params).unwrap();
+        persisted.add_vector_index("v".to_string(), VectorIndex::Flat(searcher));
+
+        // Allowlist size=5 is:
+        // - <= (doc_id span * ratio) for any reasonable span (old, buggy behavior => bf-by-keys triggers)
+        // - > (doc_count * ratio) with doc_count=10 and default ratio=0.1 (new behavior => no bf-by-keys)
+        let filter = FilterExpr::InList {
+            field: "x".to_string(),
+            values: vec![
+                Value::I64(0),
+                Value::I64(1),
+                Value::I64(2),
+                Value::I64(3),
+                Value::I64(4),
+            ],
+            negated: false,
+        };
+
+        let res = persisted.search_vectors(
+            "v",
+            &[0.0, 1.0], // dim mismatch vs index dim=1
+            3,
+            None,
+            false,
+            Arc::new(roaring::RoaringTreemap::new()),
+            Some(&filter),
+            MetricType::L2,
+        );
+        assert!(res.is_err(), "expected index-search path (no bf-by-keys) when threshold uses doc_count");
+
+        drop(persisted);
+        std::fs::remove_dir_all(&base).ok();
     }
 }

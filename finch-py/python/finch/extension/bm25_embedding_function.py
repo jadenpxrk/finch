@@ -24,7 +24,13 @@ class BM25EmbeddingFunction(SparseEmbeddingFunction[TEXT]):
             if not all(isinstance(doc, str) for doc in corpus):
                 raise ValueError("All corpus documents must be strings")
 
-        self._dashtext = require_module("dashtext")
+        try:
+            self._dashtext = require_module("dashtext")
+        except ImportError as e:
+            raise ImportError(
+                "dashtext package is required for BM25EmbeddingFunction. "
+                "Install it with: pip install dashtext"
+            ) from e
         self._corpus = corpus
         self._encoding_type = encoding_type
         self._language = language
@@ -50,11 +56,21 @@ class BM25EmbeddingFunction(SparseEmbeddingFunction[TEXT]):
         return self._extra_params
 
     def _build_encoder(self):
-        if self._corpus is None:
-            self._encoder = self._dashtext.SparseVectorEncoder.default(name=self._language)
-        else:
-            self._encoder = self._dashtext.SparseVectorEncoder(b=self._b, k1=self._k1, **self._extra_params)
-            self._encoder.train(self._corpus)
+        try:
+            if self._corpus is None:
+                self._encoder = self._dashtext.SparseVectorEncoder.default(name=self._language)
+            else:
+                self._encoder = self._dashtext.SparseVectorEncoder(b=self._b, k1=self._k1, **self._extra_params)
+                self._encoder.train(self._corpus)
+        except ImportError as e:
+            raise ImportError(
+                "dashtext package is required for BM25EmbeddingFunction. "
+                "Install it with: pip install dashtext"
+            ) from e
+        except Exception as e:
+            if isinstance(e, (ValueError, RuntimeError)):
+                raise
+            raise RuntimeError(f"Failed to build BM25 encoder: {e!s}") from e
 
     def __call__(self, input: TEXT) -> SparseVectorType:
         return self.embed(input)

@@ -3,12 +3,12 @@ import unittest
 from http import HTTPStatus
 from unittest.mock import MagicMock, patch
 
+import finch
+
 
 class FinchExtensionParitySubsetTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        import finch
-
         try:
             finch.init()
         except RuntimeError:
@@ -50,6 +50,117 @@ class FinchExtensionParitySubsetTest(unittest.TestCase):
             dimension=3,
             output_type="dense",
         )
+
+    @patch("finch.extension.openai_function.require_module")
+    def test_openai_dense_embed_success_uses_require_module(self, mock_require_module) -> None:
+        from finch.extension import OpenAIDenseEmbedding
+
+        class _EmbItem:
+            def __init__(self, embedding):
+                self.embedding = embedding
+
+        class _Resp:
+            def __init__(self, embedding):
+                self.data = [_EmbItem(embedding)]
+
+        class _Embeddings:
+            def create(self, **_kwargs):
+                return _Resp([0.0, 1.0, 2.0])
+
+        class _Client:
+            def __init__(self):
+                self.embeddings = _Embeddings()
+
+        openai_mod = MagicMock()
+        openai_mod.OpenAI = lambda api_key=None, base_url=None: _Client()
+        mock_require_module.return_value = openai_mod
+
+        emb = OpenAIDenseEmbedding(model="text-embedding-3-small", api_key="sk", dimension=3)
+        emb.embed.cache_clear()
+        out = emb.embed("hello")
+        self.assertEqual(out, [0.0, 1.0, 2.0])
+
+        mock_require_module.assert_called_once_with("openai")
+
+    @patch("finch.extension.openai_function.require_module")
+    def test_openai_invalid_response_message(self, mock_require_module) -> None:
+        from finch.extension import OpenAIDenseEmbedding
+
+        mock_openai = MagicMock()
+        mock_client = MagicMock()
+        mock_response = MagicMock()
+        mock_response.data = []
+
+        mock_client.embeddings.create.return_value = mock_response
+        mock_openai.OpenAI.return_value = mock_client
+        mock_openai.APIError = type("APIError", (Exception,), {})
+        mock_openai.APIConnectionError = type("APIConnectionError", (Exception,), {})
+        mock_require_module.return_value = mock_openai
+
+        emb = OpenAIDenseEmbedding(api_key="sk-test")
+        emb.embed.cache_clear()
+        with self.assertRaises(ValueError) as cm:
+            emb.embed("test text")
+        self.assertIn("no embedding data returned", str(cm.exception))
+
+    @patch("finch.extension.openai_function.require_module")
+    def test_openai_api_error_message(self, mock_require_module) -> None:
+        from finch.extension import OpenAIDenseEmbedding
+
+        mock_openai = MagicMock()
+        mock_client = MagicMock()
+        mock_openai.APIError = type("APIError", (Exception,), {})
+        mock_openai.APIConnectionError = type("APIConnectionError", (Exception,), {})
+
+        mock_client.embeddings.create.side_effect = mock_openai.APIError("Rate limit exceeded")
+        mock_openai.OpenAI.return_value = mock_client
+        mock_require_module.return_value = mock_openai
+
+        emb = OpenAIDenseEmbedding(api_key="sk-test")
+        emb.embed.cache_clear()
+        with self.assertRaises(RuntimeError) as cm:
+            emb.embed("test text")
+        self.assertIn("Failed to call OpenAI API", str(cm.exception))
+
+    @patch("finch.extension.sentence_transformer_function.require_module")
+    def test_sentence_transformer_model_loading_error_matches_reference_message(self, mock_require_module) -> None:
+        from finch.extension import DefaultLocalDenseEmbedding
+
+        mock_st = MagicMock()
+        mock_st.SentenceTransformer.side_effect = Exception("Model not found")
+        mock_require_module.return_value = mock_st
+
+        with self.assertRaises(ValueError) as cm:
+            DefaultLocalDenseEmbedding()
+        self.assertIn("Failed to load Sentence Transformer model", str(cm.exception))
+
+    @patch("finch.extension.sentence_transformer_function.require_module")
+    def test_sentence_transformer_modelscope_import_error_matches_reference_message(self, mock_require_module) -> None:
+        from finch.extension import DefaultLocalDenseEmbedding
+
+        mock_st = MagicMock()
+
+        def _side_effect(module_name: str):
+            if module_name == "sentence_transformers":
+                return mock_st
+            if module_name == "modelscope":
+                raise ImportError("No module named 'modelscope'")
+            raise ImportError(f"No module named '{module_name}'")
+
+        mock_require_module.side_effect = _side_effect
+
+        with self.assertRaises(ImportError) as cm:
+            DefaultLocalDenseEmbedding(model_source="modelscope")
+        self.assertIn("ModelScope support requires the 'modelscope' package", str(cm.exception))
+
+    @patch("finch.extension.bm25_embedding_function.require_module")
+    def test_bm25_missing_dashtext_matches_reference_message(self, mock_require_module) -> None:
+        from finch.extension import BM25EmbeddingFunction
+
+        mock_require_module.side_effect = ImportError("No module named 'dashtext'")
+        with self.assertRaises(ImportError) as cm:
+            BM25EmbeddingFunction(language="en")
+        self.assertIn("dashtext package is required for BM25EmbeddingFunction", str(cm.exception))
 
     @patch("finch.extension.qwen_function.require_module")
     def test_qwen_dense_embed_empty_text(self, _mock_require_module) -> None:
@@ -120,7 +231,7 @@ class FinchExtensionParitySubsetTest(unittest.TestCase):
             def __call__(self, *args, **kwargs):  # pragma: no cover
                 return _Client()
 
-        # zvec-style: openai.OpenAI() returns a client instance
+        # reference-style: openai.OpenAI() returns a client instance
         openai_mod = MagicMock()
         openai_mod.OpenAI = lambda api_key=None, base_url=None: _Client()
         mock_require_module.return_value = openai_mod
@@ -152,6 +263,22 @@ class FinchExtensionParitySubsetTest(unittest.TestCase):
         out = emb.embed("hi")
         self.assertEqual(len(out), 384)
 
+    @patch("finch.extension.sentence_transformer_function.require_module")
+    def test_default_local_dense_embedding_wraps_runtime_errors(self, mock_require_module) -> None:
+        from finch.extension import DefaultLocalDenseEmbedding
+
+        st_mod = MagicMock()
+        model = MagicMock()
+        model.get_sentence_embedding_dimension.return_value = 384
+        model.encode.side_effect = Exception("boom")
+        st_mod.SentenceTransformer.return_value = model
+        mock_require_module.return_value = st_mod
+
+        emb = DefaultLocalDenseEmbedding()
+        with self.assertRaises(RuntimeError) as cm:
+            emb.embed("hello")
+        self.assertIn("Failed to generate embedding", str(cm.exception))
+
     @patch("finch.extension.sentence_transformer_rerank_function.require_module")
     def test_default_local_reranker_stubbed(self, mock_require_module) -> None:
         from finch import Doc
@@ -180,6 +307,25 @@ class FinchExtensionParitySubsetTest(unittest.TestCase):
         )
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0].id, "2")
+
+    def test_default_local_reranker_wraps_predict_errors_like_reference(self) -> None:
+        from finch.extension.sentence_transformer_rerank_function import DefaultLocalReRanker
+        from finch import Doc
+
+        mock_model = MagicMock()
+        mock_model.predict.side_effect = Exception("Model inference error")
+
+        mock_st = MagicMock()
+        mock_st.CrossEncoder.return_value = mock_model
+
+        with patch(
+            "finch.extension.sentence_transformer_rerank_function.require_module",
+            return_value=mock_st,
+        ):
+            rr = DefaultLocalReRanker(query="test", rerank_field="content")
+            with self.assertRaises(RuntimeError) as cm:
+                rr.rerank({"v": [Doc(id="1", fields={"content": "Document 1"})]})
+            self.assertIn("Failed to compute rerank scores", str(cm.exception))
 
     @patch("finch.extension.bm25_embedding_function.require_module")
     def test_bm25_embedding_stubbed(self, mock_require_module) -> None:

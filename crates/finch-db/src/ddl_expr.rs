@@ -105,7 +105,7 @@ fn tokenize(s: &str) -> ZResult<Vec<Token>> {
                     i += 1;
                     while i < chars.len() {
                         let c2 = chars[i];
-                        // zvec parity: DDL arithmetic expression identifiers do not accept '-'.
+                        // reference parity: DDL arithmetic expression identifiers do not accept '-'.
                         if c2.is_ascii_alphanumeric() || c2 == '_' {
                             i += 1;
                         } else {
@@ -153,7 +153,7 @@ impl Parser {
             Token::Number(v) => Expr::Number(v),
             Token::Ident(s) => Expr::Column(s),
             Token::Plus => {
-                // zvec parity: unary plus is allowed.
+                // reference parity: unary plus is allowed.
                 let rhs = self.parse_expr(10)?;
                 rhs
             }
@@ -313,20 +313,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_expression_accepts_no_whitespace_arithmetic_like_zvec() {
+    fn test_parse_expression_accepts_no_whitespace_arithmetic_like_reference() {
         let e = parse_expression("1+2*3").unwrap();
         // Just ensure it parsed; evaluation correctness is covered via collection integration tests.
         assert!(matches!(e, Expr::Add(_, _)));
     }
 
     #[test]
-    fn test_parse_expression_accepts_unary_plus_like_zvec() {
+    fn test_parse_expression_accepts_unary_plus_like_reference() {
         let e = parse_expression("+123").unwrap();
         assert!(matches!(e, Expr::Number(v) if (v - 123.0).abs() < 1e-12));
     }
 
     #[test]
-    fn test_parse_expression_rejects_leading_dot_number_like_zvec() {
+    fn test_parse_expression_rejects_leading_dot_number_like_reference() {
         let err = parse_expression(".5").unwrap_err();
         assert!(err.message.contains("invalid character") || err.message.contains("invalid numeric literal"));
     }

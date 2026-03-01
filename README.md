@@ -1,12 +1,6 @@
 # Finch
 
-Finch is a Rust reimplementation of zvec-style vector search + filtering + durability semantics.
-
-Finch also ships an optional Python compatibility shim so existing code can do `import zvec`
-and transparently use Finch (without depending on upstream zvec).
-
-For compatibility with some upstream-internal imports, Finch also provides a small `_zvec` shim
-module (e.g. `from _zvec.param import _VectorQuery`).
+Finch is a Rust reimplementation of reference-style vector search + filtering + durability semantics.
 
 ## Quick start (Rust)
 

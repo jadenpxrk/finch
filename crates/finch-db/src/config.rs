@@ -1,4 +1,4 @@
-//! Global configuration for finch-db (zvec parity).
+//! Global configuration for finch-db (reference parity).
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +9,8 @@ use finch_types::{GlobalConfigData, LogLevel, Status, ZResult};
 
 static GLOBAL_CONFIG: OnceLock<GlobalConfigData> = OnceLock::new();
 static DEFAULT_CONFIG: OnceLock<GlobalConfigData> = OnceLock::new();
-static RAYON_INIT: OnceLock<()> = OnceLock::new();
+static QUERY_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+static OPTIMIZE_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
 const MIN_MEMORY_LIMIT_BYTES: u64 = 100 * 1024 * 1024;
 const MIN_LOG_FILE_SIZE_MB: u32 = finch_types::config::MIN_LOG_FILE_SIZE_MB;
@@ -29,9 +30,22 @@ pub fn init_logging() {
     });
 
     if cfg.log_to_file {
+        // reference parity: file logging uses a basename that results in files
+        // matching `<log_basename>.*` (glog-style). Finch writes a single stream
+        // of logs, but uses a `.INFO` suffix for the active file so downstream
+        // checks like `glob("<basename>.*")` behave the same.
+        let basename = if cfg.log_basename.ends_with(".INFO")
+            || cfg.log_basename.ends_with(".WARNING")
+            || cfg.log_basename.ends_with(".ERROR")
+            || cfg.log_basename.ends_with(".FATAL")
+        {
+            cfg.log_basename.clone()
+        } else {
+            format!("{}.INFO", cfg.log_basename)
+        };
         let writer = RotatingFileMakeWriter::new(
             Path::new(&cfg.log_dir),
-            &cfg.log_basename,
+            &basename,
             cfg.log_file_size_mb,
             cfg.log_overdue_days,
         );
@@ -46,22 +60,24 @@ pub fn init_logging() {
     }
 }
 
-/// Initialize global config (zvec parity: idempotent).
+/// Initialize global config (reference parity: idempotent).
 ///
 /// If called more than once in a process, subsequent calls are a no-op and
-/// return `Ok(())` without re-validating `config`. This matches zvec's
+/// return `Ok(())` without re-validating `config`. This matches reference's
 /// `GlobalConfig::Initialize`, which short-circuits after the first successful
 /// initialization.
 ///
-/// Note: `query_thread_count` is applied to Rayon via `build_global()`. This can
-/// only succeed if Rayon hasn't already been initialized in the process.
+/// Note: Finch uses dedicated Rayon thread pools (query + optimize) instead of
+/// Rayon's global pool so config thread counts are honored regardless of other
+/// crates initializing Rayon first (reference parity).
 pub fn initialize_global_config(config: GlobalConfigData) -> ZResult<()> {
-    // zvec parity: repeated initialization is allowed and becomes a no-op.
+    // reference parity: repeated initialization is allowed and becomes a no-op.
     if GLOBAL_CONFIG.get().is_some() {
         return Ok(());
     }
 
     validate_global_config(&config)?;
+    validate_thread_pool_init_order(&config)?;
 
     if GLOBAL_CONFIG.set(config).is_err() {
         // Another thread won the race to initialize. Treat as success.
@@ -140,17 +156,59 @@ pub fn validate_global_config(config: &GlobalConfigData) -> ZResult<()> {
     Ok(())
 }
 
-/// Ensure Rayon is initialized with Finch's configured query thread count.
+/// Finch's default query thread pool (reference parity).
 ///
-/// This is best-effort: if Rayon was already initialized elsewhere, this will
-/// be a no-op.
-pub fn ensure_rayon_initialized() {
-    let _ = RAYON_INIT.get_or_init(|| {
+/// Finch avoids depending on Rayon's global thread pool because it can be
+/// initialized by other crates before Finch's config is set (and then the
+/// configured thread count cannot be applied). reference always owns its own query
+/// pool; Finch mirrors that by using a dedicated pool for query operations.
+pub fn query_pool() -> &'static rayon::ThreadPool {
+    QUERY_POOL.get_or_init(|| {
         let cfg = global_config().clone();
-        let _ = rayon::ThreadPoolBuilder::new()
+        rayon::ThreadPoolBuilder::new()
             .num_threads(cfg.query_thread_count as usize)
-            .build_global();
-    });
+            .build()
+            .expect("failed to build finch query thread pool")
+    })
+}
+
+/// Finch's default optimize thread pool (reference parity).
+pub fn optimize_pool() -> &'static rayon::ThreadPool {
+    OPTIMIZE_POOL.get_or_init(|| {
+        let cfg = global_config().clone();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cfg.optimize_thread_count as usize)
+            .build()
+            .expect("failed to build finch optimize thread pool")
+    })
+}
+
+/// Ensure Finch's internal thread pools are initialized (best-effort).
+pub fn ensure_rayon_initialized() {
+    let _ = query_pool();
+    let _ = optimize_pool();
+}
+
+fn validate_thread_pool_init_order(config: &GlobalConfigData) -> ZResult<()> {
+    if let Some(pool) = QUERY_POOL.get() {
+        let threads = pool.current_num_threads();
+        if threads != config.query_thread_count as usize {
+            return Err(Status::invalid_argument(format!(
+                "query thread pool was initialized with {} threads before global config; expected {}. Call init_global_config() before any queries.",
+                threads, config.query_thread_count
+            )));
+        }
+    }
+    if let Some(pool) = OPTIMIZE_POOL.get() {
+        let threads = pool.current_num_threads();
+        if threads != config.optimize_thread_count as usize {
+            return Err(Status::invalid_argument(format!(
+                "optimize thread pool was initialized with {} threads before global config; expected {}. Call init_global_config() before any optimize/DDL work.",
+                threads, config.optimize_thread_count
+            )));
+        }
+    }
+    Ok(())
 }
 
 // ── Rotating file writer ─────────────────────────────────────────────────────
@@ -318,7 +376,7 @@ mod tests {
         // First init: best effort (may already be initialized by another test).
         let _ = initialize_global_config(GlobalConfigData::default());
 
-        // zvec parity: once initialized, subsequent init calls are a no-op and
+        // reference parity: once initialized, subsequent init calls are a no-op and
         // should not fail validation even if provided an invalid config.
         let mut invalid = GlobalConfigData::default();
         invalid.query_thread_count = 0;

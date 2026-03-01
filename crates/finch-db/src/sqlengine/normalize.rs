@@ -1,6 +1,6 @@
-//! Filter-literal normalization (zvec parity)
+//! Filter-literal normalization (reference parity)
 //!
-//! zvec's SQL analyzer converts numeric literals into the field's exact storage
+//! reference's SQL analyzer converts numeric literals into the field's exact storage
 //! type during analysis (e.g. `Uint64` comparisons use uint64 values, not
 //! float/double). Finch's parser uses wider literal representations
 //! (`I64`/`U64`/`F64`) for convenience; this file provides a schema-aware
@@ -8,8 +8,8 @@
 //! variant so later evaluation is exact (no `f64` precision loss).
 
 use finch_types::{
-    CollectionSchema, DataType, Status, Value, ZResult, ZVEC_GLOBAL_DOC_ID, ZVEC_LOCAL_ROW_ID,
-    ZVEC_USER_ID,
+    CollectionSchema, DataType, Status, Value, ZResult, SYS_GLOBAL_DOC_ID, SYS_LOCAL_ROW_ID,
+    SYS_USER_ID,
 };
 use half::f16;
 
@@ -107,8 +107,8 @@ fn array_element_type(dt: DataType) -> Option<DataType> {
 
 fn system_column_dtype(field: &str) -> Option<DataType> {
     match field {
-        ZVEC_USER_ID => Some(DataType::String),
-        ZVEC_LOCAL_ROW_ID | ZVEC_GLOBAL_DOC_ID => Some(DataType::Uint64),
+        SYS_USER_ID => Some(DataType::String),
+        SYS_LOCAL_ROW_ID | SYS_GLOBAL_DOC_ID => Some(DataType::Uint64),
         _ => None,
     }
 }
@@ -135,7 +135,7 @@ fn coerce_value_for_dtype(dtype: DataType, value: Value) -> ZResult<Value> {
         },
         D::Bytes | D::Binary => match value {
             Value::Bytes(v) => Ok(Value::Bytes(v)),
-            // zvec parity: BINARY uses SQL string literals in filters.
+            // reference parity: BINARY uses SQL string literals in filters.
             Value::String(v) => Ok(Value::Bytes(v.into_bytes())),
             _ => Err(Status::invalid_argument("invalid filter: type mismatch for bytes field")),
         },

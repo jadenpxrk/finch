@@ -9,18 +9,18 @@ use crate::system_columns::is_reserved_field_name;
 pub const MAX_DOC_COUNT_PER_SEGMENT: u64 = 10_000_000;
 pub const MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD: u64 = 1_000;
 
-// Mirrors zvec `db/common/constants.h` (COLLECTION_NAME_REGEX / FIELD_NAME_REGEX).
+// Mirrors reference `db/common/constants.h` (COLLECTION_NAME_REGEX / FIELD_NAME_REGEX).
 const COLLECTION_NAME_MIN_LEN: usize = 3;
 const COLLECTION_NAME_MAX_LEN: usize = 64;
 const FIELD_NAME_MIN_LEN: usize = 1;
 const FIELD_NAME_MAX_LEN: usize = 32;
 
-// Mirrors zvec `db/common/constants.h`.
+// Mirrors reference `db/common/constants.h`.
 const MAX_DENSE_DIM_SIZE: usize = 20_000;
 const MAX_SCALAR_FIELD_SIZE: usize = 1024;
 const MAX_VECTOR_FIELD_SIZE: usize = 5;
 
-fn is_zvec_name_char(b: u8) -> bool {
+fn is_reference_name_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
@@ -29,7 +29,7 @@ fn is_valid_collection_name(name: &str) -> bool {
     if bytes.len() < COLLECTION_NAME_MIN_LEN || bytes.len() > COLLECTION_NAME_MAX_LEN {
         return false;
     }
-    bytes.iter().copied().all(is_zvec_name_char)
+    bytes.iter().copied().all(is_reference_name_char)
 }
 
 fn is_valid_field_name(name: &str) -> bool {
@@ -37,11 +37,11 @@ fn is_valid_field_name(name: &str) -> bool {
     if bytes.len() < FIELD_NAME_MIN_LEN || bytes.len() > FIELD_NAME_MAX_LEN {
         return false;
     }
-    bytes.iter().copied().all(is_zvec_name_char)
+    bytes.iter().copied().all(is_reference_name_char)
 }
 
 fn is_supported_dense_vector_type(dt: DataType) -> bool {
-    // zvec `support_dense_vector_type` in `db/index/common/schema.cc`.
+    // reference `support_dense_vector_type` in `db/index/common/schema.cc`.
     matches!(dt, DataType::VectorFp32 | DataType::VectorFp16 | DataType::VectorInt8)
 }
 
@@ -199,7 +199,7 @@ impl CollectionSchema {
             )));
         }
 
-        // zvec parity: field names must be unique across scalar + vector fields.
+        // reference parity: field names must be unique across scalar + vector fields.
         let mut seen_names: HashSet<&str> = HashSet::with_capacity(self.fields.len());
         for f in &self.fields {
             if !seen_names.insert(f.name.as_str()) {
@@ -254,16 +254,16 @@ impl CollectionSchema {
 
                     if !is_supported_dense_vector_type(field.data_type) {
                         return Err(Status::invalid_argument(format!(
-                            // Matches zvec error text (even though zvec supports FP16/INT8 too).
+                            // Matches reference error text (even though reference supports FP16/INT8 too).
                             "schema validate failed: dense_vector's data type only support FP32, but field[{}]'s data type is {:?}",
                             field.name, field.data_type
                         )));
                     }
                 } else {
-                    // zvec does not require dimension for sparse vectors.
+                    // reference does not require dimension for sparse vectors.
                     if !is_supported_sparse_vector_type(field.data_type) {
                         return Err(Status::invalid_argument(format!(
-                            // Matches zvec error text (even though zvec supports FP16 too).
+                            // Matches reference error text (even though reference supports FP16 too).
                             "schema validate failed: sparse_vector's data type only support FP32, but field[{}]'s data type is {:?}",
                             field.name, field.data_type
                         )));
@@ -274,14 +274,14 @@ impl CollectionSchema {
                     let metric = index_params.metric().unwrap_or(MetricType::Undefined);
                     let quantize = index_params.quantize().unwrap_or(QuantizeType::Undefined);
 
-                    // zvec parity: Finch-core may have additional internal tuning knobs
+                    // reference parity: Finch-core may have additional internal tuning knobs
                     // (e.g. HNSW `scaling_factor`, FLAT `column_major`, composite IVF),
-                    // but finch-db's schema surface must remain zvec-compatible and
+                    // but finch-db's schema surface must remain reference-compatible and
                     // durable across manifest encoding.
                     match index_params {
                         IndexParams::Hnsw(p) | IndexParams::HnswSparse(p) => {
                             // Finch treats `scaling_factor` as a derived parameter and does not
-                            // persist it in zvec-compatible protobuf manifests. Reject overrides
+                            // persist it in reference-compatible protobuf manifests. Reject overrides
                             // to avoid reopen-time mismatches.
                             if p.scaling_factor != p.m {
                                 return Err(Status::invalid_argument(format!(
@@ -332,11 +332,11 @@ impl CollectionSchema {
                             )));
                         }
 
-                        // zvec DB schema does not allow binary dense vectors at all (VECTOR_BINARY32/64),
+                        // reference DB schema does not allow binary dense vectors at all (VECTOR_BINARY32/64),
                         // so there are no additional binary-specific index constraints here.
                     }
 
-                    // Quantize-type compatibility (zvec `quantize_type_map`) plus finch limitations.
+                    // Quantize-type compatibility (reference `quantize_type_map`) plus finch limitations.
                     if quantize != QuantizeType::Undefined {
                         match field.data_type {
                             DataType::VectorFp32 => {
@@ -369,7 +369,7 @@ impl CollectionSchema {
                         }
                     }
 
-                    // zvec: IVF + IP only supports FP32/FP16.
+                    // reference: IVF + IP only supports FP32/FP16.
                     if matches!(index_params, IndexParams::Ivf(_)) && metric == MetricType::InnerProduct {
                         if !matches!(field.data_type, DataType::VectorFp16 | DataType::VectorFp32) {
                             return Err(Status::invalid_argument(
@@ -435,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_hnsw_scaling_factor_override_like_zvec() {
+    fn validate_rejects_hnsw_scaling_factor_override_like_reference() {
         let p = HnswIndexParams::new(MetricType::L2).with_scaling_factor(123);
         let schema = CollectionSchema::new("abc").with_field(
             FieldSchema::new("vec", DataType::VectorFp32)
@@ -447,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_flat_column_major_like_zvec() {
+    fn validate_rejects_flat_column_major_like_reference() {
         let p = FlatIndexParams {
             metric: MetricType::L2,
             quantize: QuantizeType::Undefined,
@@ -463,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_composite_ivf_like_zvec() {
+    fn validate_rejects_composite_ivf_like_reference() {
         let mut ivf = IvfIndexParams::new(MetricType::L2).with_n_list(16);
         ivf.l1_index = Some(Box::new(IndexParams::Flat(FlatIndexParams::new(MetricType::L2))));
         let schema = CollectionSchema::new("abc").with_field(
@@ -487,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_unsupported_dense_vector_types_like_zvec() {
+    fn validate_rejects_unsupported_dense_vector_types_like_reference() {
         let schema = CollectionSchema::new("abc").with_field(
             FieldSchema::new("b", DataType::VectorBinary32)
                 .with_dimension(8)

@@ -3,11 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::fs;
 use std::io::{BufReader, BufWriter, Write};
+use std::sync::Arc;
 use roaring::RoaringTreemap;
 use finch_types::{Status, ZResult};
 
 pub struct DeleteStore {
-    bitmap: RoaringTreemap,
+    bitmap: Arc<RoaringTreemap>,
     base_path: PathBuf,
     pub path_suffix: u32,
     modified_since_last_snapshot: bool,
@@ -16,7 +17,7 @@ pub struct DeleteStore {
 impl DeleteStore {
     pub fn new(base_path: impl AsRef<Path>, suffix: u32) -> Self {
         DeleteStore {
-            bitmap: RoaringTreemap::new(),
+            bitmap: Arc::new(RoaringTreemap::new()),
             base_path: base_path.as_ref().to_path_buf(),
             path_suffix: suffix,
             modified_since_last_snapshot: false,
@@ -26,7 +27,10 @@ impl DeleteStore {
     pub fn load(base_path: impl AsRef<Path>, suffix: u32) -> ZResult<Self> {
         let path = base_path.as_ref().join(format!("delete_{}.bitmap", suffix));
         if !path.exists() {
-            return Ok(DeleteStore::new(base_path, suffix));
+            return Err(Status::io_error(format!(
+                "delete bitmap missing at {:?}",
+                path
+            )));
         }
 
         let file = fs::File::open(&path).map_err(|e| Status::io_error(e.to_string()))?;
@@ -35,7 +39,7 @@ impl DeleteStore {
             .map_err(|e| Status::io_error(e.to_string()))?;
 
         Ok(DeleteStore {
-            bitmap,
+            bitmap: Arc::new(bitmap),
             base_path: base_path.as_ref().to_path_buf(),
             path_suffix: suffix,
             modified_since_last_snapshot: false,
@@ -43,7 +47,7 @@ impl DeleteStore {
     }
 
     pub fn mark_deleted(&mut self, doc_id: u64) {
-        self.bitmap.insert(doc_id);
+        Arc::make_mut(&mut self.bitmap).insert(doc_id);
         self.modified_since_last_snapshot = true;
     }
 
@@ -86,8 +90,8 @@ impl DeleteStore {
         self.bitmap.len()
     }
 
-    pub fn bitmap(&self) -> &RoaringTreemap {
-        &self.bitmap
+    pub fn bitmap(&self) -> Arc<RoaringTreemap> {
+        self.bitmap.clone()
     }
 
     pub fn modified_since_last_snapshot(&self) -> bool {

@@ -34,10 +34,12 @@ class Doc:
         return name in self.vectors
 
     def vector(self, name: str):
-        return self.vectors.get(name)
+        # reference parity: when no vectors are present, return `{}` (not `None`).
+        return self.vectors and self.vectors.get(name)
 
     def field(self, name: str):
-        return self.fields.get(name)
+        # reference parity: when no scalar fields are present, return `{}` (not `None`).
+        return self.fields and self.fields.get(name)
 
     def vector_names(self) -> list[str]:
         return [] if not self.vectors else list(self.vectors.keys())

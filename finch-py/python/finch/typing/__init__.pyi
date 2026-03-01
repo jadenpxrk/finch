@@ -5,7 +5,7 @@ from typing import Any, ClassVar, Optional, SupportsInt
 __all__: list[str]
 
 
-class _ZvecEnumLike:
+class _EnumLike:
     __members__: ClassVar[dict[str, Any]]
     @property
     def name(self) -> str: ...
@@ -14,7 +14,7 @@ class _ZvecEnumLike:
     def __int__(self) -> int: ...
 
 
-class DataType(_ZvecEnumLike):
+class DataType(_EnumLike):
     UNDEFINED: ClassVar[DataType]
     BINARY: ClassVar[DataType]
     STRING: ClassVar[DataType]
@@ -43,7 +43,7 @@ class DataType(_ZvecEnumLike):
     ARRAY_DOUBLE: ClassVar[DataType]
 
 
-class IndexType(_ZvecEnumLike):
+class IndexType(_EnumLike):
     UNDEFINED: ClassVar[IndexType]
     HNSW: ClassVar[IndexType]
     IVF: ClassVar[IndexType]
@@ -51,21 +51,21 @@ class IndexType(_ZvecEnumLike):
     INVERT: ClassVar[IndexType]
 
 
-class MetricType(_ZvecEnumLike):
+class MetricType(_EnumLike):
     UNDEFINED: ClassVar[MetricType]
     L2: ClassVar[MetricType]
     IP: ClassVar[MetricType]
     COSINE: ClassVar[MetricType]
 
 
-class QuantizeType(_ZvecEnumLike):
+class QuantizeType(_EnumLike):
     UNDEFINED: ClassVar[QuantizeType]
     FP16: ClassVar[QuantizeType]
     INT8: ClassVar[QuantizeType]
     INT4: ClassVar[QuantizeType]
 
 
-class StatusCode(_ZvecEnumLike):
+class StatusCode(_EnumLike):
     OK: ClassVar[StatusCode]
     NOT_FOUND: ClassVar[StatusCode]
     ALREADY_EXISTS: ClassVar[StatusCode]
@@ -99,4 +99,3 @@ class Status:
     def is_err(self) -> bool: ...
     def code(self) -> StatusCode: ...
     def message(self) -> str: ...
-

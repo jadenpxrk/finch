@@ -26,7 +26,7 @@ use crate::segment::writing::InvertIndexMeta;
 use crate::version::{PersistedSegmentVersion, Version, VersionManager};
 use crate::index::IndexBuilder;
 use crate::sqlengine::parser::{
-    FilterExpr, enforce_max_filter_terms, parse_filter, rewrite_for_zvec_parity, validate_filter_expr,
+    FilterExpr, enforce_max_filter_terms, parse_filter, rewrite_for_parity, validate_filter_expr,
 };
 use crate::sqlengine::executor::DocFilterEvaluator;
 use crate::sqlengine::query::{
@@ -36,10 +36,10 @@ use crate::sqlengine::query::{
 use crate::ddl_expr::{bind_expression, parse_expression, BoundExpr};
 use finch_storage::MmapForwardStore;
 use crate::wal::{Wal, WalEntry, WalOp};
-use finch_types::system_columns::is_zvec_system_column;
-use finch_types::{ZVEC_GLOBAL_DOC_ID, ZVEC_LOCAL_ROW_ID, ZVEC_SCORE, ZVEC_USER_ID};
+use finch_types::system_columns::is_system_column;
+use finch_types::{SYS_GLOBAL_DOC_ID, SYS_LOCAL_ROW_ID, SYS_SCORE, SYS_USER_ID};
 
-// zvec parity: only rebuild (drop deleted docs) during optimize when the
+// reference parity: only rebuild (drop deleted docs) during optimize when the
 // delete ratio is large enough.
 const COMPACT_DELETE_RATIO_THRESHOLD: f64 = 0.3;
 
@@ -126,9 +126,9 @@ fn legacy_wal_path(collection_path: &Path) -> PathBuf {
     collection_path.join("wal.log")
 }
 
-/// zvec parity: validate collection path characters to reject unexpected inputs early.
+/// reference parity: validate collection path characters to reject unexpected inputs early.
 ///
-/// Mirrors zvec `COLLECTION_PATH_REGEX`:
+/// Mirrors reference `COLLECTION_PATH_REGEX`:
 /// `^/?(?:[a-zA-Z0-9_.\\-]+/)*[a-zA-Z0-9_.\\-]+$`
 fn validate_collection_path(path: &Path) -> ZResult<()> {
     let s = path
@@ -168,8 +168,8 @@ fn validate_collection_path(path: &Path) -> ZResult<()> {
 }
 
 fn parse_vector_literal_f32(lit: &str) -> ZResult<Vec<f32>> {
-    fn is_zvec_vector_number_token(t: &str) -> bool {
-        // zvec lexer parity: VECTOR token is built from:
+    fn is_finch_vector_number_token(t: &str) -> bool {
+        // reference lexer parity: VECTOR token is built from:
         // - MINUS_SIGN
         // - UNSIGNED_INTEGER_FRAGMENT ([0-9]+)
         // - FLOAT_FRAGMENT (UNSIGNED_INTEGER* '.'? UNSIGNED_INTEGER+)
@@ -229,7 +229,7 @@ fn parse_vector_literal_f32(lit: &str) -> ZResult<Vec<f32>> {
         if t.is_empty() {
             return Err(Status::invalid_argument("vector format error"));
         }
-        if !is_zvec_vector_number_token(t) {
+        if !is_finch_vector_number_token(t) {
             return Err(Status::invalid_argument("vector format error"));
         }
         let v: f32 = t.parse().map_err(|_| Status::invalid_argument("vector format error"))?;
@@ -254,7 +254,7 @@ fn parse_vector_literal_u32(lit: &str) -> ZResult<Vec<u32>> {
         if t.is_empty() {
             return Err(Status::invalid_argument("vector format error"));
         }
-        // zvec lexer parity: VECTOR disallows '+', exponent, and requires digits.
+        // reference lexer parity: VECTOR disallows '+', exponent, and requires digits.
         // For u32 payloads, additionally disallow '-' and '.'.
         if t.starts_with('+') || t.starts_with('-') {
             return Err(Status::invalid_argument("vector format error"));
@@ -307,7 +307,7 @@ fn parse_vector_literal_u64(lit: &str) -> ZResult<Vec<u64>> {
 pub struct Collection {
     pub path: PathBuf,
     version_manager: VersionManager,
-    writing_segment: Mutex<WritingSegment>,
+    writing_segment: RwLock<WritingSegment>,
     persisted_segments: RwLock<Vec<Arc<PersistedSegment>>>,
     id_map: Arc<RocksDbIdMap>,
     delete_store: RwLock<DeleteStore>,
@@ -366,7 +366,7 @@ impl Collection {
         Ok(Arc::new(Collection {
             path: path.to_path_buf(),
             version_manager,
-            writing_segment: Mutex::new(writing_segment),
+            writing_segment: RwLock::new(writing_segment),
             persisted_segments: RwLock::new(Vec::new()),
             id_map,
             delete_store: RwLock::new(delete_store),
@@ -386,7 +386,7 @@ impl Collection {
             return Err(Status::not_found(format!("collection not found at {:?}", path)));
         }
 
-        // zvec parity: allow switching `read_only` at open time, but `enable_mmap`
+        // reference parity: allow switching `read_only` at open time, but `enable_mmap`
         // is determined at collection creation time and persisted in the manifest.
         let lock_file = acquire_file_lock(path, options.read_only)?;
 
@@ -592,7 +592,7 @@ impl Collection {
         Ok(Arc::new(Collection {
             path: path.to_path_buf(),
             version_manager,
-            writing_segment: Mutex::new(writing_segment),
+            writing_segment: RwLock::new(writing_segment),
             persisted_segments: RwLock::new(persisted_segments),
             id_map,
             delete_store: RwLock::new(delete_store),
@@ -630,6 +630,42 @@ impl Collection {
 
     // ── DML ───────────────────────────────────────────────────────────────────
 
+    fn normalize_sparse_f32_pairs(indices: Vec<u32>, values: Vec<f32>) -> (Vec<u32>, Vec<f32>) {
+        if indices.len() != values.len() || indices.len() <= 1 {
+            return (indices, values);
+        }
+
+        // Fast path: already strictly increasing.
+        let mut strictly_increasing = true;
+        for i in 1..indices.len() {
+            if indices[i - 1] >= indices[i] {
+                strictly_increasing = false;
+                break;
+            }
+        }
+        if strictly_increasing {
+            return (indices, values);
+        }
+
+        // Canonicalize: sort by index, then merge duplicates by summing values.
+        let mut pairs: Vec<(u32, f32)> = indices.into_iter().zip(values).collect();
+        pairs.sort_unstable_by_key(|(i, _)| *i);
+
+        let mut out_i: Vec<u32> = Vec::with_capacity(pairs.len());
+        let mut out_v: Vec<f32> = Vec::with_capacity(pairs.len());
+        for (idx, val) in pairs {
+            if out_i.last().copied() == Some(idx) {
+                if let Some(last) = out_v.last_mut() {
+                    *last += val;
+                }
+            } else {
+                out_i.push(idx);
+                out_v.push(val);
+            }
+        }
+        (out_i, out_v)
+    }
+
     fn normalize_dense_vectors_for_write(schema: &CollectionSchema, doc: &mut Doc) {
         for field in schema.vector_fields() {
             let Some(v) = doc.fields.remove(&field.name) else { continue; };
@@ -644,7 +680,7 @@ impl Collection {
                         doc.fields.insert(field.name.clone(), Value::VecF32(out));
                     }
                     Value::VecF32(items) => {
-                        // zvec parity: VECTOR_FP16 stores fp16 values; round on write even if the
+                        // reference parity: VECTOR_FP16 stores fp16 values; round on write even if the
                         // caller provides fp32 payloads (Python often does and is cast to fp16).
                         let out: Vec<f32> = items
                             .into_iter()
@@ -671,7 +707,7 @@ impl Collection {
                         doc.fields.insert(field.name.clone(), Value::VecF32(out));
                     }
                     Value::VecF32(items) => {
-                        // zvec parity: integer vector fields store integer payloads. If callers
+                        // reference parity: integer vector fields store integer payloads. If callers
                         // provide fp32 values (common in loosely typed APIs), normalize them by
                         // truncation + saturation to the integer range.
                         let out: Vec<f32> = items
@@ -752,6 +788,7 @@ impl Collection {
                 DataType::SparseFp16 | DataType::SparseFp32 => match v {
                     Value::SparseF16 { indices, values } => {
                         let out_vals: Vec<f32> = values.into_iter().map(|x| x.to_f32()).collect();
+                        let (indices, out_vals) = Self::normalize_sparse_f32_pairs(indices, out_vals);
                         doc.fields.insert(
                             field.name.clone(),
                             Value::SparseF32 {
@@ -762,12 +799,13 @@ impl Collection {
                     }
                     Value::SparseF32 { indices, values } => {
                         if field.data_type == DataType::SparseFp16 {
-                            // zvec parity: SPARSE_VECTOR_FP16 stores fp16 values; round on write
+                            // reference parity: SPARSE_VECTOR_FP16 stores fp16 values; round on write
                             // even if the caller provides fp32 payloads.
                             let out_vals: Vec<f32> = values
                                 .into_iter()
                                 .map(|x| half::f16::from_f32(x).to_f32())
                                 .collect();
+                            let (indices, out_vals) = Self::normalize_sparse_f32_pairs(indices, out_vals);
                             doc.fields.insert(
                                 field.name.clone(),
                                 Value::SparseF32 {
@@ -776,6 +814,7 @@ impl Collection {
                                 },
                             );
                         } else {
+                            let (indices, values) = Self::normalize_sparse_f32_pairs(indices, values);
                             doc.fields.insert(
                                 field.name.clone(),
                                 Value::SparseF32 { indices, values },
@@ -857,7 +896,7 @@ impl Collection {
 
             self.id_map.insert(&doc.pk, doc_id)?;
 
-            let mut writing = self.writing_segment.lock();
+            let mut writing = self.writing_segment.write();
             writing.insert(doc_id, doc)?;
 
             if self.should_rotate_writing(&writing, version.schema.max_doc_count_per_segment) {
@@ -915,7 +954,7 @@ impl Collection {
             }
             self.id_map.insert(&doc.pk, doc_id)?;
 
-            let mut writing = self.writing_segment.lock();
+            let mut writing = self.writing_segment.write();
             writing.insert(doc_id, doc)?;
             if self.should_rotate_writing(&writing, max_docs_per_segment) {
                 drop(writing);
@@ -952,13 +991,13 @@ impl Collection {
                 }
                 Some(id) => id,
             };
-            let delete_bitmap = self.delete_store.read().bitmap().clone();
+            let delete_bitmap = self.delete_store.read().bitmap();
             if delete_bitmap.contains(old_doc_id) {
                 results.push(Status::not_found(format!("pk '{}' not found", doc.pk)));
                 continue;
             }
 
-            // Fetch existing doc and merge patch fields (zvec semantics).
+            // Fetch existing doc and merge patch fields (reference semantics).
             let old_doc = self
                 .fetch_by_ids(&[old_doc_id])?
                 .remove(&old_doc_id)
@@ -990,7 +1029,7 @@ impl Collection {
             // consistent lock order with query paths (delete_store → writing_segment).
             self.delete_store.write().mark_deleted(old_doc_id);
             self.id_map.insert(&doc.pk, new_doc_id)?;
-            let mut writing = self.writing_segment.lock();
+            let mut writing = self.writing_segment.write();
             writing.insert(new_doc_id, merged)?;
             if self.should_rotate_writing(&writing, max_docs_per_segment) {
                 drop(writing);
@@ -1056,16 +1095,16 @@ impl Collection {
     pub fn delete_by_filter(&self, filter_str: &str) -> ZResult<Status> {
         self.check_not_readonly()?;
         let version = self.cur_version();
-        // zvec parity: parse failures are surfaced as `Invalid filter: <parser error>`.
+        // reference parity: parse failures are surfaced as `Invalid filter: <parser error>`.
         let filter = parse_filter(filter_str)
             .map_err(|e| Status::invalid_argument(format!("Invalid filter: {}", e.message)))?;
         validate_filter_expr(&filter, &version.schema)?;
-        let filter = rewrite_for_zvec_parity(filter);
+        let filter = rewrite_for_parity(filter);
         enforce_max_filter_terms(&filter)?;
         let filter = crate::sqlengine::normalize_filter_expr_literals(filter, &version.schema)?;
         let _guard = self.write_lock.lock();
         let mut delete_store = self.delete_store.write();
-        let delete_bitmap = delete_store.bitmap().clone();
+        let delete_bitmap = delete_store.bitmap();
 
         // Compute deletions first, then append WAL, then mutate state. This
         // avoids applying deletes that can't be made durable.
@@ -1074,8 +1113,8 @@ impl Collection {
 
         // Scan writing segment.
         {
-            let writing = self.writing_segment.lock();
-            let matched = writing.scan_filter(&filter, &delete_bitmap);
+            let writing = self.writing_segment.read();
+            let matched = writing.scan_filter(&filter, delete_bitmap.as_ref());
             for (doc_id, doc) in matched {
                 writing_doc_ids.insert(doc_id);
                 to_delete.insert(doc_id, doc.pk.clone());
@@ -1086,7 +1125,7 @@ impl Collection {
         {
             let segs = self.persisted_segments.read();
             for seg in segs.iter() {
-                let ids = seg.scan_filter_ids_limit(Some(&filter), &delete_bitmap, usize::MAX)?;
+                let ids = seg.scan_filter_ids_limit(Some(&filter), delete_bitmap.as_ref(), usize::MAX)?;
                 if ids.is_empty() {
                     continue;
                 }
@@ -1145,9 +1184,9 @@ impl Collection {
 
     // ── DQL ───────────────────────────────────────────────────────────────────
 
-    /// Execute a zvec-style SQL SELECT statement against this collection.
+    /// Execute a reference-style SQL SELECT statement against this collection.
     ///
-    /// Supported syntax (zvec subset):
+    /// Supported syntax (reference subset):
     /// `SELECT <fields|*> FROM <table> [WHERE <expr>] [ORDER BY ...] [LIMIT n]`
     ///
     /// Notes:
@@ -1157,7 +1196,7 @@ impl Collection {
     ///   Multi-row matrix literals (e.g. `[[...],[...]]`) are interpreted as a single
     ///   flattened query vector by concatenating the inner vectors (row-major).
     pub fn query_sql(&self, sql: &str) -> ZResult<Vec<Arc<Doc>>> {
-        const DEFAULT_TOPN: usize = 20; // zvec QueryAnalyzer::DEFAULT_TOPN
+        const DEFAULT_TOPN: usize = 20; // reference QueryAnalyzer::DEFAULT_TOPN
 
         let select = SqlSelect::parse(sql)?;
         let version = self.cur_version();
@@ -1196,7 +1235,7 @@ impl Collection {
             }
 
             fn invalid_more_than_one(first: &str, second: &str) -> Status {
-                // zvec parity: SearchCondCheckWalker::relation_expr_check(...)
+                // reference parity: SearchCondCheckWalker::relation_expr_check(...)
                 // "more than one vector search is not supported."
                 Status::invalid_argument(format!(
                     "more than one vector search is not supported. {first} {second}"
@@ -1251,7 +1290,7 @@ impl Collection {
                         let rel_text = rel.to_filter_string();
                         match &rel {
                             RelExpr::Compare { lhs, op, rhs } => {
-                                // zvec parity: vector conditions are recognized by vector-field
+                                // reference parity: vector conditions are recognized by vector-field
                                 // schema + '='. Reject misuse early so we never forward a VECTOR
                                 // literal into the scalar filter parser (which can't parse it).
                                 if let ValueExpr::Ident(field) = lhs {
@@ -1318,7 +1357,7 @@ impl Collection {
                                         )));
                                     }
                                 } else if is_vector_lit(rhs) {
-                                    // Should never happen with zvec grammar (lhs must be ID or function call).
+                                    // Should never happen with reference grammar (lhs must be ID or function call).
                                     return Err(Status::invalid_argument(format!(
                                         "left side in relation expr must be single field name or function call. {}",
                                         rel_text
@@ -1326,15 +1365,15 @@ impl Collection {
                                 }
                             }
                             RelExpr::Like { field, pattern } => {
-                                // zvec parity: LIKE only supports string patterns. If someone
-                                // writes `name LIKE [1,2]`, zvec returns an error during LIKE
+                                // reference parity: LIKE only supports string patterns. If someone
+                                // writes `name LIKE [1,2]`, reference returns an error during LIKE
                                 // phrase check.
                                 if is_vector_lit(pattern) {
                                     return Err(Status::invalid_argument(
                                         "like phrase only support string now.",
                                     ));
                                 }
-                                // Also reject LIKE on vector fields (zvec: vector only supports EQ).
+                                // Also reject LIKE on vector fields (reference: vector only supports EQ).
                                 if let ValueExpr::Ident(name) = field {
                                     if field_is_vector(schema, name.as_str()) {
                                         if or_ancestor {
@@ -1352,7 +1391,7 @@ impl Collection {
                             RelExpr::InList { field, .. }
                             | RelExpr::Contain { field, .. }
                             | RelExpr::IsNull { field, .. } => {
-                                // zvec parity: vector fields only support EQ.
+                                // reference parity: vector fields only support EQ.
                                 if let ValueExpr::Ident(name) = field {
                                     if field_is_vector(schema, name.as_str()) {
                                         if or_ancestor {
@@ -1416,29 +1455,29 @@ impl Collection {
         for item in &select.order_by {
             let field = item.field.as_str();
             let (f, dt_opt) = match field {
-                ZVEC_USER_ID => (OrderByField::System(OrderBySystem::Uid), None),
-                ZVEC_LOCAL_ROW_ID => {
+                SYS_USER_ID => (OrderByField::System(OrderBySystem::Uid), None),
+                SYS_LOCAL_ROW_ID => {
                     needs_row_id_base = true;
                     needs_doc_id_for_order_by = true;
                     (OrderByField::System(OrderBySystem::RowId), None)
                 }
-                ZVEC_GLOBAL_DOC_ID => {
+                SYS_GLOBAL_DOC_ID => {
                     needs_doc_id_for_order_by = true;
                     (OrderByField::System(OrderBySystem::GlobalDocId), None)
                 }
-                ZVEC_SCORE => (OrderByField::System(OrderBySystem::Score), None),
+                SYS_SCORE => (OrderByField::System(OrderBySystem::Score), None),
                 _ => {
                     let fs = version
                         .schema
                         .get_field(field)
                         .ok_or_else(|| Status::invalid_argument(format!("{field} not defined in schema")))?;
                     if fs.data_type.is_vector() {
-                        // zvec parity: ORDER BY fields are validated using `get_forward_field`,
+                        // reference parity: ORDER BY fields are validated using `get_forward_field`,
                         // so vector fields are treated as "not defined in schema".
                         return Err(Status::invalid_argument(format!("{field} not defined in schema")));
                     }
                     if fs.data_type.is_array() {
-                        // zvec parity: QueryAnalyzer order-by validation.
+                        // reference parity: QueryAnalyzer order-by validation.
                         return Err(Status::invalid_argument(
                             "order by fields should not be array data type",
                         ));
@@ -1482,10 +1521,10 @@ impl Collection {
                 SqlSelectItem::Field { name, alias } => {
                     let out_name = alias.clone().unwrap_or_else(|| name.clone());
                     match name.as_str() {
-                        ZVEC_USER_ID => uid_outputs.push(out_name),
-                        ZVEC_LOCAL_ROW_ID => row_id_outputs.push(out_name),
-                        ZVEC_GLOBAL_DOC_ID => global_doc_id_outputs.push(out_name),
-                        ZVEC_SCORE => score_outputs.push(out_name),
+                        SYS_USER_ID => uid_outputs.push(out_name),
+                        SYS_LOCAL_ROW_ID => row_id_outputs.push(out_name),
+                        SYS_GLOBAL_DOC_ID => global_doc_id_outputs.push(out_name),
+                        SYS_SCORE => score_outputs.push(out_name),
                         _ => {
                             let fs = version
                                 .schema
@@ -1528,7 +1567,7 @@ impl Collection {
 
         let include_vector = !vector_sources.is_empty();
         // SQL execution uses `doc_id` internally for system columns and ordering,
-        // but only exposes it on the returned `Doc` when `_zvec_g_doc_id_` is
+        // but only exposes it on the returned `Doc` when `_finch_g_doc_id_` is
         // selected.
         let expose_doc_id_member = !global_doc_id_outputs.is_empty();
         let include_doc_id = expose_doc_id_member
@@ -1700,7 +1739,7 @@ impl Collection {
                 if desc { ord.reverse() } else { ord }
             }
 
-            // Precompute segment ranges for `_zvec_row_id_` derivation:
+            // Precompute segment ranges for `_finch_row_id_` derivation:
             // - persisted segments: segment-local row index within the forward store
             // - writing segment: doc_id - writing_min_doc_id (append-order row index)
             let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> = {
@@ -1711,7 +1750,7 @@ impl Collection {
             };
             persisted_ranges.sort_by_key(|(min, _, _)| *min);
             let (writing_min, writing_max) = {
-                let w = self.writing_segment.lock();
+                let w = self.writing_segment.read();
                 (
                     w.min_doc_id.load(Ordering::Relaxed),
                     w.max_doc_id.load(Ordering::Relaxed),
@@ -1936,24 +1975,24 @@ impl Collection {
 
         let mut query = query;
 
-        // zvec parity: system columns can be selected even though they are not part of the
+        // reference parity: system columns can be selected even though they are not part of the
         // user-defined schema.
         let wants_uid = query
             .output_fields
             .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == ZVEC_USER_ID));
+            .is_some_and(|v| v.iter().any(|f| f == SYS_USER_ID));
         let wants_row_id = query
             .output_fields
             .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == ZVEC_LOCAL_ROW_ID));
+            .is_some_and(|v| v.iter().any(|f| f == SYS_LOCAL_ROW_ID));
         let wants_global_doc_id = query
             .output_fields
             .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == ZVEC_GLOBAL_DOC_ID));
+            .is_some_and(|v| v.iter().any(|f| f == SYS_GLOBAL_DOC_ID));
         let wants_score = query
             .output_fields
             .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == ZVEC_SCORE));
+            .is_some_and(|v| v.iter().any(|f| f == SYS_SCORE));
         let original_include_doc_id = query.include_doc_id;
         let expose_doc_id_member = original_include_doc_id || wants_global_doc_id;
         if wants_row_id || wants_global_doc_id {
@@ -1980,12 +2019,12 @@ impl Collection {
 
         let version = self.cur_version();
 
-        // zvec parity: output_fields are validated against the schema and may
+        // reference parity: output_fields are validated against the schema and may
         // include "*" (asterisk). Asterisk means "select all scalar fields";
         // vector fields are controlled independently by `include_vector`.
         if let Some(fields) = query.output_fields.as_ref() {
             for f in fields.iter().filter(|f| f.as_str() != "*") {
-                if is_zvec_system_column(f.as_str()) || f.as_str() == ZVEC_SCORE {
+                if is_system_column(f.as_str()) || f.as_str() == SYS_SCORE {
                     continue;
                 }
                 if !version.schema.has_field(f) {
@@ -1997,7 +2036,7 @@ impl Collection {
             }
         }
 
-        // zvec parity: parse failures are surfaced as `Invalid filter: <parser error>`.
+        // reference parity: parse failures are surfaced as `Invalid filter: <parser error>`.
         let filter_expr = query
             .filter
             .as_deref()
@@ -2009,14 +2048,14 @@ impl Collection {
         if let Some(expr) = filter_expr.as_ref() {
             validate_filter_expr(expr, &version.schema)?;
         }
-        let filter_expr = filter_expr.map(rewrite_for_zvec_parity);
+        let filter_expr = filter_expr.map(rewrite_for_parity);
         if let Some(expr) = filter_expr.as_ref() {
             enforce_max_filter_terms(expr)?;
         }
         let filter_expr = filter_expr
             .map(|expr| crate::sqlengine::normalize_filter_expr_literals(expr, &version.schema))
             .transpose()?;
-        let delete_bitmap = Arc::new(self.delete_store.read().bitmap().clone());
+        let delete_bitmap = self.delete_store.read().bitmap();
 
         let topk = query.topk;
         let field = query.field_name.trim();
@@ -2026,8 +2065,8 @@ impl Collection {
             || !query.sparse_indices.is_empty()
             || !query.sparse_values.is_empty();
 
-        // zvec parity: treat the query as filter-only unless it includes an
-        // actual query-vector payload. This mirrors zvec's `VectorQuery::validate`
+        // reference parity: treat the query as filter-only unless it includes an
+        // actual query-vector payload. This mirrors reference's `VectorQuery::validate`
         // behavior, which allows field_name to be set while query_vector is empty.
         if !has_query_vector_payload {
             return self.query_filter_only(&version.schema, query, filter_expr.as_ref(), delete_bitmap.as_ref());
@@ -2085,7 +2124,7 @@ impl Collection {
                 .index_params
                 .as_ref()
                 .and_then(|p| p.metric())
-                // zvec parity: when no index params exist (e.g. after drop_index),
+                // reference parity: when no index params exist (e.g. after drop_index),
                 // default to inner-product scoring.
                 .unwrap_or(finch_types::MetricType::InnerProduct)
         };
@@ -2108,6 +2147,9 @@ impl Collection {
 
         let mut all_results: Vec<(u64, f32)> = Vec::new();
         let maybe_query_pool = Self::build_thread_pool(query.query_params.concurrency)?;
+        let query_pool = maybe_query_pool
+            .as_ref()
+            .unwrap_or_else(|| crate::config::query_pool());
 
         if is_sparse {
             if query.sparse_indices.len() != query.sparse_values.len() {
@@ -2146,7 +2188,7 @@ impl Collection {
             }
         }
 
-        // zvec parity: fp16 vector fields treat the query vector as fp16.
+        // reference parity: fp16 vector fields treat the query vector as fp16.
         if field_schema.data_type == DataType::VectorFp16 {
             for x in &mut query.query_vector {
                 *x = f16::from_f32(*x).to_f32();
@@ -2159,7 +2201,7 @@ impl Collection {
             field_schema.data_type,
             DataType::VectorInt8 | DataType::VectorInt16 | DataType::VectorInt4
         ) {
-            // zvec parity: integer vector fields behave as integer payloads. Finch's public query
+            // reference parity: integer vector fields behave as integer payloads. Finch's public query
             // surface uses `Vec<f32>` for dense vectors, so normalize to the declared dtype.
             let cast_i8 = |x: f32| -> i8 {
                 if x.is_nan() {
@@ -2206,6 +2248,15 @@ impl Collection {
             }
         }
 
+        if is_sparse {
+            let (idx, vals) = Self::normalize_sparse_f32_pairs(
+                std::mem::take(&mut query.sparse_indices),
+                std::mem::take(&mut query.sparse_values),
+            );
+            query.sparse_indices = idx;
+            query.sparse_values = vals;
+        }
+
         if let Some(pks) = bf_pks.as_ref() {
             if is_sparse {
                 return Err(Status::invalid_argument("bf_pks is only supported for dense vector queries"));
@@ -2237,7 +2288,7 @@ impl Collection {
                 };
                 persisted_ranges.sort_by_key(|(min, _, _)| *min);
                 let (writing_min, writing_max) = {
-                    let w = self.writing_segment.lock();
+                    let w = self.writing_segment.read();
                     (
                         w.min_doc_id.load(Ordering::Relaxed),
                         w.max_doc_id.load(Ordering::Relaxed),
@@ -2270,7 +2321,7 @@ impl Collection {
                     let Some(doc) = docs.get(&id) else { continue; };
                     if let Some(expr) = &filter_expr {
                         let row_id = row_id_for_doc_id(id);
-                        if !DocFilterEvaluator::passes(expr, doc, Some(&delete_bitmap), row_id) {
+                        if !DocFilterEvaluator::passes(expr, doc, Some(delete_bitmap.as_ref()), row_id) {
                             continue;
                         }
                     }
@@ -2302,27 +2353,21 @@ impl Collection {
             {
                 let segs = self.persisted_segments.read();
                 let q_sparse_ref = &q_sparse;
-                let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = if let Some(pool) = &maybe_query_pool {
-                    pool.install(|| {
-                        segs.par_iter().map(|seg| {
+                let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = query_pool.install(|| {
+                    segs.par_iter()
+                        .map(|seg| {
                             seg.search_sparse_vectors(
-                                field, q_sparse_ref, segment_topk, ef_or_nprobe,
+                                field,
+                                q_sparse_ref,
+                                segment_topk,
+                                ef_or_nprobe,
                                 is_linear,
                                 delete_bitmap.clone(),
                                 filter_expr.as_ref(),
                             )
-                        }).collect()
-                    })
-                } else {
-                    segs.par_iter().map(|seg| {
-                        seg.search_sparse_vectors(
-                            field, q_sparse_ref, segment_topk, ef_or_nprobe,
-                            is_linear,
-                            delete_bitmap.clone(),
-                            filter_expr.as_ref(),
-                        )
-                    }).collect()
-                };
+                        })
+                        .collect()
+                });
                 for res in segment_results {
                     all_results.extend(res?);
                 }
@@ -2330,12 +2375,12 @@ impl Collection {
 
             // Writing segment (in-memory flat stores)
             {
-                let writing = self.writing_segment.lock();
+                let writing = self.writing_segment.read();
                 all_results.extend(writing.search_sparse_vectors(
                     field,
                     &q_sparse,
                     segment_topk,
-                    &delete_bitmap,
+                    delete_bitmap.as_ref(),
                     filter_expr.as_ref(),
                 )?);
             }
@@ -2347,9 +2392,9 @@ impl Collection {
                 // Persisted segments
                 {
                     let segs = self.persisted_segments.read();
-                    let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = if let Some(pool) = &maybe_query_pool {
-                        pool.install(|| {
-                            segs.par_iter().map(|seg| {
+                    let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = query_pool.install(|| {
+                        segs.par_iter()
+                            .map(|seg| {
                                 seg.search_binary_vectors_u32(
                                     field,
                                     q_vec,
@@ -2358,20 +2403,9 @@ impl Collection {
                                     delete_bitmap.clone(),
                                     filter_expr.as_ref(),
                                 )
-                            }).collect()
-                        })
-                    } else {
-                        segs.par_iter().map(|seg| {
-                            seg.search_binary_vectors_u32(
-                                field,
-                                q_vec,
-                                segment_topk,
-                                is_linear,
-                                delete_bitmap.clone(),
-                                filter_expr.as_ref(),
-                            )
-                        }).collect()
-                    };
+                            })
+                            .collect()
+                    });
                     for res in segment_results {
                         all_results.extend(res?);
                     }
@@ -2379,12 +2413,12 @@ impl Collection {
 
                 // Writing segment (in-memory flat stores)
                 {
-                    let writing = self.writing_segment.lock();
+                    let writing = self.writing_segment.read();
                     all_results.extend(writing.search_binary_u32(
                         field,
                         q_vec,
                         segment_topk,
-                        &delete_bitmap,
+                        delete_bitmap.as_ref(),
                         filter_expr.as_ref(),
                     )?);
                 }
@@ -2394,9 +2428,9 @@ impl Collection {
                 // Persisted segments
                 {
                     let segs = self.persisted_segments.read();
-                    let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = if let Some(pool) = &maybe_query_pool {
-                        pool.install(|| {
-                            segs.par_iter().map(|seg| {
+                    let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = query_pool.install(|| {
+                        segs.par_iter()
+                            .map(|seg| {
                                 seg.search_binary_vectors_u64(
                                     field,
                                     q_vec,
@@ -2405,20 +2439,9 @@ impl Collection {
                                     delete_bitmap.clone(),
                                     filter_expr.as_ref(),
                                 )
-                            }).collect()
-                        })
-                    } else {
-                        segs.par_iter().map(|seg| {
-                            seg.search_binary_vectors_u64(
-                                field,
-                                q_vec,
-                                segment_topk,
-                                is_linear,
-                                delete_bitmap.clone(),
-                                filter_expr.as_ref(),
-                            )
-                        }).collect()
-                    };
+                            })
+                            .collect()
+                    });
                     for res in segment_results {
                         all_results.extend(res?);
                     }
@@ -2426,12 +2449,12 @@ impl Collection {
 
                 // Writing segment (in-memory flat stores)
                 {
-                    let writing = self.writing_segment.lock();
+                    let writing = self.writing_segment.read();
                     all_results.extend(writing.search_binary_u64(
                         field,
                         q_vec,
                         segment_topk,
-                        &delete_bitmap,
+                        delete_bitmap.as_ref(),
                         filter_expr.as_ref(),
                     )?);
                 }
@@ -2441,29 +2464,22 @@ impl Collection {
                 // Persisted segments
                 {
                     let segs = self.persisted_segments.read();
-                    let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = if let Some(pool) = &maybe_query_pool {
-                        pool.install(|| {
-                            segs.par_iter().map(|seg| {
+                    let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = query_pool.install(|| {
+                        segs.par_iter()
+                            .map(|seg| {
                                 seg.search_vectors(
-                                    field, q_vec, segment_topk, ef_or_nprobe,
+                                    field,
+                                    q_vec,
+                                    segment_topk,
+                                    ef_or_nprobe,
                                     is_linear,
                                     delete_bitmap.clone(),
                                     filter_expr.as_ref(),
                                     metric,
                                 )
-                            }).collect()
-                        })
-                    } else {
-                        segs.par_iter().map(|seg| {
-                            seg.search_vectors(
-                                field, q_vec, segment_topk, ef_or_nprobe,
-                                is_linear,
-                                delete_bitmap.clone(),
-                                filter_expr.as_ref(),
-                                metric,
-                            )
-                        }).collect()
-                    };
+                            })
+                            .collect()
+                    });
                     for res in segment_results {
                         all_results.extend(res?);
                     }
@@ -2471,12 +2487,12 @@ impl Collection {
 
                 // Writing segment (in-memory flat stores)
                 {
-                    let writing = self.writing_segment.lock();
+                    let writing = self.writing_segment.read();
                     all_results.extend(writing.search_dense_vectors(
                         field,
                         q_vec,
                         segment_topk,
-                        &delete_bitmap,
+                        delete_bitmap.as_ref(),
                         filter_expr.as_ref(),
                     )?);
                 }
@@ -2519,7 +2535,7 @@ impl Collection {
 
             // Writing segment (in-memory docs)
             {
-                let writing = self.writing_segment.lock();
+                let writing = self.writing_segment.read();
                 for &id in &candidate_ids {
                     if refined.contains_key(&id) {
                         continue;
@@ -2546,7 +2562,7 @@ impl Collection {
         all_results.truncate(topk);
 
         // Internal searchers use a "distance-like" score where smaller is better.
-        // zvec's public API expects inner-product scores to be positive similarity
+        // reference's public API expects inner-product scores to be positive similarity
         // (larger is better), so convert at the final output boundary.
         fn public_score(dist: f32, metric: MetricType) -> f32 {
             match metric {
@@ -2594,7 +2610,7 @@ impl Collection {
         }
         if let Some(output_fields) = query.output_fields.as_ref() {
             for doc in &mut output {
-                // zvec parity: output_fields selects scalar fields; vectors are
+                // reference parity: output_fields selects scalar fields; vectors are
                 // included iff `include_vector=true` and are not filtered by
                 // output_fields.
                 if output_fields.is_empty() {
@@ -2608,7 +2624,7 @@ impl Collection {
 
         // ── Virtual system columns (selected via output_fields) ─────────────
         if wants_uid || wants_row_id || wants_global_doc_id {
-            // Precompute segment ranges for `_zvec_row_id_` derivation.
+            // Precompute segment ranges for `_finch_row_id_` derivation.
             let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> = {
                 let segs = self.persisted_segments.read();
                 segs.iter()
@@ -2617,7 +2633,7 @@ impl Collection {
             };
             persisted_ranges.sort_by_key(|(min, _, _)| *min);
             let (writing_min, writing_max) = {
-                let w = self.writing_segment.lock();
+                let w = self.writing_segment.read();
                 (
                     w.min_doc_id.load(Ordering::Relaxed),
                     w.max_doc_id.load(Ordering::Relaxed),
@@ -2650,11 +2666,11 @@ impl Collection {
             for doc in &mut output {
                 if wants_uid {
                     doc.fields
-                        .insert(ZVEC_USER_ID.to_string(), Value::String(doc.pk.clone()));
+                        .insert(SYS_USER_ID.to_string(), Value::String(doc.pk.clone()));
                 }
                 if wants_global_doc_id {
                     doc.fields
-                        .insert(ZVEC_GLOBAL_DOC_ID.to_string(), Value::U64(doc.doc_id));
+                        .insert(SYS_GLOBAL_DOC_ID.to_string(), Value::U64(doc.doc_id));
                 }
                 if wants_row_id {
                     let row_id = row_id_for_doc_id(doc.doc_id).ok_or_else(|| {
@@ -2664,7 +2680,7 @@ impl Collection {
                         ))
                     })?;
                     doc.fields
-                        .insert(ZVEC_LOCAL_ROW_ID.to_string(), Value::U64(row_id));
+                        .insert(SYS_LOCAL_ROW_ID.to_string(), Value::U64(row_id));
                 }
                 if !expose_doc_id_member {
                     doc.doc_id = 0;
@@ -2675,7 +2691,7 @@ impl Collection {
         if wants_score {
             for doc in &mut output {
                 doc.fields
-                    .insert(ZVEC_SCORE.to_string(), Value::F32(doc.score));
+                    .insert(SYS_SCORE.to_string(), Value::F32(doc.score));
             }
         }
 
@@ -2689,26 +2705,26 @@ impl Collection {
         filter_expr: Option<&FilterExpr>,
         delete_bitmap: &roaring::RoaringTreemap,
     ) -> ZResult<Vec<Arc<Doc>>> {
-        // zvec parity: validate output_fields against schema for filter-only
+        // reference parity: validate output_fields against schema for filter-only
         // queries too (SQL analyzer behavior).
         let mut query = query;
 
         let wants_uid = query
             .output_fields
             .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == ZVEC_USER_ID));
+            .is_some_and(|v| v.iter().any(|f| f == SYS_USER_ID));
         let wants_row_id = query
             .output_fields
             .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == ZVEC_LOCAL_ROW_ID));
+            .is_some_and(|v| v.iter().any(|f| f == SYS_LOCAL_ROW_ID));
         let wants_global_doc_id = query
             .output_fields
             .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == ZVEC_GLOBAL_DOC_ID));
+            .is_some_and(|v| v.iter().any(|f| f == SYS_GLOBAL_DOC_ID));
         let wants_score = query
             .output_fields
             .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == ZVEC_SCORE));
+            .is_some_and(|v| v.iter().any(|f| f == SYS_SCORE));
         let original_include_doc_id = query.include_doc_id;
         let expose_doc_id_member = original_include_doc_id || wants_global_doc_id;
         if wants_row_id || wants_global_doc_id {
@@ -2717,7 +2733,7 @@ impl Collection {
 
         if let Some(fields) = query.output_fields.as_ref() {
             for f in fields.iter().filter(|f| f.as_str() != "*") {
-                if is_zvec_system_column(f.as_str()) || f.as_str() == ZVEC_SCORE {
+                if is_system_column(f.as_str()) || f.as_str() == SYS_SCORE {
                     continue;
                 }
                 if !schema.has_field(f) {
@@ -2760,7 +2776,7 @@ impl Collection {
         }
 
         if matched_ids.len() < query.topk {
-            let writing = self.writing_segment.lock();
+            let writing = self.writing_segment.read();
             let limit = query.topk - matched_ids.len();
             let mut ids = writing.scan_filter_ids_limit(filter_expr, delete_bitmap, limit);
             matched_ids.append(&mut ids);
@@ -2818,7 +2834,7 @@ impl Collection {
         }
 
         if wants_uid || wants_row_id || wants_global_doc_id {
-            // Precompute segment ranges for `_zvec_row_id_` derivation.
+            // Precompute segment ranges for `_finch_row_id_` derivation.
             let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> = {
                 let segs = self.persisted_segments.read();
                 segs.iter()
@@ -2827,7 +2843,7 @@ impl Collection {
             };
             persisted_ranges.sort_by_key(|(min, _, _)| *min);
             let (writing_min, writing_max) = {
-                let w = self.writing_segment.lock();
+                let w = self.writing_segment.read();
                 (
                     w.min_doc_id.load(Ordering::Relaxed),
                     w.max_doc_id.load(Ordering::Relaxed),
@@ -2860,11 +2876,11 @@ impl Collection {
             for doc in &mut output {
                 if wants_uid {
                     doc.fields
-                        .insert(ZVEC_USER_ID.to_string(), Value::String(doc.pk.clone()));
+                        .insert(SYS_USER_ID.to_string(), Value::String(doc.pk.clone()));
                 }
                 if wants_global_doc_id {
                     doc.fields
-                        .insert(ZVEC_GLOBAL_DOC_ID.to_string(), Value::U64(doc.doc_id));
+                        .insert(SYS_GLOBAL_DOC_ID.to_string(), Value::U64(doc.doc_id));
                 }
                 if wants_row_id {
                     let row_id = row_id_for_doc_id(doc.doc_id).ok_or_else(|| {
@@ -2874,7 +2890,7 @@ impl Collection {
                         ))
                     })?;
                     doc.fields
-                        .insert(ZVEC_LOCAL_ROW_ID.to_string(), Value::U64(row_id));
+                        .insert(SYS_LOCAL_ROW_ID.to_string(), Value::U64(row_id));
                 }
                 if !expose_doc_id_member {
                     doc.doc_id = 0;
@@ -2885,7 +2901,7 @@ impl Collection {
         if wants_score {
             for doc in &mut output {
                 doc.fields
-                    .insert(ZVEC_SCORE.to_string(), Value::F32(doc.score));
+                    .insert(SYS_SCORE.to_string(), Value::F32(doc.score));
             }
         }
 
@@ -2895,7 +2911,7 @@ impl Collection {
     /// Group-by vector query: returns groups of nearest neighbors, one group per distinct value
     pub fn group_by_query(&self, query: GroupByVectorQuery) -> ZResult<Vec<GroupResult>> {
         let group_by_field = query.group_by_field.clone();
-        // zvec parity:
+        // reference parity:
         // - `group_topk` is the max number of groups to return (top groups).
         // - `group_count` is the max number of docs per group.
         let docs_per_group = query.group_count;
@@ -2914,13 +2930,13 @@ impl Collection {
         }
 
         let group_by_kind = match group_by_field.as_str() {
-            ZVEC_USER_ID => GroupByKind::SystemUid,
-            ZVEC_LOCAL_ROW_ID => GroupByKind::SystemRowId,
-            ZVEC_GLOBAL_DOC_ID => GroupByKind::SystemGlobalDocId,
+            SYS_USER_ID => GroupByKind::SystemUid,
+            SYS_LOCAL_ROW_ID => GroupByKind::SystemRowId,
+            SYS_GLOBAL_DOC_ID => GroupByKind::SystemGlobalDocId,
             _ => GroupByKind::SchemaScalar,
         };
 
-        // zvec parity: group-by requires a vector query and the group-by field
+        // reference parity: group-by requires a vector query and the group-by field
         // must be a non-array scalar field present in the schema.
         let has_query_vector_payload = !query.base.query_vector.is_empty()
             || !query.base.query_vector_u32.is_empty()
@@ -2939,7 +2955,7 @@ impl Collection {
                 )));
             };
             if group_field_schema.data_type.is_vector() {
-                // zvec's analyzer uses `get_forward_field` so vector fields are treated as "not defined".
+                // reference's analyzer uses `get_forward_field` so vector fields are treated as "not defined".
                 return Err(Status::invalid_argument(format!(
                     "{group_by_field} not defined in schema"
                 )));
@@ -2960,7 +2976,7 @@ impl Collection {
         base_query.topk = expanded_topk;
 
         // Ensure the group-by field is available for grouping even when the
-        // user did not select it (zvec fetches it as an internal dependency).
+        // user did not select it (reference fetches it as an internal dependency).
         let original_output_fields = base_query.output_fields.clone();
         let selects_all_scalars = original_output_fields
             .as_ref()
@@ -2982,7 +2998,7 @@ impl Collection {
         let original_include_doc_id = base_query.include_doc_id;
         let user_wants_global_doc_id = original_output_fields
             .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == ZVEC_GLOBAL_DOC_ID));
+            .is_some_and(|v| v.iter().any(|f| f == SYS_GLOBAL_DOC_ID));
         let expose_doc_id_member = original_include_doc_id || user_wants_global_doc_id;
         if matches!(
             group_by_kind,
@@ -3001,7 +3017,7 @@ impl Collection {
         let mut groups: HashMap<String, (Value, Vec<Doc>)> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
 
-        // Precompute segment ranges for `_zvec_row_id_` derivation when needed.
+        // Precompute segment ranges for `_finch_row_id_` derivation when needed.
         let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> =
             if matches!(group_by_kind, GroupByKind::SystemRowId) {
                 let segs = self.persisted_segments.read();
@@ -3013,7 +3029,7 @@ impl Collection {
             };
         persisted_ranges.sort_by_key(|(min, _, _)| *min);
         let (writing_min, writing_max) = if matches!(group_by_kind, GroupByKind::SystemRowId) {
-            let w = self.writing_segment.lock();
+            let w = self.writing_segment.read();
             (
                 w.min_doc_id.load(Ordering::Relaxed),
                 w.max_doc_id.load(Ordering::Relaxed),
@@ -3076,7 +3092,7 @@ impl Collection {
                     .unwrap_or(Value::Null),
             };
 
-            // zvec parity: NULL group-by keys are ignored (no "NULL group").
+            // reference parity: NULL group-by keys are ignored (no "NULL group").
             if group_val.is_null() {
                 continue;
             }
@@ -3148,7 +3164,7 @@ impl Collection {
 
         // Check writing segment first
         {
-            let writing = self.writing_segment.lock();
+            let writing = self.writing_segment.read();
             for &id in doc_ids {
                 if let Some(doc) = writing.get_doc(id) {
                     result.insert(id, doc);
@@ -3189,7 +3205,7 @@ impl Collection {
 
         // Writing segment first
         {
-            let writing = self.writing_segment.lock();
+            let writing = self.writing_segment.read();
             for &id in doc_ids {
                 if let Some(doc) = writing.get_doc(id) {
                     result.insert(id, doc.pk);
@@ -3239,6 +3255,9 @@ impl Collection {
 
         let segs = self.persisted_segments.read().clone();
         let maybe_pool = Self::build_thread_pool(concurrency)?;
+        let pool = maybe_pool
+            .as_ref()
+            .unwrap_or_else(|| crate::config::optimize_pool());
 
         match &params {
             IndexParams::Invert(inv_params) => {
@@ -3256,55 +3275,11 @@ impl Collection {
                     })
                     .collect();
 
-                let built: Vec<ZResult<()>> = if let Some(pool) = &maybe_pool {
-                    pool.install(|| {
-                        jobs.par_iter()
-                            .map(|(seg, idx_path)| {
-                                // Rebuild from scratch (create_index is only called when needed
-                                // or when rebuild=true).
-                                seg.invert_indexes.write().remove(field);
-                                let _ = std::fs::remove_dir_all(idx_path);
-                                let idx = crate::invert::InvertIndex::open(
-                                    idx_path,
-                                    field.to_string(),
-                                    field_schema.data_type,
-                                    inv_params.clone(),
-                                )?;
-
-                                let doc_ids = seg.forward_store.read().all_doc_ids();
-                                let docs = seg.fetch_docs(&doc_ids)?;
-                                for (doc_id, maybe_doc) in doc_ids.into_iter().zip(docs.into_iter()) {
-                                    let Some(doc) = maybe_doc else { continue; };
-                                    match doc.fields.get(field) {
-                                        Some(val) if !val.is_null() => {
-                                            idx.insert_nonnull_marker(doc_id)?;
-                                            idx.insert(doc_id, val)?;
-                                        }
-                                        _ => {
-                                            idx.insert_null_marker(doc_id)?;
-                                        }
-                                    }
-                                }
-
-                                // RocksDB holds an exclusive LOCK for writers; ensure the writer
-                                // handle is dropped before reopening read-only.
-                                drop(idx);
-
-                                // Swap a read-only handle into the segment.
-                                let ro = crate::invert::InvertIndex::open_read_only(
-                                    idx_path,
-                                    field.to_string(),
-                                    field_schema.data_type,
-                                    inv_params.clone(),
-                                )?;
-                                seg.invert_indexes.write().insert(field.to_string(), Arc::new(ro));
-                                Ok(())
-                            })
-                            .collect()
-                    })
-                } else {
-                    jobs.iter()
+                let built: Vec<ZResult<()>> = pool.install(|| {
+                    jobs.par_iter()
                         .map(|(seg, idx_path)| {
+                            // Rebuild from scratch (create_index is only called when needed
+                            // or when rebuild=true).
                             seg.invert_indexes.write().remove(field);
                             let _ = std::fs::remove_dir_all(idx_path);
                             let idx = crate::invert::InvertIndex::open(
@@ -3329,8 +3304,11 @@ impl Collection {
                                 }
                             }
 
+                            // RocksDB holds an exclusive LOCK for writers; ensure the writer
+                            // handle is dropped before reopening read-only.
                             drop(idx);
 
+                            // Swap a read-only handle into the segment.
                             let ro = crate::invert::InvertIndex::open_read_only(
                                 idx_path,
                                 field.to_string(),
@@ -3341,32 +3319,22 @@ impl Collection {
                             Ok(())
                         })
                         .collect()
-                };
+                });
                 for r in built {
                     r?;
                 }
             }
             _ => {
                 let build_results: Vec<ZResult<Option<crate::segment::persisted::VectorIndex>>> =
-                    if let Some(pool) = &maybe_pool {
-                        pool.install(|| {
-                            segs.par_iter()
-                                .map(|seg| {
-                                    let index_path = self.path.join(format!("seg_{}/idx_{}", seg.id, field));
-                                    IndexBuilder::build_from_persisted(seg, field, &params, &index_path)?;
-                                    Ok(IndexBuilder::load_index(field, &params, &index_path).ok())
-                                })
-                                .collect()
-                        })
-                    } else {
-                        segs.iter()
+                    pool.install(|| {
+                        segs.par_iter()
                             .map(|seg| {
                                 let index_path = self.path.join(format!("seg_{}/idx_{}", seg.id, field));
                                 IndexBuilder::build_from_persisted(seg, field, &params, &index_path)?;
                                 Ok(IndexBuilder::load_index(field, &params, &index_path).ok())
                             })
                             .collect()
-                    };
+                    });
                 for (seg, built) in segs.iter().zip(build_results.into_iter()) {
                     if let Some(idx) = built? {
                         seg.add_vector_index(field.to_string(), idx);
@@ -3392,7 +3360,7 @@ impl Collection {
         }
         self.version_manager.flush(&new_version)?;
 
-        // Ensure the active writing segment uses the updated schema (zvec parity).
+        // Ensure the active writing segment uses the updated schema (reference parity).
         // For vector index-param changes, avoid re-opening RocksDB-backed invert
         // indexes (can conflict with existing handles) and only refresh the
         // in-memory vector stores.
@@ -3400,7 +3368,7 @@ impl Collection {
             self.refresh_writing_segment_schema_locked(&new_version.schema)?;
         } else {
             self.writing_segment
-                .lock()
+                .write()
                 .apply_schema_update(new_version.schema.clone())?;
         }
         Ok(())
@@ -3425,11 +3393,7 @@ impl Collection {
             return Ok(());
         }
 
-        let cfg = crate::config::global_config();
-        let concurrency = options
-            .concurrency
-            .or(Some(cfg.optimize_thread_count as usize));
-        self.create_index_locked(field, params, concurrency)
+        self.create_index_locked(field, params, options.concurrency)
     }
 
     /// Remove the vector index for a field.
@@ -3483,18 +3447,18 @@ impl Collection {
         }
         self.version_manager.flush(&new_version)?;
 
-        // Ensure the active writing segment uses the updated schema (zvec parity).
+        // Ensure the active writing segment uses the updated schema (reference parity).
         if is_invert {
             self.refresh_writing_segment_schema_locked(&new_version.schema)?;
         } else {
             self.writing_segment
-                .lock()
+                .write()
                 .apply_schema_update(new_version.schema.clone())?;
         }
 
         // For invert, also remove the old RocksDB directory after handles are closed.
         if is_invert {
-            let writing_id = self.writing_segment.lock().id;
+            let writing_id = self.writing_segment.read().id;
             let writing_idx_path = self.path.join(format!("seg_{}/{}_invert", writing_id, field));
             let _ = std::fs::remove_dir_all(&writing_idx_path);
         }
@@ -3509,7 +3473,7 @@ impl Collection {
 
     /// Add a new numeric scalar field, optionally populated by an arithmetic expression.
     ///
-    /// zvec parity: `expression` is supported for numeric scalar fields and is evaluated
+    /// reference parity: `expression` is supported for numeric scalar fields and is evaluated
     /// across all existing persisted segments.
     pub fn add_column_with_expression(
         &self,
@@ -3784,11 +3748,7 @@ impl Collection {
 
         if options.rebuild_index {
             if let Some(params) = field_params {
-                let cfg = crate::config::global_config();
-                let concurrency = options
-                    .concurrency
-                    .or(Some(cfg.optimize_thread_count as usize));
-                self.create_index_locked(&field_name, params, concurrency)?;
+                self.create_index_locked(&field_name, params, options.concurrency)?;
             }
         }
 
@@ -3817,7 +3777,7 @@ impl Collection {
             )
         }
 
-        // zvec parity: DDL column operations are only supported for basic numeric scalar fields.
+        // reference parity: DDL column operations are only supported for basic numeric scalar fields.
         if !existing.data_type.is_scalar() || !is_basic_numeric(existing.data_type) {
             return Err(Status::invalid_argument(
                 "drop_column is only supported for basic numeric scalar fields",
@@ -3825,7 +3785,7 @@ impl Collection {
         }
 
         // Ensure any buffered writes become durable under the old schema before
-        // updating the schema (zvec parity).
+        // updating the schema (reference parity).
         self.flush_writing_segment_locked()?;
         // IMPORTANT: refresh version after flush so we don't overwrite the
         // manifest with stale persisted-segment metadata.
@@ -3855,7 +3815,7 @@ impl Collection {
         self.check_not_readonly()?;
         let _guard = self.write_lock.lock();
         // Ensure any buffered writes become durable under the old schema before
-        // updating the schema (zvec parity).
+        // updating the schema (reference parity).
         self.flush_writing_segment_locked()?;
         let version = self.cur_version();
 
@@ -3875,7 +3835,7 @@ impl Collection {
             )
         }
 
-        // zvec parity: DDL column operations are only supported for basic numeric scalar fields.
+        // reference parity: DDL column operations are only supported for basic numeric scalar fields.
         if !existing.data_type.is_scalar() || !is_basic_numeric(existing.data_type) {
             return Err(Status::invalid_argument(
                 "alter_column is only supported for basic numeric scalar fields",
@@ -4335,27 +4295,11 @@ impl Collection {
                 .collect();
 
             let maybe_pool = Self::build_thread_pool(options.concurrency)?;
-            let built: Vec<ZResult<()>> = if let Some(pool) = &maybe_pool {
-                pool.install(|| {
-                    jobs.par_iter()
-                        .map(|(seg, forward_path)| {
-                            if !forward_path.exists() {
-                                return Ok(());
-                            }
-                            rewrite_forward_alter_numeric_column(
-                                forward_path,
-                                &old_name,
-                                &new_schema,
-                                &target_schema,
-                            )?;
-                            let reopened = Arc::new(MmapForwardStore::open(forward_path)?);
-                            *seg.forward_store.write() = reopened;
-                            Ok(())
-                        })
-                        .collect()
-                })
-            } else {
-                jobs.iter()
+            let pool = maybe_pool
+                .as_ref()
+                .unwrap_or_else(|| crate::config::optimize_pool());
+            let built: Vec<ZResult<()>> = pool.install(|| {
+                jobs.par_iter()
                     .map(|(seg, forward_path)| {
                         if !forward_path.exists() {
                             return Ok(());
@@ -4371,7 +4315,7 @@ impl Collection {
                         Ok(())
                     })
                     .collect()
-            };
+            });
             for r in built {
                 r?;
             }
@@ -4382,7 +4326,7 @@ impl Collection {
         self.version_manager.flush(&new_version)?;
         self.refresh_writing_segment_schema_locked(&new_version.schema)?;
 
-        // zvec parity: if the field is indexed (invert), rebuild the index after alter.
+        // reference parity: if the field is indexed (invert), rebuild the index after alter.
         // This is required because the invert index encodes field_name in its key prefix.
         let params = self
             .cur_version()
@@ -4390,16 +4334,13 @@ impl Collection {
             .get_field(&new_name)
             .and_then(|f| f.index_params.clone());
         if let Some(params) = params {
-            let cfg = crate::config::global_config();
-            let concurrency = options
-                .concurrency
-                .or(Some(cfg.optimize_thread_count as usize));
+            let concurrency = options.concurrency;
             // Avoid reopening the same RocksDB path twice when create_index_locked
             // refreshes the active writing segment for invert indexes.
-            self.writing_segment.lock().drop_invert_indexes();
+            self.writing_segment.write().drop_invert_indexes();
             let res = self.create_index_locked(&new_name, params, concurrency);
             if res.is_err() {
-                let _ = self.writing_segment.lock().reopen_invert_indexes(&self.path);
+                let _ = self.writing_segment.write().reopen_invert_indexes(&self.path);
             }
             res?;
         }
@@ -4418,7 +4359,7 @@ impl Collection {
 
     fn flush_writing_segment_locked(&self) -> ZResult<()> {
         let meta = {
-            let writing = self.writing_segment.lock();
+            let writing = self.writing_segment.write();
             if writing.doc_count() == 0 {
                 return Ok(());
             }
@@ -4442,7 +4383,7 @@ impl Collection {
             }
         };
 
-        // zvec parity: flushing persists data, but does not necessarily build vector indexes.
+        // reference parity: flushing persists data, but does not necessarily build vector indexes.
         // Indexes are typically built during `create_index()` or `optimize()`.
         let indexed_fields: Vec<String> = Vec::new();
 
@@ -4473,21 +4414,21 @@ impl Collection {
         // Avoid having multiple writable RocksDB-backed invert indexes open at
         // once (old writing segment + new writing segment). Drop the current
         // writing segment's invert handles before opening the next one.
-        self.writing_segment.lock().drop_invert_indexes();
+        self.writing_segment.write().drop_invert_indexes();
 
         let new_writing = match make_writing_segment(new_seg_id, &version.schema, &self.path, false) {
             Ok(w) => w,
             Err(e) => {
                 // Best-effort rollback: attempt to re-open invert handles so the
                 // collection remains usable for subsequent writes.
-                let _ = self.writing_segment.lock().reopen_invert_indexes(&self.path);
+                let _ = self.writing_segment.write().reopen_invert_indexes(&self.path);
                 return Err(e);
             }
         };
 
         // Switch to the next writing segment before opening any persisted invert
         // indexes for the flushed segment.
-        *self.writing_segment.lock() = new_writing;
+        *self.writing_segment.write() = new_writing;
 
         // Now that the old writing segment is dropped, open persisted invert
         // indexes read-only and publish the segment to query paths.
@@ -4501,7 +4442,7 @@ impl Collection {
         }
 
         // Switch to a fresh WAL for the new writing segment id. Old WAL files
-        // are never replayed again once the manifest advances (zvec parity).
+        // are never replayed again once the manifest advances (reference parity).
         if let Some(wal) = self.wal.lock().as_mut() {
             let old_path = wal.switch_to(wal_path_for_writing_segment(&self.path, new_seg_id))?;
             let _ = fs::remove_file(old_path);
@@ -4538,10 +4479,10 @@ impl Collection {
     /// DDL operations in finch flush the current writing segment first, then
     /// update the manifest/schema. The newly-created (empty) writing segment
     /// must be reinitialized with the updated schema so subsequent inserts
-    /// correctly populate forward/invert stores (zvec parity).
+    /// correctly populate forward/invert stores (reference parity).
     fn refresh_writing_segment_schema_locked(&self, schema: &CollectionSchema) -> ZResult<()> {
         let writing_id = {
-            let mut writing = self.writing_segment.lock();
+            let mut writing = self.writing_segment.write();
             let id = writing.id;
             // Avoid holding multiple writable RocksDB-backed invert indexes at
             // once (old writing segment + refreshed writing segment).
@@ -4554,12 +4495,12 @@ impl Collection {
             Err(e) => {
                 // Best-effort rollback: attempt to re-open invert handles so the
                 // collection remains usable for subsequent writes.
-                let _ = self.writing_segment.lock().reopen_invert_indexes(&self.path);
+                let _ = self.writing_segment.write().reopen_invert_indexes(&self.path);
                 return Err(e);
             }
         };
 
-        *self.writing_segment.lock() = new_writing;
+        *self.writing_segment.write() = new_writing;
         Ok(())
     }
 
@@ -4581,7 +4522,7 @@ impl Collection {
 
         let version = self.cur_version();
         let schema = version.schema.clone();
-        let delete_bitmap = Arc::new(self.delete_store.read().bitmap().clone());
+        let delete_bitmap = self.delete_store.read().bitmap();
         let wants_target_split = options.target_segment_size.is_some_and(|v| v > 0);
 
         let indexed_field_params: Vec<(String, IndexParams)> = version
@@ -4609,7 +4550,7 @@ impl Collection {
 
         // Compute the delete ratio against the docs currently present in segments.
         // Tombstones for doc_ids that no longer exist (e.g. after rebuild compaction) must not
-        // force optimize to rebuild again (zvec parity).
+        // force optimize to rebuild again (reference parity).
         let mut live_by_id: HashMap<u32, u64> = HashMap::new();
         let mut total_doc_count: u64 = 0;
         let mut total_live_count: u64 = 0;
@@ -4618,7 +4559,7 @@ impl Collection {
                 Status::internal("optimize: missing segment meta for persisted segment")
             })?;
             total_doc_count = total_doc_count.saturating_add(meta.doc_count);
-            let deleted = count_deleted_docs_in_segment(meta, seg, &delete_bitmap)?;
+            let deleted = count_deleted_docs_in_segment(meta, seg, delete_bitmap.as_ref())?;
             let live = meta.doc_count.saturating_sub(deleted);
             total_live_count = total_live_count.saturating_add(live);
             live_by_id.insert(seg.id, live);
@@ -4679,15 +4620,14 @@ impl Collection {
             return Ok(());
         }
 
-        let cfg = crate::config::global_config();
-        let concurrency = options
-            .concurrency
-            .or(Some(cfg.optimize_thread_count as usize));
-        let maybe_pool = Self::build_thread_pool(concurrency)?;
+        let maybe_pool = Self::build_thread_pool(options.concurrency)?;
+        let pool = maybe_pool
+            .as_ref()
+            .unwrap_or_else(|| crate::config::optimize_pool());
 
         // Avoid reusing the currently-open writing segment id. Reusing it causes
         // RocksDB invert-index lock conflicts during optimize.
-        let active_writing_seg_id = self.writing_segment.lock().id;
+        let active_writing_seg_id = self.writing_segment.read().id;
         let reserved_segment_ids: HashSet<u32> = version
             .persisted_segments
             .iter()
@@ -4743,7 +4683,7 @@ impl Collection {
             Ok(())
         }
 
-        // zvec parity: decide whether optimize should rebuild (drop deleted docs) based on delete ratio,
+        // reference parity: decide whether optimize should rebuild (drop deleted docs) based on delete ratio,
         // and otherwise only merge segments / build missing indexes.
         let mut tasks: Vec<OptimizeTask> = Vec::new();
         let mut cur_group: Vec<u32> = Vec::new();
@@ -4892,10 +4832,8 @@ impl Collection {
 
             let built: Vec<ZResult<(Arc<PersistedSegment>, PersistedSegmentVersion)>> = if written.is_empty() {
                 Vec::new()
-            } else if let Some(pool) = &maybe_pool {
-                pool.install(|| written.into_par_iter().map(build_one).collect())
             } else {
-                written.into_iter().map(build_one).collect()
+                pool.install(|| written.into_par_iter().map(build_one).collect())
             };
 
             let mut out_segs: Vec<Arc<PersistedSegment>> = Vec::new();
@@ -5015,7 +4953,7 @@ impl Collection {
 
     pub fn stats(&self) -> ZResult<CollectionStats> {
         let version = self.cur_version();
-        let delete_bitmap = self.delete_store.read().bitmap().clone();
+        let delete_bitmap = self.delete_store.read().bitmap();
 
         let seg_map: HashMap<u32, Arc<PersistedSegment>> = self
             .persisted_segments
@@ -5028,25 +4966,25 @@ impl Collection {
         let mut persisted_live_counts: Vec<(u32, u64)> = Vec::with_capacity(version.persisted_segments.len());
         for meta in &version.persisted_segments {
             let del = if is_contiguous_range(meta.doc_count, meta.min_doc_id, meta.max_doc_id) {
-                bitmap_count_in_range_inclusive(&delete_bitmap, meta.min_doc_id, meta.max_doc_id)
+                bitmap_count_in_range_inclusive(delete_bitmap.as_ref(), meta.min_doc_id, meta.max_doc_id)
             } else if let Some(seg) = seg_map.get(&meta.segment_id) {
-                count_deleted_docs_in_segment(meta, seg, &delete_bitmap)?
+                count_deleted_docs_in_segment(meta, seg, delete_bitmap.as_ref())?
             } else {
-                bitmap_count_in_range_inclusive(&delete_bitmap, meta.min_doc_id, meta.max_doc_id)
+                bitmap_count_in_range_inclusive(delete_bitmap.as_ref(), meta.min_doc_id, meta.max_doc_id)
             };
             let live = meta.doc_count.saturating_sub(del);
             persisted_live_counts.push((meta.segment_id, live));
         }
 
         // Live docs in writing segment.
-        let writing = self.writing_segment.lock();
+        let writing = self.writing_segment.read();
         let writing_doc_count = writing.doc_count();
         let writing_min = writing.min_doc_id.load(Ordering::Relaxed);
         let writing_max = writing.max_doc_id.load(Ordering::Relaxed);
         let writing_del = if writing_doc_count == 0 || writing_min == u64::MAX {
             0
         } else {
-            bitmap_count_in_range_inclusive(&delete_bitmap, writing_min, writing_max)
+            bitmap_count_in_range_inclusive(delete_bitmap.as_ref(), writing_min, writing_max)
         };
         let writing_live = writing_doc_count.saturating_sub(writing_del);
         drop(writing);

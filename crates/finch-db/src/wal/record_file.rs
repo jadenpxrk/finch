@@ -1,6 +1,6 @@
-//! zvec-like WAL record file: fixed header + length/crc framed records.
+//! reference-like WAL record file: fixed header + length/crc framed records.
 //!
-//! This module intentionally mirrors zvec's `LocalWalFile` behavior:
+//! This module intentionally mirrors reference's `LocalWalFile` behavior:
 //! - 64-byte header (version + reserved)
 //! - record format: [u32 length][u32 crc32c][payload bytes]
 //! - `next()` stops and returns empty on any corruption/truncation
@@ -19,7 +19,7 @@ pub(crate) const WAL_MAX_RECORD_SIZE: usize = 4 * 1024 * 1024;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WalFileOptions {
     pub(crate) create_new: bool,
-    /// zvec parity: fsync every N appended records (0 disables auto flush).
+    /// reference parity: fsync every N appended records (0 disables auto flush).
     pub(crate) max_docs_wal_flush: u32,
 }
 
@@ -49,7 +49,7 @@ fn crc32c_table() -> &'static [u32; 256] {
     })
 }
 
-/// zvec parity: CRC32C hash with caller-provided initial crc (no final xor).
+/// reference parity: CRC32C hash with caller-provided initial crc (no final xor).
 fn crc32c_hash(data: &[u8], mut crc: u32) -> u32 {
     let table = crc32c_table();
     for &b in data {
@@ -168,7 +168,7 @@ impl WalRecordFileWriter {
             .map_err(|e| Status::io_error(e.to_string()))
     }
 
-    /// zvec parity: `flush()` is durable (fsync).
+    /// reference parity: `flush()` is durable (fsync).
     pub(crate) fn flush_fsync(&mut self) -> ZResult<()> {
         self.writer
             .flush()
@@ -252,7 +252,7 @@ impl WalRecordFileReader {
         Ok(())
     }
 
-    /// zvec parity: returns empty vec on EOF or read/corruption error.
+    /// reference parity: returns empty vec on EOF or read/corruption error.
     pub(crate) fn next(&mut self) -> Vec<u8> {
         if self.done {
             return Vec::new();
@@ -326,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn zvecish_general_append_reopen_read() {
+    fn referenceish_general_append_reopen_read() {
         let path = tmp_path("general");
         let mut wal = WalRecordFileWriter::open(
             path.clone(),
@@ -411,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn zvecish_multi_thread_append_and_read_count() {
+    fn referenceish_multi_thread_append_and_read_count() {
         let path = tmp_path("mt");
         let wal = WalRecordFileWriter::open(
             path.clone(),
@@ -527,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn zvecish_boundary_conditions() {
+    fn referenceish_boundary_conditions() {
         let path = tmp_path("boundary");
 
         // empty file read
@@ -621,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn zvecish_not_exist_open_errors() {
+    fn referenceish_not_exist_open_errors() {
         let path = tmp_path("notexist");
         let err = WalRecordFileWriter::open(
             path,
@@ -635,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn zvecish_corruption_cases_stop_at_first_error() {
+    fn referenceish_corruption_cases_stop_at_first_error() {
         let path = tmp_path("corrupt");
 
         // write 10 records ("hello")

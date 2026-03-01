@@ -84,7 +84,7 @@ class QueryContext:
 class QueryExecutor(ABC):
     def __init__(self, schema: CollectionSchema):
         self._schema = schema
-        self._concurrency = max(1, int(os.getenv("ZVEC_QUERY_CONCURRENCY", "1")))
+        self._concurrency = max(1, int(os.getenv("FINCH_QUERY_CONCURRENCY", "1")))
 
     @abstractmethod
     def _do_validate(self, ctx: QueryContext) -> None:
@@ -146,14 +146,33 @@ class QueryExecutor(ABC):
             core.set_query_param(query.param)
         return core
 
-    def _do_execute(self, vectors: list[_CoreVectorQuery], collection) -> dict[str, list[Doc]]:
+    @staticmethod
+    def _apply_output_fields_order(doc: Doc, output_fields: list[str]) -> None:
+        if not output_fields:
+            return
+        if not doc.fields:
+            return
+        ordered: dict[str, object] = {}
+        for name in output_fields:
+            if name in doc.fields and name not in ordered:
+                ordered[name] = doc.fields[name]
+        for name, value in doc.fields.items():
+            if name not in ordered:
+                ordered[name] = value
+        doc.fields = ordered
+
+    def _do_execute(self, ctx: QueryContext, vectors: list[_CoreVectorQuery], collection) -> dict[str, list[Doc]]:
         if not vectors:
             raise ValueError("No query to execute")
         if len(vectors) == 1 or self._concurrency == 1:
             results: dict[str, list[Doc]] = {}
             for q in vectors:
                 docs = collection._obj.query(q)
-                results[q.field_name] = [convert_to_py_doc(d, self._schema) for d in docs]
+                py_docs = [convert_to_py_doc(d, self._schema) for d in docs]
+                if ctx.output_fields is not None:
+                    for doc in py_docs:
+                        self._apply_output_fields_order(doc, ctx.output_fields)
+                results[q.field_name] = py_docs
             return results
 
         results: dict[str, list[Doc]] = {}
@@ -164,7 +183,11 @@ class QueryExecutor(ABC):
             for future in as_completed(future_to_query):
                 field_name = future_to_query[future]
                 docs = future.result()
-                results[field_name] = [convert_to_py_doc(d, self._schema) for d in docs]
+                py_docs = [convert_to_py_doc(d, self._schema) for d in docs]
+                if ctx.output_fields is not None:
+                    for doc in py_docs:
+                        self._apply_output_fields_order(doc, ctx.output_fields)
+                results[field_name] = py_docs
         return results
 
     def _do_merge_rerank_results(self, ctx: QueryContext, docs_map: dict[str, list[Doc]]) -> list[Doc]:
@@ -181,7 +204,7 @@ class QueryExecutor(ABC):
         self._do_validate(ctx)
         vectors = self._do_build(ctx, collection)
         ctx.core_vectors = vectors
-        docs_map = self._do_execute(vectors, collection)
+        docs_map = self._do_execute(ctx, vectors, collection)
         return self._do_merge_rerank_results(ctx, docs_map)
 
 

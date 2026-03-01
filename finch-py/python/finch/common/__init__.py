@@ -12,7 +12,6 @@ from .constants import (
     Embeddable,
     MD,
     SparseVectorType,
-    VectorType as ZvecVectorType,
 )
 
 __all__ = [
@@ -24,5 +23,4 @@ __all__ = [
     "MD",
     "SparseVectorType",
     "VectorType",
-    "ZvecVectorType",
 ]

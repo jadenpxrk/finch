@@ -127,7 +127,7 @@ def HnswQueryParam(
 def IVFQueryParam(nprobe: int = ...) -> QueryParam: ...
 
 
-# zvec API surface: SegmentOption is currently equivalent to CollectionOption.
+# reference API surface: SegmentOption is currently equivalent to CollectionOption.
 SegmentOption: ClassVar[type[CollectionOption]]
 
 # Backward/bench compatibility alias.

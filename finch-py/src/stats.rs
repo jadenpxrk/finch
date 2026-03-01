@@ -1,7 +1,8 @@
-//! Python collection stats classes (zvec-ish parity)
+//! Python collection stats classes (reference-ish parity)
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::collections::HashMap;
 
 #[pyclass(module = "finch._finch")]
 #[derive(Clone, Debug)]
@@ -11,6 +12,19 @@ pub struct PyCollectionStats {
 
 #[pymethods]
 impl PyCollectionStats {
+    #[new]
+    fn new() -> Self {
+        // reference parity: CollectionStats is constructible from Python.
+        PyCollectionStats {
+            inner: finch_types::CollectionStats {
+                doc_count: 0,
+                segment_count: 0,
+                vector_field_stats: Vec::new(),
+                index_completeness: HashMap::new(),
+            },
+        }
+    }
+
     #[getter]
     fn doc_count(&self) -> u64 {
         self.inner.doc_count

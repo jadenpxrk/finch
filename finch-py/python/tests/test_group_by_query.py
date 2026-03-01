@@ -15,7 +15,7 @@ class TestGroupByQuery(unittest.TestCase):
         except RuntimeError:
             pass
 
-    def test_group_by_query_semantics_match_zvec(self) -> None:
+    def test_group_by_query_semantics_match_reference(self) -> None:
         import finch
 
         root = tempfile.mkdtemp(prefix="finch_py_group_by_")
@@ -42,7 +42,7 @@ class TestGroupByQuery(unittest.TestCase):
             groups = col.group_by_query(
                 finch.VectorQuery("emb", vector=[1.0, 0.0, 0.0, 0.0]),
                 group_by_field="category",
-                # zvec parity: group_topk = groups, group_count = docs per group
+                # reference parity: group_topk = groups, group_count = docs per group
                 group_topk=1,
                 group_count=2,
                 topk=10,
@@ -78,7 +78,7 @@ class TestGroupByQuery(unittest.TestCase):
 
             groups = col.group_by_query(
                 finch.VectorQuery("emb", vector=[1.0, 0.0, 0.0, 0.0]),
-                group_by_field="_zvec_uid_",
+                group_by_field="_finch_uid_",
                 group_topk=2,
                 group_count=1,
                 topk=10,

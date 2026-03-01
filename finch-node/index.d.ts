@@ -90,14 +90,14 @@ export declare class Collection {
   update(docs: DocObject[]): boolean[]
   delete(pks: string[]): boolean[]
   deleteByFilter(filter: string): boolean
-  query(opts: VectorQueryOptions): DocObject[]
-  /**
-   * Execute a zvec-style SQL SELECT query (Finch extension).
-   *
-   * Note: 64-bit unsigned integers (e.g. `_zvec_g_doc_id_`, `_zvec_row_id_`) are
-   * returned as decimal strings to avoid JavaScript precision loss.
-   */
-  querySql(sql: string): DocObject[]
+	  query(opts: VectorQueryOptions): DocObject[]
+	  /**
+	   * Execute a SQL SELECT query (Finch extension).
+	   *
+	   * Note: 64-bit unsigned integers (e.g. `_finch_g_doc_id_`, `_finch_row_id_`) are
+	   * returned as decimal strings to avoid JavaScript precision loss.
+	   */
+	  querySql(sql: string): DocObject[]
   fetch(pks: string[]): Record<string, DocObject>
   statsInfo(): any
   groupByQuery(

@@ -166,7 +166,7 @@ impl PyDoc {
         }
     }
 
-    // zvec-style API: pk()/set_pk(...)
+    // reference-style API: pk()/set_pk(...)
     fn set_pk(&mut self, pk: &str) {
         self.inner.pk = pk.to_string();
     }
@@ -232,7 +232,7 @@ impl PyDoc {
     }
 
     fn get_any(&self, py: Python<'_>, name: &str, _dt: PyDataType) -> PyResult<PyObject> {
-        // Finch already stores typed values; for zvec parity we accept the dtype
+        // Finch already stores typed values; for reference parity we accept the dtype
         // parameter but primarily use it to match the signature.
         self.get_field(py, name)
     }
@@ -249,7 +249,7 @@ impl PyDoc {
         format!("Doc(pk='{}', score={:.4})", self.inner.pk, self.inner.score)
     }
 
-    // ── Pickle support (zvec parity) ─────────────────────────────────────
+    // ── Pickle support (reference parity) ─────────────────────────────────────
 
     fn __getstate__(&self, py: Python<'_>) -> PyResult<PyObject> {
         let d = PyDict::new_bound(py);
@@ -366,7 +366,7 @@ pub fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     ))
 }
 
-/// Convert Python object to finch Value using an explicit schema dtype (zvec parity).
+/// Convert Python object to finch Value using an explicit schema dtype (reference parity).
 pub fn py_to_value_typed(obj: &Bound<'_, PyAny>, dt: finch_types::DataType) -> PyResult<Value> {
     use finch_types::DataType as D;
     use finch_types::Value as V;
@@ -422,7 +422,7 @@ pub fn py_to_value_typed(obj: &Bound<'_, PyAny>, dt: finch_types::DataType) -> P
         D::VectorFp32 => Ok(V::VecF32(obj.extract::<Vec<f32>>()?)),
         D::VectorFp64 => Ok(V::VecF64(obj.extract::<Vec<f64>>()?)),
         D::VectorFp16 => {
-            // zvec parity: fp16 vectors are stored with fp16 rounding.
+            // reference parity: fp16 vectors are stored with fp16 rounding.
             // Store as VecF32 to keep the rest of finch's vector pipeline slice-based.
             let v: Vec<f32> = obj.extract::<Vec<f32>>()?;
             let out: Vec<f32> = v.into_iter().map(|x| f16::from_f32(x).to_f32()).collect();
@@ -580,7 +580,7 @@ impl PyGroupResult {
 #[pyclass(module = "finch._finch")]
 pub struct PyVectorQuery {
     pub inner: finch_types::VectorQuery,
-    // Extra caches for zvec-like set_vector/get_vector round-trips.
+    // Extra caches for reference-like set_vector/get_vector round-trips.
     dense_i8: Option<Vec<i8>>,
     dense_f64: Option<Vec<f64>>,
 }
@@ -832,7 +832,7 @@ impl PyVectorQuery {
         self.inner.query_vector_u64 = v;
     }
 
-    // ── zvec-style properties ────────────────────────────────────────────
+    // ── reference-style properties ────────────────────────────────────────────
 
     #[getter]
     fn include_vector(&self) -> bool {
@@ -912,7 +912,7 @@ impl PyVectorQuery {
         self.inner.query_params.refiner_scale_factor = query_param.refiner_scale_factor;
     }
 
-    // ── Pickle support (zvec parity) ─────────────────────────────────────
+    // ── Pickle support (reference parity) ─────────────────────────────────────
 
     fn __getstate__(&self, py: Python<'_>) -> PyResult<PyObject> {
         let qp = &self.inner.query_params;

@@ -5,7 +5,7 @@ use pyo3::types::PyDict;
 use finch_types::{CollectionSchema, FieldSchema, IndexParams};
 use crate::types::{PyDataType, PyIndexType, PyMetricType, PyQuantizeType};
 
-// ── zvec-ish option wrappers ────────────────────────────────────────────────
+// ── reference-ish option wrappers ────────────────────────────────────────────────
 
 #[pyclass(module = "finch._finch")]
 #[derive(Clone, Debug)]
@@ -216,7 +216,7 @@ impl PyHnswIndexParam {
             inner: finch_types::HnswIndexParams {
                 m,
                 ef_construction,
-                // zvec parity: scaling factor is not exposed in DB HNSW params; it defaults to `m`.
+                // reference parity: scaling factor is not exposed in DB HNSW params; it defaults to `m`.
                 scaling_factor: m,
                 metric: metric.into(),
                 quantize: quantize.into(),
@@ -618,7 +618,7 @@ impl PyQueryParam {
         PyQueryParam { ef, n_probe, concurrency, bf_pks, radius, is_linear, use_refiner, refiner_k, refiner_scale_factor }
     }
 
-    // ── zvec-ish getters for query params ─────────────────────────────────
+    // ── reference-ish getters for query params ─────────────────────────────────
 
     #[getter]
     fn ef(&self) -> u32 {

@@ -51,7 +51,7 @@ def init(
     log_type: Optional[LogType] = LogType.CONSOLE,
     log_level: Optional[LogLevel] = LogLevel.WARN,
     log_dir: Optional[str] = "./logs",
-    log_basename: Optional[str] = "zvec.log",
+    log_basename: Optional[str] = "finch.log",
     log_file_size: Optional[int] = 2048,
     log_overdue_days: Optional[int] = 7,
     query_threads: Optional[int] = None,
@@ -66,7 +66,7 @@ def init(
     if _init_global_config is None:  # pragma: no cover
         raise RuntimeError("finch init_global_config is not available in this build")
 
-    # zvec parity: init is best-effort idempotent after the first success.
+    # Finch init is best-effort idempotent after the first success.
     if _INIT_DONE:
         return None
 
@@ -136,7 +136,7 @@ def init(
             wal_fsync_every_docs=wal_fsync_every_docs,
         )
     except RuntimeError as e:
-        # zvec parity: init is best-effort idempotent.
+        # Finch init is best-effort idempotent.
         if str(e).startswith("AlreadyExists:"):
             _INIT_DONE = True
             return None
@@ -172,7 +172,7 @@ def open(path: str, option: CollectionOption | object = _DEFAULT_OPEN_OPTION) ->
         raise TypeError("path must be a string")
     if not path or path.strip() != path:
         raise ValueError("path must be a non-empty string without leading/trailing whitespace")
-    # zvec parity: allow `open(path)` with a default option, but passing `None`
+    # Allow `open(path)` with a default option, but passing `None`
     # should surface the underlying binding error ("incompatible function arguments").
     if option is _DEFAULT_OPEN_OPTION:
         option = CollectionOption()

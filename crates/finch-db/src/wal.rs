@@ -1,4 +1,4 @@
-//! Write-ahead log (WAL) for crash recovery (zvec parity).
+//! Write-ahead log (WAL) for crash recovery (reference parity).
 
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -137,8 +137,8 @@ impl Wal {
 
     /// Replay WAL entries from disk.
     ///
-    /// zvec parity: stop on the first malformed/truncated record. This is more
-    /// conservative than "skip and continue" and matches zvec's WAL behavior
+    /// reference parity: stop on the first malformed/truncated record. This is more
+    /// conservative than "skip and continue" and matches reference's WAL behavior
     /// where a corrupted record can desynchronize the stream and makes later
     /// records unsafe to interpret.
     pub(crate) fn replay(path: &Path) -> ZResult<Vec<WalEntry>> {
@@ -147,7 +147,7 @@ impl Wal {
         }
         if looks_like_binary_wal(path) {
             let mut reader = WalRecordFileReader::open(path.to_path_buf())?;
-            // zvec parity: prepare_for_read validates header and positions cursor.
+            // reference parity: prepare_for_read validates header and positions cursor.
             if let Err(e) = reader.prepare_for_read() {
                 tracing::warn!("failed to prepare binary WAL for replay: {}", e);
                 return Ok(Vec::new());
@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn test_replay_stops_on_first_malformed_line_like_zvec() {
+    fn test_replay_stops_on_first_malformed_line_like_reference() {
         let path = temp_wal_path("stop_on_malformed");
 
         let e1 = WalEntry {
@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn test_replay_stops_on_truncated_last_line_like_zvec() {
+    fn test_replay_stops_on_truncated_last_line_like_reference() {
         let path = temp_wal_path("stop_on_trunc");
 
         let e1 = WalEntry {
@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn test_binary_replay_stops_on_truncated_last_record_like_zvec() {
+    fn test_binary_replay_stops_on_truncated_last_record_like_reference() {
         let path = temp_wal_path("binary_trunc");
 
         let mut wal = Wal::open(path.clone(), 1, 0).unwrap();

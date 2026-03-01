@@ -38,6 +38,7 @@ jobs:
 
       - name: Create venv + install test deps
         run: |
+          rm -rf .venv
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip maturin numpy
 
@@ -56,6 +57,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Finch's VectorDBBench integration is validated against a pinned upstream
+      # revision for deterministic CI. Update the ref intentionally (and ideally
+      # along with parity fixes) to avoid surprise upstream breakages.
+      - name: Checkout VectorDBBench
+        uses: actions/checkout@v4
+        with:
+          repository: zilliztech/VectorDBBench
+          ref: f35f648c81da3e25de530675bd8133fa8159f777
+          path: VectorDBBench
+          fetch-depth: 1
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -69,6 +81,7 @@ jobs:
 
       - name: Create venv + install test deps
         run: |
+          rm -rf .venv
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip maturin numpy
 
@@ -81,4 +94,4 @@ jobs:
 
       - name: VectorDBBench conformance (finch)
         working-directory: VectorDBBench
-        run: ../.venv/bin/python -m unittest tests.test_finch_zvec_conformance -v
+        run: ../.venv/bin/python -m unittest discover -s tests -p "test_finch_*conformance.py" -v

@@ -646,9 +646,9 @@ mod tests {
     #[test]
     fn test_docobject_preserves_system_u64_columns_as_strings() {
         let mut fields = HashMap::new();
-        fields.insert("_zvec_g_doc_id_".to_string(), finch_types::Value::U64(42));
-        fields.insert("_zvec_row_id_".to_string(), finch_types::Value::U64(7));
-        fields.insert("_zvec_score".to_string(), finch_types::Value::F32(1.25));
+        fields.insert("_finch_g_doc_id_".to_string(), finch_types::Value::U64(42));
+        fields.insert("_finch_row_id_".to_string(), finch_types::Value::U64(7));
+        fields.insert("_finch_score".to_string(), finch_types::Value::F32(1.25));
         let doc = finch_types::Doc {
             pk: "d0".to_string(),
             score: 1.25,
@@ -658,9 +658,9 @@ mod tests {
         };
 
         let out = DocObject::from(doc);
-        assert_eq!(out.fields.get("_zvec_g_doc_id_").unwrap(), "42");
-        assert_eq!(out.fields.get("_zvec_row_id_").unwrap(), "7");
-        assert_eq!(out.fields.get("_zvec_score").unwrap(), 1.25);
+        assert_eq!(out.fields.get("_finch_g_doc_id_").unwrap(), "42");
+        assert_eq!(out.fields.get("_finch_row_id_").unwrap(), "7");
+        assert_eq!(out.fields.get("_finch_score").unwrap(), 1.25);
     }
 
     #[test]

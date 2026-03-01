@@ -8,7 +8,7 @@ class FinchSmokeTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         import finch
 
-        # zvec parity: init is a one-shot global initializer.
+        # reference parity: init is a one-shot global initializer.
         try:
             finch.init()
         except RuntimeError:
@@ -61,7 +61,7 @@ class FinchSmokeTest(unittest.TestCase):
             self.assertEqual(len(out), 10)
             self.assertEqual(out[0].id, "42")
 
-            # Filter-only query (zvec executor parity).
+            # Filter-only query (reference executor parity).
             only = col.query(topk=5, filter="id >= 95", output_fields=["id"])
             self.assertTrue(all(int(d.id) >= 95 for d in only))
 

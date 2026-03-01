@@ -16,7 +16,7 @@ use stats::*;
 /// finch Python bindings module
 #[pymodule]
 fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // Allow importing `finch._finch.*` submodules (zvec-style layout) by
+    // Allow importing `finch._finch.*` submodules (reference-style layout) by
     // marking this extension module as a package.
     m.add("__path__", PyList::empty_bound(m.py()))?;
 
@@ -54,7 +54,7 @@ fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFlatIndexParam>()?;
     m.add_class::<PyInvertIndexParam>()?;
 
-    // Option objects (zvec-ish parity)
+    // Option objects (reference-ish parity)
     m.add_class::<PyIndexOption>()?;
     m.add_class::<PyOptimizeOption>()?;
     m.add_class::<PyAddColumnOption>()?;
@@ -66,14 +66,14 @@ fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Doc
     m.add_class::<PyDoc>()?;
-    // zvec-style alias: `_Doc`
+    // reference-style alias: `_Doc`
     m.add("_Doc", m.getattr("PyDoc")?)?;
     m.add_class::<PyVectorQuery>()?;
-    // zvec-style alias: `_VectorQuery`
+    // reference-style alias: `_VectorQuery`
     m.add("_VectorQuery", m.getattr("PyVectorQuery")?)?;
     m.add_class::<PyGroupResult>()?;
 
-    // zvec-style param submodule: `_zvec.param._VectorQuery` equivalent
+    // reference-style param submodule: `_reference.param._VectorQuery` equivalent
     let param_name = format!("{parent_name}.param");
     let param = PyModule::new_bound(m.py(), &param_name)?;
     param.add_class::<PyVectorQuery>()?;
@@ -95,7 +95,7 @@ fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(init_global_config, m)?)?;
     m.add_function(wrap_pyfunction!(init, m)?)?;
 
-    // Stats (zvec-ish parity)
+    // Stats (reference-ish parity)
     m.add_class::<PyCollectionStats>()?;
 
     Ok(())
@@ -122,7 +122,7 @@ fn open_collection(
     collection::open_impl(path, option)
 }
 
-/// Initialize Finch global config (zvec parity). This is best called once
+/// Initialize Finch global config (reference parity). This is best called once
 /// early in the process before running queries.
 #[pyfunction(name = "init_global_config")]
 #[pyo3(signature = (
@@ -184,7 +184,7 @@ fn init_global_config(
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// zvec-compat `init(...)` API (best-effort mapping to Finch global config).
+/// reference-compat `init(...)` API (best-effort mapping to Finch global config).
 #[pyfunction(name = "init")]
 #[pyo3(signature = (
     log_type=None,

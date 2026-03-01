@@ -489,7 +489,7 @@ impl InvertIndex {
             D::Int64 => normalize_i64(value).map(Value::I64),
             D::Uint32 => normalize_u32(value).map(Value::U32),
             D::Uint64 => normalize_u64(value).map(Value::U64),
-            // zvec parity: inverted index supports float/double equality and range searches.
+            // reference parity: inverted index supports float/double equality and range searches.
             // Keep normalization strict (finite only) to avoid NaN/Inf ordering surprises.
             D::Float16 => normalize_f16(value).map(Value::F16),
             D::Float32 => normalize_f32(value).map(Value::F32),
@@ -524,7 +524,7 @@ impl InvertIndex {
 
     /// Inequality lookup: return all doc_ids where field != value.
     ///
-    /// zvec parity: NULL does not match `!=` (SQL NULL semantics), so this
+    /// reference parity: NULL does not match `!=` (SQL NULL semantics), so this
     /// lookup is anchored on the non-null marker set.
     pub fn lookup_ne(&self, value: &Value) -> ZResult<RoaringTreemap> {
         let mut bm = self.lookup_is_not_null()?;
@@ -581,7 +581,7 @@ impl InvertIndex {
     ///
     /// When `max_hits` is `Some(n)`, the lookup returns `Ok(None)` as soon as it
     /// observes more than `n` matching doc IDs. This is used to implement
-    /// zvec-style ratio heuristics (invert → forward scan).
+    /// reference-style ratio heuristics (invert → forward scan).
     pub fn lookup_lt_bounded(
         &self,
         value: &Value,
@@ -760,7 +760,7 @@ impl InvertIndex {
 
     /// Array membership lookup: `CONTAIN_ANY` / `CONTAIN_ALL` / `NOT_CONTAIN_*`.
     ///
-    /// zvec parity for empty lists (see `contain_empty_list` behaviors):
+    /// reference parity for empty lists (see `contain_empty_list` behaviors):
     /// - `contain_any ()` => false (empty result)
     /// - `contain_all ()` => `is not null`
     /// - `not contain_all ()` => false (empty result)

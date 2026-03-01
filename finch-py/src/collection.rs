@@ -334,7 +334,7 @@ impl PyCollection {
     }
 
     fn close(&mut self) -> PyResult<()> {
-        // zvec parity: close releases resources but does not delete on-disk data.
+        // reference parity: close releases resources but does not delete on-disk data.
         self.inner.take();
         Ok(())
     }
@@ -405,7 +405,7 @@ impl PyCollection {
         }
     }
 
-    // ── Pickle support (zvec parity) ─────────────────────────────────────
+    // ── Pickle support (reference parity) ─────────────────────────────────────
 
     fn __getstate__(&self, py: Python<'_>) -> PyResult<PyObject> {
         let path = self.inner_arc()?.path_string();

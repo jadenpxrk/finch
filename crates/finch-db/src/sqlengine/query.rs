@@ -1,6 +1,6 @@
-//! zvec-style SQL SELECT parser (Rust-native).
+//! reference-style SQL SELECT parser (Rust-native).
 //!
-//! zvec uses an ANTLR grammar (`SQLLexer.g4` / `SQLParser.g4`) to parse a small
+//! reference uses an ANTLR grammar (`SQLLexer.g4` / `SQLParser.g4`) to parse a small
 //! SQL subset:
 //! `SELECT ... FROM ... [WHERE ...] [ORDER BY ...] [LIMIT n]`
 //!
@@ -15,7 +15,7 @@ pub struct SqlSelect {
     pub selected: Vec<SelectItem>,
     pub where_expr: Option<LogicExpr>,
     pub order_by: Vec<OrderByItem>,
-    /// zvec parity: LIMIT accepts a signed integer; values <= 0 behave as "unset"
+    /// reference parity: LIMIT accepts a signed integer; values <= 0 behave as "unset"
     /// (QueryAnalyzer defaults topN when limit <= 0).
     pub limit: Option<i32>,
 }
@@ -116,7 +116,7 @@ impl SqlSelect {
 impl LogicExpr {
     /// Split out an optional vector condition and return the remaining (scalar) logic expr.
     ///
-    /// zvec parity: a vector condition must not have an `OR` ancestor.
+    /// reference parity: a vector condition must not have an `OR` ancestor.
     pub fn split_vector_condition(self) -> ZResult<(Option<VectorCond>, Option<LogicExpr>)> {
         fn contains_vector_cond(expr: &LogicExpr) -> bool {
             match expr {
@@ -534,7 +534,7 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
                 if c == quote {
-                    // zvec lexer parity: reject SQL-standard quote-doubling.
+                    // reference lexer parity: reject SQL-standard quote-doubling.
                     if self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == quote {
                         return Err(Status::invalid_argument("syntax error"));
                     }
@@ -668,7 +668,7 @@ impl<'a> Lexer<'a> {
         }
 
         if j < bytes.len() && is_regular_id_char(bytes[j]) {
-            // Boundary: zvec would have lexed this as REGULAR_ID.
+            // Boundary: reference would have lexed this as REGULAR_ID.
             return None;
         }
 
@@ -741,9 +741,9 @@ impl<'a> Parser<'a> {
             // allow multiple
         }
 
-        // Parse and ignore any remaining statements (zvec parser returns the first SQLInfo).
+        // Parse and ignore any remaining statements (reference parser returns the first SQLInfo).
         while self.pos < self.tokens.len() {
-            // Delimiters between statements are optional in zvec's grammar.
+            // Delimiters between statements are optional in reference's grammar.
             // The next statement must begin with SELECT.
             if !matches!(self.peek(), Some(TokenKind::Keyword(Keyword::Select))) {
                 return Err(Status::invalid_argument("syntax error"));
@@ -880,7 +880,7 @@ impl<'a> Parser<'a> {
 
         // IS [NOT] NULL
         if self.consume_keyword(Keyword::Is) {
-            // zvec grammar: identifier IS NOT? NULL (function_call is not allowed here).
+            // reference grammar: identifier IS NOT? NULL (function_call is not allowed here).
             if matches!(left, ValueExpr::FunctionCall { .. }) {
                 return Err(Status::invalid_argument("syntax error"));
             }
@@ -891,7 +891,7 @@ impl<'a> Parser<'a> {
 
         // LIKE
         if self.consume_keyword(Keyword::Like) {
-            // zvec grammar: identifier LIKE value_expr (function_call is not allowed here).
+            // reference grammar: identifier LIKE value_expr (function_call is not allowed here).
             if matches!(left, ValueExpr::FunctionCall { .. }) {
                 return Err(Status::invalid_argument("syntax error"));
             }
@@ -902,7 +902,7 @@ impl<'a> Parser<'a> {
         // NOT? IN (...)
         let negated = self.consume_keyword(Keyword::Not);
         if self.consume_keyword(Keyword::In) {
-            // zvec grammar: identifier NOT? IN (...) (function_call is not allowed here).
+            // reference grammar: identifier NOT? IN (...) (function_call is not allowed here).
             if matches!(left, ValueExpr::FunctionCall { .. }) {
                 return Err(Status::invalid_argument("syntax error"));
             }
@@ -921,7 +921,7 @@ impl<'a> Parser<'a> {
             None
         };
         if let Some(op) = op {
-            // zvec grammar: identifier NOT? CONTAIN_* (...) (function_call is not allowed here).
+            // reference grammar: identifier NOT? CONTAIN_* (...) (function_call is not allowed here).
             if matches!(left, ValueExpr::FunctionCall { .. }) {
                 return Err(Status::invalid_argument("syntax error"));
             }
@@ -1053,8 +1053,8 @@ impl<'a> Parser<'a> {
     // ── Token helpers ─────────────────────────────────────────────────────
 
     fn keyword_can_be_identifier(kw: Keyword) -> bool {
-        // zvec parity: `regular_id` includes some keywords in identifier positions.
-        // See zvec `SQLParser.g4` regular_id rule.
+        // reference parity: `regular_id` includes some keywords in identifier positions.
+        // See reference `SQLParser.g4` regular_id rule.
         matches!(
             kw,
             Keyword::Or
@@ -1182,7 +1182,7 @@ mod tests {
     }
 
     #[test]
-    fn test_limit_accepts_signed_integers_like_zvec_lexer() {
+    fn test_limit_accepts_signed_integers_like_reference_lexer() {
         let q = SqlSelect::parse("SELECT * FROM t LIMIT 0").unwrap();
         assert_eq!(q.limit, Some(0));
 
@@ -1191,13 +1191,13 @@ mod tests {
     }
 
     #[test]
-    fn test_compilation_unit_multiple_statements_returns_first_like_zvec() {
+    fn test_compilation_unit_multiple_statements_returns_first_like_reference() {
         let q = SqlSelect::parse("SELECT * FROM t LIMIT 1; SELECT * FROM t LIMIT 2").unwrap();
         assert_eq!(q.limit, Some(1));
     }
 
     #[test]
-    fn test_compilation_unit_multiple_statements_without_delimiter_is_accepted_like_zvec() {
+    fn test_compilation_unit_multiple_statements_without_delimiter_is_accepted_like_reference() {
         let q = SqlSelect::parse("SELECT * FROM t LIMIT 1 SELECT * FROM t LIMIT 2").unwrap();
         assert_eq!(q.limit, Some(1));
     }

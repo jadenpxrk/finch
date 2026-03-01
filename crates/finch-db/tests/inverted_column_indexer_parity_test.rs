@@ -62,7 +62,7 @@ fn run_array_numbers_case(
     array_value: fn(u32) -> (u32, Value),
     scalar_value: fn(u32) -> Value,
 ) {
-    // Mirrors zvec inverted_column_indexer_array_numbers_test.cc.
+    // Mirrors reference inverted_column_indexer_array_numbers_test.cc.
     let path = temp_db_dir(case_name);
     fs::create_dir_all(&path).unwrap();
 
@@ -172,7 +172,7 @@ fn run_array_numbers_case(
 }
 
 #[test]
-fn test_invert_array_numbers_int32_like_zvec() {
+fn test_invert_array_numbers_int32_like_reference() {
     run_array_numbers_case(
         "array_numbers_i32",
         DataType::ArrayInt32,
@@ -182,7 +182,7 @@ fn test_invert_array_numbers_int32_like_zvec() {
 }
 
 #[test]
-fn test_invert_array_numbers_int64_like_zvec() {
+fn test_invert_array_numbers_int64_like_reference() {
     run_array_numbers_case(
         "array_numbers_i64",
         DataType::ArrayInt64,
@@ -192,7 +192,7 @@ fn test_invert_array_numbers_int64_like_zvec() {
 }
 
 #[test]
-fn test_invert_array_numbers_uint32_like_zvec() {
+fn test_invert_array_numbers_uint32_like_reference() {
     run_array_numbers_case(
         "array_numbers_u32",
         DataType::ArrayUint32,
@@ -202,7 +202,7 @@ fn test_invert_array_numbers_uint32_like_zvec() {
 }
 
 #[test]
-fn test_invert_array_numbers_uint64_like_zvec() {
+fn test_invert_array_numbers_uint64_like_reference() {
     run_array_numbers_case(
         "array_numbers_u64",
         DataType::ArrayUint64,
@@ -212,8 +212,8 @@ fn test_invert_array_numbers_uint64_like_zvec() {
 }
 
 #[test]
-fn test_invert_sequential_int32_eq_range_and_null_markers_like_zvec() {
-    // Mirrors zvec inverted_column_indexer_sequential_numbers_test.cc semantics,
+fn test_invert_sequential_int32_eq_range_and_null_markers_like_reference() {
+    // Mirrors reference inverted_column_indexer_sequential_numbers_test.cc semantics,
     // but at a smaller scale (RocksDB-backed).
     let path = temp_db_dir("seq_i32_nulls");
     fs::create_dir_all(&path).unwrap();
@@ -284,8 +284,8 @@ fn test_invert_sequential_int32_eq_range_and_null_markers_like_zvec() {
 }
 
 #[test]
-fn test_invert_strings_prefix_suffix_and_range_like_zvec() {
-    // Mirrors zvec inverted_column_indexer_string_test.cc behaviors.
+fn test_invert_strings_prefix_suffix_and_range_like_reference() {
+    // Mirrors reference inverted_column_indexer_string_test.cc behaviors.
     let path = temp_db_dir("strings_like");
     fs::create_dir_all(&path).unwrap();
 
@@ -365,8 +365,8 @@ fn generate_bool_array(doc_id: u32) -> Vec<bool> {
 }
 
 #[test]
-fn test_invert_bools_and_bool_arrays_like_zvec() {
-    // Mirrors zvec inverted_column_indexer_bool_test.cc (minus snapshot APIs).
+fn test_invert_bools_and_bool_arrays_like_reference() {
+    // Mirrors reference inverted_column_indexer_bool_test.cc (minus snapshot APIs).
     let params = InvertIndexParams {
         enable_range_optimization: true,
         enable_extended_wildcard: false,
@@ -498,7 +498,7 @@ fn run_cyclic_case(
     literal_value: fn(u32) -> Value,
     include_nulls: bool,
 ) {
-    // Mirrors zvec inverted_column_indexer_cyclic_numbers_test.cc for one type.
+    // Mirrors reference inverted_column_indexer_cyclic_numbers_test.cc for one type.
     let path = temp_db_dir(case_name);
     fs::create_dir_all(&path).unwrap();
 
@@ -644,7 +644,7 @@ fn run_cyclic_case(
 }
 
 #[test]
-fn test_invert_cyclic_numbers_int32_like_zvec() {
+fn test_invert_cyclic_numbers_int32_like_reference() {
     run_cyclic_case(
         "cyclic_i32_no_null",
         DataType::Int32,
@@ -664,7 +664,7 @@ fn test_invert_cyclic_numbers_int32_like_zvec() {
 }
 
 #[test]
-fn test_invert_cyclic_numbers_uint64_like_zvec() {
+fn test_invert_cyclic_numbers_uint64_like_reference() {
     run_cyclic_case(
         "cyclic_u64_no_null",
         DataType::Uint64,
@@ -684,7 +684,7 @@ fn test_invert_cyclic_numbers_uint64_like_zvec() {
 }
 
 #[test]
-fn test_invert_cyclic_numbers_float32_and_float64_like_zvec() {
+fn test_invert_cyclic_numbers_float32_and_float64_like_reference() {
     run_cyclic_case(
         "cyclic_f32_no_null",
         DataType::Float32,

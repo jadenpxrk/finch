@@ -97,11 +97,11 @@ impl DataType {
         !self.is_vector() && *self != DataType::Undefined
     }
 
-    /// zvec parity: render data types using zvec's `DataTypeCodeBook::AsString` naming.
+    /// Render data types using a stable, uppercase "codebook" naming.
     ///
     /// This is intentionally *not* `Display` to avoid changing incidental formatting
-    /// across the codebase; call sites that need zvec-style messages should opt in.
-    pub fn as_zvec_str(&self) -> &'static str {
+    /// across the codebase; call sites that need stable type names should opt in.
+    pub fn as_codebook_str(&self) -> &'static str {
         match self {
             DataType::Undefined => "UNDEFINED",
 

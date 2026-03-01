@@ -495,7 +495,7 @@ fn test_group_by_query() {
     let group_query = GroupByVectorQuery {
         base,
         group_by_field: "category".to_string(),
-        // zvec parity: group_topk = groups, group_count = docs per group
+        // reference parity: group_topk = groups, group_count = docs per group
         group_count: 1,
         group_topk: 2,
     };

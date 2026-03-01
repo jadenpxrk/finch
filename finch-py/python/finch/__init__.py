@@ -7,7 +7,7 @@ from . import common as common
 from . import tool as tool
 from .model import schema as schema
 
-# —— Extensions (zvec-style API surface) ——
+# —— Extensions (reference-style API surface) ——
 from .extension import (
     ReRanker,
     RrfReRanker,
@@ -138,7 +138,7 @@ __all__ = [
     "QwenReRanker",
 ]
 
-# Version handling (zvec-style)
+# Version handling (reference-style)
 __version__: str
 try:
     from importlib.metadata import version

@@ -49,7 +49,7 @@ impl TryFrom<FieldSchemaOptions> for finch_types::FieldSchema {
     fn try_from(opts: FieldSchemaOptions) -> Result<Self> {
         let data_type = decode_data_type(opts.data_type)?;
         let mut schema = finch_types::FieldSchema::new(&opts.name, data_type);
-        // zvec parity: default nullable is false.
+        // reference parity: default nullable is false.
         schema.nullable = opts.nullable.unwrap_or(false);
         schema.dimension = opts.dimension.map(|d| d as usize);
 
@@ -78,7 +78,7 @@ impl TryFrom<FieldSchemaOptions> for finch_types::FieldSchema {
             }));
         } else if let Some(invert) = opts.invert_index {
             schema.index_params = Some(finch_types::IndexParams::Invert(finch_types::InvertIndexParams {
-                // zvec parity: default enable_range_optimization is false.
+                // reference parity: default enable_range_optimization is false.
                 enable_range_optimization: invert.enable_range_optimization.unwrap_or(false),
                 enable_extended_wildcard: invert.enable_extended_wildcard.unwrap_or(false),
             }));
