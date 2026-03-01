@@ -86,7 +86,7 @@ impl IvfBuilder {
         // clustering and persist per-cell inner centroids + offsets.
         //
         // Current implementation supports only the SOAR packed layout. This
-        // mirrors how reference's SCANN preset relies on packed storage.
+        // packed storage for SCANN layout.
         let mut l1_centroids_buf: Vec<u8> = Vec::new();
         let mut l1_offsets_abs: Vec<u64> = Vec::new();
         let mut l1_n_list: usize = 0;

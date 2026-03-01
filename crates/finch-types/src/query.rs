@@ -16,7 +16,6 @@ pub struct QueryParams {
     pub concurrency: Option<usize>,
     /// Restrict a brute-force scan to a provided list of primary keys.
     ///
-    /// This is a partial parity knob with reference's internal `bf_pks` support.
     /// When set, finch will resolve PKs -> doc_ids and compute exact distances
     /// only over that candidate set.
     pub bf_pks: Option<Vec<String>>,
@@ -228,14 +227,9 @@ pub struct GroupByVectorQuery {
     pub base: VectorQuery,
     /// Field to group results by
     pub group_by_field: String,
-    /// reference parity: maximum number of docs to return *per group*.
-    ///
-    /// Note: reference's public API names this `group_count_` even though it is a
-    /// per-group cap; Finch matches that behavior for compatibility.
+    /// Maximum number of docs to return *per group*.
     pub group_count: usize,
-    /// reference parity: maximum number of distinct groups to return ("top groups").
-    ///
-    /// Note: reference's public API names this `group_topk_`.
+    /// Maximum number of distinct groups to return ("top groups").
     pub group_topk: usize,
 }
 
@@ -311,7 +305,7 @@ pub struct CollectionStats {
     pub doc_count: u64,
     pub segment_count: usize,
     pub vector_field_stats: Vec<VectorFieldStats>,
-    /// reference parity: per-vector-field completeness ratio in [0,1].
+    /// per-vector-field completeness ratio in [0,1].
     /// 1.0 means all live docs are covered by an index for that field.
     #[serde(default)]
     pub index_completeness: HashMap<String, f32>,

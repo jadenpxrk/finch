@@ -1,8 +1,8 @@
-//! Filter-literal normalization (reference parity)
+//! Filter-literal normalization
 //!
-//! reference's SQL analyzer converts numeric literals into the field's exact storage
+//! Numeric literals are converted into the field's exact storage
 //! type during analysis (e.g. `Uint64` comparisons use uint64 values, not
-//! float/double). Finch's parser uses wider literal representations
+//! float/double). The parser uses wider literal representations
 //! (`I64`/`U64`/`F64`) for convenience; this file provides a schema-aware
 //! normalization pass that coerces literals into the schema's exact `Value`
 //! variant so later evaluation is exact (no `f64` precision loss).
@@ -135,7 +135,7 @@ fn coerce_value_for_dtype(dtype: DataType, value: Value) -> ZResult<Value> {
         },
         D::Bytes | D::Binary => match value {
             Value::Bytes(v) => Ok(Value::Bytes(v)),
-            // reference parity: BINARY uses SQL string literals in filters.
+            // BINARY uses SQL string literals in filters.
             Value::String(v) => Ok(Value::Bytes(v.into_bytes())),
             _ => Err(Status::invalid_argument("invalid filter: type mismatch for bytes field")),
         },

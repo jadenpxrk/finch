@@ -1,6 +1,6 @@
 # Finch
 
-Finch is a Rust reimplementation of reference-style vector search + filtering + durability semantics.
+Finch is a Rust vector database with dense and sparse vector search, SQL-ish scalar filtering, and crash-safe durability.
 
 ## Quick start (Rust)
 

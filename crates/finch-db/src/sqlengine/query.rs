@@ -1,11 +1,9 @@
-//! reference-style SQL SELECT parser (Rust-native).
+//! SQL SELECT parser (Rust-native).
 //!
-//! reference uses an ANTLR grammar (`SQLLexer.g4` / `SQLParser.g4`) to parse a small
-//! SQL subset:
+//! Supports a small SQL subset:
 //! `SELECT ... FROM ... [WHERE ...] [ORDER BY ...] [LIMIT n]`
 //!
-//! Finch reimplements the same surface in Rust with a small hand-rolled
-//! tokenizer + recursive-descent parser.
+//! Implemented with a hand-rolled tokenizer + recursive-descent parser.
 
 use finch_types::{Status, ZResult};
 
@@ -15,7 +13,7 @@ pub struct SqlSelect {
     pub selected: Vec<SelectItem>,
     pub where_expr: Option<LogicExpr>,
     pub order_by: Vec<OrderByItem>,
-    /// reference parity: LIMIT accepts a signed integer; values <= 0 behave as "unset"
+    /// LIMIT accepts a signed integer; values <= 0 behave as "unset"
     /// (QueryAnalyzer defaults topN when limit <= 0).
     pub limit: Option<i32>,
 }
@@ -116,7 +114,7 @@ impl SqlSelect {
 impl LogicExpr {
     /// Split out an optional vector condition and return the remaining (scalar) logic expr.
     ///
-    /// reference parity: a vector condition must not have an `OR` ancestor.
+    /// a vector condition must not have an `OR` ancestor.
     pub fn split_vector_condition(self) -> ZResult<(Option<VectorCond>, Option<LogicExpr>)> {
         fn contains_vector_cond(expr: &LogicExpr) -> bool {
             match expr {
@@ -534,7 +532,7 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
                 if c == quote {
-                    // reference lexer parity: reject SQL-standard quote-doubling.
+                    // reject SQL-standard quote-doubling.
                     if self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == quote {
                         return Err(Status::invalid_argument("syntax error"));
                     }
@@ -668,7 +666,7 @@ impl<'a> Lexer<'a> {
         }
 
         if j < bytes.len() && is_regular_id_char(bytes[j]) {
-            // Boundary: reference would have lexed this as REGULAR_ID.
+            // Boundary: lexed as REGULAR_ID.
             return None;
         }
 
@@ -741,9 +739,9 @@ impl<'a> Parser<'a> {
             // allow multiple
         }
 
-        // Parse and ignore any remaining statements (reference parser returns the first SQLInfo).
+        // Parse and ignore any remaining statements (returns the first SQLInfo).
         while self.pos < self.tokens.len() {
-            // Delimiters between statements are optional in reference's grammar.
+            // Delimiters between statements are optional.
             // The next statement must begin with SELECT.
             if !matches!(self.peek(), Some(TokenKind::Keyword(Keyword::Select))) {
                 return Err(Status::invalid_argument("syntax error"));
@@ -880,7 +878,7 @@ impl<'a> Parser<'a> {
 
         // IS [NOT] NULL
         if self.consume_keyword(Keyword::Is) {
-            // reference grammar: identifier IS NOT? NULL (function_call is not allowed here).
+            // grammar: identifier IS NOT? NULL (function_call is not allowed here).
             if matches!(left, ValueExpr::FunctionCall { .. }) {
                 return Err(Status::invalid_argument("syntax error"));
             }
@@ -891,7 +889,7 @@ impl<'a> Parser<'a> {
 
         // LIKE
         if self.consume_keyword(Keyword::Like) {
-            // reference grammar: identifier LIKE value_expr (function_call is not allowed here).
+            // grammar: identifier LIKE value_expr (function_call is not allowed here).
             if matches!(left, ValueExpr::FunctionCall { .. }) {
                 return Err(Status::invalid_argument("syntax error"));
             }
@@ -902,7 +900,7 @@ impl<'a> Parser<'a> {
         // NOT? IN (...)
         let negated = self.consume_keyword(Keyword::Not);
         if self.consume_keyword(Keyword::In) {
-            // reference grammar: identifier NOT? IN (...) (function_call is not allowed here).
+            // grammar: identifier NOT? IN (...) (function_call is not allowed here).
             if matches!(left, ValueExpr::FunctionCall { .. }) {
                 return Err(Status::invalid_argument("syntax error"));
             }
@@ -921,7 +919,7 @@ impl<'a> Parser<'a> {
             None
         };
         if let Some(op) = op {
-            // reference grammar: identifier NOT? CONTAIN_* (...) (function_call is not allowed here).
+            // grammar: identifier NOT? CONTAIN_* (...) (function_call is not allowed here).
             if matches!(left, ValueExpr::FunctionCall { .. }) {
                 return Err(Status::invalid_argument("syntax error"));
             }
@@ -1053,8 +1051,8 @@ impl<'a> Parser<'a> {
     // ── Token helpers ─────────────────────────────────────────────────────
 
     fn keyword_can_be_identifier(kw: Keyword) -> bool {
-        // reference parity: `regular_id` includes some keywords in identifier positions.
-        // See reference `SQLParser.g4` regular_id rule.
+        // `regular_id` includes some keywords in identifier positions.
+        // See SQLParser.g4 regular_id rule.
         matches!(
             kw,
             Keyword::Or

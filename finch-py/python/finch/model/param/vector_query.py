@@ -36,14 +36,14 @@ class VectorQuery:
             return True
 
     def _validate(self) -> None:
-        # reference parity: allow "placeholder" queries (field_name only) to exist;
+        # allow "placeholder" queries (field_name only) to exist;
         # higher layers may fill vectors later. Only reject None field_name and
         # the "both id and vector" case.
         if self.field_name is None:
             raise ValueError("Field name cannot be empty")
         if self.has_vector() and self.id is not None:
             raise ValueError("Cannot provide both id and vector")
-        # reference parity: passing the wrong object type as `param` should surface
+        # passing the wrong object type as `param` should surface
         # as a function-argument mismatch.
         if self.param is not None and not isinstance(self.param, QueryParam):
             raise TypeError("incompatible function arguments")

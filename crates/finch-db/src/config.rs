@@ -1,4 +1,4 @@
-//! Global configuration for finch-db (reference parity).
+//! Global configuration for finch-db.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ pub fn init_logging() {
     });
 
     if cfg.log_to_file {
-        // reference parity: file logging uses a basename that results in files
+        // file logging uses a basename that results in files
         // matching `<log_basename>.*` (glog-style). Finch writes a single stream
         // of logs, but uses a `.INFO` suffix for the active file so downstream
         // checks like `glob("<basename>.*")` behave the same.
@@ -60,18 +60,16 @@ pub fn init_logging() {
     }
 }
 
-/// Initialize global config (reference parity: idempotent).
+/// Initialize global config (idempotent).
 ///
 /// If called more than once in a process, subsequent calls are a no-op and
-/// return `Ok(())` without re-validating `config`. This matches reference's
-/// `GlobalConfig::Initialize`, which short-circuits after the first successful
-/// initialization.
+/// return `Ok(())` without re-validating `config`.
 ///
 /// Note: Finch uses dedicated Rayon thread pools (query + optimize) instead of
 /// Rayon's global pool so config thread counts are honored regardless of other
-/// crates initializing Rayon first (reference parity).
+/// crates initializing Rayon first.
 pub fn initialize_global_config(config: GlobalConfigData) -> ZResult<()> {
-    // reference parity: repeated initialization is allowed and becomes a no-op.
+    // repeated initialization is allowed and becomes a no-op.
     if GLOBAL_CONFIG.get().is_some() {
         return Ok(());
     }
@@ -156,12 +154,12 @@ pub fn validate_global_config(config: &GlobalConfigData) -> ZResult<()> {
     Ok(())
 }
 
-/// Finch's default query thread pool (reference parity).
+/// Finch's dedicated query thread pool.
 ///
 /// Finch avoids depending on Rayon's global thread pool because it can be
 /// initialized by other crates before Finch's config is set (and then the
-/// configured thread count cannot be applied). reference always owns its own query
-/// pool; Finch mirrors that by using a dedicated pool for query operations.
+/// configured thread count cannot be applied). Finch uses a dedicated pool
+/// for query operations.
 pub fn query_pool() -> &'static rayon::ThreadPool {
     QUERY_POOL.get_or_init(|| {
         let cfg = global_config().clone();
@@ -172,7 +170,7 @@ pub fn query_pool() -> &'static rayon::ThreadPool {
     })
 }
 
-/// Finch's default optimize thread pool (reference parity).
+/// Finch's dedicated optimize thread pool.
 pub fn optimize_pool() -> &'static rayon::ThreadPool {
     OPTIMIZE_POOL.get_or_init(|| {
         let cfg = global_config().clone();
@@ -376,7 +374,7 @@ mod tests {
         // First init: best effort (may already be initialized by another test).
         let _ = initialize_global_config(GlobalConfigData::default());
 
-        // reference parity: once initialized, subsequent init calls are a no-op and
+        // once initialized, subsequent init calls are a no-op and
         // should not fail validation even if provided an invalid config.
         let mut invalid = GlobalConfigData::default();
         invalid.query_thread_count = 0;

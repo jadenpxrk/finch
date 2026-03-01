@@ -60,7 +60,7 @@ class FieldSchema:
     _core: _CoreFieldSchema
 
     def __setattr__(self, name: str, value: object) -> None:
-        # reference parity: mutation should raise AttributeError with messages that
+        # mutation should raise AttributeError with messages that
         # match upstream tests ("can't set attribute" / "has no setter").
         raise AttributeError("can't set attribute")
 
@@ -109,7 +109,7 @@ class FieldSchema:
         index_param: Optional[object] = None,
         *,
         dtype: Optional[DataType] = None,  # compatibility alias
-        is_primary: bool = False,  # accepted for reference parity; not used by finch
+        is_primary: bool = False,  # accepted for compatibility; not used
     ):
         if name is None or not isinstance(name, str):
             raise ValueError(
@@ -268,7 +268,7 @@ class VectorSchema(FieldSchema):
         elif isinstance(index_param, _CoreFlatIndexParam):
             core = core.with_flat_index(index_param)
         elif isinstance(index_param, _CoreInvertIndexParam):
-            # reference parity: allow constructing invalid schemas (e.g. vector + INVERT)
+            # allow constructing invalid schemas (e.g. vector + INVERT)
             # and defer validation to create/open.
             core = core.with_invert_index(index_param)
         else:

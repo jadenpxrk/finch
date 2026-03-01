@@ -216,7 +216,7 @@ fn load_latest_valid_version(path: &Path) -> ZResult<(Version, u64)> {
         let max_id = *ids.last().unwrap();
         let next_id = max_id + 1;
 
-        // reference parity: load only the latest (max-id) manifest.
+        // load only the latest (max-id) manifest.
         // If it is corrupt/truncated, open fails even if older manifest files exist.
         let manifest_path = manifest_path_for_id(path, max_id);
         let data = fs::read(&manifest_path).map_err(|e| Status::io_error(e.to_string()))?;

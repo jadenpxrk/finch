@@ -83,7 +83,7 @@ impl Metric for HammingMetric {
 
 impl Metric for MipsL2Metric {
     fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
-        // reference parity: MetricType::MipsL2 is *not* plain L2. reference implements
+        // MetricType::MipsL2 is *not* plain L2.
         // "Mips SphericalInjection Squared Euclidean Distance" with
         // localized spherical injection (e2=0.0):
         //   dist = 2 - 2 * ip(a,b) / max(||a||^2, ||b||^2)
@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn test_mips_l2_distance_matches_reference_localized_spherical_injection_formula() {
-        // reference: 2 - 2*ip/max(u2,v2)
+        // formula: 2 - 2*ip/max(u2,v2)
         let a = [1.0f32, 2.0, 0.0];
         let b = [3.0f32, 4.0, 0.0];
         let ip: f32 = 1.0f32 * 3.0 + 2.0 * 4.0;

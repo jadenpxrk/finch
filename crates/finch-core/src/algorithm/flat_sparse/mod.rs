@@ -422,7 +422,7 @@ impl FlatSparseSearcher {
             let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
             if !allowed { continue; }
             let score = query.dot_encoded(self.vector_slice(i), self.quantize);
-            // reference parity: internal ranking uses a "distance-like" score where smaller is better.
+            // internal ranking uses a "distance-like" score where smaller is better.
             // For sparse IP, we use neg inner-product (smaller => larger similarity).
             heap.push(-score, key);
         }

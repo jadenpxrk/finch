@@ -1,4 +1,4 @@
-# Finch Global Config (reference-parity)
+# Finch Global Config
 
 Finch exposes a process-wide global configuration (`GlobalConfigData`) that is best initialized once early in the process. It controls default query/optimize parallelism, planner heuristics, and logging/durability behavior.
 

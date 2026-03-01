@@ -93,7 +93,7 @@ fn truth_or(a: Truth, b: Truth) -> Truth {
     }
 }
 
-// SQL-ish 3-valued logic (reference parity for NULL handling):
+// SQL-ish 3-valued logic (NULL handling):
 // - predicates on NULL/missing values evaluate to Unknown
 // - Unknown is treated as non-matching at the top level
 // - NOT Unknown stays Unknown
@@ -302,7 +302,7 @@ fn array_contains(array: &Value, needle: &Value) -> bool {
 }
 
 fn sql_like_match(text: &str, pattern: &str) -> bool {
-    // reference parity: support `\` escaping for `%` and `_` (and any next char).
+    // support `\` escaping for `%` and `_` (and any next char).
     let t: Vec<char> = text.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
     let m = t.len();
@@ -390,7 +390,7 @@ fn compare_values(a: &Value, op: &CompareOp, b: &Value) -> bool {
         };
     }
 
-    // Bytes comparison (lexicographic, reference-like).
+    // Bytes comparison (lexicographic).
     if let (Value::Bytes(ba), Value::Bytes(bb)) = (a, b) {
         return match op {
             CompareOp::Equal => ba.as_slice() == bb.as_slice(),
@@ -542,7 +542,7 @@ mod tests {
         let expr = parse_filter("missing = 1").unwrap();
         assert!(!DocFilterEvaluator::passes(&expr, &doc, None, None));
 
-        // Missing is treated as NULL for IS NULL / IS NOT NULL (reference semantics).
+        // Missing is treated as NULL for IS NULL / IS NOT NULL .
         let expr = parse_filter("missing IS NULL").unwrap();
         assert!(DocFilterEvaluator::passes(&expr, &doc, None, None));
         let expr = parse_filter("missing IS NOT NULL").unwrap();
@@ -577,7 +577,7 @@ mod tests {
 
     #[test]
     fn test_null_literal_is_rejected_outside_is_null() {
-        // reference parity: NULL is not a constant token in relation expressions; it's only valid via
+        // NULL is not a constant token in relation expressions; it's only valid via
         // `IS NULL` / `IS NOT NULL`.
         assert!(parse_filter("x IN (1, NULL)").is_err());
         assert!(parse_filter("x NOT IN (1, NULL)").is_err());

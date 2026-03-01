@@ -67,22 +67,22 @@ impl Status {
         Status { code: StatusCode::PermissionDenied, message: msg.into() }
     }
 
-    /// reference parity: `ok()` method name (C++ Status::ok()).
+    /// `ok()` method name (C++ Status::ok()).
     pub fn ok(&self) -> bool {
         self.code == StatusCode::Ok
     }
 
-    /// reference parity: `code()` method name (C++ Status::code()).
+    /// `code()` method name (C++ Status::code()).
     pub fn code(&self) -> StatusCode {
         self.code
     }
 
-    /// reference parity: `message()` method name (C++ Status::message()).
+    /// `message()` method name (C++ Status::message()).
     pub fn message(&self) -> &str {
         &self.message
     }
 
-    /// reference parity: `c_str()` accessor.
+    /// `c_str()` accessor.
     pub fn c_str(&self) -> &str {
         &self.message
     }
@@ -103,7 +103,7 @@ impl Status {
         self.code == StatusCode::AlreadyExists
     }
 
-    /// reference parity: default status message for a given code.
+    /// default status message for a given code.
     pub fn default_message(code: StatusCode) -> &'static str {
         match code {
             StatusCode::Ok => "OK",
@@ -122,7 +122,7 @@ impl Status {
         }
     }
 
-    // ── reference-ish factories (Rust naming lint exceptions) ────────────────────
+    // ── Status factory methods (Rust naming lint exceptions) ─────────────────────
 
     #[allow(non_snake_case)]
     pub fn OK() -> Self {
@@ -177,7 +177,7 @@ impl Eq for Status {}
 
 impl fmt::Display for Status {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // reference parity: stream output prints `OK` for success, otherwise
+        // stream output prints `OK` for success, otherwise
         // `Status(<default message>, <message>)`.
         if self.code == StatusCode::Ok {
             write!(f, "OK")

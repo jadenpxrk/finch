@@ -23,7 +23,7 @@ impl KmeansCluster {
         if n == 0 {
             return Err(Status::invalid_argument("no vectors to cluster"));
         }
-        // VectorDBBench (and reference-style configs) treat `n_list=0` as "auto".
+        // VectorDBBench treats `n_list=0` as "auto".
         //
         // Use a Faiss-like heuristic: n_list ≈ sqrt(N), clamped to [1, 1024] and [1, N].
         // This avoids creating too many tiny cells for small datasets (which would

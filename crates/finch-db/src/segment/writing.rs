@@ -626,7 +626,7 @@ impl WritingSegment {
     pub fn insert(&mut self, doc_id: u64, mut doc: Doc) -> ZResult<()> {
         doc.doc_id = doc_id;
 
-        // reference parity / WAL idempotency: if the same doc_id is replayed, make
+        // WAL idempotency: if the same doc_id is replayed, make
         // the insert effectively idempotent by removing prior index entries.
         let old_doc: Option<Doc> = {
             let pos_guard = self.doc_positions.read();
@@ -668,7 +668,7 @@ impl WritingSegment {
             };
         }
 
-        // Update in-memory vector indexes (reference parity: writing segment uses flat vector stores).
+        // Update in-memory vector indexes (writing segment uses flat vector stores).
         for (field, idx) in self.dense_indexes.iter_mut() {
             if let Some(v) = doc.get_vec_f32(field) {
                 let _ = idx.add(doc_id, v);
@@ -1167,7 +1167,7 @@ impl WritingSegment {
             idx.lookup_eq(&norm).map(Some)
         };
 
-        // reference parity: skip large range allowlists.
+        // skip large range allowlists.
         let cfg = crate::config::global_config();
         let total_docs = self.doc_count();
         let threshold_hits =
@@ -1208,7 +1208,7 @@ impl WritingSegment {
             let Some(idx) = self.invert_indexes.get(field) else { return Ok(None); };
             match op {
                 finch_types::CompareOp::Equal => idx.lookup_array_len_eq(len).map(Some),
-                // reference parity: ratio_rule does not apply to function-call LHS like
+                // ratio_rule does not apply to function-call LHS like
                 // `array_length(field) <op> N`; keep the inverted lookup unbounded.
                 finch_types::CompareOp::LessThan => idx.lookup_array_len_lt_bounded(len, false, None).or(Ok(None)),
                 finch_types::CompareOp::LessEqual => idx.lookup_array_len_lt_bounded(len, true, None).or(Ok(None)),

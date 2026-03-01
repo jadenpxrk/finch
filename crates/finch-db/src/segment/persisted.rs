@@ -71,7 +71,7 @@ impl VectorIndex {
                 s.search(query, topk, ef, filter)
             }
             VectorIndex::Ivf(s) => {
-                // reference default nprobe is 10.
+                // default nprobe is 10.
                 let n_probe = ef_or_nprobe.unwrap_or(10) as usize;
                 s.search(query, topk, n_probe, filter)
             }
@@ -91,7 +91,7 @@ impl VectorIndex {
         match self {
             VectorIndex::FlatSparse(s) => s.search(query, topk, filter),
             VectorIndex::HnswSparse(s) => {
-                // reference default ef_search is 300.
+                // default ef_search is 300.
                 let ef = ef_or_nprobe.unwrap_or(300) as usize;
                 s.search(query, topk, ef, filter)
             }
@@ -670,7 +670,7 @@ impl PersistedSegment {
                     }
                 }
                 FilterExpr::LikePattern { field, pattern } => {
-                    // reference parity: invert supports at most one '%' and no '_' for pushdown.
+                    // invert supports at most one '%' and no '_' for pushdown.
                     // Without extended wildcard, '%' must be at the end (prefix match).
                     fn scan_like(pat: &str) -> (usize, usize, Option<usize>) {
                         let mut percent_count = 0usize;
@@ -779,11 +779,11 @@ impl PersistedSegment {
             idx.lookup_eq(&norm).map(Some)
         };
 
-        // reference parity: if a range prefilter would match a very large portion of
+        // if a range prefilter would match a very large portion of
         // the segment, skip building the allowlist and fall back to forward
         // filtering instead.
         let cfg = crate::config::global_config();
-        // reference parity: use the segment's logical row count, not the doc_id span
+        // use the segment's logical row count, not the doc_id span
         // (doc_ids may be sparse after deletes / compaction).
         let total_docs = self.doc_count;
         let threshold_hits =
@@ -829,7 +829,7 @@ impl PersistedSegment {
             let Some(idx) = invert.get(field) else { return Ok(None); };
             match op {
                 finch_types::CompareOp::Equal => idx.lookup_array_len_eq(len).map(Some),
-                // reference parity: ratio_rule does not apply to function-call LHS like
+                // ratio_rule does not apply to function-call LHS like
                 // `array_length(field) <op> N`; keep the inverted lookup unbounded.
                 finch_types::CompareOp::LessThan => idx.lookup_array_len_lt_bounded(len, false, None).or(Ok(None)),
                 finch_types::CompareOp::LessEqual => idx.lookup_array_len_lt_bounded(len, true, None).or(Ok(None)),
@@ -896,10 +896,10 @@ impl PersistedSegment {
                 if let Some(expr) = filter_expr {
                     let plan = self.invert_prefilter_plan(expr)?;
 
-                    // reference parity: if the inverted allowlist is very small, bypass the
+                    // if the inverted allowlist is very small, bypass the
                     // ANN index and brute-force only over those doc IDs.
                     let cfg = crate::config::global_config();
-                    // reference parity: use logical row count (doc_count), not doc_id span.
+                    // use logical row count (doc_count), not doc_id span.
                     let bf_threshold = (self.doc_count as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
                     if plan.exact {
                         if let Some(al) = plan.allowlist.as_ref() {
@@ -992,7 +992,7 @@ impl PersistedSegment {
                     let plan = self.invert_prefilter_plan(expr)?;
 
                     let cfg = crate::config::global_config();
-                    // reference parity: use logical row count (doc_count), not doc_id span.
+                    // use logical row count (doc_count), not doc_id span.
                     let bf_threshold = (self.doc_count as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
                     if plan.exact {
                         if let Some(al) = plan.allowlist.as_ref() {
@@ -1080,7 +1080,7 @@ impl PersistedSegment {
                     let plan = self.invert_prefilter_plan(expr)?;
 
                     let cfg = crate::config::global_config();
-                    // reference parity: use logical row count (doc_count), not doc_id span.
+                    // use logical row count (doc_count), not doc_id span.
                     let bf_threshold = (self.doc_count as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
                     if plan.exact {
                         if let Some(al) = plan.allowlist.as_ref() {
@@ -1504,7 +1504,7 @@ pub fn compute_distance(a: &[f32], b: &[f32], metric: MetricType) -> f32 {
             -a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f32>()
         }
         MetricType::MipsL2 => {
-            // reference parity: localized spherical injection (e2=0.0)
+            // localized spherical injection (e2=0.0)
             //   dist = 2 - 2 * ip(a,b) / max(||a||^2, ||b||^2)
             let mut ip = 0.0f32;
             let mut u2 = 0.0f32;
@@ -1730,7 +1730,7 @@ mod tests {
         assert!(plan_x.allowlist.is_none(), "expected forward-scan fallback for range prefilter");
         assert!(!plan_x.exact);
 
-        // array_length(...) comparisons should not be subject to the ratio bound (reference parity).
+        // array_length(...) comparisons should not be subject to the ratio bound.
         let plan_arr = persisted
             .invert_prefilter_plan(&FilterExpr::ArrayLengthCompare {
                 field: "arr".to_string(),

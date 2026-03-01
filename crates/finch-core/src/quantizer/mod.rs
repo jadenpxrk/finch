@@ -149,7 +149,7 @@ pub fn distance_to_quantized_with_query_sq_norm(
             }
         }
         MetricType::MipsL2 => {
-            // reference parity: localized spherical injection (e2=0.0)
+            // localized spherical injection (e2=0.0)
             //   dist = 2 - 2 * ip(a,b) / max(||a||^2, ||b||^2)
             let mut dot = 0.0f32;
             let mut norm_x = 0.0f32;

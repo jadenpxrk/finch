@@ -11,7 +11,7 @@ from .sentence_transformer_function import SentenceTransformerFunctionBase
 
 
 class DefaultLocalDenseEmbedding(SentenceTransformerFunctionBase, DenseEmbeddingFunction[TEXT]):
-    # reference parity: model ids
+    # model ids
     _DEFAULT_HF_MODEL: ClassVar[str] = "all-MiniLM-L6-v2"
     _DEFAULT_MS_MODEL: ClassVar[str] = "iic/nlp_gte_sentence-embedding_chinese-small"
 
@@ -29,7 +29,7 @@ class DefaultLocalDenseEmbedding(SentenceTransformerFunctionBase, DenseEmbedding
         self._batch_size = int(batch_size)
         self._extra_params = kwargs
 
-        # reference parity: load model during init to derive embedding dimension.
+        # load model during init to derive embedding dimension.
         model = self._get_model()
         self._dimension = int(model.get_sentence_embedding_dimension())
 
@@ -127,7 +127,7 @@ class DefaultLocalSparseEmbedding(SentenceTransformerFunctionBase, SparseEmbeddi
         try:
             model = self._get_sparse_model()
 
-            # reference parity: sentence-transformers sparse encoders commonly accept
+            # sentence-transformers sparse encoders commonly accept
             # list inputs and return a matrix-like structure.
             if self._encoding_type == "document" and hasattr(model, "encode_document"):
                 out = model.encode_document([s])

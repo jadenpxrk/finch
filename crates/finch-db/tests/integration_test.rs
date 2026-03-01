@@ -233,7 +233,7 @@ fn test_open_fails_when_delete_bitmap_missing_for_manifest_suffix() {
 
 #[test]
 fn test_open_fails_when_latest_manifest_is_corrupt_even_if_previous_exists() {
-    // reference parity: VersionManager recovery loads only the max-id manifest. If it's corrupt,
+    // VersionManager recovery loads only the max-id manifest. If it's corrupt,
     // open fails even if an older manifest exists.
     let path = temp_dir("open_corrupt_manifest_fallback");
     let schema = basic_schema(4);
@@ -611,7 +611,7 @@ fn test_optimize_rebuild_creates_new_segment_and_removes_old_segment_dirs() {
     col.optimize(OptimizeOptions::default()).unwrap();
     drop(col);
 
-    // reference parity: rebuild compaction writes new segment ids and removes old persisted segment dirs.
+    // rebuild compaction writes new segment ids and removes old persisted segment dirs.
     assert!(!path.join("seg_0").exists(), "expected old seg_0 to be removed");
 
     let vm = VersionManager::load(&path).unwrap();
@@ -850,7 +850,7 @@ fn test_sql_keyword_identifiers_and_aliases_are_handled_like_reference_dialect()
 
 #[test]
 fn test_sql_and_filter_accept_leading_digit_and_dash_identifiers_like_reference() {
-    // reference parity: REGULAR_ID allows identifiers starting with digits and containing '-'.
+    // REGULAR_ID allows identifiers starting with digits and containing '-'.
     // This test mirrors `reference/tests/db/sqlengine/query_info_test.cc` which uses
     // `1collection` and `1-dash_score_field` in filters.
     let path = temp_dir("sql_leading_digit_dash_ident");
@@ -1492,7 +1492,7 @@ fn test_query_output_semantics_match_compat_suite() {
     assert!(default_doc.fields.contains_key("category"));
     assert!(!default_doc.fields.contains_key("emb"));
 
-    // reference parity: output_fields may include "*" (asterisk) to mean "all scalar fields".
+    // output_fields may include "*" (asterisk) to mean "all scalar fields".
     let q_star = VectorQuery::new("emb", vec![0.0, 1.0, 0.0, 0.0], 1)
         .with_output_fields(vec!["*".to_string()]);
     let star_results = col.query(q_star).unwrap();
@@ -1532,7 +1532,7 @@ fn test_query_output_semantics_match_compat_suite() {
     assert_eq!(no_field_results.len(), 1);
     assert!(no_field_results[0].fields.is_empty());
 
-    // reference parity: include_vector is independent of output_fields. When
+    // include_vector is independent of output_fields. When
     // output_fields=[] (select nothing) and include_vector=true, reference still
     // returns vector fields.
     let mut q_vec_only = VectorQuery::new("emb", vec![0.0, 1.0, 0.0, 0.0], 1)
@@ -1563,7 +1563,7 @@ fn test_query_output_semantics_match_compat_suite() {
     assert!(filter_star_results[0].fields.contains_key("label"));
     assert!(filter_star_results[0].fields.contains_key("category"));
 
-    // reference parity: selecting a non-existent output field is an error.
+    // selecting a non-existent output field is an error.
     let q_bad_out = VectorQuery::new("emb", vec![0.0, 1.0, 0.0, 0.0], 1)
         .with_output_fields(vec!["label".to_string(), "not_exist_field".to_string()]);
     let err = col.query(q_bad_out).unwrap_err();
@@ -1953,7 +1953,7 @@ fn test_query_invalid_filter_parse_errors_are_wrapped_like_reference() {
     col.insert(vec![Doc::new("d1").set("emb", vec![1.0f32, 0.0, 0.0, 0.0]).set("age", 1i32)])
         .unwrap();
 
-    // reference parity: invalid filter strings fail parsing with `Invalid filter: ...`.
+    // invalid filter strings fail parsing with `Invalid filter: ...`.
     let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10)
         .with_filter("age =");
     let err = col.query(q).unwrap_err();
@@ -2155,7 +2155,7 @@ fn test_query_bool_in_list_is_supported_like_reference() {
     assert!(pks.contains("f"));
     assert!(!pks.contains("n"));
 
-    // reference parity: NULL does not match NOT IN.
+    // NULL does not match NOT IN.
     let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("flag NOT IN (true, false)");
     let results = col.query(q).unwrap();
     assert!(results.is_empty());
@@ -2186,7 +2186,7 @@ fn test_query_binary_and_array_binary_filters_accept_string_literals_like_refere
     ])
     .unwrap();
 
-    // reference parity: BINARY/ARRAY_BINARY use string literals in filters (treated as raw bytes).
+    // BINARY/ARRAY_BINARY use string literals in filters (treated as raw bytes).
     let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("blob = 'abc'");
     let r = col.query(q).unwrap();
     assert_eq!(r.len(), 1);
@@ -2206,7 +2206,7 @@ fn test_query_binary_and_array_binary_filters_accept_string_literals_like_refere
     let r = col.query(q).unwrap();
     assert!(r.is_empty());
 
-    // reference parity: `IN (...)` list-values are only supported for string/numeric/bool,
+    // `IN (...)` list-values are only supported for string/numeric/bool,
     // not for BINARY.
     let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("blob IN ('abc')");
     assert!(col.query(q).is_err());
@@ -2225,7 +2225,7 @@ fn test_binary_fields_accept_string_values_on_write_and_round_trip() {
 
     let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
 
-    // reference parity: BINARY/ARRAY_BINARY setters accept string payloads.
+    // BINARY/ARRAY_BINARY setters accept string payloads.
     col.insert(vec![Doc::new("a")
         .set("emb", vec![1.0f32, 0.0, 0.0, 0.0])
         .set("blob", "abc")
@@ -2499,7 +2499,7 @@ fn test_filter_only_query_like_semantics_match_reference() {
         assert_eq!(docs[i as usize].pk, format!("pk_{id}"));
     }
 
-    // reference parity: upstream SQL grammar does not support `NOT LIKE`.
+    // upstream SQL grammar does not support `NOT LIKE`.
     let q = VectorQuery::new("", vec![], 200)
         .with_filter("name NOT LIKE '%'")
         .with_output_fields(vec![]);
@@ -2521,7 +2521,7 @@ fn test_query_filter_unsupported_sql_constructs_are_syntax_errors_like_reference
 
     let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
 
-    // reference parity: BETWEEN is not part of the filter grammar.
+    // BETWEEN is not part of the filter grammar.
     let q = VectorQuery::new("", vec![], 10)
         .with_filter("age BETWEEN 1 AND 2")
         .with_output_fields(vec![]);
@@ -2529,7 +2529,7 @@ fn test_query_filter_unsupported_sql_constructs_are_syntax_errors_like_reference
     assert_eq!(err.code, StatusCode::InvalidArgument);
     assert!(err.message.contains("syntax error"));
 
-    // reference parity: string concatenation operator `||` is not part of the filter grammar.
+    // string concatenation operator `||` is not part of the filter grammar.
     let q = VectorQuery::new("", vec![], 10)
         .with_filter("name = 'a' || 'b'")
         .with_output_fields(vec![]);
@@ -2537,7 +2537,7 @@ fn test_query_filter_unsupported_sql_constructs_are_syntax_errors_like_reference
     assert_eq!(err.code, StatusCode::InvalidArgument);
     assert!(err.message.contains("syntax error"));
 
-    // reference parity: compound identifiers (with dot) are rejected.
+    // compound identifiers (with dot) are rejected.
     let q = VectorQuery::new("", vec![], 10)
         .with_filter("t.name = 'x'")
         .with_output_fields(vec![]);
@@ -2545,7 +2545,7 @@ fn test_query_filter_unsupported_sql_constructs_are_syntax_errors_like_reference
     assert_eq!(err.code, StatusCode::InvalidArgument);
     assert!(err.message.contains("syntax error"));
 
-    // reference parity: identifier quoting is not supported.
+    // identifier quoting is not supported.
     let q = VectorQuery::new("", vec![], 10)
         .with_filter("`name` = 'x'")
         .with_output_fields(vec![]);
@@ -2553,7 +2553,7 @@ fn test_query_filter_unsupported_sql_constructs_are_syntax_errors_like_reference
     assert_eq!(err.code, StatusCode::InvalidArgument);
     assert!(err.message.contains("syntax error"));
 
-    // reference parity: `==` is not a valid equality operator.
+    // `==` is not a valid equality operator.
     let q = VectorQuery::new("", vec![], 10)
         .with_filter("age == 1")
         .with_output_fields(vec![]);
@@ -3370,7 +3370,7 @@ fn test_vector_query_recall_base_sparse_semantics_match_reference() {
 
         Doc::new(format!("pk_{i}"))
             .set("id", i as i64)
-            // reference parity: docs where i%100==0 set an "empty sparse vector" (treated as NULL)
+            // docs where i%100==0 set an "empty sparse vector" (treated as NULL)
             .set("sparse", Value::SparseF32 { indices, values })
     }
 
@@ -4719,7 +4719,7 @@ fn test_query_contain_filter_list_size_bound_and_array_op_restrictions() {
             .set("tags", Value::ArrayString(vec!["red".into(), "small".into()])),
     ]).unwrap();
 
-    // reference parity: contain list length must be <= 32.
+    // contain list length must be <= 32.
     let mut many = Vec::new();
     for i in 0..33 {
         many.push(format!("'t{}'", i));
@@ -4728,7 +4728,7 @@ fn test_query_contain_filter_list_size_bound_and_array_op_restrictions() {
     let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter(&filter);
     assert!(col.query(q).is_err());
 
-    // reference parity: array fields only support contain_* ops.
+    // array fields only support contain_* ops.
     let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("tags = 'red'");
     assert!(col.query(q).is_err());
 
@@ -4780,7 +4780,7 @@ fn test_query_array_length_validation_error_messages_match_reference() {
         .message()
         .contains("array_length right side only support integer"));
 
-    // reference parity: array_length only accepts integer literals (not integer-valued floats).
+    // array_length only accepts integer literals (not integer-valued floats).
     let err = col
         .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter(
             "array_length(tags) = 1.0",
@@ -4790,7 +4790,7 @@ fn test_query_array_length_validation_error_messages_match_reference() {
         .message()
         .contains("array_length right side only support integer"));
 
-    // reference parity: array_length compares are u32-like; negatives are rejected.
+    // array_length compares are u32-like; negatives are rejected.
     let err = col
         .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter(
             "array_length(tags) = -1",
@@ -4800,7 +4800,7 @@ fn test_query_array_length_validation_error_messages_match_reference() {
         .message()
         .contains("array_length right side only support integer"));
 
-    // reference parity: array_length RHS must be an integer literal token (functions are rejected).
+    // array_length RHS must be an integer literal token (functions are rejected).
     let err = col
         .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter(
             "array_length(tags) > array_length(tags)",
@@ -4838,13 +4838,13 @@ fn test_query_relation_expr_shape_validation_matches_reference() {
         .set("name", "alice")])
     .unwrap();
 
-    // reference parity: relation expr requires identifier on LHS (no `value = field`).
+    // relation expr requires identifier on LHS (no `value = field`).
     let err = col
         .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("1 = rank"))
         .unwrap_err();
     assert!(err.message().contains("syntax error"));
 
-    // reference parity: RHS cannot be another field identifier (value_expr is CONST or FUNC).
+    // RHS cannot be another field identifier (value_expr is CONST or FUNC).
     let err = col
         .query(
             VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10)
@@ -4853,7 +4853,7 @@ fn test_query_relation_expr_shape_validation_matches_reference() {
         .unwrap_err();
     assert!(err.message().contains("syntax error"));
 
-    // reference parity: arithmetic operators are not supported in the filter grammar.
+    // arithmetic operators are not supported in the filter grammar.
     let err = col
         .query(
             VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10)
@@ -4862,7 +4862,7 @@ fn test_query_relation_expr_shape_validation_matches_reference() {
         .unwrap_err();
     assert!(err.message().contains("syntax error"));
 
-    // reference parity: `+` is not part of numeric tokens in the filter grammar.
+    // `+` is not part of numeric tokens in the filter grammar.
     let err = col
         .query(
             VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("rank = +1"),
@@ -4870,7 +4870,7 @@ fn test_query_relation_expr_shape_validation_matches_reference() {
         .unwrap_err();
     assert!(err.message().contains("syntax error"));
 
-    // reference parity: `- 1` is a syntax error (negative numbers must be a single token: `-1`).
+    // `- 1` is a syntax error (negative numbers must be a single token: `-1`).
     let err = col
         .query(
             VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("rank = - 1"),
@@ -4878,7 +4878,7 @@ fn test_query_relation_expr_shape_validation_matches_reference() {
         .unwrap_err();
     assert!(err.message().contains("syntax error"));
 
-    // reference parity: parentheses are not allowed around values/identifiers in relation exprs.
+    // parentheses are not allowed around values/identifiers in relation exprs.
     let err = col
         .query(
             VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("rank = (1)"),
@@ -4893,13 +4893,13 @@ fn test_query_relation_expr_shape_validation_matches_reference() {
         .unwrap_err();
     assert!(err.message().contains("syntax error"));
 
-    // reference parity: `-1` is accepted as an integer literal token (even if it doesn't match any rows).
+    // `-1` is accepted as an integer literal token (even if it doesn't match any rows).
     let results = col
         .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10).with_filter("rank = -1"))
         .unwrap();
     assert!(results.is_empty());
 
-    // reference parity: only array_length(...) is supported as a function in relation exprs.
+    // only array_length(...) is supported as a function in relation exprs.
     let err = col
         .query(
             VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10)
@@ -5089,7 +5089,7 @@ fn test_add_column() {
         make_doc("d2", vec![0.0, 1.0, 0.0, 0.0], "b"),
     ]).unwrap();
 
-    // reference parity: add_column supports basic numeric scalar types (nullable by default).
+    // add_column supports basic numeric scalar types (nullable by default).
     col.add_column(FieldSchema::new("num", DataType::Int32), AddColumnOptions::default())
         .unwrap();
 
@@ -5304,7 +5304,7 @@ fn test_group_by_query() {
         Doc::new("d2").set("emb", vec![0.9f32, 0.1, 0.0, 0.0]).set("category", "A"),
         Doc::new("d3").set("emb", vec![0.0f32, 1.0, 0.0, 0.0]).set("category", "B"),
         Doc::new("d4").set("emb", vec![0.0f32, 0.9, 0.1, 0.0]).set("category", "B"),
-        // reference parity: NULL group-by keys are ignored (no NULL group).
+        // NULL group-by keys are ignored (no NULL group).
         Doc::new("d5").set("emb", vec![0.8f32, 0.2, 0.0, 0.0]),
     ]).unwrap();
 
@@ -5312,7 +5312,7 @@ fn test_group_by_query() {
     let group_query = GroupByVectorQuery {
         base,
         group_by_field: "category".to_string(),
-        // reference parity: group_topk = groups, group_count = docs per group
+        // group_topk = groups, group_count = docs per group
         group_count: 2,
         group_topk: 1,
     };
@@ -5724,10 +5724,10 @@ fn test_query_eq_or_rewrites_to_in_and_ne_or_rewrites_to_not_in_like_reference()
         out
     }
 
-    // reference parity: `a = 10 OR a = 20` becomes `a IN (10,20)` (same results).
+    // `a = 10 OR a = 20` becomes `a IN (10,20)` (same results).
     assert_eq!(pks(&col, "age = 10 OR age = 20"), vec!["d10".to_string(), "d20".to_string()]);
 
-    // reference parity: `a != 10 OR a != 20` becomes `a NOT IN (10,20)` (non-standard,
+    // `a != 10 OR a != 20` becomes `a NOT IN (10,20)` (non-standard,
     // but matches reference simple_rewriter_test expectations).
     assert_eq!(pks(&col, "age != 10 OR age != 20"), vec!["d30".to_string()]);
 
@@ -7519,7 +7519,7 @@ fn test_manifest_and_segment_metadata_after_flush_and_optimize() {
 
     let vm = VersionManager::load(&path).unwrap();
     let v = vm.current();
-    // reference parity: when each segment is already at the schema max-docs limit, optimize should not
+    // when each segment is already at the schema max-docs limit, optimize should not
     // merge segments (it would exceed the cap). With no index declared in the schema, optimize is a no-op.
     assert_eq!(v.persisted_segments.len(), 3);
     let mut segs = v.persisted_segments.clone();

@@ -7,7 +7,7 @@ from . import common as common
 from . import tool as tool
 from .model import schema as schema
 
-# —— Extensions (reference-style API surface) ——
+# —— Extensions ——
 from .extension import (
     ReRanker,
     RrfReRanker,
@@ -138,7 +138,7 @@ __all__ = [
     "QwenReRanker",
 ]
 
-# Version handling (reference-style)
+# Version handling
 __version__: str
 try:
     from importlib.metadata import version

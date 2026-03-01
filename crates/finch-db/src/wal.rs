@@ -1,4 +1,4 @@
-//! Write-ahead log (WAL) for crash recovery (reference parity).
+//! Write-ahead log (WAL) for crash recovery.
 
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -137,8 +137,8 @@ impl Wal {
 
     /// Replay WAL entries from disk.
     ///
-    /// reference parity: stop on the first malformed/truncated record. This is more
-    /// conservative than "skip and continue" and matches reference's WAL behavior
+    /// stop on the first malformed/truncated record. This is more
+    /// conservative than "skip and continue" and is the safest crash-recovery posture
     /// where a corrupted record can desynchronize the stream and makes later
     /// records unsafe to interpret.
     pub(crate) fn replay(path: &Path) -> ZResult<Vec<WalEntry>> {
@@ -147,7 +147,7 @@ impl Wal {
         }
         if looks_like_binary_wal(path) {
             let mut reader = WalRecordFileReader::open(path.to_path_buf())?;
-            // reference parity: prepare_for_read validates header and positions cursor.
+            // prepare_for_read validates header and positions cursor.
             if let Err(e) = reader.prepare_for_read() {
                 tracing::warn!("failed to prepare binary WAL for replay: {}", e);
                 return Ok(Vec::new());

@@ -222,7 +222,7 @@ fn to_pb_segment_meta(seg: &SegmentMeta) -> pb::SegmentMeta {
         seg.persisted_blocks.iter().map(to_pb_block_meta).collect();
 
     let has_scalar_block = persisted_blocks.iter().any(|b| b.block_type == BT_SCALAR);
-    // reference parity: doc_id ranges are allowed to start at 0, so we must not treat
+    // doc_id ranges are allowed to start at 0, so we must not treat
     // `min_doc_id == 0` as “missing stats”. Inject a synthetic scalar block
     // whenever any denormalized segment stats are present.
     let has_stats = seg.doc_count != 0 || seg.min_doc_id != 0 || seg.max_doc_id != 0;
@@ -299,9 +299,9 @@ fn from_pb_field_index(index: pb::IndexParams, field_data_type: u32) -> Option<F
         pb::index_params::Params::Hnsw(p) => {
             let (metric, quantize) = from_pb_base(p.base);
             let m = i32_to_u32_nonneg(p.m);
-            // reference parity: Finch's HNSW uses `scaling_factor` as a derived parameter that
-            // defaults to `m`. Protobuf manifests do not persist scaling_factor (reference doesn't
-            // have it), so on decode we must recompute the derived value from `m` to avoid
+            // Finch's HNSW uses `scaling_factor` as a derived parameter that
+            // defaults to `m`. Protobuf manifests do not persist scaling_factor,
+            // so on decode we must recompute the derived value from `m` to avoid
             // reopen-time mismatches.
             let scaling_factor = if m != 0 { m } else { 50 };
             let v = HnswIndexParams {

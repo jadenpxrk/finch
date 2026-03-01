@@ -59,7 +59,7 @@ pub fn parse_filter(sql: &str) -> ZResult<FilterExpr> {
     let stmt = format!("SELECT * FROM t WHERE {}", normalized_sql);
     let dialect = MySqlDialect {};
     let ast = Parser::parse_sql(&dialect, &stmt)
-        // reference parity: syntax that can't be parsed by reference is surfaced as a syntax error;
+        // syntax that can't be parsed is surfaced as a syntax error;
         // avoid leaking sqlparser's dialect-specific message text.
         .map_err(|_| Status::invalid_argument("syntax error"))?;
 
@@ -78,7 +78,7 @@ pub fn parse_filter(sql: &str) -> ZResult<FilterExpr> {
     Ok(FilterExpr::AlwaysTrue)
 }
 
-/// reference dialect parity: reject syntax that sqlparser accepts but reference's lexer/parser does not.
+/// Reject syntax that sqlparser accepts but is not supported by Finch's SQL dialect.
 fn reject_unsupported_syntax(sql: &str) -> ZResult<()> {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     enum Mode {
@@ -98,13 +98,13 @@ fn reject_unsupported_syntax(sql: &str) -> ZResult<()> {
         match mode {
             Mode::Normal => match c {
                 '-' => {
-                    // reference lexer parity: `--` starts a single-line comment and must be ignored.
+                    // `--` starts a single-line comment and must be ignored.
                     if i + 1 < chars.len() && chars[i + 1] == '-' {
                         mode = Mode::LineComment;
                         i += 2;
                         continue;
                     }
-                    // reference dialect parity: '-' is only valid inside identifiers (REGULAR_ID includes '-')
+                    // '-' is only valid inside identifiers (REGULAR_ID includes '-')
                     // or as part of a numeric token (`-1`, `-1.2`, `-1e-3`). The parser grammar does
                     // not accept a standalone MINUS_SIGN token, so `- 1` / `-(1)` are syntax errors.
                     if square_depth == 0 {
@@ -116,7 +116,7 @@ fn reject_unsupported_syntax(sql: &str) -> ZResult<()> {
                     }
                 }
                 '/' => {
-                    // reference lexer parity: `/* ... */` is a multi-line comment and must be ignored.
+                    // `/* ... */` is a multi-line comment and must be ignored.
                     if i + 1 < chars.len() && chars[i + 1] == '*' {
                         mode = Mode::BlockComment;
                         i += 2;
@@ -145,7 +145,7 @@ fn reject_unsupported_syntax(sql: &str) -> ZResult<()> {
                     return Err(Status::invalid_argument("syntax error"));
                 }
                 '+' => {
-                    // reference dialect parity: `+` is not an operator in filters; the only valid
+                    // `+` is not an operator in filters; the only valid
                     // use is as part of an exponent token (e.g. `1e+3`).
                     let is_exponent_plus = i >= 2
                         && matches!(chars[i - 1], 'e' | 'E')
@@ -165,7 +165,7 @@ fn reject_unsupported_syntax(sql: &str) -> ZResult<()> {
                     }
                 }
                 _ => {
-                    // reference dialect parity: CONTAIN_* is an infix operator, not a function call.
+                    // CONTAIN_* is an infix operator, not a function call.
                     // Reject `contain_any(...)` / `contain_all(...)` in user input.
                     if c.is_ascii_alphabetic() || c == '_' {
                         let start = i;
@@ -178,7 +178,7 @@ fn reject_unsupported_syntax(sql: &str) -> ZResult<()> {
                         let word: String = chars[start..end].iter().collect();
                         let word = word.to_ascii_lowercase();
                         if word == "in" {
-                            // reference grammar parity: `IN ()` is a syntax error.
+                            // `IN ()` is a syntax error.
                             // (in_value_expr_list is non-empty; sqlparser may accept empty lists.)
                             let mut k = end;
                             while k < chars.len() && chars[k].is_ascii_whitespace() {
@@ -213,7 +213,7 @@ fn reject_unsupported_syntax(sql: &str) -> ZResult<()> {
                                     Some(ch) if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
                                 );
                                 if looks_like_infix {
-                                    // Infix operator form is supported by reference; Finch rewrites it later.
+                                    // Infix operator form supported; Finch rewrites it later.
                                     i = end;
                                     continue;
                                 }
@@ -233,7 +233,7 @@ fn reject_unsupported_syntax(sql: &str) -> ZResult<()> {
                     continue;
                 }
                 if c == '\'' {
-                    // reference lexer parity: string literals only support backslash escapes
+                    // string literals only support backslash escapes
                     // (SQUOTA_STRING does not accept SQL-standard `''`).
                     if i + 1 < chars.len() && chars[i + 1] == '\'' {
                         return Err(Status::invalid_argument("syntax error"));
@@ -247,7 +247,7 @@ fn reject_unsupported_syntax(sql: &str) -> ZResult<()> {
                     continue;
                 }
                 if c == '"' {
-                    // reference lexer parity: string literals only support backslash escapes
+                    // string literals only support backslash escapes
                     // (DQUOTA_STRING does not accept SQL-standard `""`).
                     if i + 1 < chars.len() && chars[i + 1] == '"' {
                         return Err(Status::invalid_argument("syntax error"));
@@ -271,7 +271,7 @@ fn reject_unsupported_syntax(sql: &str) -> ZResult<()> {
         i += 1;
     }
 
-    // reference lexer parity: unterminated tokens are lexer errors. Surface them
+    // unterminated tokens are lexer errors. Surface them
     // as a stable `syntax error` rather than depending on sqlparser behavior.
     match mode {
         Mode::Normal | Mode::LineComment => Ok(()),
@@ -322,7 +322,7 @@ fn rewrite_contain_ops(input: &str) -> String {
     .to_string()
 }
 
-/// reference parity: allow "loose" field identifiers in filters (not strict SQL identifiers),
+/// allow "loose" field identifiers in filters (not strict SQL identifiers),
 /// notably leading digits and `-` (dash) characters.
 ///
 /// sqlparser parses these as arithmetic unless quoted, so we normalize them to
@@ -341,12 +341,12 @@ fn normalize_reference_identifier_quoting(sql: &str) -> String {
     }
 
     fn scan_reference_numeric_token(chars: &[char], start: usize) -> Option<usize> {
-        // reference token parity (SQLLexer.g4):
+        // tokenizer (SQLLexer.g4):
         // - INTEGER: MINUS_SIGN? UNSIGNED_INTEGER
         // - FLOAT:   MINUS_SIGN? FLOAT_FRAGMENT ('E' ('+'|'-')? (FLOAT_FRAGMENT | UNSIGNED_INTEGER_FRAGMENT))? ('D' | 'F')?
         //
         // Important: REGULAR_ID also matches digits/letters/'_'/'-' and wins on *longer match*.
-        // To match reference's lexer behavior, only treat `start..end` as numeric if the token is not
+        // Only treat `start..end` as numeric if the token is not
         // immediately followed by a REGULAR_ID character.
 
         fn is_regular_id_char(c: char) -> bool {
@@ -438,7 +438,7 @@ fn normalize_reference_identifier_quoting(sql: &str) -> String {
             // Integer tokens cannot contain exponent/suffix/dot; we've already excluded dot/exp/suffix.
         }
 
-        // Boundary: if followed by REGULAR_ID char, reference would have lexed the whole thing as REGULAR_ID.
+        // Boundary: if followed by REGULAR_ID char, lexed as REGULAR_ID.
         if i < chars.len() && is_regular_id_char(chars[i]) {
             return None;
         }
@@ -447,8 +447,8 @@ fn normalize_reference_identifier_quoting(sql: &str) -> String {
     }
 
     fn is_reference_keyword_ident(token: &str) -> bool {
-        // reference's SQL lexer/parser allows SQL keywords to be used as identifiers
-        // (see `regular_id` alternatives in reference's SQLParser.g4). sqlparser does
+        // SQL keywords can be used as identifiers
+        // (see .regular_id. alternatives in SQLParser.g4). sqlparser does
         // not, so we selectively quote these only when they appear in identifier
         // positions (LHS of relation expr, or function-arg identifiers).
         matches!(
@@ -676,10 +676,10 @@ fn normalize_reference_identifier_quoting(sql: &str) -> String {
     out
 }
 
-/// reference parity: allow C-style escaping for quotes inside SQL string literals:
+/// allow C-style escaping for quotes inside SQL string literals:
 /// - in single-quoted strings: `\'` is treated as a literal `'` (rewritten as `''`)
 /// - in double-quoted strings: `\"` is treated as a literal `"` and the string is
-///   normalized to a single-quoted SQL string (reference accepts `"`-quoted strings)
+///   normalized to a single-quoted SQL string (double-quoted strings are also supported)
 ///
 /// Other backslash sequences (notably `\%` / `\_` for LIKE) are preserved.
 fn normalize_reference_string_escapes(sql: &str) -> String {
@@ -706,7 +706,7 @@ fn normalize_reference_string_escapes(sql: &str) -> String {
                     continue;
                 }
                 if c == '"' {
-                    // reference parity: treat `"`-quoted strings as string literals, but normalize to
+                    // treat `"`-quoted strings as string literals, but normalize to
                     // single quotes so sqlparser's GenericDialect can parse them as values.
                     out.push('\'');
                     mode = Mode::DoubleToSingle;
@@ -724,11 +724,11 @@ fn normalize_reference_string_escapes(sql: &str) -> String {
                         i += 2;
                         continue;
                     }
-                    // reference parity: preserve backslashes in string values (except for explicit quote escapes).
+                    // preserve backslashes in string values (except for explicit quote escapes).
                     // MySqlDialect will unescape backslashes in string literals, so emit `\\` to keep a
                     // literal `\` in the parsed value.
                     if i + 1 < chars.len() && chars[i + 1] == '"' {
-                        // Allow \" -> " (reference parity; used in tests).
+                        // Allow \" -> " (also used in tests).
                         out.push('\\');
                     } else {
                         out.push('\\');
@@ -761,7 +761,7 @@ fn normalize_reference_string_escapes(sql: &str) -> String {
                         continue;
                     }
                     if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                        // Treat `\'` as a literal `'` in the source (reference parity), but escape it
+                        // Treat `\'` as a literal `'` in the source but escape it
                         // for SQL single-quoted output.
                         out.push('\'');
                         out.push('\'');
@@ -803,12 +803,12 @@ fn normalize_reference_string_escapes(sql: &str) -> String {
     out
 }
 
-/// reference parity: apply analyzer-style rewrites/simplifications after schema
+/// apply analyzer-style rewrites/simplifications after schema
 /// validation.
 ///
 /// Important: call this *after* `validate_filter_expr()` so we don't erase field
 /// references that validation depends on.
-pub fn rewrite_for_parity(expr: FilterExpr) -> FilterExpr {
+pub fn rewrite_expressions(expr: FilterExpr) -> FilterExpr {
     fn simplify_not(inner: FilterExpr) -> FilterExpr {
         match inner {
             FilterExpr::AlwaysTrue => FilterExpr::AlwaysFalse,
@@ -853,11 +853,11 @@ pub fn rewrite_for_parity(expr: FilterExpr) -> FilterExpr {
         }
     }
 
-    /// reference parity (EqualOrRewriteRule): rewrite sequences of `field = v` or
+    /// (EqualOrRewriteRule): rewrite sequences of `field = v` or
     /// `field != v` under OR into `IN` / `NOT IN` forms.
     ///
     /// This is implemented as a *top-level OR flatten + single sequential pass*
-    /// to match reference's DFS behavior across nested OR nodes.
+    /// Uses DFS traversal across nested OR nodes.
     fn rewrite_eq_or(expr: FilterExpr) -> FilterExpr {
         fn push_unique(dst: &mut Vec<Value>, v: &Value) {
             if !dst.contains(v) {
@@ -879,7 +879,7 @@ pub fn rewrite_for_parity(expr: FilterExpr) -> FilterExpr {
                     }
                     _ => {
                         out.push(term);
-                        // reference behavior: do not reset accumulator for non =/!= nodes.
+                        // do not reset accumulator for non =/!= nodes.
                         continue;
                     }
                 };
@@ -965,7 +965,7 @@ pub fn rewrite_for_parity(expr: FilterExpr) -> FilterExpr {
             ),
             FilterExpr::Not(inner) => {
                 match *inner {
-                    // reference parity (ContainRewriteRule):
+                    // (ContainRewriteRule):
                     // `not contain_all ()` evaluates to false
                     FilterExpr::ContainAll { values, .. } if values.is_empty() => FilterExpr::AlwaysFalse,
                     // `not contain_any ()` rewrites to `is not null`
@@ -973,9 +973,9 @@ pub fn rewrite_for_parity(expr: FilterExpr) -> FilterExpr {
                     other => simplify_not(rewrite_contain_and_simplify(other)),
                 }
             }
-            // reference parity (ContainRewriteRule): `contain_any()` evaluates to false.
+            // (ContainRewriteRule): `contain_any()` evaluates to false.
             FilterExpr::ContainAny { values, .. } if values.is_empty() => FilterExpr::AlwaysFalse,
-            // reference parity (ContainRewriteRule): `contain_all()` rewrites to `is not null`.
+            // (ContainRewriteRule): `contain_all()` rewrites to `is not null`.
             FilterExpr::ContainAll { field, values } if values.is_empty() => FilterExpr::IsNotNull(field),
             other => other,
         }
@@ -1040,7 +1040,7 @@ fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
     match expr {
         Expr::BinaryOp { left, op, right } => convert_binary_op(left, op, right),
         Expr::UnaryOp { op: UnaryOperator::Not, expr } => {
-            // reference parity: the SQL dialect used by reference does not support a general
+            // the SQL dialect does not support a general
             // unary `NOT` operator; negation is only supported via:
             // - `NOT IN`
             // - `NOT CONTAIN_*`
@@ -1063,7 +1063,7 @@ fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
         }
         Expr::IsNull(e) => {
             let Expr::Identifier(_) = e.as_ref() else {
-                // reference dialect only permits `ID IS NULL`.
+                // only permits `ID IS NULL`.
                 return Err(Status::invalid_argument("syntax error"));
             };
             let field = extract_field_name(e)?;
@@ -1071,7 +1071,7 @@ fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
         }
         Expr::IsNotNull(e) => {
             let Expr::Identifier(_) = e.as_ref() else {
-                // reference dialect only permits `ID IS NOT NULL`.
+                // only permits `ID IS NOT NULL`.
                 return Err(Status::invalid_argument("syntax error"));
             };
             let field = extract_field_name(e)?;
@@ -1079,11 +1079,11 @@ fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
         }
         Expr::Like { expr, pattern, negated, .. } => {
             if *negated {
-                // reference parity: upstream grammar does not support `NOT LIKE`.
+                // upstream grammar does not support `NOT LIKE`.
                 return Err(Status::invalid_argument("syntax error"));
             }
             let Expr::Identifier(_) = expr.as_ref() else {
-                // reference parity: treat non-identifier LIKE operands as syntax errors.
+                // treat non-identifier LIKE operands as syntax errors.
                 // Example: `array_length(tags) like '%'`.
                 return Err(Status::invalid_argument("syntax error"));
             };
@@ -1103,12 +1103,12 @@ fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
         }
         Expr::InList { expr, list, negated } => {
             let Expr::Identifier(_) = expr.as_ref() else {
-                // reference dialect only permits `ID [NOT] IN (...)`.
+                // only permits `ID [NOT] IN (...)`.
                 return Err(Status::invalid_argument("syntax error"));
             };
             let field = extract_field_name(expr)?;
-            const MAX_IN_LIST_LEN: usize = 20_000; // reference parity: MAX_IN_LIST_LEN
-            // reference grammar parity: `IN ()` is a syntax error (in_value_expr_list is non-empty).
+            const MAX_IN_LIST_LEN: usize = 20_000; // MAX_IN_LIST_LEN
+            // `IN ()` is a syntax error (in_value_expr_list is non-empty).
             if list.is_empty() {
                 return Err(Status::invalid_argument("syntax error"));
             }
@@ -1185,7 +1185,7 @@ fn try_extract_array_length_field(expr: &Expr) -> ZResult<Option<String>> {
         ));
     };
     let Expr::Identifier(_) = inner else {
-        // reference parity: include the stable prefix, but avoid leaking a sqlparser AST debug dump.
+        // include the stable prefix, but avoid leaking a sqlparser AST debug dump.
         return Err(Status::invalid_argument(
             "array_length function argument must be a field name",
         ));
@@ -1194,7 +1194,7 @@ fn try_extract_array_length_field(expr: &Expr) -> ZResult<Option<String>> {
 }
 
 fn parse_array_length_rhs_u32(expr: &Expr) -> Option<u32> {
-    // reference parity: array_length RHS must be an integer literal token.
+    // array_length RHS must be an integer literal token.
     // Treat everything else (floats, functions, identifiers, negative numbers) as invalid.
     match expr {
         Expr::Value(SqlValue::Number(raw, _)) => {
@@ -1211,7 +1211,7 @@ fn parse_array_length_rhs_u32(expr: &Expr) -> Option<u32> {
 }
 
 fn compare_expr(left: &Expr, right: &Expr, op: CompareOp) -> ZResult<FilterExpr> {
-    // reference grammar parity: parentheses are only valid around whole sub-expressions
+    // parentheses are only valid around whole sub-expressions
     // (`(a = 1) AND (b = 2)`), not around identifiers/values inside relation exprs.
     if matches!(left, Expr::Nested(_)) || matches!(right, Expr::Nested(_)) {
         return Err(Status::invalid_argument("syntax error"));
@@ -1220,7 +1220,7 @@ fn compare_expr(left: &Expr, right: &Expr, op: CompareOp) -> ZResult<FilterExpr>
     // array_length(field) op <int>
     if let Some(field) = try_extract_array_length_field(left)? {
         let Some(len) = parse_array_length_rhs_u32(right) else {
-            // reference parity: `QueryInfoTest.ArrayLengthInvalidArgument`
+            // `QueryInfoTest.ArrayLengthInvalidArgument`
             return Err(Status::invalid_argument(
                 "array_length right side only support integer",
             ));
@@ -1228,7 +1228,7 @@ fn compare_expr(left: &Expr, right: &Expr, op: CompareOp) -> ZResult<FilterExpr>
         return Ok(FilterExpr::ArrayLengthCompare { field, op, len });
     }
 
-    // reference grammar parity: relation expr LHS is either a bare identifier or a function call.
+    // relation expr LHS is either a bare identifier or a function call.
     let field = match left {
         Expr::Identifier(id) => id.value.clone(),
         Expr::Function(func) => {
@@ -1255,7 +1255,7 @@ fn compare_expr(left: &Expr, right: &Expr, op: CompareOp) -> ZResult<FilterExpr>
             op: UnaryOperator::Minus,
             expr,
         } => {
-            // reference parity: numeric tokens can include a leading '-' (INTEGER/FLOAT). sqlparser
+            // numeric tokens can include a leading '-' (INTEGER/FLOAT). sqlparser
             // represents `-1` as a unary op, so accept `-(number)` as a numeric literal.
             let Expr::Value(SqlValue::Number(_, _)) = expr.as_ref() else {
                 return Err(Status::invalid_argument("syntax error"));
@@ -1272,9 +1272,9 @@ fn compare_expr(left: &Expr, right: &Expr, op: CompareOp) -> ZResult<FilterExpr>
 fn extract_field_name(expr: &Expr) -> ZResult<String> {
     match expr {
         Expr::Identifier(id) => {
-            // reference dialect: identifiers cannot contain '.' (dot) characters.
+            // identifiers cannot contain '.' (dot) characters.
             // Dots must not be permitted even if sqlparser treats them as a single
-            // identifier (e.g. backtick-quoted) because reference has no identifier-quoting.
+            // identifier (e.g. backtick-quoted) because the dialect has no identifier-quoting.
             if id.value.contains('.') {
                 return Err(Status::invalid_argument("syntax error"));
             }
@@ -1288,7 +1288,7 @@ fn convert_value(expr: &Expr) -> ZResult<Value> {
     match expr {
         Expr::Value(v) => match v {
             SqlValue::Number(n, _) => {
-                // reference lexer parity:
+                // lexer:
                 // - INT tokens: digits with optional leading '-'
                 // - FLOAT tokens: decimal and/or scientific notation, optionally suffixed with 'D'/'F'
                 let is_float = n.contains('.') || n.contains('e') || n.contains('E')
@@ -1313,12 +1313,12 @@ fn convert_value(expr: &Expr) -> ZResult<Value> {
                 }
             }
             SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => {
-                // reference parity: treat \" and \' inside SQL strings as escaped quotes.
+                // treat \" and \' inside SQL strings as escaped quotes.
                 let s = s.replace("\\\"", "\"").replace("\\'", "'");
                 Ok(Value::String(s))
             }
             SqlValue::Boolean(b) => Ok(Value::Bool(*b)),
-            // reference grammar parity: NULL is not a constant in relation expressions; only
+            // NULL is not a constant in relation expressions; only
             // `IS NULL` / `IS NOT NULL` are supported for NULL checks.
             SqlValue::Null => Err(Status::invalid_argument("syntax error")),
             _ => Err(Status::invalid_argument(format!("unsupported value type: {:?}", v))),
@@ -1335,7 +1335,7 @@ fn convert_value(expr: &Expr) -> ZResult<Value> {
 }
 
 fn like_pattern_to_filter_expr(field: String, pattern: String) -> FilterExpr {
-    // reference parity: treat `\` as an escape inside LIKE patterns (notably for `\%` / `\_`).
+    // treat `\` as an escape inside LIKE patterns (notably for `\%` / `\_`).
     fn scan_unescaped_wildcards(pat: &str) -> (Vec<usize>, Vec<usize>) {
         let bytes = pat.as_bytes();
         let mut percents: Vec<usize> = Vec::new();
@@ -1410,8 +1410,8 @@ fn like_pattern_to_filter_expr(field: String, pattern: String) -> FilterExpr {
 }
 
 pub fn validate_filter_expr(filter: &FilterExpr, schema: &CollectionSchema) -> ZResult<()> {
-    const MAX_ARRAY_FIELD_LEN: usize = 32; // reference parity: MAX_ARRAY_FIELD_LEN
-    const MAX_IN_LIST_LEN: usize = 20_000; // reference parity: MAX_IN_LIST_LEN
+    const MAX_ARRAY_FIELD_LEN: usize = 32; // MAX_ARRAY_FIELD_LEN
+    const MAX_IN_LIST_LEN: usize = 20_000; // MAX_IN_LIST_LEN
     match filter {
         FilterExpr::AlwaysTrue | FilterExpr::AlwaysFalse => Ok(()),
         FilterExpr::And(a, b) | FilterExpr::Or(a, b) => {
@@ -1423,7 +1423,7 @@ pub fn validate_filter_expr(filter: &FilterExpr, schema: &CollectionSchema) -> Z
             require_field_dtype(schema, field).map(|_| ())
         }
         FilterExpr::ArrayLengthCompare { field, .. } => {
-            // reference parity: SearchCondCheckWalker::array_length_func_check(...)
+            // SearchCondCheckWalker::array_length_func_check(...)
             let Some(fs) = schema.get_field(field) else {
                 return Err(Status::invalid_argument(format!(
                     "array_length argument not found in schema, with {}",
@@ -1513,7 +1513,7 @@ pub fn validate_filter_expr(filter: &FilterExpr, schema: &CollectionSchema) -> Z
             if dt == DataType::Bool
                 && !matches!(op, CompareOp::Equal | CompareOp::NotEqual)
             {
-                // reference parity: SearchCondCheckWalker bool operator check.
+                // SearchCondCheckWalker bool operator check.
                 return Err(Status::invalid_argument("bool type only support EQ and NQ"));
             }
             Ok(())
@@ -1545,7 +1545,7 @@ pub fn validate_filter_expr(filter: &FilterExpr, schema: &CollectionSchema) -> Z
                     MAX_IN_LIST_LEN
                 )));
             }
-            // reference parity: list-values only support string/numeric/bool, not BINARY.
+            // list-values only support string/numeric/bool, not BINARY.
             if matches!(dt, DataType::Binary | DataType::Bytes) {
                 return Err(Status::invalid_argument(format!(
                     "invalid filter: type mismatch for field '{}'",
@@ -1601,7 +1601,7 @@ fn array_element_type(dt: DataType) -> Option<DataType> {
 }
 
 fn is_value_compatible_for_field(dtype: DataType, value: &Value) -> bool {
-    // reference parity: NULL constants are only valid via `IS NULL` / `IS NOT NULL`.
+    // NULL constants are only valid via `IS NULL` / `IS NOT NULL`.
     if matches!(value, Value::Null) {
         return false;
     }
@@ -1615,10 +1615,10 @@ fn is_value_compatible_for_field(dtype: DataType, value: &Value) -> bool {
     match dtype {
         D::String => matches!(value, Value::String(_)),
         D::Bool => matches!(value, Value::Bool(_)),
-        // reference parity: BINARY uses string literals in the SQL dialect (treated as raw bytes).
+        // BINARY uses string literals in the SQL dialect (treated as raw bytes).
         D::Bytes | D::Binary => matches!(value, Value::Bytes(_) | Value::String(_)),
 
-        // reference parity: integer fields only accept integer literals (not floats).
+        // integer fields only accept integer literals (not floats).
         D::Int8 => match value {
             Value::I64(v) => *v >= i8::MIN as i64 && *v <= i8::MAX as i64,
             Value::I32(v) => *v >= i8::MIN as i32 && *v <= i8::MAX as i32,
@@ -1679,7 +1679,7 @@ fn is_value_compatible_for_field(dtype: DataType, value: &Value) -> bool {
             _ => false,
         },
 
-        // reference parity: float fields accept INT or FLOAT literals.
+        // float fields accept INT or FLOAT literals.
         D::Float16 | D::Float32 => match value {
             Value::I64(_) | Value::I32(_) | Value::I16(_) | Value::I8(_) => true,
             Value::F64(v) => v.is_finite() && *v >= f32::MIN as f64 && *v <= f32::MAX as f64,
@@ -1718,7 +1718,7 @@ pub fn count_filter_terms(expr: &FilterExpr) -> usize {
 }
 
 pub fn enforce_max_filter_terms(expr: &FilterExpr) -> ZResult<()> {
-    // reference parity: kMaxNumOfFilters = 4096 (SearchCondCheckWalker in query_analyzer.cc).
+    // kMaxNumOfFilters = 4096 (SearchCondCheckWalker in query_analyzer.cc).
     const MAX_NUM_FILTERS: usize = 4096;
     let n = count_filter_terms(expr);
     if n > MAX_NUM_FILTERS {
@@ -1776,14 +1776,14 @@ mod tests {
     }
 
     #[test]
-    fn test_general_unary_not_is_rejected_like_reference_dialect() {
+    fn test_general_unary_not_is_rejected() {
         let err = parse_filter("NOT (age = 10)").unwrap_err();
         assert!(err.to_string().contains("syntax error"));
     }
 
     #[test]
-    fn test_keyword_identifiers_parse_in_identifier_positions_like_reference() {
-        // reference dialect allows keywords to be used as identifiers; ensure we
+    fn test_keyword_identifiers_parse_in_identifier_positions() {
+        // SQL keywords can be used as identifiers; ensure we
         // normalize them so sqlparser accepts them.
         let expr = parse_filter("or = 1").unwrap();
         assert!(matches!(expr, FilterExpr::Compare { field, op: CompareOp::Equal, .. } if field == "or"));
@@ -1831,7 +1831,7 @@ mod tests {
 
     #[test]
     fn test_parse_double_quoted_string_literals_are_accepted() {
-        // reference accepts "..." as string literals; normalize_reference_string_escapes rewrites them so
+        // normalize_reference_string_escapes rewrites them so
         // sqlparser can parse under GenericDialect.
         let expr = parse_filter(r#"name IN ("user_1", "user_2")"#).unwrap();
         match expr {
@@ -1872,22 +1872,22 @@ mod tests {
 
     #[test]
     fn test_rewrite_contain_empty_list_matches_reference_semantics() {
-        let expr = rewrite_for_parity(parse_filter("tags contain_any ()").unwrap());
+        let expr = rewrite_expressions(parse_filter("tags contain_any ()").unwrap());
         assert!(matches!(expr, FilterExpr::AlwaysFalse));
 
-        let expr = rewrite_for_parity(parse_filter("tags contain_all ()").unwrap());
+        let expr = rewrite_expressions(parse_filter("tags contain_all ()").unwrap());
         assert!(matches!(expr, FilterExpr::IsNotNull(field) if field == "tags"));
 
-        let expr = rewrite_for_parity(parse_filter("tags NOT CONTAIN_ANY ()").unwrap());
+        let expr = rewrite_expressions(parse_filter("tags NOT CONTAIN_ANY ()").unwrap());
         assert!(matches!(expr, FilterExpr::IsNotNull(field) if field == "tags"));
 
-        let expr = rewrite_for_parity(parse_filter("tags NOT CONTAIN_ALL ()").unwrap());
+        let expr = rewrite_expressions(parse_filter("tags NOT CONTAIN_ALL ()").unwrap());
         assert!(matches!(expr, FilterExpr::AlwaysFalse));
     }
 
     #[test]
     fn test_rewrite_eq_or_becomes_in_list() {
-        let expr = rewrite_for_parity(parse_filter("age = 10 OR age = 20").unwrap());
+        let expr = rewrite_expressions(parse_filter("age = 10 OR age = 20").unwrap());
         assert!(matches!(
             expr,
             FilterExpr::InList { field, values, negated: false }
@@ -1897,7 +1897,7 @@ mod tests {
 
     #[test]
     fn test_rewrite_ne_or_becomes_not_in_list() {
-        let expr = rewrite_for_parity(parse_filter("age != 10 OR age != 20").unwrap());
+        let expr = rewrite_expressions(parse_filter("age != 10 OR age != 20").unwrap());
         assert!(matches!(
             expr,
             FilterExpr::InList { field, values, negated: true }
@@ -1907,8 +1907,8 @@ mod tests {
 
     #[test]
     fn test_rewrite_eq_and_ne_or_becomes_or_of_lists() {
-        let expr = rewrite_for_parity(parse_filter("age != 10 OR age != 20 OR age = 30 OR age = 40").unwrap());
-        // Order matters (reference-style): NOT IN list first, then IN list.
+        let expr = rewrite_expressions(parse_filter("age != 10 OR age != 20 OR age = 30 OR age = 40").unwrap());
+        // Order matters: NOT IN list first, then IN list.
         assert!(matches!(
             expr,
             FilterExpr::Or(a, b)
@@ -1919,14 +1919,14 @@ mod tests {
 
     #[test]
     fn test_rewrite_does_not_merge_preexisting_in() {
-        let expr = rewrite_for_parity(parse_filter("age IN (10, 20) OR age = 30").unwrap());
+        let expr = rewrite_expressions(parse_filter("age IN (10, 20) OR age = 30").unwrap());
         assert!(matches!(expr, FilterExpr::Or(_, _)));
     }
 
     #[test]
-    fn test_rewrite_mixed_or_and_matches_reference_examples() {
-        // reference simple_rewriter_test: "gender =1 and age = 10 or age = 20 or age = 30 or age = 40"
-        let expr = rewrite_for_parity(parse_filter("gender = 1 AND age = 10 OR age = 20 OR age = 30 OR age = 40").unwrap());
+    fn test_rewrite_mixed_or_and() {
+        // simple_rewriter_test: "gender =1 and age = 10 or age = 20 or age = 30 or age = 40"
+        let expr = rewrite_expressions(parse_filter("gender = 1 AND age = 10 OR age = 20 OR age = 30 OR age = 40").unwrap());
         assert!(matches!(
             expr,
             FilterExpr::Or(a, b)
@@ -1934,8 +1934,8 @@ mod tests {
                 && matches!(&*b, FilterExpr::InList { field, negated: false, values } if field == "age" && values.len() == 3)
         ));
 
-        // reference simple_rewriter_test: "age = 10 or age = 20 or age = 30 or age = 40 and gender = 1"
-        let expr = rewrite_for_parity(parse_filter("age = 10 OR age = 20 OR age = 30 OR age = 40 AND gender = 1").unwrap());
+        // simple_rewriter_test: "age = 10 or age = 20 or age = 30 or age = 40 and gender = 1"
+        let expr = rewrite_expressions(parse_filter("age = 10 OR age = 20 OR age = 30 OR age = 40 AND gender = 1").unwrap());
         assert!(matches!(
             expr,
             FilterExpr::Or(a, b)
@@ -1956,9 +1956,9 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_eq_or_flattens_parenthesized_or_groups_like_reference() {
-        // reference simple_rewriter_test: parenthesized OR groups are still merged into a single IN list.
-        let expr = rewrite_for_parity(parse_filter("age = 1 OR (age = 2 OR age = 3)").unwrap());
+    fn test_rewrite_eq_or_flattens_parenthesized_or_groups() {
+        // simple_rewriter_test: parenthesized OR groups are still merged into a single IN list.
+        let expr = rewrite_expressions(parse_filter("age = 1 OR (age = 2 OR age = 3)").unwrap());
         assert!(matches!(
             expr,
             FilterExpr::InList { field, negated: false, values }
@@ -1967,17 +1967,17 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_eq_or_does_not_merge_non_consecutive_same_field_like_reference() {
-        // reference simple_rewriter_test: interleaved different-field EQ terms do not cause a non-local merge.
-        let expr = rewrite_for_parity(parse_filter("a = 1 OR b = 2 OR a = 3").unwrap());
+    fn test_rewrite_eq_or_does_not_merge_non_consecutive_same_field() {
+        // simple_rewriter_test: interleaved different-field EQ terms do not cause a non-local merge.
+        let expr = rewrite_expressions(parse_filter("a = 1 OR b = 2 OR a = 3").unwrap());
         assert!(matches!(expr, FilterExpr::Or(_, _)));
         assert!(!contains_in_list(&expr), "did not expect an IN-list rewrite: {expr:?}");
     }
 
     #[test]
-    fn test_rewrite_eq_or_merges_empty_string_literals_like_reference_user_case() {
-        // reference user case: (strAttr ='' or strAttr = 'prd') and ...
-        let expr = rewrite_for_parity(parse_filter("strAttr = '' OR strAttr = 'prd'").unwrap());
+    fn test_rewrite_eq_or_merges_empty_string_literals() {
+        // user case: (strAttr ='' or strAttr = 'prd') and ...
+        let expr = rewrite_expressions(parse_filter("strAttr = '' OR strAttr = 'prd'").unwrap());
         assert!(matches!(
             expr,
             FilterExpr::InList { field, negated: false, values }
@@ -1990,16 +1990,16 @@ mod tests {
 
     #[test]
     fn test_rewrite_eq_or_does_not_merge_mixed_eq_and_ne_like_reference() {
-        // reference NotChanged4: (a = 1 or a != 2) should not be rewritten.
-        let expr = rewrite_for_parity(parse_filter("a = 1 OR a != 2").unwrap());
+        // NotChanged4: (a = 1 or a != 2) should not be rewritten.
+        let expr = rewrite_expressions(parse_filter("a = 1 OR a != 2").unwrap());
         assert!(matches!(expr, FilterExpr::Or(_, _)));
         assert!(!contains_in_list(&expr), "did not expect an IN-list rewrite: {expr:?}");
     }
 
     #[test]
     fn test_rewrite_contain_empty_list_simplifies_away_in_or_like_reference_misc_or() {
-        // reference MiscOr: `... OR contain_any ()` simplifies away (contain_any() == false).
-        let expr = rewrite_for_parity(parse_filter("a = 1 OR a = 2 OR a = 3 OR tags contain_any ()").unwrap());
+        // MiscOr: `... OR contain_any ()` simplifies away (contain_any() == false).
+        let expr = rewrite_expressions(parse_filter("a = 1 OR a = 2 OR a = 3 OR tags contain_any ()").unwrap());
         assert!(matches!(
             expr,
             FilterExpr::InList { field, negated: false, values }
@@ -2009,8 +2009,8 @@ mod tests {
 
     #[test]
     fn test_rewrite_contain_empty_list_makes_and_unsatisfiable_like_reference_misc_and() {
-        // reference MiscAnd: `(a=... OR ...) AND contain_any()` is unsatisfiable.
-        let expr = rewrite_for_parity(parse_filter("(a = 1 OR a = 2 OR a = 3) AND tags contain_any ()").unwrap());
+        // MiscAnd: `(a=... OR ...) AND contain_any()` is unsatisfiable.
+        let expr = rewrite_expressions(parse_filter("(a = 1 OR a = 2 OR a = 3) AND tags contain_any ()").unwrap());
         assert!(matches!(expr, FilterExpr::AlwaysFalse));
     }
 
@@ -2033,7 +2033,7 @@ mod tests {
 
     #[test]
     fn test_parse_string_sql_standard_quote_doubling_is_rejected_like_reference() {
-        // reference lexer parity: only backslash escapes are supported inside strings.
+        // only backslash escapes are supported inside strings.
         // SQL-standard quote doubling (e.g. 'it''s') is not accepted by the lexer.
         let err = parse_filter("name = 'it''s'").unwrap_err();
         assert!(err.to_string().contains("syntax error"));
@@ -2044,7 +2044,7 @@ mod tests {
 
     #[test]
     fn test_parse_filter_ignores_single_line_comments_like_reference() {
-        // reference lexer parity: `-- ...` comments are ignored, and any dialect-shaper
+        // `-- ...` comments are ignored, and any dialect-shaper
         // checks must not fire on tokens that appear only inside comments.
         let expr = parse_filter("age = 1 -- this contains == and `backticks`\nAND name = 'x'")
             .unwrap();
@@ -2064,7 +2064,7 @@ mod tests {
 
     #[test]
     fn test_parse_filter_unterminated_strings_and_comments_are_rejected_like_reference() {
-        // reference lexer parity: unterminated quote/comment is a lexer error; surface as syntax error.
+        // unterminated quote/comment is a lexer error; surface as syntax error.
         let err = parse_filter("name = 'unterminated").unwrap_err();
         assert!(err.to_string().contains("syntax error"));
 

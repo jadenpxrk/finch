@@ -10,9 +10,9 @@ pub fn ip_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
-/// Scalar MIPS-L2 distance (reference's localized spherical injection, e2=0.0).
+/// Scalar MIPS-L2 distance (localized spherical injection, e2=0.0).
 ///
-/// reference computes a "Mips SphericalInjection Squared Euclidean Distance" using:
+/// Computes "Mips SphericalInjection Squared Euclidean Distance":
 /// `2 - 2 * ip(a,b) / max(||a||^2, ||b||^2)`.
 pub fn mips_l2_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut ip = 0.0f32;
@@ -39,7 +39,7 @@ pub fn cosine_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     }
     let denom = (norm_a * norm_b).sqrt();
     if denom < 1e-10 {
-        // reference parity: if either vector has zero magnitude, treat cosine distance as 0.0
+        // if either vector has zero magnitude, treat cosine distance as 0.0
         // rather than max distance.
         0.0
     } else {

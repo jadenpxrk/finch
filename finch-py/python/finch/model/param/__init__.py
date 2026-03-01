@@ -106,7 +106,7 @@ class HnswQueryParam:
         is_linear: bool = False,
         is_using_refiner: bool = False,
     ) -> QueryParam:
-        # reference parity: invalid argument types should raise a pybind11-like
+        # invalid argument types should raise a pybind11-like
         # "incompatible constructor arguments" error (tests assert substring).
         try:
             ef_i = operator.index(ef)

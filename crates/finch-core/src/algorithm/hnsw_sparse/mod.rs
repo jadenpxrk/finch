@@ -363,14 +363,14 @@ impl HnswSparseBuilder {
         });
     }
 
-    fn select_neighbors_parity(&self, candidates: &[(f32, u32)], max_neighbor_cnt: usize, prune_cnt: usize, out: &mut Vec<u32>) {
+    fn select_neighbors_heuristic(&self, candidates: &[(f32, u32)], max_neighbor_cnt: usize, prune_cnt: usize, out: &mut Vec<u32>) {
         out.clear();
         out.reserve(max_neighbor_cnt);
 
-        // reference parity: when the candidate set is small enough, no diversity
+        // when the candidate set is small enough, no diversity
         // pruning is applied; the neighbor list becomes the nearest-N list.
         //
-        // In reference HnswSparseAlgorithm::update_neighbors:
+        // Algorithm: update_neighbors:
         // - if candidates <= prune_cnt AND <= max_neighbor_cnt: keep all.
         if candidates.len() <= prune_cnt && candidates.len() <= max_neighbor_cnt {
             for &(_dist_to_query, cand) in candidates.iter() {
@@ -391,7 +391,7 @@ impl HnswSparseBuilder {
             for &s in out.iter() {
                 let s_vec = &self.vectors[s as usize];
                 let d = sparse_neg_ip(cand_vec, s_vec);
-                // reference parity: reject ties (<=), not just strict-improvement.
+                // reject ties (<=), not just strict-improvement.
                 if d <= dist_to_query {
                     ok = false;
                     break;
@@ -415,7 +415,7 @@ impl HnswSparseBuilder {
     }
 
     fn add_backlink(&mut self, node: u32, level: usize, new_node: u32, max_m: usize, scratch: &mut BuilderScratch) {
-        // reference parity: backlink insertion only triggers pruning when the
+        // backlink insertion only triggers pruning when the
         // neighbor list is already full. Otherwise, the new backlink is simply
         // appended (first empty slot).
         if self.get_neighbors(node, level).iter().any(|&x| x == u32::MAX) {
@@ -447,9 +447,9 @@ impl HnswSparseBuilder {
         });
 
         scratch.backlink_selected.clear();
-        // reference parity: reverse_update_neighbors always uses the diversity prune
+        // reverse_update_neighbors always uses the diversity prune
         // step when the list is full (no prune_cnt bypass here).
-        self.select_neighbors_parity(&scratch.backlink_scored, max_m, 0, &mut scratch.backlink_selected);
+        self.select_neighbors_heuristic(&scratch.backlink_scored, max_m, 0, &mut scratch.backlink_selected);
         self.set_neighbors(node, level, &scratch.backlink_selected);
     }
 
@@ -530,7 +530,7 @@ impl HnswSparseBuilder {
             let next_ep = scratch.out.first().map(|(_, id)| *id);
 
             scratch.selected.clear();
-            self.select_neighbors_parity(
+            self.select_neighbors_heuristic(
                 &scratch.out,
                 if lv == 0 { m * 2 } else { m },
                 m,
@@ -658,7 +658,7 @@ mod builder_pruning_tests {
 
     #[test]
     fn backlink_inserts_when_slot_available_even_if_prune_would_reject() {
-        // Build a tiny, deterministic state that triggers the reference behavior:
+        // Build a tiny, deterministic state:
         // - backlink insertion does NOT prune unless the neighbor list is full.
         //
         // We construct a case where the diversity heuristic would reject `C`
@@ -701,9 +701,9 @@ mod builder_pruning_tests {
     }
 
     #[test]
-    fn pruning_rejects_ties_like_reference() {
+    fn pruning_rejects_ties() {
         // Construct a tie case where the candidate is exactly as close to a
-        // selected neighbor as it is to the query. reference rejects ties (<=).
+        // selected neighbor as it is to the query. Ties are rejected (<=).
         let params = HnswIndexParams {
             m: 1,
             ef_construction: 8,
@@ -727,7 +727,7 @@ mod builder_pruning_tests {
 
         // Force pruning path by setting prune_cnt < candidates.len().
         let mut out = Vec::new();
-        b.select_neighbors_parity(&candidates, 2, 1, &mut out);
+        b.select_neighbors_heuristic(&candidates, 2, 1, &mut out);
 
         assert_eq!(out, vec![1], "expected tie to be rejected; only the first neighbor should remain");
     }
@@ -1171,7 +1171,7 @@ impl HnswSparseSearcher {
             for (dist, node) in scratch.out.iter().copied() {
                 let key = self.keys.as_slice()[node as usize];
                 if filter.map(|f| f.is_valid(key)).unwrap_or(true) {
-                    // reference parity: return distance-like scores (negative inner product).
+                    // return distance-like scores (negative inner product).
                     heap.push(dist, key);
                 }
             }

@@ -105,7 +105,7 @@ fn tokenize(s: &str) -> ZResult<Vec<Token>> {
                     i += 1;
                     while i < chars.len() {
                         let c2 = chars[i];
-                        // reference parity: DDL arithmetic expression identifiers do not accept '-'.
+                        // DDL arithmetic expression identifiers do not accept '-'.
                         if c2.is_ascii_alphanumeric() || c2 == '_' {
                             i += 1;
                         } else {
@@ -153,7 +153,7 @@ impl Parser {
             Token::Number(v) => Expr::Number(v),
             Token::Ident(s) => Expr::Column(s),
             Token::Plus => {
-                // reference parity: unary plus is allowed.
+                // unary plus is allowed.
                 let rhs = self.parse_expr(10)?;
                 rhs
             }

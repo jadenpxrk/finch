@@ -166,7 +166,7 @@ impl HnswBuilder {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or_else(|| dim.min(128))
             .min(dim);
-        // reference parity: align the in-memory vector stride and avoid 1024-byte
+        // align the in-memory vector stride and avoid 1024-byte
         // multiples which can cause severe cache conflict slowdowns (notably at
         // 1536-dim f32 = 6144 bytes).
         let vec_stride_floats = aligned_vector_stride_floats(dim);
@@ -202,7 +202,7 @@ impl HnswBuilder {
     fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
         match self.metric_type {
             MetricType::InnerProduct => -simd::ip_f32(a, b),
-            // reference parity: cosine uses normalized vectors + inner product.
+            // cosine uses normalized vectors + inner product.
             MetricType::Cosine => 1.0 - simd::ip_f32(a, b),
             MetricType::MipsL2 => simd::mips_l2_f32(a, b),
             MetricType::L2 | MetricType::Undefined | MetricType::Hamming => {
@@ -1030,7 +1030,7 @@ impl HnswSearcher {
             metric_type: params.metric,
             cosine_normalized,
             vec_stride,
-            // reference default ef_search is 300 (independent of ef_construction).
+            // default ef_search is 300 (independent of ef_construction).
             default_ef: 300,
             bruteforce_threshold: 100,
         })

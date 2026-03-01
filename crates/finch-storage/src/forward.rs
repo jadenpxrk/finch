@@ -189,7 +189,7 @@ impl MemoryForwardStore {
         }
 
         for (field_name, col_values) in self.sparse_vector_fields.iter_mut() {
-            // reference parity: treat empty sparse vectors as "not set" (NULL) rather than
+            // treat empty sparse vectors as "not set" (NULL) rather than
             // a present-but-empty vector.
             let bytes = doc.get_sparse_f32(field_name).and_then(|(indices, values)| {
                 if indices.is_empty() || values.is_empty() {
@@ -257,7 +257,7 @@ impl MemoryForwardStore {
 
     /// Flush to Arrow IPC file (stores both scalar and vector fields)
     pub fn dump_to_ipc(&self, path: &Path) -> ZResult<()> {
-        const MAX_BATCH_ROWS: usize = 4096; // reference parity: kMaxRecordBatchNumRows
+        const MAX_BATCH_ROWS: usize = 4096; // kMaxRecordBatchNumRows
         let schema = ipc_schema_for_collection(&self.collection_schema);
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let file_name = path
@@ -857,7 +857,7 @@ impl MmapForwardStore {
                 // Finch assumes doc_ids are strictly increasing in the forward store
                 // (within a batch and across batches). This enables O(log B + log R)
                 // locate() without building a per-doc hash map and is consistent with
-                // reference's monotonic doc_id allocation.
+                // monotonic doc_id allocation.
                 let min = id_col.value(0);
                 let mut prev = min;
                 for row in 1..id_col.len() {
@@ -1211,7 +1211,7 @@ impl MmapForwardStore {
                         if !bin_col.is_null(row) {
                             let bytes = bin_col.value(row);
                             if let Ok((indices, values)) = decode_sparse_f32(bytes) {
-                                // reference parity: an encoded empty sparse vector is treated as not set.
+                                // an encoded empty sparse vector is treated as not set.
                                 if !indices.is_empty() && !values.is_empty() {
                                     doc.fields.insert(
                                         vec_field.to_string(),

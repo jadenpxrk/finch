@@ -1,7 +1,7 @@
 use finch_types::{Status, StatusCode};
 
 #[test]
-fn status_default_constructor_is_ok_like_reference() {
+fn status_default_constructor_is_ok() {
     let status = Status::default();
     assert!(status.ok());
     assert_eq!(status.code(), StatusCode::Ok);
@@ -26,7 +26,7 @@ fn status_move_preserves_payload() {
 }
 
 #[test]
-fn status_comparison_operators_like_reference() {
+fn status_comparison_operators() {
     let s1 = Status::new(StatusCode::InvalidArgument, "Error 1");
     let s2 = Status::new(StatusCode::InvalidArgument, "Error 1");
     let s3 = Status::new(StatusCode::NotFound, "Error 2");
@@ -40,7 +40,7 @@ fn status_comparison_operators_like_reference() {
 }
 
 #[test]
-fn status_factories_and_display_are_referenceish() {
+fn status_factories_and_display() {
     let invalid = Status::InvalidArgument("Invalid arg: 42");
     assert_eq!(invalid.code(), StatusCode::InvalidArgument);
     assert!(!invalid.message().is_empty());

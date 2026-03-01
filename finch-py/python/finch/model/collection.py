@@ -70,7 +70,7 @@ class Collection:
 
     def destroy(self) -> None:
         self._obj.destroy()
-        # reference parity: after destroy(), the collection handle is unusable and
+        # after destroy(), the collection handle is unusable and
         # accessors like `schema` should fail (core object is destroyed).
         self._schema = None
         self._querier = None
@@ -89,14 +89,14 @@ class Collection:
         index_param: Union[HnswIndexParam, IVFIndexParam, FlatIndexParam, InvertIndexParam],
         option: IndexOption = IndexOption(),
     ) -> None:
-        # reference parity: wrong-typed `field_name` should look like a binding
+        # wrong-typed `field_name` should look like a binding
         # signature mismatch.
         if not isinstance(field_name, str):
             raise TypeError("incompatible function arguments")
 
         existing_field = self.schema._core.get_field(field_name)  # type: ignore[attr-defined]
         existing_index = existing_field.index_type() if existing_field else None
-        # reference parity: create_index has no explicit rebuild flag; treat it as
+        # create_index has no explicit rebuild flag; treat it as
         # "replace existing index" by default.
         rebuild = existing_index is not None
 
@@ -300,7 +300,7 @@ class Collection:
         is_single = isinstance(docs, Doc)
         doc_list = [docs] if is_single else docs
 
-        # reference parity: treat upsert as "insert-or-update".
+        # treat upsert as "insert-or-update".
         # - If a doc is missing required (non-nullable) fields/vectors, interpret it as a patch update.
         # - For non-existent docs, patch updates will return NOT_FOUND.
         full_idxs = [i for i, d in enumerate(doc_list) if _is_full_doc(d)]
@@ -377,12 +377,10 @@ class Collection:
         return self._querier.execute(ctx, self)
 
     def query_sql(self, sql: str) -> list[Doc]:
-        """Execute a reference-style SQL SELECT statement.
+        """Execute a SQL SELECT statement.
 
         Finch supports a strict subset:
         `SELECT <fields|*> FROM <table> [WHERE ...] [ORDER BY ...] [LIMIT n]`
-
-        This is a Finch extension (reference does not expose SQL strings as a public API).
         """
         if not isinstance(sql, str):
             raise TypeError("sql must be str")
@@ -404,9 +402,8 @@ class Collection:
         output_fields: list[str] | None = None,
     ) -> list[GroupResult]:
         """
-        Execute a reference-style group-by vector query.
+        Execute a group-by vector query.
 
-        Parity notes (reference API semantics):
         - `group_topk` controls the number of groups to return (top groups)
         - `group_count` controls the max docs per group
         """

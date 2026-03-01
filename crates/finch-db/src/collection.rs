@@ -26,7 +26,7 @@ use crate::segment::writing::InvertIndexMeta;
 use crate::version::{PersistedSegmentVersion, Version, VersionManager};
 use crate::index::IndexBuilder;
 use crate::sqlengine::parser::{
-    FilterExpr, enforce_max_filter_terms, parse_filter, rewrite_for_parity, validate_filter_expr,
+    FilterExpr, enforce_max_filter_terms, parse_filter, rewrite_expressions, validate_filter_expr,
 };
 use crate::sqlengine::executor::DocFilterEvaluator;
 use crate::sqlengine::query::{
@@ -39,7 +39,7 @@ use crate::wal::{Wal, WalEntry, WalOp};
 use finch_types::system_columns::is_system_column;
 use finch_types::{SYS_GLOBAL_DOC_ID, SYS_LOCAL_ROW_ID, SYS_SCORE, SYS_USER_ID};
 
-// reference parity: only rebuild (drop deleted docs) during optimize when the
+// only rebuild (drop deleted docs) during optimize when the
 // delete ratio is large enough.
 const COMPACT_DELETE_RATIO_THRESHOLD: f64 = 0.3;
 
@@ -126,9 +126,9 @@ fn legacy_wal_path(collection_path: &Path) -> PathBuf {
     collection_path.join("wal.log")
 }
 
-/// reference parity: validate collection path characters to reject unexpected inputs early.
+/// validate collection path characters to reject unexpected inputs early.
 ///
-/// Mirrors reference `COLLECTION_PATH_REGEX`:
+/// Collection path regex:
 /// `^/?(?:[a-zA-Z0-9_.\\-]+/)*[a-zA-Z0-9_.\\-]+$`
 fn validate_collection_path(path: &Path) -> ZResult<()> {
     let s = path
@@ -169,7 +169,7 @@ fn validate_collection_path(path: &Path) -> ZResult<()> {
 
 fn parse_vector_literal_f32(lit: &str) -> ZResult<Vec<f32>> {
     fn is_finch_vector_number_token(t: &str) -> bool {
-        // reference lexer parity: VECTOR token is built from:
+        // VECTOR token is built from:
         // - MINUS_SIGN
         // - UNSIGNED_INTEGER_FRAGMENT ([0-9]+)
         // - FLOAT_FRAGMENT (UNSIGNED_INTEGER* '.'? UNSIGNED_INTEGER+)
@@ -254,7 +254,7 @@ fn parse_vector_literal_u32(lit: &str) -> ZResult<Vec<u32>> {
         if t.is_empty() {
             return Err(Status::invalid_argument("vector format error"));
         }
-        // reference lexer parity: VECTOR disallows '+', exponent, and requires digits.
+        // VECTOR disallows '+', exponent, and requires digits.
         // For u32 payloads, additionally disallow '-' and '.'.
         if t.starts_with('+') || t.starts_with('-') {
             return Err(Status::invalid_argument("vector format error"));
@@ -386,7 +386,7 @@ impl Collection {
             return Err(Status::not_found(format!("collection not found at {:?}", path)));
         }
 
-        // reference parity: allow switching `read_only` at open time, but `enable_mmap`
+        // allow switching `read_only` at open time, but `enable_mmap`
         // is determined at collection creation time and persisted in the manifest.
         let lock_file = acquire_file_lock(path, options.read_only)?;
 
@@ -680,7 +680,7 @@ impl Collection {
                         doc.fields.insert(field.name.clone(), Value::VecF32(out));
                     }
                     Value::VecF32(items) => {
-                        // reference parity: VECTOR_FP16 stores fp16 values; round on write even if the
+                        // VECTOR_FP16 stores fp16 values; round on write even if the
                         // caller provides fp32 payloads (Python often does and is cast to fp16).
                         let out: Vec<f32> = items
                             .into_iter()
@@ -707,7 +707,7 @@ impl Collection {
                         doc.fields.insert(field.name.clone(), Value::VecF32(out));
                     }
                     Value::VecF32(items) => {
-                        // reference parity: integer vector fields store integer payloads. If callers
+                        // integer vector fields store integer payloads. If callers
                         // provide fp32 values (common in loosely typed APIs), normalize them by
                         // truncation + saturation to the integer range.
                         let out: Vec<f32> = items
@@ -799,7 +799,7 @@ impl Collection {
                     }
                     Value::SparseF32 { indices, values } => {
                         if field.data_type == DataType::SparseFp16 {
-                            // reference parity: SPARSE_VECTOR_FP16 stores fp16 values; round on write
+                            // SPARSE_VECTOR_FP16 stores fp16 values; round on write
                             // even if the caller provides fp32 payloads.
                             let out_vals: Vec<f32> = values
                                 .into_iter()
@@ -997,7 +997,7 @@ impl Collection {
                 continue;
             }
 
-            // Fetch existing doc and merge patch fields (reference semantics).
+            // Fetch existing doc and merge patch fields.
             let old_doc = self
                 .fetch_by_ids(&[old_doc_id])?
                 .remove(&old_doc_id)
@@ -1095,11 +1095,11 @@ impl Collection {
     pub fn delete_by_filter(&self, filter_str: &str) -> ZResult<Status> {
         self.check_not_readonly()?;
         let version = self.cur_version();
-        // reference parity: parse failures are surfaced as `Invalid filter: <parser error>`.
+        // parse failures are surfaced as `Invalid filter: <parser error>`.
         let filter = parse_filter(filter_str)
             .map_err(|e| Status::invalid_argument(format!("Invalid filter: {}", e.message)))?;
         validate_filter_expr(&filter, &version.schema)?;
-        let filter = rewrite_for_parity(filter);
+        let filter = rewrite_expressions(filter);
         enforce_max_filter_terms(&filter)?;
         let filter = crate::sqlengine::normalize_filter_expr_literals(filter, &version.schema)?;
         let _guard = self.write_lock.lock();
@@ -1184,9 +1184,9 @@ impl Collection {
 
     // ── DQL ───────────────────────────────────────────────────────────────────
 
-    /// Execute a reference-style SQL SELECT statement against this collection.
+    /// Execute a SQL SELECT statement against this collection.
     ///
-    /// Supported syntax (reference subset):
+    /// Supported syntax:
     /// `SELECT <fields|*> FROM <table> [WHERE <expr>] [ORDER BY ...] [LIMIT n]`
     ///
     /// Notes:
@@ -1196,7 +1196,7 @@ impl Collection {
     ///   Multi-row matrix literals (e.g. `[[...],[...]]`) are interpreted as a single
     ///   flattened query vector by concatenating the inner vectors (row-major).
     pub fn query_sql(&self, sql: &str) -> ZResult<Vec<Arc<Doc>>> {
-        const DEFAULT_TOPN: usize = 20; // reference QueryAnalyzer::DEFAULT_TOPN
+        const DEFAULT_TOPN: usize = 20;
 
         let select = SqlSelect::parse(sql)?;
         let version = self.cur_version();
@@ -1235,7 +1235,7 @@ impl Collection {
             }
 
             fn invalid_more_than_one(first: &str, second: &str) -> Status {
-                // reference parity: SearchCondCheckWalker::relation_expr_check(...)
+                // SearchCondCheckWalker::relation_expr_check(...)
                 // "more than one vector search is not supported."
                 Status::invalid_argument(format!(
                     "more than one vector search is not supported. {first} {second}"
@@ -1290,7 +1290,7 @@ impl Collection {
                         let rel_text = rel.to_filter_string();
                         match &rel {
                             RelExpr::Compare { lhs, op, rhs } => {
-                                // reference parity: vector conditions are recognized by vector-field
+                                // vector conditions are recognized by vector-field
                                 // schema + '='. Reject misuse early so we never forward a VECTOR
                                 // literal into the scalar filter parser (which can't parse it).
                                 if let ValueExpr::Ident(field) = lhs {
@@ -1357,7 +1357,7 @@ impl Collection {
                                         )));
                                     }
                                 } else if is_vector_lit(rhs) {
-                                    // Should never happen with reference grammar (lhs must be ID or function call).
+                                    // Should never happen (lhs must be ID or function call).
                                     return Err(Status::invalid_argument(format!(
                                         "left side in relation expr must be single field name or function call. {}",
                                         rel_text
@@ -1365,15 +1365,15 @@ impl Collection {
                                 }
                             }
                             RelExpr::Like { field, pattern } => {
-                                // reference parity: LIKE only supports string patterns. If someone
-                                // writes `name LIKE [1,2]`, reference returns an error during LIKE
+                                // LIKE only supports string patterns. If someone
+                                // writes .name LIKE [1,2]., returns an error during LIKE
                                 // phrase check.
                                 if is_vector_lit(pattern) {
                                     return Err(Status::invalid_argument(
                                         "like phrase only support string now.",
                                     ));
                                 }
-                                // Also reject LIKE on vector fields (reference: vector only supports EQ).
+                                // Also reject LIKE on vector fields (vector only supports EQ).
                                 if let ValueExpr::Ident(name) = field {
                                     if field_is_vector(schema, name.as_str()) {
                                         if or_ancestor {
@@ -1391,7 +1391,7 @@ impl Collection {
                             RelExpr::InList { field, .. }
                             | RelExpr::Contain { field, .. }
                             | RelExpr::IsNull { field, .. } => {
-                                // reference parity: vector fields only support EQ.
+                                // vector fields only support EQ.
                                 if let ValueExpr::Ident(name) = field {
                                     if field_is_vector(schema, name.as_str()) {
                                         if or_ancestor {
@@ -1472,12 +1472,12 @@ impl Collection {
                         .get_field(field)
                         .ok_or_else(|| Status::invalid_argument(format!("{field} not defined in schema")))?;
                     if fs.data_type.is_vector() {
-                        // reference parity: ORDER BY fields are validated using `get_forward_field`,
+                        // ORDER BY fields are validated using `get_forward_field`,
                         // so vector fields are treated as "not defined in schema".
                         return Err(Status::invalid_argument(format!("{field} not defined in schema")));
                     }
                     if fs.data_type.is_array() {
-                        // reference parity: QueryAnalyzer order-by validation.
+                        // QueryAnalyzer order-by validation.
                         return Err(Status::invalid_argument(
                             "order by fields should not be array data type",
                         ));
@@ -1975,7 +1975,7 @@ impl Collection {
 
         let mut query = query;
 
-        // reference parity: system columns can be selected even though they are not part of the
+        // system columns can be selected even though they are not part of the
         // user-defined schema.
         let wants_uid = query
             .output_fields
@@ -2019,7 +2019,7 @@ impl Collection {
 
         let version = self.cur_version();
 
-        // reference parity: output_fields are validated against the schema and may
+        // output_fields are validated against the schema and may
         // include "*" (asterisk). Asterisk means "select all scalar fields";
         // vector fields are controlled independently by `include_vector`.
         if let Some(fields) = query.output_fields.as_ref() {
@@ -2036,7 +2036,7 @@ impl Collection {
             }
         }
 
-        // reference parity: parse failures are surfaced as `Invalid filter: <parser error>`.
+        // parse failures are surfaced as `Invalid filter: <parser error>`.
         let filter_expr = query
             .filter
             .as_deref()
@@ -2048,7 +2048,7 @@ impl Collection {
         if let Some(expr) = filter_expr.as_ref() {
             validate_filter_expr(expr, &version.schema)?;
         }
-        let filter_expr = filter_expr.map(rewrite_for_parity);
+        let filter_expr = filter_expr.map(rewrite_expressions);
         if let Some(expr) = filter_expr.as_ref() {
             enforce_max_filter_terms(expr)?;
         }
@@ -2065,8 +2065,8 @@ impl Collection {
             || !query.sparse_indices.is_empty()
             || !query.sparse_values.is_empty();
 
-        // reference parity: treat the query as filter-only unless it includes an
-        // actual query-vector payload. This mirrors reference's `VectorQuery::validate`
+        // treat the query as filter-only unless it includes an
+        // actual query-vector payload.
         // behavior, which allows field_name to be set while query_vector is empty.
         if !has_query_vector_payload {
             return self.query_filter_only(&version.schema, query, filter_expr.as_ref(), delete_bitmap.as_ref());
@@ -2124,7 +2124,7 @@ impl Collection {
                 .index_params
                 .as_ref()
                 .and_then(|p| p.metric())
-                // reference parity: when no index params exist (e.g. after drop_index),
+                // when no index params exist (e.g. after drop_index),
                 // default to inner-product scoring.
                 .unwrap_or(finch_types::MetricType::InnerProduct)
         };
@@ -2188,7 +2188,7 @@ impl Collection {
             }
         }
 
-        // reference parity: fp16 vector fields treat the query vector as fp16.
+        // fp16 vector fields treat the query vector as fp16.
         if field_schema.data_type == DataType::VectorFp16 {
             for x in &mut query.query_vector {
                 *x = f16::from_f32(*x).to_f32();
@@ -2201,7 +2201,7 @@ impl Collection {
             field_schema.data_type,
             DataType::VectorInt8 | DataType::VectorInt16 | DataType::VectorInt4
         ) {
-            // reference parity: integer vector fields behave as integer payloads. Finch's public query
+            // integer vector fields behave as integer payloads. Finch's public query
             // surface uses `Vec<f32>` for dense vectors, so normalize to the declared dtype.
             let cast_i8 = |x: f32| -> i8 {
                 if x.is_nan() {
@@ -2562,7 +2562,7 @@ impl Collection {
         all_results.truncate(topk);
 
         // Internal searchers use a "distance-like" score where smaller is better.
-        // reference's public API expects inner-product scores to be positive similarity
+        // inner-product scores are returned as positive similarity
         // (larger is better), so convert at the final output boundary.
         fn public_score(dist: f32, metric: MetricType) -> f32 {
             match metric {
@@ -2610,7 +2610,7 @@ impl Collection {
         }
         if let Some(output_fields) = query.output_fields.as_ref() {
             for doc in &mut output {
-                // reference parity: output_fields selects scalar fields; vectors are
+                // output_fields selects scalar fields; vectors are
                 // included iff `include_vector=true` and are not filtered by
                 // output_fields.
                 if output_fields.is_empty() {
@@ -2705,7 +2705,7 @@ impl Collection {
         filter_expr: Option<&FilterExpr>,
         delete_bitmap: &roaring::RoaringTreemap,
     ) -> ZResult<Vec<Arc<Doc>>> {
-        // reference parity: validate output_fields against schema for filter-only
+        // validate output_fields against schema for filter-only
         // queries too (SQL analyzer behavior).
         let mut query = query;
 
@@ -2911,7 +2911,7 @@ impl Collection {
     /// Group-by vector query: returns groups of nearest neighbors, one group per distinct value
     pub fn group_by_query(&self, query: GroupByVectorQuery) -> ZResult<Vec<GroupResult>> {
         let group_by_field = query.group_by_field.clone();
-        // reference parity:
+        //
         // - `group_topk` is the max number of groups to return (top groups).
         // - `group_count` is the max number of docs per group.
         let docs_per_group = query.group_count;
@@ -2936,7 +2936,7 @@ impl Collection {
             _ => GroupByKind::SchemaScalar,
         };
 
-        // reference parity: group-by requires a vector query and the group-by field
+        // group-by requires a vector query and the group-by field
         // must be a non-array scalar field present in the schema.
         let has_query_vector_payload = !query.base.query_vector.is_empty()
             || !query.base.query_vector_u32.is_empty()
@@ -2955,7 +2955,7 @@ impl Collection {
                 )));
             };
             if group_field_schema.data_type.is_vector() {
-                // reference's analyzer uses `get_forward_field` so vector fields are treated as "not defined".
+                // vector fields are treated as "not defined" in get_forward_field.
                 return Err(Status::invalid_argument(format!(
                     "{group_by_field} not defined in schema"
                 )));
@@ -2976,7 +2976,7 @@ impl Collection {
         base_query.topk = expanded_topk;
 
         // Ensure the group-by field is available for grouping even when the
-        // user did not select it (reference fetches it as an internal dependency).
+        // user did not select it (fetched as an internal dependency).
         let original_output_fields = base_query.output_fields.clone();
         let selects_all_scalars = original_output_fields
             .as_ref()
@@ -3092,7 +3092,7 @@ impl Collection {
                     .unwrap_or(Value::Null),
             };
 
-            // reference parity: NULL group-by keys are ignored (no "NULL group").
+            // NULL group-by keys are ignored (no "NULL group").
             if group_val.is_null() {
                 continue;
             }
@@ -3360,7 +3360,7 @@ impl Collection {
         }
         self.version_manager.flush(&new_version)?;
 
-        // Ensure the active writing segment uses the updated schema (reference parity).
+        // Ensure the active writing segment uses the updated schema.
         // For vector index-param changes, avoid re-opening RocksDB-backed invert
         // indexes (can conflict with existing handles) and only refresh the
         // in-memory vector stores.
@@ -3447,7 +3447,7 @@ impl Collection {
         }
         self.version_manager.flush(&new_version)?;
 
-        // Ensure the active writing segment uses the updated schema (reference parity).
+        // Ensure the active writing segment uses the updated schema.
         if is_invert {
             self.refresh_writing_segment_schema_locked(&new_version.schema)?;
         } else {
@@ -3473,7 +3473,7 @@ impl Collection {
 
     /// Add a new numeric scalar field, optionally populated by an arithmetic expression.
     ///
-    /// reference parity: `expression` is supported for numeric scalar fields and is evaluated
+    /// `expression` is supported for numeric scalar fields and is evaluated
     /// across all existing persisted segments.
     pub fn add_column_with_expression(
         &self,
@@ -3777,7 +3777,7 @@ impl Collection {
             )
         }
 
-        // reference parity: DDL column operations are only supported for basic numeric scalar fields.
+        // DDL column operations are only supported for basic numeric scalar fields.
         if !existing.data_type.is_scalar() || !is_basic_numeric(existing.data_type) {
             return Err(Status::invalid_argument(
                 "drop_column is only supported for basic numeric scalar fields",
@@ -3785,7 +3785,7 @@ impl Collection {
         }
 
         // Ensure any buffered writes become durable under the old schema before
-        // updating the schema (reference parity).
+        // updating the schema.
         self.flush_writing_segment_locked()?;
         // IMPORTANT: refresh version after flush so we don't overwrite the
         // manifest with stale persisted-segment metadata.
@@ -3815,7 +3815,7 @@ impl Collection {
         self.check_not_readonly()?;
         let _guard = self.write_lock.lock();
         // Ensure any buffered writes become durable under the old schema before
-        // updating the schema (reference parity).
+        // updating the schema.
         self.flush_writing_segment_locked()?;
         let version = self.cur_version();
 
@@ -3835,7 +3835,7 @@ impl Collection {
             )
         }
 
-        // reference parity: DDL column operations are only supported for basic numeric scalar fields.
+        // DDL column operations are only supported for basic numeric scalar fields.
         if !existing.data_type.is_scalar() || !is_basic_numeric(existing.data_type) {
             return Err(Status::invalid_argument(
                 "alter_column is only supported for basic numeric scalar fields",
@@ -4326,7 +4326,7 @@ impl Collection {
         self.version_manager.flush(&new_version)?;
         self.refresh_writing_segment_schema_locked(&new_version.schema)?;
 
-        // reference parity: if the field is indexed (invert), rebuild the index after alter.
+        // if the field is indexed (invert), rebuild the index after alter.
         // This is required because the invert index encodes field_name in its key prefix.
         let params = self
             .cur_version()
@@ -4383,7 +4383,7 @@ impl Collection {
             }
         };
 
-        // reference parity: flushing persists data, but does not necessarily build vector indexes.
+        // flushing persists data, but does not necessarily build vector indexes.
         // Indexes are typically built during `create_index()` or `optimize()`.
         let indexed_fields: Vec<String> = Vec::new();
 
@@ -4442,7 +4442,7 @@ impl Collection {
         }
 
         // Switch to a fresh WAL for the new writing segment id. Old WAL files
-        // are never replayed again once the manifest advances (reference parity).
+        // are never replayed again once the manifest advances.
         if let Some(wal) = self.wal.lock().as_mut() {
             let old_path = wal.switch_to(wal_path_for_writing_segment(&self.path, new_seg_id))?;
             let _ = fs::remove_file(old_path);
@@ -4479,7 +4479,7 @@ impl Collection {
     /// DDL operations in finch flush the current writing segment first, then
     /// update the manifest/schema. The newly-created (empty) writing segment
     /// must be reinitialized with the updated schema so subsequent inserts
-    /// correctly populate forward/invert stores (reference parity).
+    /// correctly populate forward/invert stores.
     fn refresh_writing_segment_schema_locked(&self, schema: &CollectionSchema) -> ZResult<()> {
         let writing_id = {
             let mut writing = self.writing_segment.write();
@@ -4550,7 +4550,7 @@ impl Collection {
 
         // Compute the delete ratio against the docs currently present in segments.
         // Tombstones for doc_ids that no longer exist (e.g. after rebuild compaction) must not
-        // force optimize to rebuild again (reference parity).
+        // force optimize to rebuild again.
         let mut live_by_id: HashMap<u32, u64> = HashMap::new();
         let mut total_doc_count: u64 = 0;
         let mut total_live_count: u64 = 0;
@@ -4683,7 +4683,7 @@ impl Collection {
             Ok(())
         }
 
-        // reference parity: decide whether optimize should rebuild (drop deleted docs) based on delete ratio,
+        // decide whether optimize should rebuild (drop deleted docs) based on delete ratio,
         // and otherwise only merge segments / build missing indexes.
         let mut tasks: Vec<OptimizeTask> = Vec::new();
         let mut cur_group: Vec<u32> = Vec::new();

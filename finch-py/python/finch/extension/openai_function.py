@@ -41,7 +41,7 @@ class OpenAIFunctionBase:
                 params["dimensions"] = dimension
             response = client.embeddings.create(**params)
         except Exception as e:
-            # reference parity: distinguish OpenAI API errors from unexpected ones.
+            # distinguish OpenAI API errors from unexpected ones.
             openai = require_module("openai")
             api_error = getattr(openai, "APIError", None)
             api_conn_error = getattr(openai, "APIConnectionError", None)

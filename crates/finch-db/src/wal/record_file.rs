@@ -1,6 +1,5 @@
-//! reference-like WAL record file: fixed header + length/crc framed records.
+//! WAL record file: fixed header + length/crc framed records.
 //!
-//! This module intentionally mirrors reference's `LocalWalFile` behavior:
 //! - 64-byte header (version + reserved)
 //! - record format: [u32 length][u32 crc32c][payload bytes]
 //! - `next()` stops and returns empty on any corruption/truncation
@@ -19,7 +18,7 @@ pub(crate) const WAL_MAX_RECORD_SIZE: usize = 4 * 1024 * 1024;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WalFileOptions {
     pub(crate) create_new: bool,
-    /// reference parity: fsync every N appended records (0 disables auto flush).
+    /// fsync every N appended records (0 disables auto flush).
     pub(crate) max_docs_wal_flush: u32,
 }
 
@@ -49,7 +48,7 @@ fn crc32c_table() -> &'static [u32; 256] {
     })
 }
 
-/// reference parity: CRC32C hash with caller-provided initial crc (no final xor).
+/// CRC32C hash with caller-provided initial crc (no final xor).
 fn crc32c_hash(data: &[u8], mut crc: u32) -> u32 {
     let table = crc32c_table();
     for &b in data {
@@ -168,7 +167,7 @@ impl WalRecordFileWriter {
             .map_err(|e| Status::io_error(e.to_string()))
     }
 
-    /// reference parity: `flush()` is durable (fsync).
+    /// `flush()` is durable (fsync).
     pub(crate) fn flush_fsync(&mut self) -> ZResult<()> {
         self.writer
             .flush()
@@ -252,7 +251,7 @@ impl WalRecordFileReader {
         Ok(())
     }
 
-    /// reference parity: returns empty vec on EOF or read/corruption error.
+    /// returns empty vec on EOF or read/corruption error.
     pub(crate) fn next(&mut self) -> Vec<u8> {
         if self.done {
             return Vec::new();
