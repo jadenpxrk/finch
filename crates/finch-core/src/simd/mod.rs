@@ -96,6 +96,12 @@ pub fn l2_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &m
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { aarch64::neon::l2_batch_f32(matrix, query, m, dim, out) };
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     scalar::l2_batch_f32_scalar(matrix, query, m, dim, out);
 }
 
@@ -111,6 +117,12 @@ pub fn ip_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &m
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { aarch64::neon::ip_batch_f32(matrix, query, m, dim, out) };
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     scalar::ip_batch_f32_scalar(matrix, query, m, dim, out);
 }
 

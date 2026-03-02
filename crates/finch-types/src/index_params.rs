@@ -126,7 +126,6 @@ pub struct InvertIndexParams {
 impl Default for InvertIndexParams {
     fn default() -> Self {
         InvertIndexParams {
-            range optimization disabled unless requested.
             enable_range_optimization: false,
             enable_extended_wildcard: false,
         }

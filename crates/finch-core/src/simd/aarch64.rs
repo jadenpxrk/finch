@@ -4,19 +4,46 @@ pub mod neon {
     #[cfg(target_arch = "aarch64")]
     use std::arch::aarch64::*;
 
+    /// L2 squared distance with 4-accumulator unrolling.
+    ///
+    /// A single accumulator creates a 4-cycle FMA latency dependency chain.
+    /// M2 has 2 FMA execution units per performance core; 4 independent accumulators
+    /// keep both units fed and approach theoretical throughput (~8 f32/cycle).
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
     pub unsafe fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
-        let mut sum = vdupq_n_f32(0.0);
-        let chunks = n / 4;
-        for i in 0..chunks {
-            let va = vld1q_f32(a.as_ptr().add(i * 4));
-            let vb = vld1q_f32(b.as_ptr().add(i * 4));
-            let diff = vsubq_f32(va, vb);
-            sum = vfmaq_f32(sum, diff, diff);
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+
+        let mut sum0 = vdupq_n_f32(0.0);
+        let mut sum1 = vdupq_n_f32(0.0);
+        let mut sum2 = vdupq_n_f32(0.0);
+        let mut sum3 = vdupq_n_f32(0.0);
+
+        // 4x unrolled: 16 floats per iteration across 4 independent accumulators.
+        let chunks4 = n / 16;
+        for i in 0..chunks4 {
+            let base = i * 16;
+            let d0 = vsubq_f32(vld1q_f32(a_ptr.add(base)),      vld1q_f32(b_ptr.add(base)));
+            let d1 = vsubq_f32(vld1q_f32(a_ptr.add(base + 4)),  vld1q_f32(b_ptr.add(base + 4)));
+            let d2 = vsubq_f32(vld1q_f32(a_ptr.add(base + 8)),  vld1q_f32(b_ptr.add(base + 8)));
+            let d3 = vsubq_f32(vld1q_f32(a_ptr.add(base + 12)), vld1q_f32(b_ptr.add(base + 12)));
+            sum0 = vfmaq_f32(sum0, d0, d0);
+            sum1 = vfmaq_f32(sum1, d1, d1);
+            sum2 = vfmaq_f32(sum2, d2, d2);
+            sum3 = vfmaq_f32(sum3, d3, d3);
         }
-        let mut result = vaddvq_f32(sum);
+
+        // Reduce 4 accumulators, then handle any remaining 4-wide chunks.
+        let mut acc = vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3));
+        let chunks = n / 4;
+        for i in (chunks4 * 4)..chunks {
+            let d = vsubq_f32(vld1q_f32(a_ptr.add(i * 4)), vld1q_f32(b_ptr.add(i * 4)));
+            acc = vfmaq_f32(acc, d, d);
+        }
+
+        let mut result = vaddvq_f32(acc);
         for i in (chunks * 4)..n {
             let d = a[i] - b[i];
             result += d * d;
@@ -24,48 +51,114 @@ pub mod neon {
         result
     }
 
+    /// Inner product with 4-accumulator unrolling.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
     pub unsafe fn ip_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
-        let mut sum = vdupq_n_f32(0.0);
-        let chunks = n / 4;
-        for i in 0..chunks {
-            let va = vld1q_f32(a.as_ptr().add(i * 4));
-            let vb = vld1q_f32(b.as_ptr().add(i * 4));
-            sum = vfmaq_f32(sum, va, vb);
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+
+        let mut sum0 = vdupq_n_f32(0.0);
+        let mut sum1 = vdupq_n_f32(0.0);
+        let mut sum2 = vdupq_n_f32(0.0);
+        let mut sum3 = vdupq_n_f32(0.0);
+
+        let chunks4 = n / 16;
+        for i in 0..chunks4 {
+            let base = i * 16;
+            sum0 = vfmaq_f32(sum0, vld1q_f32(a_ptr.add(base)),      vld1q_f32(b_ptr.add(base)));
+            sum1 = vfmaq_f32(sum1, vld1q_f32(a_ptr.add(base + 4)),  vld1q_f32(b_ptr.add(base + 4)));
+            sum2 = vfmaq_f32(sum2, vld1q_f32(a_ptr.add(base + 8)),  vld1q_f32(b_ptr.add(base + 8)));
+            sum3 = vfmaq_f32(sum3, vld1q_f32(a_ptr.add(base + 12)), vld1q_f32(b_ptr.add(base + 12)));
         }
-        let mut result = vaddvq_f32(sum);
+
+        let mut acc = vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3));
+        let chunks = n / 4;
+        for i in (chunks4 * 4)..chunks {
+            acc = vfmaq_f32(acc, vld1q_f32(a_ptr.add(i * 4)), vld1q_f32(b_ptr.add(i * 4)));
+        }
+
+        let mut result = vaddvq_f32(acc);
         for i in (chunks * 4)..n {
             result += a[i] * b[i];
         }
         result
     }
 
+    /// Cosine distance with 2-accumulator unrolling.
+    ///
+    /// The 3 independent FMA chains (dot, norm_a, norm_b) already break latency
+    /// dependencies; unrolling by 2 additionally hides memory latency.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
     pub unsafe fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
-        let mut vdot = vdupq_n_f32(0.0);
-        let mut vnorm_a = vdupq_n_f32(0.0);
-        let mut vnorm_b = vdupq_n_f32(0.0);
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+
+        let mut vdot0   = vdupq_n_f32(0.0);
+        let mut vdot1   = vdupq_n_f32(0.0);
+        let mut vnorm_a0 = vdupq_n_f32(0.0);
+        let mut vnorm_a1 = vdupq_n_f32(0.0);
+        let mut vnorm_b0 = vdupq_n_f32(0.0);
+        let mut vnorm_b1 = vdupq_n_f32(0.0);
+
+        let chunks2 = n / 8;
+        for i in 0..chunks2 {
+            let base = i * 8;
+            let va0 = vld1q_f32(a_ptr.add(base));
+            let vb0 = vld1q_f32(b_ptr.add(base));
+            let va1 = vld1q_f32(a_ptr.add(base + 4));
+            let vb1 = vld1q_f32(b_ptr.add(base + 4));
+            vdot0    = vfmaq_f32(vdot0,    va0, vb0);
+            vdot1    = vfmaq_f32(vdot1,    va1, vb1);
+            vnorm_a0 = vfmaq_f32(vnorm_a0, va0, va0);
+            vnorm_a1 = vfmaq_f32(vnorm_a1, va1, va1);
+            vnorm_b0 = vfmaq_f32(vnorm_b0, vb0, vb0);
+            vnorm_b1 = vfmaq_f32(vnorm_b1, vb1, vb1);
+        }
+
+        let mut vdot   = vaddq_f32(vdot0, vdot1);
+        let mut vnorm_a = vaddq_f32(vnorm_a0, vnorm_a1);
+        let mut vnorm_b = vaddq_f32(vnorm_b0, vnorm_b1);
         let chunks = n / 4;
-        for i in 0..chunks {
-            let va = vld1q_f32(a.as_ptr().add(i * 4));
-            let vb = vld1q_f32(b.as_ptr().add(i * 4));
-            vdot = vfmaq_f32(vdot, va, vb);
+        for i in (chunks2 * 2)..chunks {
+            let va = vld1q_f32(a_ptr.add(i * 4));
+            let vb = vld1q_f32(b_ptr.add(i * 4));
+            vdot    = vfmaq_f32(vdot,    va, vb);
             vnorm_a = vfmaq_f32(vnorm_a, va, va);
             vnorm_b = vfmaq_f32(vnorm_b, vb, vb);
         }
-        let mut dot = vaddvq_f32(vdot);
+
+        let mut dot    = vaddvq_f32(vdot);
         let mut norm_a = vaddvq_f32(vnorm_a);
         let mut norm_b = vaddvq_f32(vnorm_b);
         for i in (chunks * 4)..n {
-            dot += a[i] * b[i];
+            dot    += a[i] * b[i];
             norm_a += a[i] * a[i];
             norm_b += b[i] * b[i];
         }
+
         let denom = (norm_a * norm_b).sqrt();
         if denom < 1e-10 { 0.0 } else { 1.0 - (dot / denom) }
+    }
+
+    /// Batch L2 distances: `matrix` is `m` row vectors of `dim` f32s, `query` is one vector.
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    pub unsafe fn l2_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+        for i in 0..m {
+            out[i] = l2_f32(&matrix[i * dim..(i + 1) * dim], query);
+        }
+    }
+
+    /// Batch inner product distances.
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    pub unsafe fn ip_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+        for i in 0..m {
+            out[i] = ip_f32(&matrix[i * dim..(i + 1) * dim], query);
+        }
     }
 }
