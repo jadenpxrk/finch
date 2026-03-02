@@ -484,8 +484,9 @@ impl IndexBuilder {
         _field: &str,
         params: &IndexParams,
         index_path: &Path,
+        enable_mmap: bool,
     ) -> ZResult<VectorIndex> {
-        let reader = FileStorageReader::new(index_path);
+        let reader = FileStorageReader::new(index_path, enable_mmap);
         match params {
             IndexParams::Flat(p) => {
                 // Detect binary vs f32 flat index from META.

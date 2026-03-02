@@ -2,6 +2,7 @@ pub mod simd;
 pub mod metric;
 pub mod quantizer;
 pub mod algorithm;
+pub mod mixed_reducer;
 
 pub use metric::{Metric, L2Metric, IpMetric, CosineMetric, HammingMetric, MipsL2Metric, make_metric, normalize_l2, l2_norm};
 pub use algorithm::{DocFilter, AllowAllFilter, TopkHeap};

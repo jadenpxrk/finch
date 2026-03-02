@@ -303,6 +303,68 @@ pub enum PyLogLevel {
     Fatal = 4,
 }
 
+#[pyclass(module = "finch._finch", eq, eq_int)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PyFileFormat {
+    Raw = 0,
+    ArrowIpc = 1,
+    Parquet = 2,
+    Protobuf = 3,
+}
+
+impl From<PyFileFormat> for finch_types::FileFormat {
+    fn from(t: PyFileFormat) -> Self {
+        match t {
+            PyFileFormat::Raw => finch_types::FileFormat::Raw,
+            PyFileFormat::ArrowIpc => finch_types::FileFormat::ArrowIpc,
+            PyFileFormat::Parquet => finch_types::FileFormat::Parquet,
+            PyFileFormat::Protobuf => finch_types::FileFormat::Protobuf,
+        }
+    }
+}
+
+impl From<finch_types::FileFormat> for PyFileFormat {
+    fn from(t: finch_types::FileFormat) -> Self {
+        match t {
+            finch_types::FileFormat::Raw => PyFileFormat::Raw,
+            finch_types::FileFormat::ArrowIpc => PyFileFormat::ArrowIpc,
+            finch_types::FileFormat::Parquet => PyFileFormat::Parquet,
+            finch_types::FileFormat::Protobuf => PyFileFormat::Protobuf,
+        }
+    }
+}
+
+#[pyclass(module = "finch._finch", eq, eq_int)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PyStorageType {
+    None = 0,
+    Mmap = 1,
+    Memory = 2,
+    BufferPool = 3,
+}
+
+impl From<PyStorageType> for finch_types::StorageType {
+    fn from(t: PyStorageType) -> Self {
+        match t {
+            PyStorageType::None => finch_types::StorageType::None,
+            PyStorageType::Mmap => finch_types::StorageType::Mmap,
+            PyStorageType::Memory => finch_types::StorageType::Memory,
+            PyStorageType::BufferPool => finch_types::StorageType::BufferPool,
+        }
+    }
+}
+
+impl From<finch_types::StorageType> for PyStorageType {
+    fn from(t: finch_types::StorageType) -> Self {
+        match t {
+            finch_types::StorageType::None => PyStorageType::None,
+            finch_types::StorageType::Mmap => PyStorageType::Mmap,
+            finch_types::StorageType::Memory => PyStorageType::Memory,
+            finch_types::StorageType::BufferPool => PyStorageType::BufferPool,
+        }
+    }
+}
+
 impl From<PyLogLevel> for finch_types::LogLevel {
     fn from(v: PyLogLevel) -> Self {
         match v {

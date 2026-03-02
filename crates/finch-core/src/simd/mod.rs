@@ -126,6 +126,16 @@ pub fn ip_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &m
     scalar::ip_batch_f32_scalar(matrix, query, m, dim, out);
 }
 
+/// Batch cosine distances.
+///
+/// Precomputes `||query||²` once instead of per-row, saving ~1/3 of FMA work.
+pub fn cosine_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+    debug_assert_eq!(matrix.len(), m * dim);
+    debug_assert_eq!(query.len(), dim);
+    debug_assert_eq!(out.len(), m);
+    scalar::cosine_batch_f32_scalar(matrix, query, m, dim, out);
+}
+
 /// Batch MIPS-L2 distances.
 pub fn mips_l2_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
     debug_assert_eq!(matrix.len(), m * dim);

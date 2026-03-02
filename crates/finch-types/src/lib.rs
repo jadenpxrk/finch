@@ -11,6 +11,7 @@ pub mod system_columns;
 pub use types::{
     DataType, IndexType, MetricType, QuantizeType, BlockType,
     Operator, CompareOp, RelationOp, FileFormat, ColumnOp,
+    StorageType,
 };
 pub use status::{Status, StatusCode, ZResult};
 pub use doc::{Doc, Value};

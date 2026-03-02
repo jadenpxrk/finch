@@ -1494,15 +1494,25 @@ impl WritingSegment {
     }
 
     /// Dump writing segment to disk as Arrow IPC forward store
-    pub fn dump(&self, base_path: &Path) -> ZResult<WrittenSegmentMeta> {
+    pub fn dump(
+        &self,
+        base_path: &Path,
+        forward_file_format: finch_types::FileFormat,
+    ) -> ZResult<WrittenSegmentMeta> {
         let seg_path = base_path.join(format!("seg_{}", self.id));
         std::fs::create_dir_all(&seg_path).map_err(|e| Status::io_error(e.to_string()))?;
         // Best-effort crash safety: persist the segment directory entry.
         sync_dir_best_effort(&seg_path);
         sync_dir_best_effort(base_path);
 
-        let forward_path = seg_path.join("forward.arrow");
-        self.forward_store.dump_to_ipc(&forward_path)?;
+        let forward_path = match forward_file_format {
+            finch_types::FileFormat::Parquet => seg_path.join("forward.parquet"),
+            _ => seg_path.join("forward.arrow"),
+        };
+        match forward_file_format {
+            finch_types::FileFormat::Parquet => self.forward_store.dump_to_parquet(&forward_path)?,
+            _ => self.forward_store.dump_to_ipc(&forward_path)?,
+        }
 
         let invert_paths: HashMap<String, InvertIndexMeta> = self
             .invert_indexes

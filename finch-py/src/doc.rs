@@ -594,6 +594,7 @@ impl PyVectorQuery {
             inner: finch_types::VectorQuery {
                 topk,
                 field_name: field_name.to_string(),
+                id: None,
                 query_vector: query_vector.unwrap_or_default(),
                 query_vector_u32: Vec::new(),
                 query_vector_u64: Vec::new(),
@@ -617,6 +618,7 @@ impl PyVectorQuery {
             inner: finch_types::VectorQuery {
                 topk,
                 field_name: field_name.to_string(),
+                id: None,
                 query_vector: Vec::new(),
                 query_vector_u32: query_vector,
                 query_vector_u64: Vec::new(),
@@ -640,6 +642,7 @@ impl PyVectorQuery {
             inner: finch_types::VectorQuery {
                 topk,
                 field_name: field_name.to_string(),
+                id: None,
                 query_vector: Vec::new(),
                 query_vector_u32: Vec::new(),
                 query_vector_u64: query_vector,

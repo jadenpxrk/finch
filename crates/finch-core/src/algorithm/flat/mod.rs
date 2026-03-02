@@ -2,6 +2,7 @@
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use finch_types::{FlatIndexParams, QuantizeType, Status, ZResult};
+use rayon::prelude::*;
 use crate::metric::{make_metric, Metric};
 use crate::quantizer::{
     bytes_per_vector,
@@ -22,6 +23,7 @@ const SEGMENT_META: &str = "META";
 #[derive(Clone)]
 pub enum SegmentBytes {
     Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
     Mmap(Arc<Mmap>),
 }
 
@@ -29,6 +31,7 @@ impl SegmentBytes {
     pub fn as_slice(&self) -> &[u8] {
         match self {
             SegmentBytes::Owned(v) => v.as_slice(),
+            SegmentBytes::Shared(v) => v.as_slice(),
             SegmentBytes::Mmap(m) => m.as_ref(),
         }
     }
@@ -482,8 +485,9 @@ impl FlatBinary32Searcher {
 
         let mut heap = TopkHeap::new(topk);
         let vecs = self.vectors.as_slice();
+        let keys = self.keys.as_slice();
         for i in 0..self.count {
-            let key = self.keys.as_slice()[i];
+            let key = keys[i];
             let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
             if !allowed {
                 continue;
@@ -560,8 +564,9 @@ impl FlatBinary64Searcher {
 
         let mut heap = TopkHeap::new(topk);
         let vecs = self.vectors.as_slice();
+        let keys = self.keys.as_slice();
         for i in 0..self.count {
-            let key = self.keys.as_slice()[i];
+            let key = keys[i];
             let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
             if !allowed {
                 continue;
@@ -648,18 +653,57 @@ impl FlatSearcher {
             )));
         }
 
-        let mut heap = TopkHeap::new(topk);
+        let keys = self.keys.as_slice();
         match &self.vectors {
             FlatVectorStorage::F32(vectors) => {
-                let mut dists = vec![0.0f32; self.count];
-                self.metric.batch_distance(vectors.as_slice(), query, self.count, self.dim, &mut dists);
+                let vecs = vectors.as_slice();
+                let dim = self.dim;
+                let count = self.count;
+
+                // Threshold for parallelism: only worth spawning threads for
+                // large scans (rayon overhead ~2-5 µs per task).
+                const PAR_THRESHOLD: usize = 8192;
+
+                if count >= PAR_THRESHOLD && filter.is_none() {
+                    // Parallel: partition rows into chunks, each builds a local
+                    // TopkHeap, then merge. This is the common (no-filter) path.
+                    let chunk_size = (count / rayon::current_num_threads()).max(1024);
+                    let heap = (0..count)
+                        .into_par_iter()
+                        .with_min_len(chunk_size)
+                        .fold(
+                            || TopkHeap::new(topk),
+                            |mut local_heap, i| {
+                                let row = &vecs[i * dim..(i + 1) * dim];
+                                let d = self.metric.distance(row, query);
+                                local_heap.push(d, keys[i]);
+                                local_heap
+                            },
+                        )
+                        .reduce(
+                            || TopkHeap::new(topk),
+                            |mut a, b| {
+                                for (key, dist) in b.into_sorted() {
+                                    a.push(dist, key);
+                                }
+                                a
+                            },
+                        );
+                    return Ok(heap.into_sorted());
+                }
+
+                // Sequential path (small index or filter present)
+                let mut dists = vec![0.0f32; count];
+                self.metric.batch_distance(vecs, query, count, dim, &mut dists);
+                let mut heap = TopkHeap::new(topk);
                 for (i, &d) in dists.iter().enumerate() {
-                    let key = self.keys.as_slice()[i];
+                    let key = keys[i];
                     let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
                     if allowed {
                         heap.push(d, key);
                     }
                 }
+                Ok(heap.into_sorted())
             }
             FlatVectorStorage::Quantized { bytes, quantize, stride } => {
                 let mt = self.metric.metric_type();
@@ -668,8 +712,10 @@ impl FlatSearcher {
                 } else {
                     0.0
                 };
+                let raw = bytes.as_slice();
+                let mut heap = TopkHeap::new(topk);
                 for i in 0..self.count {
-                    let key = self.keys.as_slice()[i];
+                    let key = keys[i];
                     let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
                     if !allowed {
                         continue;
@@ -679,16 +725,15 @@ impl FlatSearcher {
                         mt,
                         query,
                         q2,
-                        &bytes.as_slice()[off..off + *stride],
+                        &raw[off..off + *stride],
                         self.dim,
                         *quantize,
                     );
                     heap.push(d, key);
                 }
+                Ok(heap.into_sorted())
             }
         }
-
-        Ok(heap.into_sorted())
     }
 
     pub fn search_by_keys(

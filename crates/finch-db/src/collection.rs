@@ -13,7 +13,7 @@ use fs4::FileExt;
 use finch_types::{
     AddColumnOptions, AlterColumnOptions, CollectionOptions, CollectionSchema, CollectionStats,
     CreateIndexOptions, DataType, Doc, FieldSchema, FlatIndexParams, GroupByVectorQuery, GroupResult,
-    IndexParams, MetricType, Operator, OptimizeOptions, QuantizeType, Status, Value,
+    FileFormat, IndexParams, MetricType, Operator, OptimizeOptions, QuantizeType, Status, StorageType, Value,
     VectorFieldStats, VectorQuery, ZResult,
 };
 
@@ -34,10 +34,12 @@ use crate::sqlengine::query::{
     VectorLiteral as SqlVectorLiteral,
 };
 use crate::ddl_expr::{bind_expression, parse_expression, BoundExpr};
-use finch_storage::MmapForwardStore;
+use finch_storage::{ForwardStoreOpenOptions, MmapForwardStore, ParquetReadMode};
 use crate::wal::{Wal, WalEntry, WalOp};
 use finch_types::system_columns::is_system_column;
 use finch_types::{SYS_GLOBAL_DOC_ID, SYS_LOCAL_ROW_ID, SYS_SCORE, SYS_USER_ID};
+use finch_core::mixed_reducer::{RrfReducer, WeightedReducer};
+use crate::profile::QueryProfile;
 
 // only rebuild (drop deleted docs) during optimize when the
 // delete ratio is large enough.
@@ -124,6 +126,77 @@ fn wal_path_for_writing_segment(collection_path: &Path, writing_segment_id: u32)
 
 fn legacy_wal_path(collection_path: &Path) -> PathBuf {
     collection_path.join("wal.log")
+}
+
+fn effective_forward_file_format(options: &CollectionOptions) -> FileFormat {
+    options.forward_file_format.unwrap_or(FileFormat::ArrowIpc)
+}
+
+fn effective_index_enable_mmap(options: &CollectionOptions) -> ZResult<bool> {
+    match options.index_storage {
+        None | Some(StorageType::None) => Ok(options.enable_mmap),
+        Some(StorageType::Mmap) => Ok(true),
+        Some(StorageType::Memory) => Ok(false),
+        Some(StorageType::BufferPool) => Err(Status::invalid_argument(
+            "index_storage=buffer_pool is not supported for vector indexes yet",
+        )),
+    }
+}
+
+fn effective_forward_store_open_options(options: &CollectionOptions) -> ForwardStoreOpenOptions {
+    let mut enable_mmap = options.enable_mmap;
+    let mut parquet_read_mode = ParquetReadMode::Buffered;
+
+    match options.forward_storage {
+        None | Some(StorageType::None) => {}
+        Some(StorageType::Mmap) => {
+            enable_mmap = true;
+        }
+        Some(StorageType::Memory) => {
+            enable_mmap = false;
+            parquet_read_mode = ParquetReadMode::Eager;
+        }
+        Some(StorageType::BufferPool) => {
+            enable_mmap = false;
+            parquet_read_mode = ParquetReadMode::Buffered;
+        }
+    }
+
+    ForwardStoreOpenOptions { enable_mmap, parquet_read_mode }
+}
+
+fn is_parquet_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return false; };
+    let mut hdr = [0u8; 4];
+    let Ok(n) = f.read(&mut hdr) else { return false; };
+    n == 4 && &hdr == b"PAR1"
+}
+
+fn forward_path_for_segment(seg_path: &Path, preferred: FileFormat) -> PathBuf {
+    let parquet = seg_path.join("forward.parquet");
+    let arrow = seg_path.join("forward.arrow");
+
+    match preferred {
+        FileFormat::Parquet => {
+            if parquet.exists() {
+                parquet
+            } else if arrow.exists() {
+                arrow
+            } else {
+                parquet
+            }
+        }
+        _ => {
+            if arrow.exists() {
+                arrow
+            } else if parquet.exists() {
+                parquet
+            } else {
+                arrow
+            }
+        }
+    }
 }
 
 /// validate collection path characters to reject unexpected inputs early.
@@ -393,7 +466,13 @@ impl Collection {
         let version_manager = VersionManager::load(path)?;
         let version = version_manager.current();
         let mut options = options;
-        options.enable_mmap = version.enable_mmap;
+        // Backward compatibility: if neither storage override is provided, keep
+        // the legacy behavior where `enable_mmap` is fixed at creation time.
+        if options.index_storage.is_none() && options.forward_storage.is_none() {
+            options.enable_mmap = version.enable_mmap;
+        }
+        let forward_opts = effective_forward_store_open_options(&options);
+        let index_enable_mmap = effective_index_enable_mmap(&options)?;
 
         // Use the versioned id_map path recorded in the manifest.  Suffix 0
         // always maps to the legacy "id_map" directory for backward compat.
@@ -419,7 +498,8 @@ impl Collection {
 
         for seg_version in &version.persisted_segments {
             let seg_path = path.join(format!("seg_{}", seg_version.segment_id));
-            let forward_path = seg_path.join("forward.arrow");
+            let forward_path =
+                forward_path_for_segment(&seg_path, effective_forward_file_format(&options));
 
             if !forward_path.exists() {
                 return Err(Status::io_error(format!(
@@ -461,7 +541,7 @@ impl Collection {
                 invert_paths,
             };
 
-            let seg = PersistedSegment::open(&meta)?;
+	            let seg = PersistedSegment::open_with_forward_store_options(&meta, forward_opts)?;
             max_doc_id = Some(max_doc_id.map_or(seg_version.max_doc_id, |cur| cur.max(seg_version.max_doc_id)));
 
             // Reload vector indexes
@@ -475,11 +555,16 @@ impl Collection {
                                 seg_version.segment_id, field_name, index_path
                             )));
                         }
-                        let idx = IndexBuilder::load_index(field_name, index_params, &index_path)?;
-                        seg.add_vector_index(field_name.clone(), idx);
-                    }
-                }
-            }
+	                        let idx = IndexBuilder::load_index(
+	                            field_name,
+	                            index_params,
+	                            &index_path,
+	                            index_enable_mmap,
+	                        )?;
+	                        seg.add_vector_index(field_name.clone(), idx);
+	                    }
+	                }
+	            }
 
             persisted_segments.push(Arc::new(seg));
         }
@@ -1584,14 +1669,15 @@ impl Collection {
         };
 
         // ── Vector condition (optional) ────────────────────────────────────
-        let mut query = VectorQuery {
-            topk,
-            field_name: String::new(),
-            query_vector: Vec::new(),
-            query_vector_u32: Vec::new(),
-            query_vector_u64: Vec::new(),
-            sparse_indices: Vec::new(),
-            sparse_values: Vec::new(),
+	        let mut query = VectorQuery {
+	            topk,
+	            field_name: String::new(),
+	            id: None,
+	            query_vector: Vec::new(),
+	            query_vector_u32: Vec::new(),
+	            query_vector_u64: Vec::new(),
+	            sparse_indices: Vec::new(),
+	            sparse_values: Vec::new(),
             filter,
             include_vector,
             include_doc_id,
@@ -1963,17 +2049,35 @@ impl Collection {
         Ok(docs)
     }
 
-    pub fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
-        use crate::segment::persisted::compute_distance;
-        use crate::segment::persisted::{compute_hamming_u32, compute_hamming_u64};
-        use finch_core::algorithm::flat_sparse::SparseVector;
-        use half::f16;
+	    pub fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
+	        self.query_impl(query, None)
+	    }
 
-        const MAX_QUERY_TOPK: usize = 1024;
-        const MAX_OUTPUT_FIELDS: usize = 1024;
-        const MAX_SPARSE_DIM: usize = 4096;
+	    pub fn query_profiled(&self, query: VectorQuery) -> ZResult<(Vec<Arc<Doc>>, QueryProfile)> {
+	        let start = std::time::Instant::now();
+	        let mut profile = QueryProfile::default();
+	        let docs = self.query_impl(query, Some(&mut profile))?;
+	        profile.total = start.elapsed();
+	        profile.result_count = docs.len();
+	        Ok((docs, profile))
+	    }
 
-        let mut query = query;
+	    fn query_impl(
+	        &self,
+	        query: VectorQuery,
+	        mut profile: Option<&mut QueryProfile>,
+	    ) -> ZResult<Vec<Arc<Doc>>> {
+	        use crate::segment::persisted::compute_distance;
+	        use crate::segment::persisted::{compute_hamming_u32, compute_hamming_u64};
+	        use finch_core::algorithm::flat_sparse::SparseVector;
+	        use half::f16;
+
+	        const MAX_QUERY_TOPK: usize = 1024;
+	        const MAX_OUTPUT_FIELDS: usize = 1024;
+	        const MAX_SPARSE_DIM: usize = 4096;
+
+	        let mut query = query;
+	        let prepare_start = std::time::Instant::now();
 
         // system columns can be selected even though they are not part of the
         // user-defined schema.
@@ -2052,25 +2156,116 @@ impl Collection {
         if let Some(expr) = filter_expr.as_ref() {
             enforce_max_filter_terms(expr)?;
         }
-        let filter_expr = filter_expr
-            .map(|expr| crate::sqlengine::normalize_filter_expr_literals(expr, &version.schema))
-            .transpose()?;
-        let delete_bitmap = self.delete_store.read().bitmap();
+	        let filter_expr = filter_expr
+	            .map(|expr| crate::sqlengine::normalize_filter_expr_literals(expr, &version.schema))
+	            .transpose()?;
+	        let delete_bitmap = self.delete_store.read().bitmap();
 
-        let topk = query.topk;
-        let field = query.field_name.trim();
-        let has_query_vector_payload = !query.query_vector.is_empty()
-            || !query.query_vector_u32.is_empty()
-            || !query.query_vector_u64.is_empty()
-            || !query.sparse_indices.is_empty()
+	        if let Some(p) = profile.as_deref_mut() {
+	            p.prepare = prepare_start.elapsed();
+	            // Vector queries always consider the writing segment plus any persisted segments.
+	            p.segments_searched = self.persisted_segments.read().len().saturating_add(1);
+	        }
+
+	        let topk = query.topk;
+	        let field = query.field_name.trim();
+
+	        // Resolve "query by id" into an explicit query-vector payload.
+	        if let Some(pk) = query.id.clone() {
+	            let resolve_start = std::time::Instant::now();
+	            let has_payload = !query.query_vector.is_empty()
+	                || !query.query_vector_u32.is_empty()
+	                || !query.query_vector_u64.is_empty()
+	                || !query.sparse_indices.is_empty()
+	                || !query.sparse_values.is_empty();
+	            if has_payload {
+	                return Err(Status::invalid_argument("Cannot provide both id and vector"));
+	            }
+	            if field.is_empty() {
+	                return Err(Status::invalid_argument(
+	                    "query validate failed: vector_field[] not defined in the collection schema",
+	                ));
+	            }
+
+	            let doc = self
+	                .fetch(vec![pk.clone()])?
+	                .remove(&pk)
+	                .ok_or_else(|| Status::invalid_argument("query validate failed: id not found"))?;
+
+	            let field_schema = version.schema.get_field(field).ok_or_else(|| {
+	                Status::invalid_argument(format!(
+	                    "query validate failed: vector_field[{}] not defined in the collection schema",
+	                    field
+	                ))
+	            })?;
+	            if !field_schema.data_type.is_vector() {
+	                return Err(Status::invalid_argument(
+	                    "query validate failed: field is not vector",
+	                ));
+	            }
+
+	            match field_schema.data_type {
+	                DataType::VectorBinary32 => {
+	                    let v = doc.get_vec_u32(field).ok_or_else(|| {
+	                        Status::invalid_argument("query validate failed: id doc missing vector value")
+	                    })?;
+	                    query.query_vector_u32 = v.to_vec();
+	                }
+	                DataType::VectorBinary64 => {
+	                    let v = doc.get_vec_u64(field).ok_or_else(|| {
+	                        Status::invalid_argument("query validate failed: id doc missing vector value")
+	                    })?;
+	                    query.query_vector_u64 = v.to_vec();
+	                }
+	                DataType::SparseFp16 | DataType::SparseFp32 => {
+	                    let (idx, val) = doc.get_sparse_f32(field).ok_or_else(|| {
+	                        Status::invalid_argument("query validate failed: id doc missing vector value")
+	                    })?;
+	                    query.sparse_indices = idx.to_vec();
+	                    query.sparse_values = val.to_vec();
+	                }
+	                _ => {
+	                    let v = doc.get_vec_f32(field).ok_or_else(|| {
+	                        Status::invalid_argument("query validate failed: id doc missing vector value")
+	                    })?;
+	                    query.query_vector = v.to_vec();
+	                }
+	            }
+
+	            if let Some(p) = profile.as_deref_mut() {
+	                p.resolve_id = resolve_start.elapsed();
+	            }
+	        }
+
+	        let has_query_vector_payload = !query.query_vector.is_empty()
+	            || !query.query_vector_u32.is_empty()
+	            || !query.query_vector_u64.is_empty()
+	            || !query.sparse_indices.is_empty()
             || !query.sparse_values.is_empty();
 
-        // treat the query as filter-only unless it includes an
-        // actual query-vector payload.
-        // behavior, which allows field_name to be set while query_vector is empty.
-        if !has_query_vector_payload {
-            return self.query_filter_only(&version.schema, query, filter_expr.as_ref(), delete_bitmap.as_ref());
-        }
+	        // treat the query as filter-only unless it includes an
+	        // actual query-vector payload.
+	        // behavior, which allows field_name to be set while query_vector is empty.
+	        if !has_query_vector_payload {
+	            if let Some(p) = profile.as_deref_mut() {
+	                let t = std::time::Instant::now();
+	                let out = self.query_filter_only(
+	                    &version.schema,
+	                    query,
+	                    filter_expr.as_ref(),
+	                    delete_bitmap.as_ref(),
+	                )?;
+	                p.filter_only = t.elapsed();
+	                p.result_count = out.len();
+	                return Ok(out);
+	            }
+	            return self.query_filter_only(
+	                &version.schema,
+	                query,
+	                filter_expr.as_ref(),
+	                delete_bitmap.as_ref(),
+	            );
+	        }
         if field.is_empty() {
             return Err(Status::invalid_argument(format!(
                 "query validate failed: vector_field[{}] not defined in the collection schema",
@@ -2130,9 +2325,9 @@ impl Collection {
         };
 
         // Refinement is only meaningful for indexed dense f32-family vectors.
-        let use_refiner = use_refiner_requested && !is_binary && !is_sparse;
+	        let use_refiner = use_refiner_requested && !is_binary && !is_sparse;
 
-        let mut segment_topk = if use_refiner {
+	        let mut segment_topk = if use_refiner {
             // Pull a larger candidate set per segment before global refine.
             refiner_k as usize
         } else {
@@ -2145,7 +2340,8 @@ impl Collection {
             segment_topk = segment_topk.max(((topk as u32).saturating_mul(10)).min(10_000) as usize);
         }
 
-        let mut all_results: Vec<(u64, f32)> = Vec::new();
+	        let mut all_results: Vec<(u64, f32)> = Vec::new();
+	        let search_start = std::time::Instant::now();
         let maybe_query_pool = Self::build_thread_pool(query.query_params.concurrency)?;
         let query_pool = maybe_query_pool
             .as_ref()
@@ -2499,10 +2695,11 @@ impl Collection {
             }
         }
 
-        // Global topk merge
-        all_results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        if use_refiner && !all_results.is_empty() {
-            // Refiner: rerank a candidate prefix by exact distances from stored vectors.
+	        // Global topk merge
+	        all_results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+	        if use_refiner && !all_results.is_empty() {
+	            let refine_start = std::time::Instant::now();
+	            // Refiner: rerank a candidate prefix by exact distances from stored vectors.
             //
             // We avoid fetching full docs from Arrow; persisted segments compute exact
             // distances directly from the vector column bytes.
@@ -2548,18 +2745,28 @@ impl Collection {
                 }
             }
 
-            for (id, dist) in &mut all_results {
-                if let Some(d) = refined.get(id) {
-                    *dist = *d;
-                }
-            }
-            all_results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        }
+	            for (id, dist) in &mut all_results {
+	                if let Some(d) = refined.get(id) {
+	                    *dist = *d;
+	                }
+	            }
+	            all_results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
-        if let Some(r) = radius {
-            all_results.retain(|(_, d)| *d <= r);
-        }
-        all_results.truncate(topk);
+	            if let Some(p) = profile.as_deref_mut() {
+	                p.refine = refine_start.elapsed();
+	            }
+	        }
+
+	        if let Some(r) = radius {
+	            all_results.retain(|(_, d)| *d <= r);
+	        }
+	        let candidate_count = all_results.len();
+	        all_results.truncate(topk);
+
+	        if let Some(p) = profile.as_deref_mut() {
+	            p.search = search_start.elapsed();
+	            p.candidate_count = candidate_count;
+	        }
 
         // Internal searchers use a "distance-like" score where smaller is better.
         // inner-product scores are returned as positive similarity
@@ -2571,11 +2778,12 @@ impl Collection {
             }
         }
 
-        let wants_pk_only = query.output_fields.as_ref().is_some_and(|v| v.is_empty())
-            && !query.include_vector
-            && !query.include_doc_id;
+	        let wants_pk_only = query.output_fields.as_ref().is_some_and(|v| v.is_empty())
+	            && !query.include_vector
+	            && !query.include_doc_id;
 
-        let mut output: Vec<Doc> = Vec::with_capacity(all_results.len());
+	        let materialize_start = std::time::Instant::now();
+	        let mut output: Vec<Doc> = Vec::with_capacity(all_results.len());
         if wants_pk_only {
             let doc_ids: Vec<u64> = all_results.iter().map(|(id, _)| *id).collect();
             let pks = self.fetch_pks_by_ids(&doc_ids)?;
@@ -2688,14 +2896,308 @@ impl Collection {
             }
         }
 
-        if wants_score {
-            for doc in &mut output {
-                doc.fields
-                    .insert(SYS_SCORE.to_string(), Value::F32(doc.score));
+	        if wants_score {
+	            for doc in &mut output {
+	                doc.fields
+	                    .insert(SYS_SCORE.to_string(), Value::F32(doc.score));
+	            }
+	        }
+
+	        if let Some(p) = profile.as_deref_mut() {
+	            p.materialize = materialize_start.elapsed();
+	        }
+
+	        Ok(output.into_iter().map(Arc::new).collect())
+	    }
+
+    /// Execute multiple vector queries and fuse results using Reciprocal Rank Fusion (RRF).
+    ///
+    /// This is a native alternative to the Python-side QueryExecutor+Reranker flow and is
+    /// primarily intended for Rust/Node callers.
+    pub fn query_multi_rrf(
+        &self,
+        queries: Vec<VectorQuery>,
+        topk: usize,
+        rank_constant: u32,
+    ) -> ZResult<Vec<Arc<Doc>>> {
+        if queries.is_empty() {
+            return Err(Status::invalid_argument("No query to execute"));
+        }
+
+        let base_filter = queries[0].filter.clone();
+        let mut base_output_fields = queries[0].output_fields.clone();
+        let base_include_vector = queries[0].include_vector;
+        let base_include_doc_id = queries[0].include_doc_id;
+
+        // Normalize `*` to None (select all scalars).
+        if let Some(fields) = base_output_fields.as_ref() {
+            if fields.iter().any(|f| f.as_str() == "*") {
+                base_output_fields = None;
             }
         }
 
-        Ok(output.into_iter().map(Arc::new).collect())
+        // Enforce "shared context" fields match across subqueries.
+        for q in &queries {
+            if q.filter != base_filter {
+                return Err(Status::invalid_argument(
+                    "multi query requires identical filter across VectorQuery items",
+                ));
+            }
+            // These controls define output shape; we keep them consistent.
+            if q.include_vector != base_include_vector || q.include_doc_id != base_include_doc_id {
+                return Err(Status::invalid_argument(
+                    "multi query requires identical include_vector/include_doc_id across VectorQuery items",
+                ));
+            }
+            let mut of = q.output_fields.clone();
+            if let Some(fields) = of.as_ref() {
+                if fields.iter().any(|f| f.as_str() == "*") {
+                    of = None;
+                }
+            }
+            if of != base_output_fields {
+                return Err(Status::invalid_argument(
+                    "multi query requires identical output_fields across VectorQuery items",
+                ));
+            }
+        }
+
+        // Stage 1: run each vector query in "pk-only" mode to avoid fetching full docs.
+        let mut lists: Vec<Vec<String>> = Vec::with_capacity(queries.len());
+        for mut q in queries {
+            q.topk = q.topk.max(topk);
+            q.include_vector = false;
+            q.include_doc_id = false;
+            q.output_fields = Some(Vec::new());
+            let docs = self.query(q)?;
+            lists.push(docs.into_iter().map(|d| d.pk.clone()).collect());
+        }
+
+        // Stage 2: fuse ranked pk lists.
+        let fused = RrfReducer { rank_constant }.fuse(&lists);
+        let fused = fused.into_iter().take(topk).collect::<Vec<_>>();
+
+        self.materialize_fused_docs(
+            fused,
+            base_include_vector,
+            base_include_doc_id,
+            base_output_fields,
+        )
+    }
+
+    /// Execute multiple vector queries and fuse results using a normalized weighted sum.
+    pub fn query_multi_weighted(
+        &self,
+        queries: Vec<VectorQuery>,
+        topk: usize,
+        metric: MetricType,
+        weights: HashMap<String, f32>,
+    ) -> ZResult<Vec<Arc<Doc>>> {
+        if queries.is_empty() {
+            return Err(Status::invalid_argument("No query to execute"));
+        }
+
+        let base_filter = queries[0].filter.clone();
+        let mut base_output_fields = queries[0].output_fields.clone();
+        let base_include_vector = queries[0].include_vector;
+        let base_include_doc_id = queries[0].include_doc_id;
+
+        if let Some(fields) = base_output_fields.as_ref() {
+            if fields.iter().any(|f| f.as_str() == "*") {
+                base_output_fields = None;
+            }
+        }
+
+        for q in &queries {
+            if q.filter != base_filter {
+                return Err(Status::invalid_argument(
+                    "multi query requires identical filter across VectorQuery items",
+                ));
+            }
+            if q.include_vector != base_include_vector || q.include_doc_id != base_include_doc_id {
+                return Err(Status::invalid_argument(
+                    "multi query requires identical include_vector/include_doc_id across VectorQuery items",
+                ));
+            }
+            let mut of = q.output_fields.clone();
+            if let Some(fields) = of.as_ref() {
+                if fields.iter().any(|f| f.as_str() == "*") {
+                    of = None;
+                }
+            }
+            if of != base_output_fields {
+                return Err(Status::invalid_argument(
+                    "multi query requires identical output_fields across VectorQuery items",
+                ));
+            }
+        }
+
+        let reducer = WeightedReducer { metric, weights };
+
+        // Stage 1: run each vector query in pk-only mode, capturing per-query scores.
+        let mut scored_lists: Vec<(String, Vec<(String, f32)>)> = Vec::with_capacity(queries.len());
+        for mut q in queries {
+            let name = q.field_name.clone();
+            q.topk = q.topk.max(topk);
+            q.include_vector = false;
+            q.include_doc_id = false;
+            q.output_fields = Some(Vec::new());
+            let docs = self.query(q)?;
+            scored_lists.push((
+                name,
+                docs.into_iter().map(|d| (d.pk.clone(), d.score)).collect(),
+            ));
+        }
+
+        let fused = reducer.fuse(&scored_lists);
+        let fused = fused.into_iter().take(topk).collect::<Vec<_>>();
+
+        self.materialize_fused_docs(
+            fused,
+            base_include_vector,
+            base_include_doc_id,
+            base_output_fields,
+        )
+    }
+
+    fn materialize_fused_docs(
+        &self,
+        fused: Vec<(String, f32)>,
+        include_vector: bool,
+        include_doc_id: bool,
+        output_fields: Option<Vec<String>>,
+    ) -> ZResult<Vec<Arc<Doc>>> {
+        let wants_pk_only = output_fields.as_ref().is_some_and(|v| v.is_empty())
+            && !include_vector
+            && !include_doc_id;
+
+        // For system columns, we follow the same rules as `query()`:
+        // - They can appear in `output_fields` even though they're not in schema.
+        // - Some require doc_id/row_id lookups.
+        let wants_uid = output_fields
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|f| f == SYS_USER_ID));
+        let wants_row_id = output_fields
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|f| f == SYS_LOCAL_ROW_ID));
+        let wants_global_doc_id = output_fields
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|f| f == SYS_GLOBAL_DOC_ID));
+        let wants_score = output_fields
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|f| f == SYS_SCORE));
+
+        let expose_doc_id_member = include_doc_id || wants_global_doc_id;
+
+        if wants_pk_only {
+            let mut out: Vec<Arc<Doc>> = Vec::with_capacity(fused.len());
+            for (pk, score) in fused {
+                let mut d = Doc::new(pk);
+                d.score = score;
+                out.push(Arc::new(d));
+            }
+            return Ok(out);
+        }
+
+        let pks: Vec<String> = fused.iter().map(|(pk, _)| pk.clone()).collect();
+        let fetched = self.fetch(pks)?;
+
+        // Precompute row-id mapping as needed.
+        let (persisted_ranges, writing_min, writing_max) = if wants_row_id {
+            let mut persisted_ranges: Vec<(u64, u64, Arc<crate::segment::persisted::PersistedSegment>)> = {
+                let segs = self.persisted_segments.read();
+                segs.iter()
+                    .map(|s| (s.min_doc_id, s.max_doc_id, s.clone()))
+                    .collect()
+            };
+            persisted_ranges.sort_by_key(|(min, _, _)| *min);
+            let (writing_min, writing_max) = {
+                let w = self.writing_segment.read();
+                (
+                    w.min_doc_id.load(Ordering::Relaxed),
+                    w.max_doc_id.load(Ordering::Relaxed),
+                )
+            };
+            (Some(persisted_ranges), writing_min, writing_max)
+        } else {
+            (None, u64::MAX, 0)
+        };
+
+        let row_id_for_doc_id = |id: u64| -> Option<u64> {
+            let Some(ranges) = persisted_ranges.as_ref() else { return None; };
+            // Binary search by max.
+            let mut lo = 0usize;
+            let mut hi = ranges.len();
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let (_min, max, _seg) = &ranges[mid];
+                if *max < id {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo < ranges.len() {
+                let (min, max, seg) = &ranges[lo];
+                if id >= *min && id <= *max {
+                    return seg.forward_store.read().row_index_of_doc_id(id);
+                }
+            }
+            if writing_min != u64::MAX && id >= writing_min && id <= writing_max {
+                return Some(id.saturating_sub(writing_min));
+            }
+            None
+        };
+
+        let mut out: Vec<Arc<Doc>> = Vec::with_capacity(fused.len());
+        for (pk, score) in fused {
+            let Some(doc_arc) = fetched.get(&pk) else { continue; };
+            let mut d = (**doc_arc).clone();
+            d.score = score;
+
+            // Vector projection.
+            if !include_vector {
+                d.fields.retain(|_, v| !v.is_vector());
+            }
+
+            // Scalar projection.
+            if let Some(fields) = output_fields.as_ref() {
+                if fields.is_empty() {
+                    // Keep vectors iff include_vector; scalars removed.
+                    d.fields.retain(|_, v| v.is_vector());
+                } else {
+                    // Keep only requested scalar fields; vectors kept iff include_vector.
+                    let allow: std::collections::HashSet<&str> =
+                        fields.iter().map(|s| s.as_str()).collect();
+                    d.fields.retain(|k, v| v.is_vector() || allow.contains(k.as_str()));
+                }
+            }
+
+            // System columns.
+            if wants_uid {
+                d.fields
+                    .insert(SYS_USER_ID.to_string(), Value::String(d.pk.clone()));
+            }
+            if wants_global_doc_id {
+                d.fields.insert(SYS_GLOBAL_DOC_ID.to_string(), Value::U64(d.doc_id));
+            }
+            if wants_score {
+                d.fields.insert(SYS_SCORE.to_string(), Value::F32(d.score));
+            }
+            if wants_row_id {
+                let row_id = row_id_for_doc_id(d.doc_id).ok_or_else(|| {
+                    Status::internal(format!("failed to resolve segment for doc_id={}", d.doc_id))
+                })?;
+                d.fields.insert(SYS_LOCAL_ROW_ID.to_string(), Value::U64(row_id));
+            }
+
+            if !expose_doc_id_member {
+                d.doc_id = 0;
+            }
+
+            out.push(Arc::new(d));
+        }
+        Ok(out)
     }
 
     fn query_filter_only(
@@ -3251,6 +3753,7 @@ impl Collection {
         concurrency: Option<usize>,
     ) -> ZResult<()> {
         let is_invert = matches!(params, IndexParams::Invert(_));
+        let index_enable_mmap = effective_index_enable_mmap(&self.options)?;
         self.flush_writing_segment_locked()?;
 
         let segs = self.persisted_segments.read().clone();
@@ -3331,10 +3834,16 @@ impl Collection {
                             .map(|seg| {
                                 let index_path = self.path.join(format!("seg_{}/idx_{}", seg.id, field));
                                 IndexBuilder::build_from_persisted(seg, field, &params, &index_path)?;
-                                Ok(IndexBuilder::load_index(field, &params, &index_path).ok())
-                            })
-                            .collect()
-                    });
+	                                Ok(IndexBuilder::load_index(
+	                                    field,
+	                                    &params,
+	                                    &index_path,
+	                                    index_enable_mmap,
+	                                )
+	                                .ok())
+	                            })
+	                            .collect()
+	                    });
                 for (seg, built) in segs.iter().zip(build_results.into_iter()) {
                     if let Some(idx) = built? {
                         seg.add_vector_index(field.to_string(), idx);
@@ -3619,19 +4128,15 @@ impl Collection {
             new_field: &FieldSchema,
             expression: Option<&str>,
         ) -> ZResult<()> {
-            let tmp_path = forward_path.with_extension("arrow.tmp");
+            let tmp_path = if is_parquet_file(forward_path) {
+                forward_path.with_extension("parquet.tmp")
+            } else {
+                forward_path.with_extension("arrow.tmp")
+            };
             let parent = forward_path.parent().unwrap_or_else(|| Path::new("."));
 
-            let in_file = std::fs::File::open(forward_path)
-                .map_err(|e| Status::io_error(e.to_string()))?;
-            let reader = FileReader::try_new(in_file, None)
-                .map_err(|e| Status::io_error(e.to_string()))?;
-
             let out_schema = finch_storage::ipc_schema_for_collection(new_schema);
-            let out_file = std::fs::File::create(&tmp_path)
-                .map_err(|e| Status::io_error(e.to_string()))?;
-            let mut writer = FileWriter::try_new(out_file, &out_schema)
-                .map_err(|e| Status::io_error(e.to_string()))?;
+            let is_parquet = is_parquet_file(forward_path);
 
             let expr = expression
                 .map(str::trim)
@@ -3641,8 +4146,76 @@ impl Collection {
 
             let mut bound: Option<BoundExpr> = None;
 
-            for batch_result in reader {
-                let batch = batch_result.map_err(|e| Status::io_error(e.to_string()))?;
+            if is_parquet {
+                let out_file = std::fs::File::create(&tmp_path)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+                let props = parquet::file::properties::WriterProperties::builder().build();
+                let mut writer = parquet::arrow::arrow_writer::ArrowWriter::try_new(
+                    out_file,
+                    out_schema.clone(),
+                    Some(props),
+                )
+                .map_err(|e| Status::io_error(e.to_string()))?;
+
+                let in_file =
+                    std::fs::File::open(forward_path).map_err(|e| Status::io_error(e.to_string()))?;
+                let mut builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(in_file)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+                builder = builder.with_batch_size(4096);
+                let mut reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
+
+                while let Some(batch) = reader.next() {
+                    let batch = batch.map_err(|e| Status::io_error(e.to_string()))?;
+                    if bound.is_none() {
+                        if let Some(e) = &expr {
+                            bound = Some(bind_expression(e, &batch)?);
+                        }
+                    }
+
+                    let mut cols: Vec<Arc<dyn Array>> =
+                        Vec::with_capacity(out_schema.fields().len());
+                    for f in out_schema.fields() {
+                        let name = f.name();
+                        if name == &new_field.name {
+                            if expr.is_none() {
+                                cols.push(new_null_array(f.data_type(), batch.num_rows()));
+                            } else {
+                                cols.push(build_numeric_column(
+                                    new_field.data_type,
+                                    &batch,
+                                    bound.as_ref(),
+                                )?);
+                            }
+                            continue;
+                        }
+                        if let Some(col) = batch.column_by_name(name) {
+                            cols.push(col.clone());
+                        } else {
+                            cols.push(new_null_array(f.data_type(), batch.num_rows()));
+                        }
+                    }
+
+                    let out_batch = RecordBatch::try_new(out_schema.clone(), cols)
+                        .map_err(|e| Status::io_error(e.to_string()))?;
+                    writer
+                        .write(&out_batch)
+                        .map_err(|e| Status::io_error(e.to_string()))?;
+                }
+
+                writer.close().map_err(|e| Status::io_error(e.to_string()))?;
+            } else {
+                let out_file = std::fs::File::create(&tmp_path)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+                let mut writer = FileWriter::try_new(out_file, &out_schema)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+
+                let in_file = std::fs::File::open(forward_path)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+                let reader = FileReader::try_new(in_file, None)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+
+                for batch_result in reader {
+                    let batch = batch_result.map_err(|e| Status::io_error(e.to_string()))?;
                 if bound.is_none() {
                     if let Some(e) = &expr {
                         bound = Some(bind_expression(e, &batch)?);
@@ -3671,9 +4244,10 @@ impl Collection {
                     .map_err(|e| Status::io_error(e.to_string()))?;
                 writer.write(&out_batch)
                     .map_err(|e| Status::io_error(e.to_string()))?;
-            }
+                }
 
-            writer.finish().map_err(|e| Status::io_error(e.to_string()))?;
+                writer.finish().map_err(|e| Status::io_error(e.to_string()))?;
+            }
 
             // Best-effort durability: sync file contents before rename, then sync dir.
             if let Ok(f) = std::fs::File::open(&tmp_path) {
@@ -3728,13 +4302,19 @@ impl Collection {
             let segs = self.persisted_segments.read().clone();
             for seg in &segs {
                 let seg_path = self.path.join(format!("seg_{}", seg.id));
-                let forward_path = seg_path.join("forward.arrow");
+                let forward_path = forward_path_for_segment(
+                    &seg_path,
+                    effective_forward_file_format(&self.options),
+                );
                 if !forward_path.exists() {
                     continue;
                 }
                 rewrite_forward_add_numeric_column(&forward_path, &new_schema, &field, expression)?;
-                let reopened = Arc::new(MmapForwardStore::open(&forward_path)?);
-                *seg.forward_store.write() = reopened;
+	                let reopened = Arc::new(MmapForwardStore::open_with_options(
+	                    &forward_path,
+	                    effective_forward_store_open_options(&self.options),
+	                )?);
+	                *seg.forward_store.write() = reopened;
             }
         }
 
@@ -4230,44 +4810,98 @@ impl Collection {
             new_schema: &CollectionSchema,
             new_field: &FieldSchema,
         ) -> ZResult<()> {
-            let tmp_path = forward_path.with_extension("arrow.tmp");
+            let tmp_path = if is_parquet_file(forward_path) {
+                forward_path.with_extension("parquet.tmp")
+            } else {
+                forward_path.with_extension("arrow.tmp")
+            };
             let parent = forward_path.parent().unwrap_or_else(|| Path::new("."));
 
-            let in_file = std::fs::File::open(forward_path)
-                .map_err(|e| Status::io_error(e.to_string()))?;
-            let reader = FileReader::try_new(in_file, None)
-                .map_err(|e| Status::io_error(e.to_string()))?;
-
             let out_schema = finch_storage::ipc_schema_for_collection(new_schema);
-            let out_file = std::fs::File::create(&tmp_path)
-                .map_err(|e| Status::io_error(e.to_string()))?;
-            let mut writer = FileWriter::try_new(out_file, &out_schema)
+            let is_parquet = is_parquet_file(forward_path);
+
+            if is_parquet {
+                let out_file = std::fs::File::create(&tmp_path)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+                let props = parquet::file::properties::WriterProperties::builder().build();
+                let mut writer = parquet::arrow::arrow_writer::ArrowWriter::try_new(
+                    out_file,
+                    out_schema.clone(),
+                    Some(props),
+                )
                 .map_err(|e| Status::io_error(e.to_string()))?;
 
-            for batch_result in reader {
-                let batch = batch_result.map_err(|e| Status::io_error(e.to_string()))?;
-                let mut cols: Vec<Arc<dyn Array>> = Vec::with_capacity(out_schema.fields().len());
+                let in_file =
+                    std::fs::File::open(forward_path).map_err(|e| Status::io_error(e.to_string()))?;
+                let mut builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(in_file)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+                builder = builder.with_batch_size(4096);
+                let mut reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
 
-                for f in out_schema.fields() {
-                    let name = f.name();
-                    if name == &new_field.name {
-                        cols.push(cast_numeric_column(old_name, new_field, &batch)?);
-                        continue;
+                while let Some(batch) = reader.next() {
+                    let batch = batch.map_err(|e| Status::io_error(e.to_string()))?;
+                    let mut cols: Vec<Arc<dyn Array>> =
+                        Vec::with_capacity(out_schema.fields().len());
+
+                    for f in out_schema.fields() {
+                        let name = f.name();
+                        if name == &new_field.name {
+                            cols.push(cast_numeric_column(old_name, new_field, &batch)?);
+                            continue;
+                        }
+                        if let Some(col) = batch.column_by_name(name) {
+                            cols.push(col.clone());
+                        } else {
+                            cols.push(new_null_array(f.data_type(), batch.num_rows()));
+                        }
                     }
-                    if let Some(col) = batch.column_by_name(name) {
-                        cols.push(col.clone());
-                    } else {
-                        cols.push(new_null_array(f.data_type(), batch.num_rows()));
-                    }
+
+                    let out_batch = RecordBatch::try_new(out_schema.clone(), cols)
+                        .map_err(|e| Status::io_error(e.to_string()))?;
+                    writer
+                        .write(&out_batch)
+                        .map_err(|e| Status::io_error(e.to_string()))?;
                 }
 
-                let out_batch = RecordBatch::try_new(out_schema.clone(), cols)
+                writer.close().map_err(|e| Status::io_error(e.to_string()))?;
+            } else {
+                let out_file = std::fs::File::create(&tmp_path)
                     .map_err(|e| Status::io_error(e.to_string()))?;
-                writer.write(&out_batch)
+                let mut writer = FileWriter::try_new(out_file, &out_schema)
                     .map_err(|e| Status::io_error(e.to_string()))?;
-            }
 
-            writer.finish().map_err(|e| Status::io_error(e.to_string()))?;
+                let in_file = std::fs::File::open(forward_path)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+                let reader = FileReader::try_new(in_file, None)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+
+                for batch_result in reader {
+                    let batch = batch_result.map_err(|e| Status::io_error(e.to_string()))?;
+                    let mut cols: Vec<Arc<dyn Array>> =
+                        Vec::with_capacity(out_schema.fields().len());
+
+                    for f in out_schema.fields() {
+                        let name = f.name();
+                        if name == &new_field.name {
+                            cols.push(cast_numeric_column(old_name, new_field, &batch)?);
+                            continue;
+                        }
+                        if let Some(col) = batch.column_by_name(name) {
+                            cols.push(col.clone());
+                        } else {
+                            cols.push(new_null_array(f.data_type(), batch.num_rows()));
+                        }
+                    }
+
+                    let out_batch = RecordBatch::try_new(out_schema.clone(), cols)
+                        .map_err(|e| Status::io_error(e.to_string()))?;
+                    writer
+                        .write(&out_batch)
+                        .map_err(|e| Status::io_error(e.to_string()))?;
+                }
+
+                writer.finish().map_err(|e| Status::io_error(e.to_string()))?;
+            }
 
             if let Ok(f) = std::fs::File::open(&tmp_path) {
                 let _ = f.sync_all();
@@ -4289,7 +4923,10 @@ impl Collection {
                 .iter()
                 .map(|seg| {
                     let seg_path = self.path.join(format!("seg_{}", seg.id));
-                    let forward_path = seg_path.join("forward.arrow");
+                    let forward_path = forward_path_for_segment(
+                        &seg_path,
+                        effective_forward_file_format(&self.options),
+                    );
                     (seg.clone(), forward_path)
                 })
                 .collect();
@@ -4310,8 +4947,11 @@ impl Collection {
                             &new_schema,
                             &target_schema,
                         )?;
-                        let reopened = Arc::new(MmapForwardStore::open(forward_path)?);
-                        *seg.forward_store.write() = reopened;
+	                        let reopened = Arc::new(MmapForwardStore::open_with_options(
+	                            forward_path,
+	                            effective_forward_store_open_options(&self.options),
+	                        )?);
+	                        *seg.forward_store.write() = reopened;
                         Ok(())
                     })
                     .collect()
@@ -4363,10 +5003,10 @@ impl Collection {
             if writing.doc_count() == 0 {
                 return Ok(());
             }
-            writing.dump(&self.path)?
+            writing.dump(&self.path, effective_forward_file_format(&self.options))?
         };
 
-        let seg = PersistedSegment::open_forward_only(&meta)?;
+	        let seg = PersistedSegment::open_forward_only_with_mmap(&meta, self.options.enable_mmap)?;
 
         let version = self.cur_version();
 
@@ -4522,6 +5162,8 @@ impl Collection {
 
         let version = self.cur_version();
         let schema = version.schema.clone();
+        let forward_opts = effective_forward_store_open_options(&self.options);
+        let index_enable_mmap = effective_index_enable_mmap(&self.options)?;
         let delete_bitmap = self.delete_store.read().bitmap();
         let wants_target_split = options.target_segment_size.is_some_and(|v| v > 0);
 
@@ -4595,10 +5237,15 @@ impl Collection {
                     .path
                     .join(format!("seg_{}/idx_{}", seg_id, field_name));
                 IndexBuilder::build_from_persisted(seg, field_name, params, &index_path)?;
-                if let Ok(idx) = IndexBuilder::load_index(field_name, params, &index_path) {
-                    seg.add_vector_index(field_name.clone(), idx);
-                    built_fields.push(field_name.clone());
-                }
+	                if let Ok(idx) = IndexBuilder::load_index(
+	                    field_name,
+	                    params,
+	                    &index_path,
+	                    index_enable_mmap,
+	                ) {
+	                    seg.add_vector_index(field_name.clone(), idx);
+	                    built_fields.push(field_name.clone());
+	                }
             }
             built_fields.sort();
             built_fields.dedup();
@@ -4746,15 +5393,32 @@ impl Collection {
             let mut next_seg_id: u32 = start_seg_id;
             let mut writing: Option<WritingSegment> = None;
 
-            let flush_writing =
-                |writing: &mut WritingSegment, written: &mut Vec<WrittenSegmentMeta>| -> ZResult<()> {
-                    if writing.doc_count.load(Ordering::Relaxed) == 0 {
-                        return Ok(());
-                    }
-                    let meta = writing.dump(&self.path)?;
-                    written.push(meta);
-                    Ok(())
-                };
+	            let flush_writing =
+	                |writing: &mut WritingSegment, written: &mut Vec<WrittenSegmentMeta>| -> ZResult<()> {
+	                    if writing.doc_count.load(Ordering::Relaxed) == 0 {
+	                        return Ok(());
+	                    }
+	                    let meta = writing.dump(
+	                        &self.path,
+	                        effective_forward_file_format(&self.options),
+	                    )?;
+
+	                    // Build vector indexes directly from the in-memory writing segment before we
+	                    // drop it. This avoids a second full scan over the persisted forward store
+	                    // during compaction.
+	                    if !indexed_field_params.is_empty() {
+	                        let seg_dir = self.path.join(format!("seg_{}", meta.segment_id));
+	                        for (field_name, params) in &indexed_field_params {
+	                            let index_path = seg_dir.join(format!("idx_{}", field_name));
+	                            if !index_path.exists() {
+	                                let _ = IndexBuilder::build_from_writing(writing, field_name, params, &index_path);
+	                            }
+	                        }
+	                    }
+
+	                    written.push(meta);
+	                    Ok(())
+	                };
 
             for seg in input_segs {
                 let forward = seg.forward_store.read();
@@ -4799,24 +5463,46 @@ impl Collection {
             }
 
             // Phase 2: open new persisted segments and build vector indexes.
-            let build_one = |meta: WrittenSegmentMeta| -> ZResult<(Arc<PersistedSegment>, PersistedSegmentVersion)> {
-                let seg_id = meta.segment_id;
-                let seg = PersistedSegment::open(&meta)?;
+	            let build_one = |meta: WrittenSegmentMeta| -> ZResult<(Arc<PersistedSegment>, PersistedSegmentVersion)> {
+	                let seg_id = meta.segment_id;
+	                let seg = PersistedSegment::open_with_forward_store_options(&meta, forward_opts)?;
 
-                let mut built_fields: Vec<String> = Vec::new();
-                for (field_name, params) in &indexed_field_params {
-                    let index_path = self
-                        .path
-                        .join(format!("seg_{}/idx_{}", seg_id, field_name));
-                    if IndexBuilder::build_from_persisted(&seg, field_name, params, &index_path).is_ok() {
-                        if let Ok(idx) = IndexBuilder::load_index(field_name, params, &index_path) {
-                            seg.add_vector_index(field_name.clone(), idx);
-                            built_fields.push(field_name.clone());
-                        }
-                    }
-                }
-                built_fields.sort();
-                built_fields.dedup();
+	                let mut built_fields: Vec<String> = Vec::new();
+	                for (field_name, params) in &indexed_field_params {
+	                    let index_path = self
+	                        .path
+	                        .join(format!("seg_{}/idx_{}", seg_id, field_name));
+
+	                    // Prefer loading an index if it already exists (e.g. built from the
+	                    // in-memory writing segment during compaction). Fall back to building from
+	                    // persisted forward-store data for backward compatibility.
+	                    let idx = IndexBuilder::load_index(
+	                        field_name,
+	                        params,
+	                        &index_path,
+	                        index_enable_mmap,
+	                    )
+	                        .ok()
+	                        .or_else(|| {
+	                            if IndexBuilder::build_from_persisted(&seg, field_name, params, &index_path).is_ok() {
+	                                IndexBuilder::load_index(
+	                                    field_name,
+	                                    params,
+	                                    &index_path,
+	                                    index_enable_mmap,
+	                                )
+	                                .ok()
+	                            } else {
+	                                None
+	                            }
+	                        });
+	                    if let Some(idx) = idx {
+	                        seg.add_vector_index(field_name.clone(), idx);
+	                        built_fields.push(field_name.clone());
+	                    }
+	                }
+	                built_fields.sort();
+	                built_fields.dedup();
 
                 Ok((
                     Arc::new(seg),
@@ -4876,7 +5562,12 @@ impl Collection {
                             .path
                             .join(format!("seg_{}/idx_{}", seg_id, field_name));
                         IndexBuilder::build_from_persisted(&seg, field_name, params, &index_path)?;
-                        if let Ok(idx) = IndexBuilder::load_index(field_name, params, &index_path) {
+                        if let Ok(idx) = IndexBuilder::load_index(
+                            field_name,
+                            params,
+                            &index_path,
+                            index_enable_mmap,
+                        ) {
                             seg.add_vector_index(field_name.clone(), idx);
                             built_fields.push(field_name.clone());
                         }

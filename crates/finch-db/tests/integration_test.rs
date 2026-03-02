@@ -418,14 +418,15 @@ fn test_system_columns_work_in_filters_and_sql_queries() {
     col.flush().unwrap();
 
     // Filter on _finch_uid_ (primary key).
-    let q = VectorQuery {
-        topk: 10,
-        field_name: String::new(),
-        query_vector: Vec::new(),
-        query_vector_u32: Vec::new(),
-        query_vector_u64: Vec::new(),
-        sparse_indices: Vec::new(),
-        sparse_values: Vec::new(),
+	    let q = VectorQuery {
+	        topk: 10,
+	        field_name: String::new(),
+	        id: None,
+	        query_vector: Vec::new(),
+	        query_vector_u32: Vec::new(),
+	        query_vector_u64: Vec::new(),
+	        sparse_indices: Vec::new(),
+	        sparse_values: Vec::new(),
         filter: Some(format!("{SYS_USER_ID} = 'd2'")),
         include_vector: false,
         include_doc_id: true,
@@ -438,14 +439,15 @@ fn test_system_columns_work_in_filters_and_sql_queries() {
     assert_eq!(res[0].doc_id, 2);
 
     // Filter on _finch_g_doc_id_.
-    let q = VectorQuery {
-        topk: 10,
-        field_name: String::new(),
-        query_vector: Vec::new(),
-        query_vector_u32: Vec::new(),
-        query_vector_u64: Vec::new(),
-        sparse_indices: Vec::new(),
-        sparse_values: Vec::new(),
+	    let q = VectorQuery {
+	        topk: 10,
+	        field_name: String::new(),
+	        id: None,
+	        query_vector: Vec::new(),
+	        query_vector_u32: Vec::new(),
+	        query_vector_u64: Vec::new(),
+	        sparse_indices: Vec::new(),
+	        sparse_values: Vec::new(),
         filter: Some(format!("{SYS_GLOBAL_DOC_ID} >= 3")),
         include_vector: false,
         include_doc_id: true,
@@ -458,14 +460,15 @@ fn test_system_columns_work_in_filters_and_sql_queries() {
     assert_eq!(res[0].doc_id, 3);
 
     // Filter on _finch_row_id_ should match row 0 in each segment => doc_id 0 and 2.
-    let q = VectorQuery {
-        topk: 10,
-        field_name: String::new(),
-        query_vector: Vec::new(),
-        query_vector_u32: Vec::new(),
-        query_vector_u64: Vec::new(),
-        sparse_indices: Vec::new(),
-        sparse_values: Vec::new(),
+	    let q = VectorQuery {
+	        topk: 10,
+	        field_name: String::new(),
+	        id: None,
+	        query_vector: Vec::new(),
+	        query_vector_u32: Vec::new(),
+	        query_vector_u64: Vec::new(),
+	        sparse_indices: Vec::new(),
+	        sparse_values: Vec::new(),
         filter: Some(format!("{SYS_LOCAL_ROW_ID} = 0")),
         include_vector: false,
         include_doc_id: true,
@@ -525,14 +528,15 @@ fn test_row_id_semantics_match_reference_after_optimize_rebuild_compaction() {
     col.optimize(OptimizeOptions::default()).unwrap();
 
     // Filter-only scan: ensure `_finch_row_id_` is dense and matches doc-id order rank.
-    let q = VectorQuery {
-        topk: 10,
-        field_name: String::new(),
-        query_vector: Vec::new(),
-        query_vector_u32: Vec::new(),
-        query_vector_u64: Vec::new(),
-        sparse_indices: Vec::new(),
-        sparse_values: Vec::new(),
+	    let q = VectorQuery {
+	        topk: 10,
+	        field_name: String::new(),
+	        id: None,
+	        query_vector: Vec::new(),
+	        query_vector_u32: Vec::new(),
+	        query_vector_u64: Vec::new(),
+	        sparse_indices: Vec::new(),
+	        sparse_values: Vec::new(),
         filter: None,
         include_vector: false,
         include_doc_id: true,
@@ -557,14 +561,15 @@ fn test_row_id_semantics_match_reference_after_optimize_rebuild_compaction() {
     assert_eq!(pairs, vec![(0, 0), (2, 1), (4, 2)]);
 
     // Filter by row_id should use the rebuilt segment-local row index.
-    let q = VectorQuery {
-        topk: 10,
-        field_name: String::new(),
-        query_vector: Vec::new(),
-        query_vector_u32: Vec::new(),
-        query_vector_u64: Vec::new(),
-        sparse_indices: Vec::new(),
-        sparse_values: Vec::new(),
+	    let q = VectorQuery {
+	        topk: 10,
+	        field_name: String::new(),
+	        id: None,
+	        query_vector: Vec::new(),
+	        query_vector_u32: Vec::new(),
+	        query_vector_u64: Vec::new(),
+	        sparse_indices: Vec::new(),
+	        sparse_values: Vec::new(),
         filter: Some(format!("{SYS_LOCAL_ROW_ID} = 1")),
         include_vector: false,
         include_doc_id: true,
@@ -651,14 +656,15 @@ fn test_row_id_semantics_preserve_holes_when_optimize_does_not_rebuild() {
 
     col.optimize(OptimizeOptions::default()).unwrap();
 
-    let q = VectorQuery {
-        topk: 10,
-        field_name: String::new(),
-        query_vector: Vec::new(),
-        query_vector_u32: Vec::new(),
-        query_vector_u64: Vec::new(),
-        sparse_indices: Vec::new(),
-        sparse_values: Vec::new(),
+	    let q = VectorQuery {
+	        topk: 10,
+	        field_name: String::new(),
+	        id: None,
+	        query_vector: Vec::new(),
+	        query_vector_u32: Vec::new(),
+	        query_vector_u64: Vec::new(),
+	        sparse_indices: Vec::new(),
+	        sparse_values: Vec::new(),
         filter: None,
         include_vector: false,
         include_doc_id: true,
@@ -683,14 +689,15 @@ fn test_row_id_semantics_preserve_holes_when_optimize_does_not_rebuild() {
     assert_eq!(pairs, vec![(0, 0), (2, 2), (3, 3), (4, 4)]);
 
     // Deleted row_id should return no docs.
-    let q = VectorQuery {
-        topk: 10,
-        field_name: String::new(),
-        query_vector: Vec::new(),
-        query_vector_u32: Vec::new(),
-        query_vector_u64: Vec::new(),
-        sparse_indices: Vec::new(),
-        sparse_values: Vec::new(),
+	    let q = VectorQuery {
+	        topk: 10,
+	        field_name: String::new(),
+	        id: None,
+	        query_vector: Vec::new(),
+	        query_vector_u32: Vec::new(),
+	        query_vector_u64: Vec::new(),
+	        sparse_indices: Vec::new(),
+	        sparse_values: Vec::new(),
         filter: Some(format!("{SYS_LOCAL_ROW_ID} = 1")),
         include_vector: false,
         include_doc_id: true,
@@ -717,14 +724,15 @@ fn test_vectorquery_output_fields_support_system_columns() {
     .unwrap();
     col.flush().unwrap();
 
-    let q = VectorQuery {
-        topk: 10,
-        field_name: String::new(),
-        query_vector: Vec::new(),
-        query_vector_u32: Vec::new(),
-        query_vector_u64: Vec::new(),
-        sparse_indices: Vec::new(),
-        sparse_values: Vec::new(),
+	    let q = VectorQuery {
+	        topk: 10,
+	        field_name: String::new(),
+	        id: None,
+	        query_vector: Vec::new(),
+	        query_vector_u32: Vec::new(),
+	        query_vector_u64: Vec::new(),
+	        sparse_indices: Vec::new(),
+	        sparse_values: Vec::new(),
         filter: Some(format!("{SYS_GLOBAL_DOC_ID} >= 0")),
         include_vector: false,
         include_doc_id: false, // should be upgraded internally due to system columns
@@ -5638,7 +5646,10 @@ fn test_invert_index_tracks_null_and_nonnull_for_is_null_filters() {
     let ro_opts = CollectionOptions {
         read_only: true,
         enable_mmap: false,
+        index_storage: None,
+        forward_storage: None,
         max_buffer_size: CollectionOptions::DEFAULT_MAX_BUFFER_SIZE,
+        forward_file_format: None,
     };
 
     let (d1_id, d2_id, d3_id) = {
@@ -6433,7 +6444,10 @@ fn test_read_only_rejects_mutations() {
     let opts = CollectionOptions {
         read_only: true,
         enable_mmap: false,
+        index_storage: None,
+        forward_storage: None,
         max_buffer_size: CollectionOptions::DEFAULT_MAX_BUFFER_SIZE,
+        forward_file_format: None,
     };
     let col = Collection::open(&path, opts).unwrap();
 
@@ -6465,7 +6479,10 @@ fn test_read_only_allows_multiple_open() {
     let opts = CollectionOptions {
         read_only: true,
         enable_mmap: false,
+        index_storage: None,
+        forward_storage: None,
         max_buffer_size: CollectionOptions::DEFAULT_MAX_BUFFER_SIZE,
+        forward_file_format: None,
     };
     let col1 = Collection::open(&path, opts.clone()).unwrap();
     let col2 = Collection::open(&path, opts).unwrap();
@@ -6502,7 +6519,10 @@ fn test_read_only_allows_multiple_open_with_invert_index() {
     let opts = CollectionOptions {
         read_only: true,
         enable_mmap: false,
+        index_storage: None,
+        forward_storage: None,
         max_buffer_size: CollectionOptions::DEFAULT_MAX_BUFFER_SIZE,
+        forward_file_format: None,
     };
 
     let col1 = Collection::open(&path, opts.clone()).unwrap();
@@ -6734,7 +6754,10 @@ fn test_create_and_open_rejects_read_only() {
     let opts = CollectionOptions {
         read_only: true,
         enable_mmap: false,
+        index_storage: None,
+        forward_storage: None,
         max_buffer_size: CollectionOptions::DEFAULT_MAX_BUFFER_SIZE,
+        forward_file_format: None,
     };
     assert!(
         Collection::create_and_open(&path, schema, opts).is_err(),
@@ -7342,7 +7365,10 @@ fn test_max_buffer_size_triggers_rotation() {
     let opts = CollectionOptions {
         read_only: false,
         enable_mmap: false,
+        index_storage: None,
+        forward_storage: None,
         max_buffer_size: 1,
+        forward_file_format: None,
     };
     let col = Collection::create_and_open(&path, schema, opts).unwrap();
 

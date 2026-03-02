@@ -144,20 +144,77 @@ pub mod neon {
         if denom < 1e-10 { 0.0 } else { 1.0 - (dot / denom) }
     }
 
-    /// Batch L2 distances: `matrix` is `m` row vectors of `dim` f32s, `query` is one vector.
+    /// Batch L2 distances with query vector hoisting.
+    ///
+    /// Loads each query chunk once and reuses across row pairs, halving
+    /// query memory traffic and interleaving two rows to hide load latency.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
     pub unsafe fn l2_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
-        for i in 0..m {
+        let chunks = dim / 4;
+        let q_ptr = query.as_ptr();
+        let m_ptr = matrix.as_ptr();
+
+        let pairs = m / 2;
+        for p in 0..pairs {
+            let r0 = m_ptr.add(p * 2 * dim);
+            let r1 = m_ptr.add((p * 2 + 1) * dim);
+            let mut s0 = vdupq_n_f32(0.0);
+            let mut s1 = vdupq_n_f32(0.0);
+            for c in 0..chunks {
+                let q = vld1q_f32(q_ptr.add(c * 4));
+                let d0 = vsubq_f32(vld1q_f32(r0.add(c * 4)), q);
+                let d1 = vsubq_f32(vld1q_f32(r1.add(c * 4)), q);
+                s0 = vfmaq_f32(s0, d0, d0);
+                s1 = vfmaq_f32(s1, d1, d1);
+            }
+            let mut res0 = vaddvq_f32(s0);
+            let mut res1 = vaddvq_f32(s1);
+            for j in (chunks * 4)..dim {
+                let d0 = *m_ptr.add(p * 2 * dim + j) - query[j];
+                let d1 = *m_ptr.add((p * 2 + 1) * dim + j) - query[j];
+                res0 += d0 * d0;
+                res1 += d1 * d1;
+            }
+            out[p * 2] = res0;
+            out[p * 2 + 1] = res1;
+        }
+        if m % 2 != 0 {
+            let i = m - 1;
             out[i] = l2_f32(&matrix[i * dim..(i + 1) * dim], query);
         }
     }
 
-    /// Batch inner product distances.
+    /// Batch inner product distances with query vector hoisting.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
     pub unsafe fn ip_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
-        for i in 0..m {
+        let chunks = dim / 4;
+        let q_ptr = query.as_ptr();
+        let m_ptr = matrix.as_ptr();
+
+        let pairs = m / 2;
+        for p in 0..pairs {
+            let r0 = m_ptr.add(p * 2 * dim);
+            let r1 = m_ptr.add((p * 2 + 1) * dim);
+            let mut s0 = vdupq_n_f32(0.0);
+            let mut s1 = vdupq_n_f32(0.0);
+            for c in 0..chunks {
+                let q = vld1q_f32(q_ptr.add(c * 4));
+                s0 = vfmaq_f32(s0, vld1q_f32(r0.add(c * 4)), q);
+                s1 = vfmaq_f32(s1, vld1q_f32(r1.add(c * 4)), q);
+            }
+            let mut res0 = vaddvq_f32(s0);
+            let mut res1 = vaddvq_f32(s1);
+            for j in (chunks * 4)..dim {
+                res0 += *m_ptr.add(p * 2 * dim + j) * query[j];
+                res1 += *m_ptr.add((p * 2 + 1) * dim + j) * query[j];
+            }
+            out[p * 2] = res0;
+            out[p * 2 + 1] = res1;
+        }
+        if m % 2 != 0 {
+            let i = m - 1;
             out[i] = ip_f32(&matrix[i * dim..(i + 1) * dim], query);
         }
     }

@@ -27,6 +27,8 @@ fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyIndexType>()?;
     m.add_class::<PyMetricType>()?;
     m.add_class::<PyQuantizeType>()?;
+    m.add_class::<PyFileFormat>()?;
+    m.add_class::<PyStorageType>()?;
     m.add_class::<PyStatusCode>()?;
     m.add_class::<PyLogType>()?;
     m.add_class::<PyLogLevel>()?;
@@ -38,6 +40,8 @@ fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     typing.add_class::<PyIndexType>()?;
     typing.add_class::<PyMetricType>()?;
     typing.add_class::<PyQuantizeType>()?;
+    typing.add_class::<PyFileFormat>()?;
+    typing.add_class::<PyStorageType>()?;
     typing.add_class::<PyStatusCode>()?;
     typing.add_class::<PyLogType>()?;
     typing.add_class::<PyLogLevel>()?;

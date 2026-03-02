@@ -267,13 +267,48 @@ pub fn create_and_open(
     read_only: Option<bool>,
     enable_mmap: Option<bool>,
     max_buffer_size: Option<u32>,
+    forward_file_format: Option<String>,
+    index_storage: Option<String>,
+    forward_storage: Option<String>,
 ) -> Result<Collection> {
+    fn parse_file_format(s: &str) -> Result<finch_types::FileFormat> {
+        let v = s.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "arrow" | "arrow_ipc" | "ipc" => Ok(finch_types::FileFormat::ArrowIpc),
+            "parquet" => Ok(finch_types::FileFormat::Parquet),
+            "raw" => Ok(finch_types::FileFormat::Raw),
+            "protobuf" | "proto" => Ok(finch_types::FileFormat::Protobuf),
+            _ => Err(napi::Error::from_reason(format!(
+                "invalid forward_file_format '{s}' (expected arrow_ipc|parquet|raw|protobuf)"
+            ))),
+        }
+    }
+
+    fn parse_storage_type(s: &str) -> Result<finch_types::StorageType> {
+        let v = s.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "none" => Ok(finch_types::StorageType::None),
+            "mmap" => Ok(finch_types::StorageType::Mmap),
+            "memory" => Ok(finch_types::StorageType::Memory),
+            "buffer_pool" | "bufferpool" => Ok(finch_types::StorageType::BufferPool),
+            _ => Err(napi::Error::from_reason(format!(
+                "invalid storage type '{s}' (expected none|mmap|memory|buffer_pool)"
+            ))),
+        }
+    }
+
     let options = finch_types::CollectionOptions {
         read_only: read_only.unwrap_or(false),
         enable_mmap: enable_mmap.unwrap_or(true),
+        index_storage: None,
+        forward_storage: None,
         max_buffer_size: max_buffer_size
             .unwrap_or(finch_types::CollectionOptions::DEFAULT_MAX_BUFFER_SIZE),
+        forward_file_format: forward_file_format.as_deref().map(parse_file_format).transpose()?,
     };
+    let mut options = options;
+    options.index_storage = index_storage.as_deref().map(parse_storage_type).transpose()?;
+    options.forward_storage = forward_storage.as_deref().map(parse_storage_type).transpose()?;
     let rust_schema = finch_types::CollectionSchema::try_from(schema)?;
     let col = RustCollection::create_and_open(Path::new(&path), rust_schema, options)
         .map_err(to_napi_err)?;
@@ -287,13 +322,48 @@ pub fn open(
     read_only: Option<bool>,
     enable_mmap: Option<bool>,
     max_buffer_size: Option<u32>,
+    forward_file_format: Option<String>,
+    index_storage: Option<String>,
+    forward_storage: Option<String>,
 ) -> Result<Collection> {
+    fn parse_file_format(s: &str) -> Result<finch_types::FileFormat> {
+        let v = s.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "arrow" | "arrow_ipc" | "ipc" => Ok(finch_types::FileFormat::ArrowIpc),
+            "parquet" => Ok(finch_types::FileFormat::Parquet),
+            "raw" => Ok(finch_types::FileFormat::Raw),
+            "protobuf" | "proto" => Ok(finch_types::FileFormat::Protobuf),
+            _ => Err(napi::Error::from_reason(format!(
+                "invalid forward_file_format '{s}' (expected arrow_ipc|parquet|raw|protobuf)"
+            ))),
+        }
+    }
+
+    fn parse_storage_type(s: &str) -> Result<finch_types::StorageType> {
+        let v = s.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "none" => Ok(finch_types::StorageType::None),
+            "mmap" => Ok(finch_types::StorageType::Mmap),
+            "memory" => Ok(finch_types::StorageType::Memory),
+            "buffer_pool" | "bufferpool" => Ok(finch_types::StorageType::BufferPool),
+            _ => Err(napi::Error::from_reason(format!(
+                "invalid storage type '{s}' (expected none|mmap|memory|buffer_pool)"
+            ))),
+        }
+    }
+
     let options = finch_types::CollectionOptions {
         read_only: read_only.unwrap_or(false),
         enable_mmap: enable_mmap.unwrap_or(true),
+        index_storage: None,
+        forward_storage: None,
         max_buffer_size: max_buffer_size
             .unwrap_or(finch_types::CollectionOptions::DEFAULT_MAX_BUFFER_SIZE),
+        forward_file_format: forward_file_format.as_deref().map(parse_file_format).transpose()?,
     };
+    let mut options = options;
+    options.index_storage = index_storage.as_deref().map(parse_storage_type).transpose()?;
+    options.forward_storage = forward_storage.as_deref().map(parse_storage_type).transpose()?;
     let col = RustCollection::open(Path::new(&path), options)
         .map_err(to_napi_err)?;
     Ok(Collection { inner: Some(col) })

@@ -586,6 +586,7 @@ dependencies = [
  "half",
  "memmap2",
  "parking_lot",
+ "parquet",
  "rand",
  "rayon",
  "regex",

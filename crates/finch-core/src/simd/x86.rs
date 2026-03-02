@@ -4,21 +4,46 @@ pub mod avx2 {
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
-    /// AVX2 L2 squared distance for f32 vectors
+    /// AVX2 L2 squared distance for f32 vectors.
+    ///
+    /// Uses 4 independent accumulators (processing 32 floats per iteration) to
+    /// hide FMA latency. Modern x86 CPUs (Haswell+) have 2 FMA units with
+    /// 4-cycle latency; a single accumulator achieves ~25% of throughput.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     pub unsafe fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
-        let mut sum = _mm256_setzero_ps();
-        let chunks = n / 8;
-        for i in 0..chunks {
-            let va = _mm256_loadu_ps(a.as_ptr().add(i * 8));
-            let vb = _mm256_loadu_ps(b.as_ptr().add(i * 8));
-            let diff = _mm256_sub_ps(va, vb);
-            sum = _mm256_fmadd_ps(diff, diff, sum);
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+
+        let mut sum0 = _mm256_setzero_ps();
+        let mut sum1 = _mm256_setzero_ps();
+        let mut sum2 = _mm256_setzero_ps();
+        let mut sum3 = _mm256_setzero_ps();
+
+        // 4x unrolled: 32 floats per iteration across 4 independent accumulators.
+        let chunks4 = n / 32;
+        for i in 0..chunks4 {
+            let base = i * 32;
+            let d0 = _mm256_sub_ps(_mm256_loadu_ps(a_ptr.add(base)),      _mm256_loadu_ps(b_ptr.add(base)));
+            let d1 = _mm256_sub_ps(_mm256_loadu_ps(a_ptr.add(base + 8)),  _mm256_loadu_ps(b_ptr.add(base + 8)));
+            let d2 = _mm256_sub_ps(_mm256_loadu_ps(a_ptr.add(base + 16)), _mm256_loadu_ps(b_ptr.add(base + 16)));
+            let d3 = _mm256_sub_ps(_mm256_loadu_ps(a_ptr.add(base + 24)), _mm256_loadu_ps(b_ptr.add(base + 24)));
+            sum0 = _mm256_fmadd_ps(d0, d0, sum0);
+            sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+            sum2 = _mm256_fmadd_ps(d2, d2, sum2);
+            sum3 = _mm256_fmadd_ps(d3, d3, sum3);
         }
-        let mut result = hsum256_ps(sum);
-        // Handle remainder
+
+        // Reduce 4 accumulators, then handle any remaining 8-wide chunks.
+        let mut acc = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+        let chunks = n / 8;
+        for i in (chunks4 * 4)..chunks {
+            let d = _mm256_sub_ps(_mm256_loadu_ps(a_ptr.add(i * 8)), _mm256_loadu_ps(b_ptr.add(i * 8)));
+            acc = _mm256_fmadd_ps(d, d, acc);
+        }
+
+        let mut result = hsum256_ps(acc);
         for i in (chunks * 8)..n {
             let d = a[i] - b[i];
             result += d * d;
@@ -26,19 +51,35 @@ pub mod avx2 {
         result
     }
 
-    /// AVX2 inner product for f32 vectors
+    /// AVX2 inner product for f32 vectors (4-accumulator unrolled).
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     pub unsafe fn ip_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
-        let mut sum = _mm256_setzero_ps();
-        let chunks = n / 8;
-        for i in 0..chunks {
-            let va = _mm256_loadu_ps(a.as_ptr().add(i * 8));
-            let vb = _mm256_loadu_ps(b.as_ptr().add(i * 8));
-            sum = _mm256_fmadd_ps(va, vb, sum);
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+
+        let mut sum0 = _mm256_setzero_ps();
+        let mut sum1 = _mm256_setzero_ps();
+        let mut sum2 = _mm256_setzero_ps();
+        let mut sum3 = _mm256_setzero_ps();
+
+        let chunks4 = n / 32;
+        for i in 0..chunks4 {
+            let base = i * 32;
+            sum0 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(base)),      _mm256_loadu_ps(b_ptr.add(base)),      sum0);
+            sum1 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(base + 8)),  _mm256_loadu_ps(b_ptr.add(base + 8)),  sum1);
+            sum2 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(base + 16)), _mm256_loadu_ps(b_ptr.add(base + 16)), sum2);
+            sum3 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(base + 24)), _mm256_loadu_ps(b_ptr.add(base + 24)), sum3);
         }
-        let mut result = hsum256_ps(sum);
+
+        let mut acc = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+        let chunks = n / 8;
+        for i in (chunks4 * 4)..chunks {
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(i * 8)), _mm256_loadu_ps(b_ptr.add(i * 8)), acc);
+        }
+
+        let mut result = hsum256_ps(acc);
         for i in (chunks * 8)..n {
             result += a[i] * b[i];
         }
@@ -50,46 +91,132 @@ pub mod avx2 {
     #[target_feature(enable = "avx2")]
     pub unsafe fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
-        let mut vdot = _mm256_setzero_ps();
-        let mut vnorm_a = _mm256_setzero_ps();
-        let mut vnorm_b = _mm256_setzero_ps();
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+
+        let mut vdot0   = _mm256_setzero_ps();
+        let mut vdot1   = _mm256_setzero_ps();
+        let mut vnorm_a0 = _mm256_setzero_ps();
+        let mut vnorm_a1 = _mm256_setzero_ps();
+        let mut vnorm_b0 = _mm256_setzero_ps();
+        let mut vnorm_b1 = _mm256_setzero_ps();
+
+        // 2x unrolled (3 independent FMA chains already break latency deps;
+        // unrolling by 2 additionally hides memory latency).
+        let chunks2 = n / 16;
+        for i in 0..chunks2 {
+            let base = i * 16;
+            let va0 = _mm256_loadu_ps(a_ptr.add(base));
+            let vb0 = _mm256_loadu_ps(b_ptr.add(base));
+            let va1 = _mm256_loadu_ps(a_ptr.add(base + 8));
+            let vb1 = _mm256_loadu_ps(b_ptr.add(base + 8));
+            vdot0    = _mm256_fmadd_ps(va0, vb0, vdot0);
+            vdot1    = _mm256_fmadd_ps(va1, vb1, vdot1);
+            vnorm_a0 = _mm256_fmadd_ps(va0, va0, vnorm_a0);
+            vnorm_a1 = _mm256_fmadd_ps(va1, va1, vnorm_a1);
+            vnorm_b0 = _mm256_fmadd_ps(vb0, vb0, vnorm_b0);
+            vnorm_b1 = _mm256_fmadd_ps(vb1, vb1, vnorm_b1);
+        }
+
+        let mut vdot    = _mm256_add_ps(vdot0, vdot1);
+        let mut vnorm_a = _mm256_add_ps(vnorm_a0, vnorm_a1);
+        let mut vnorm_b = _mm256_add_ps(vnorm_b0, vnorm_b1);
         let chunks = n / 8;
-        for i in 0..chunks {
-            let va = _mm256_loadu_ps(a.as_ptr().add(i * 8));
-            let vb = _mm256_loadu_ps(b.as_ptr().add(i * 8));
-            vdot = _mm256_fmadd_ps(va, vb, vdot);
+        for i in (chunks2 * 2)..chunks {
+            let va = _mm256_loadu_ps(a_ptr.add(i * 8));
+            let vb = _mm256_loadu_ps(b_ptr.add(i * 8));
+            vdot    = _mm256_fmadd_ps(va, vb, vdot);
             vnorm_a = _mm256_fmadd_ps(va, va, vnorm_a);
             vnorm_b = _mm256_fmadd_ps(vb, vb, vnorm_b);
         }
-        let mut dot = hsum256_ps(vdot);
+
+        let mut dot    = hsum256_ps(vdot);
         let mut norm_a = hsum256_ps(vnorm_a);
         let mut norm_b = hsum256_ps(vnorm_b);
         for i in (chunks * 8)..n {
-            dot += a[i] * b[i];
+            dot    += a[i] * b[i];
             norm_a += a[i] * a[i];
             norm_b += b[i] * b[i];
         }
+
         let denom = (norm_a * norm_b).sqrt();
         if denom < 1e-10 { 0.0 } else { 1.0 - (dot / denom) }
     }
 
-    /// AVX2 batch L2 (row-major, m rows × dim cols)
+    /// AVX2 batch L2 with query vector hoisting.
+    ///
+    /// Loads each query chunk once into registers and reuses across all rows,
+    /// halving memory traffic for the query.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     pub unsafe fn l2_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
-        for i in 0..m {
-            let row = &matrix[i * dim..(i + 1) * dim];
-            out[i] = l2_f32(row, query);
+        let chunks = dim / 8;
+        let q_ptr = query.as_ptr();
+        let m_ptr = matrix.as_ptr();
+
+        // Process 2 rows at a time to interleave memory latency
+        let pairs = m / 2;
+        for p in 0..pairs {
+            let r0 = m_ptr.add(p * 2 * dim);
+            let r1 = m_ptr.add((p * 2 + 1) * dim);
+            let mut s0 = _mm256_setzero_ps();
+            let mut s1 = _mm256_setzero_ps();
+            for c in 0..chunks {
+                let q = _mm256_loadu_ps(q_ptr.add(c * 8));
+                let d0 = _mm256_sub_ps(_mm256_loadu_ps(r0.add(c * 8)), q);
+                let d1 = _mm256_sub_ps(_mm256_loadu_ps(r1.add(c * 8)), q);
+                s0 = _mm256_fmadd_ps(d0, d0, s0);
+                s1 = _mm256_fmadd_ps(d1, d1, s1);
+            }
+            let mut res0 = hsum256_ps(s0);
+            let mut res1 = hsum256_ps(s1);
+            for j in (chunks * 8)..dim {
+                let d0 = *m_ptr.add(p * 2 * dim + j) - query[j];
+                let d1 = *m_ptr.add((p * 2 + 1) * dim + j) - query[j];
+                res0 += d0 * d0;
+                res1 += d1 * d1;
+            }
+            out[p * 2] = res0;
+            out[p * 2 + 1] = res1;
+        }
+        // Handle odd remainder row
+        if m % 2 != 0 {
+            let i = m - 1;
+            out[i] = l2_f32(&matrix[i * dim..(i + 1) * dim], query);
         }
     }
 
-    /// AVX2 batch inner product
+    /// AVX2 batch inner product with query vector hoisting.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     pub unsafe fn ip_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
-        for i in 0..m {
-            let row = &matrix[i * dim..(i + 1) * dim];
-            out[i] = ip_f32(row, query);
+        let chunks = dim / 8;
+        let q_ptr = query.as_ptr();
+        let m_ptr = matrix.as_ptr();
+
+        let pairs = m / 2;
+        for p in 0..pairs {
+            let r0 = m_ptr.add(p * 2 * dim);
+            let r1 = m_ptr.add((p * 2 + 1) * dim);
+            let mut s0 = _mm256_setzero_ps();
+            let mut s1 = _mm256_setzero_ps();
+            for c in 0..chunks {
+                let q = _mm256_loadu_ps(q_ptr.add(c * 8));
+                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(r0.add(c * 8)), q, s0);
+                s1 = _mm256_fmadd_ps(_mm256_loadu_ps(r1.add(c * 8)), q, s1);
+            }
+            let mut res0 = hsum256_ps(s0);
+            let mut res1 = hsum256_ps(s1);
+            for j in (chunks * 8)..dim {
+                res0 += *m_ptr.add(p * 2 * dim + j) * query[j];
+                res1 += *m_ptr.add((p * 2 + 1) * dim + j) * query[j];
+            }
+            out[p * 2] = res0;
+            out[p * 2 + 1] = res1;
+        }
+        if m % 2 != 0 {
+            let i = m - 1;
+            out[i] = ip_f32(&matrix[i * dim..(i + 1) * dim], query);
         }
     }
 

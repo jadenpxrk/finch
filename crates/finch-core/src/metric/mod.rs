@@ -53,10 +53,7 @@ impl Metric for CosineMetric {
         simd::cosine_f32(a, b)
     }
     fn batch_distance(&self, matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
-        for i in 0..m {
-            let row = &matrix[i * dim..(i + 1) * dim];
-            out[i] = simd::cosine_f32(row, query);
-        }
+        simd::cosine_batch_f32(matrix, query, m, dim, out);
     }
     fn metric_type(&self) -> MetricType { MetricType::Cosine }
     fn lower_is_better(&self) -> bool { true }
@@ -117,8 +114,9 @@ pub fn make_metric(metric_type: MetricType) -> Box<dyn Metric> {
 pub fn normalize_l2(v: &mut [f32]) {
     let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm > 1e-10 {
+        let inv_norm = 1.0 / norm;
         for x in v.iter_mut() {
-            *x /= norm;
+            *x *= inv_norm;
         }
     }
 }

@@ -68,6 +68,27 @@ pub fn ip_batch_f32_scalar(matrix: &[f32], query: &[f32], m: usize, dim: usize, 
     }
 }
 
+/// Scalar batch cosine distance (row-major matrix).
+///
+/// Precomputes `||query||²` once and reuses across all rows.
+pub fn cosine_batch_f32_scalar(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+    let mut norm_b = 0.0f32;
+    for &q in query.iter().take(dim) {
+        norm_b += q * q;
+    }
+    for i in 0..m {
+        let row = &matrix[i * dim..(i + 1) * dim];
+        let mut dot = 0.0f32;
+        let mut norm_a = 0.0f32;
+        for (x, y) in row.iter().zip(query.iter()) {
+            dot += x * y;
+            norm_a += x * x;
+        }
+        let denom = (norm_a * norm_b).sqrt();
+        out[i] = if denom < 1e-10 { 0.0 } else { 1.0 - (dot / denom) };
+    }
+}
+
 /// Scalar batch MIPS-L2 (row-major matrix).
 pub fn mips_l2_batch_f32_scalar(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
     let mut v2 = 0.0f32;

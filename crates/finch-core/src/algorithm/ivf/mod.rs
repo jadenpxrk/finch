@@ -26,7 +26,8 @@ pub struct IvfBuilder {
     params: IvfIndexParams,
     dim: usize,
     keys: Vec<u64>,
-    vectors: Vec<Vec<f32>>,
+    /// Flat row-major vector storage: keys.len() × dim contiguous f32s
+    vectors: Vec<f32>,
     cluster: Option<KmeansCluster>,
 }
 
@@ -41,6 +42,10 @@ impl IvfBuilder {
         }
     }
 
+    fn get_vector(&self, i: usize) -> &[f32] {
+        &self.vectors[i * self.dim..(i + 1) * self.dim]
+    }
+
     pub fn add_batch(&mut self, keys: &[u64], vectors: &[&[f32]]) -> ZResult<()> {
         if keys.len() != vectors.len() {
             return Err(Status::invalid_argument("keys and vectors must have same length"));
@@ -52,16 +57,17 @@ impl IvfBuilder {
                 )));
             }
             self.keys.push(key);
-            self.vectors.push(vec.to_vec());
+            self.vectors.extend_from_slice(vec);
         }
         Ok(())
     }
 
     pub fn train(&mut self) -> ZResult<()> {
-        if self.vectors.is_empty() {
+        let n = self.keys.len();
+        if n == 0 {
             return Err(Status::invalid_argument("no vectors to train on"));
         }
-        let cluster = KmeansCluster::train(&self.vectors, self.dim, &self.params)?;
+        let cluster = KmeansCluster::train(&self.vectors, n, self.dim, &self.params)?;
         self.cluster = Some(cluster);
         Ok(())
     }
@@ -77,8 +83,8 @@ impl IvfBuilder {
 
         // Assign vectors to lists
         let mut lists: Vec<Vec<u32>> = vec![Vec::new(); n_list];
-        for (i, vec) in self.vectors.iter().enumerate() {
-            let c = cluster.find_nearest(vec, metric.as_ref());
+        for i in 0..n {
+            let c = cluster.find_nearest(self.get_vector(i), metric.as_ref());
             lists[c].push(i as u32);
         }
 
@@ -133,23 +139,23 @@ impl IvfBuilder {
                     continue;
                 }
 
-                // Collect vectors for this outer cell.
-                let mut cell_vecs: Vec<Vec<f32>> = Vec::with_capacity(list.len());
+                // Collect vectors for this outer cell into a flat buffer (no per-vector alloc)
+                let mut cell_vecs: Vec<f32> = Vec::with_capacity(list.len() * dim);
                 for &idx in list {
-                    cell_vecs.push(self.vectors[idx as usize].clone());
+                    cell_vecs.extend_from_slice(self.get_vector(idx as usize));
                 }
 
-                // Train inner kmeans. For small lists, cluster.n_list will be
-                // min(l1_n_list, list.len()).
+                // Train inner kmeans
                 let mut cfg = inner.clone();
                 cfg.l1_index = None;
                 cfg.n_list = l1_n_list;
-                let inner_cluster = KmeansCluster::train(&cell_vecs, dim, &cfg)?;
+                let n_inner = list.len();
+                let inner_cluster = KmeansCluster::train(&cell_vecs, n_inner, dim, &cfg)?;
 
-                // Persist centroids (pad to l1_n_list).
+                // Persist centroids (pad to l1_n_list)
                 for j in 0..l1_n_list {
                     if j < inner_cluster.n_list {
-                        let c = &inner_cluster.centroids[j];
+                        let c = inner_cluster.centroid(j);
                         let bytes: &[u8] = unsafe {
                             std::slice::from_raw_parts(c.as_ptr() as *const u8, dim * 4)
                         };
@@ -161,10 +167,10 @@ impl IvfBuilder {
                     }
                 }
 
-                // Assign each vector in this outer cell to an inner cell, then
-                // reorder the list by inner cell id.
+                // Assign each vector in this outer cell to an inner cell
                 let mut inner_lists: Vec<Vec<u32>> = vec![Vec::new(); l1_n_list];
-                for (pos, v) in cell_vecs.iter().enumerate() {
+                for pos in 0..n_inner {
+                    let v = &cell_vecs[pos * dim..(pos + 1) * dim];
                     let inner_id = inner_cluster.find_nearest(v, metric.as_ref());
                     inner_lists[inner_id].push(list[pos]);
                 }
@@ -183,15 +189,14 @@ impl IvfBuilder {
             }
         }
 
-        // Write centroids: n_list × dim f32
-        let mut centroid_buf: Vec<u8> = Vec::with_capacity(n_list * dim * 4);
-        for c in &cluster.centroids {
-            let bytes: &[u8] = unsafe {
-                std::slice::from_raw_parts(c.as_ptr() as *const u8, dim * 4)
-            };
-            centroid_buf.extend_from_slice(bytes);
-        }
-        storage.write_segment(SEG_CENTROIDS, &centroid_buf)?;
+        // Write centroids: n_list × dim f32 (flat, zero-copy on LE)
+        let centroid_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                cluster.centroids.as_ptr() as *const u8,
+                cluster.centroids.len() * 4,
+            )
+        };
+        storage.write_segment(SEG_CENTROIDS, centroid_bytes)?;
 
         // Write inverted lists (flat, with offsets).
         //
@@ -244,14 +249,14 @@ impl IvfBuilder {
                 for &idx in list {
                     let i = idx as usize;
                     keys_buf.write_u64::<LittleEndian>(self.keys[i]).unwrap();
-                    quantize_append(self.params.quantize, &self.vectors[i], &mut vec_buf);
+                    quantize_append(self.params.quantize, self.get_vector(i), &mut vec_buf);
                     global_pos += 1;
                 }
             }
         } else {
-            for (k, v) in self.keys.iter().zip(self.vectors.iter()) {
-                keys_buf.write_u64::<LittleEndian>(*k).unwrap();
-                quantize_append(self.params.quantize, v, &mut vec_buf);
+            for (i, &k) in self.keys.iter().enumerate() {
+                keys_buf.write_u64::<LittleEndian>(k).unwrap();
+                quantize_append(self.params.quantize, self.get_vector(i), &mut vec_buf);
             }
         }
 
@@ -523,38 +528,39 @@ impl IvfSearcher {
 
         let probe_cells = self.nearest_centroids(query, n_probe);
         let mut heap = TopkHeap::new(topk);
+        let keys = self.keys.as_slice();
 
         for cell_idx in probe_cells {
             let list = &self.lists[cell_idx];
             if let (Some(l1_centroids), Some(l1_offsets)) = (&self.l1_centroids, &self.l1_offsets) {
-                // Two-level IVF: pick inner probes within each outer cell.
                 let inner_probe = (n_probe / 3).max(1).min(self.l1_n_list);
                 let base = cell_idx * self.l1_n_list * self.dim;
                 let off_base = cell_idx * (self.l1_n_list + 1);
+                let l1_c = l1_centroids.as_slice();
+                let l1_o = l1_offsets.as_slice();
                 let dists: Vec<(usize, f32)> = (0..self.l1_n_list)
                     .filter_map(|j| {
-                        let start = l1_offsets.as_slice()[off_base + j] as usize;
-                        let end = l1_offsets.as_slice()[off_base + j + 1] as usize;
+                        let start = l1_o[off_base + j] as usize;
+                        let end = l1_o[off_base + j + 1] as usize;
                         if start >= end {
                             return None;
                         }
-                        let c = &l1_centroids.as_slice()[base + j * self.dim..base + (j + 1) * self.dim];
+                        let c = &l1_c[base + j * self.dim..base + (j + 1) * self.dim];
                         Some((j, self.metric.distance(query, c)))
                     })
                     .collect();
                 let inner_cells = Self::topk_by_distance(dists, inner_probe);
 
                 for j in inner_cells {
-                    let mut start = l1_offsets.as_slice()[off_base + j] as usize;
-                    let mut end = l1_offsets.as_slice()[off_base + j + 1] as usize;
-                    // Defensive: keep ranges within the outer list.
+                    let mut start = l1_o[off_base + j] as usize;
+                    let mut end = l1_o[off_base + j + 1] as usize;
                     start = start.max(list.start).min(list.end);
                     end = end.max(list.start).min(list.end);
                     if start >= end {
                         continue;
                     }
                     for node_idx in start..end {
-                        let key = self.keys.as_slice()[node_idx];
+                        let key = keys[node_idx];
                         let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
                         if !allowed { continue; }
                         let d = self.distance_to_vector(query, q2, node_idx);
@@ -563,7 +569,7 @@ impl IvfSearcher {
                 }
             } else if self.use_soar {
                 for node_idx in list.start..list.end {
-                    let key = self.keys.as_slice()[node_idx];
+                    let key = keys[node_idx];
                     let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
                     if !allowed { continue; }
                     let d = self.distance_to_vector(query, q2, node_idx);
@@ -573,8 +579,9 @@ impl IvfSearcher {
                 let Some(list_data) = &self.list_data else {
                     return Err(Status::internal("IVF missing list_data"));
                 };
-                for &node_idx in &list_data.as_slice()[list.start..list.end] {
-                    let key = self.keys.as_slice()[node_idx as usize];
+                let ld = list_data.as_slice();
+                for &node_idx in &ld[list.start..list.end] {
+                    let key = keys[node_idx as usize];
                     let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
                     if !allowed { continue; }
                     let d = self.distance_to_vector(query, q2, node_idx as usize);

@@ -100,6 +100,7 @@ impl TryFrom<VectorQueryOptions> for finch_types::VectorQuery {
     Ok(finch_types::VectorQuery {
       topk: opts.topk as usize,
       field_name: opts.field_name,
+      id: None,
       query_vector,
       query_vector_u32,
       query_vector_u64,

@@ -47,10 +47,10 @@ impl TopkHeap {
     pub fn push(&mut self, dist: f32, key: u64) {
         if self.heap.len() < self.k {
             self.heap.push(OrderedPair(dist, key));
-        } else if let Some(top) = self.heap.peek() {
+        } else if let Some(mut top) = self.heap.peek_mut() {
             if dist < top.0 {
-                self.heap.pop();
-                self.heap.push(OrderedPair(dist, key));
+                *top = OrderedPair(dist, key);
+                // PeekMut::drop sifts down automatically — one sift instead of two
             }
         }
     }

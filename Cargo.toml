@@ -26,7 +26,7 @@ finch-db = { path = "crates/finch-db" }
 
 # Columnar data
 arrow = { version = "55", features = ["ipc"] }
-parquet = { version = "55" }
+parquet = { version = "55", features = ["arrow"] }
 
 # Key-value store
 rocksdb = "0.22"

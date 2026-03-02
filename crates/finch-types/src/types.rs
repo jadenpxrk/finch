@@ -233,7 +233,20 @@ pub enum RelationOp {
 pub enum FileFormat {
     Raw,
     ArrowIpc,
+    Parquet,
     Protobuf,
+}
+
+/// Storage mode for persisted files (forward store / vector indexes).
+///
+/// Mirrors Zvec's `StorageOptions::StorageType` at a high level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageType {
+    None,
+    Mmap,
+    Memory,
+    BufferPool,
 }
 
 /// Column operation type for DDL

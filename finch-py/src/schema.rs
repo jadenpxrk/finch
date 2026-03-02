@@ -726,11 +726,26 @@ impl PyCollectionOption {
     #[pyo3(signature = (
         read_only=false,
         enable_mmap=true,
+        index_storage=None,
+        forward_storage=None,
         max_buffer_size=finch_types::CollectionOptions::DEFAULT_MAX_BUFFER_SIZE
     ))]
-    fn new(read_only: bool, enable_mmap: bool, max_buffer_size: u32) -> Self {
+    fn new(
+        read_only: bool,
+        enable_mmap: bool,
+        index_storage: Option<crate::types::PyStorageType>,
+        forward_storage: Option<crate::types::PyStorageType>,
+        max_buffer_size: u32,
+    ) -> Self {
         PyCollectionOption {
-            inner: finch_types::CollectionOptions { read_only, enable_mmap, max_buffer_size },
+            inner: finch_types::CollectionOptions {
+                read_only,
+                enable_mmap,
+                index_storage: index_storage.map(Into::into),
+                forward_storage: forward_storage.map(Into::into),
+                max_buffer_size,
+                forward_file_format: None,
+            },
         }
     }
 
@@ -749,10 +764,30 @@ impl PyCollectionOption {
         self.inner.max_buffer_size
     }
 
+    #[getter]
+    fn index_storage(&self) -> Option<crate::types::PyStorageType> {
+        self.inner.index_storage.map(Into::into)
+    }
+
+    #[getter]
+    fn forward_storage(&self) -> Option<crate::types::PyStorageType> {
+        self.inner.forward_storage.map(Into::into)
+    }
+
+    #[getter]
+    fn forward_file_format(&self) -> Option<crate::types::PyFileFormat> {
+        self.inner.forward_file_format.map(Into::into)
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "CollectionOption(read_only={}, enable_mmap={}, max_buffer_size={})",
-            self.inner.read_only, self.inner.enable_mmap, self.inner.max_buffer_size
+            "CollectionOption(read_only={}, enable_mmap={}, index_storage={:?}, forward_storage={:?}, max_buffer_size={}, forward_file_format={:?})",
+            self.inner.read_only,
+            self.inner.enable_mmap,
+            self.index_storage(),
+            self.forward_storage(),
+            self.inner.max_buffer_size,
+            self.forward_file_format(),
         )
     }
 
@@ -760,16 +795,40 @@ impl PyCollectionOption {
         Ok((
             self.inner.read_only,
             self.inner.enable_mmap,
+            self.index_storage(),
+            self.forward_storage(),
             self.inner.max_buffer_size,
+            self.forward_file_format(),
         )
             .into_py(py))
     }
 
     fn __setstate__(&mut self, state: &Bound<'_, PyAny>) -> PyResult<()> {
-        let (read_only, enable_mmap, max_buffer_size): (bool, bool, u32) = state.extract()?;
+        // Backward compat: older pickles stored a 3-tuple.
+        if let Ok((read_only, enable_mmap, max_buffer_size)) = state.extract::<(bool, bool, u32)>() {
+            self.inner.read_only = read_only;
+            self.inner.enable_mmap = enable_mmap;
+            self.inner.index_storage = None;
+            self.inner.forward_storage = None;
+            self.inner.max_buffer_size = max_buffer_size;
+            self.inner.forward_file_format = None;
+            return Ok(());
+        }
+
+        let (read_only, enable_mmap, index_storage, forward_storage, max_buffer_size, forward_file_format): (
+            bool,
+            bool,
+            Option<crate::types::PyStorageType>,
+            Option<crate::types::PyStorageType>,
+            u32,
+            Option<crate::types::PyFileFormat>,
+        ) = state.extract()?;
         self.inner.read_only = read_only;
         self.inner.enable_mmap = enable_mmap;
+        self.inner.index_storage = index_storage.map(Into::into);
+        self.inner.forward_storage = forward_storage.map(Into::into);
         self.inner.max_buffer_size = max_buffer_size;
+        self.inner.forward_file_format = forward_file_format.map(Into::into);
         Ok(())
     }
 

@@ -24,6 +24,7 @@ bytes.workspace = true
 byteorder.workspace = true
 rand.workspace = true
 arrow.workspace = true
+parquet.workspace = true
 half.workspace = true
 regex = "1"
 

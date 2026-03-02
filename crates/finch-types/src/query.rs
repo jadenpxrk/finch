@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use crate::doc::Value;
+use crate::types::FileFormat;
 
 /// Runtime query parameters
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -80,6 +81,11 @@ pub struct VectorQuery {
     pub topk: usize,
     /// Name of the vector field to search
     pub field_name: String,
+    /// Use an existing document (by primary key) as the query vector source.
+    ///
+    /// This matches the "query by id" behavior supported by the reference API.
+    #[serde(default)]
+    pub id: Option<String>,
     /// Dense query vector (raw f32 bytes or f32 slice)
     pub query_vector: Vec<f32>,
     /// Binary query vector for `VectorBinary32` fields (word-aligned).
@@ -112,6 +118,7 @@ impl VectorQuery {
         VectorQuery {
             topk,
             field_name: field_name.into(),
+            id: None,
             query_vector,
             query_vector_u32: Vec::new(),
             query_vector_u64: Vec::new(),
@@ -129,6 +136,7 @@ impl VectorQuery {
         VectorQuery {
             topk,
             field_name: field_name.into(),
+            id: None,
             query_vector: Vec::new(),
             query_vector_u32: query_vector,
             query_vector_u64: Vec::new(),
@@ -146,6 +154,7 @@ impl VectorQuery {
         VectorQuery {
             topk,
             field_name: field_name.into(),
+            id: None,
             query_vector: Vec::new(),
             query_vector_u32: Vec::new(),
             query_vector_u64: query_vector,
@@ -161,6 +170,11 @@ impl VectorQuery {
 
     pub fn with_filter(mut self, filter: impl Into<String>) -> Self {
         self.filter = Some(filter.into());
+        self
+    }
+
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
         self
     }
 
@@ -247,9 +261,29 @@ pub struct CollectionOptions {
     pub read_only: bool,
     #[serde(default = "CollectionOptions::default_enable_mmap")]
     pub enable_mmap: bool,
+    /// Optional storage mode for vector index files.
+    ///
+    /// - `None`: use legacy `enable_mmap` behavior
+    /// - `Some(Mmap|Memory)`: overrides `enable_mmap` for index loading
+    /// - `Some(BufferPool)`: currently unsupported for vector indexes
+    /// - `Some(None)`: treated like unset
+    #[serde(default)]
+    pub index_storage: Option<crate::types::StorageType>,
+    /// Optional storage mode for the forward store.
+    ///
+    /// - Arrow IPC: `Mmap` uses mmap, `Memory/BufferPool` uses heap-backed reads
+    /// - Parquet: `Memory` eagerly loads the entire file on open; anything else uses
+    ///   a bounded row-group cache (bufferpool-like)
+    #[serde(default)]
+    pub forward_storage: Option<crate::types::StorageType>,
     /// Maximum in-memory write buffer size in bytes.
     #[serde(default = "CollectionOptions::default_max_buffer_size")]
     pub max_buffer_size: u32,
+    /// Persisted forward-store file format (finch-only).
+    ///
+    /// `None` means "use the default" (currently Arrow IPC).
+    #[serde(default)]
+    pub forward_file_format: Option<FileFormat>,
 }
 
 impl Default for CollectionOptions {
@@ -273,7 +307,10 @@ impl CollectionOptions {
         CollectionOptions {
             read_only: false,
             enable_mmap: true,
+            index_storage: None,
+            forward_storage: None,
             max_buffer_size: Self::DEFAULT_MAX_BUFFER_SIZE,
+            forward_file_format: None,
         }
     }
 
@@ -281,7 +318,10 @@ impl CollectionOptions {
         CollectionOptions {
             read_only: true,
             enable_mmap: true,
+            index_storage: None,
+            forward_storage: None,
             max_buffer_size: Self::DEFAULT_MAX_BUFFER_SIZE,
+            forward_file_format: None,
         }
     }
 

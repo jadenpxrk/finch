@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use finch_types::{Doc, MetricType, Status, Value, ZResult, SYS_LOCAL_ROW_ID};
 use parking_lot::Mutex;
-use finch_storage::MmapForwardStore;
+use finch_storage::{ForwardStoreOpenOptions, MmapForwardStore};
 use finch_core::algorithm::flat::{
     FlatBinary32Searcher, FlatBinary64Searcher, FlatSearcher, SegmentBytes,
     StorageReader as CoreStorageReader,
@@ -103,34 +103,50 @@ impl VectorIndex {
 /// File-backed StorageReader wrapping a directory of segment files
 pub struct FileStorageReader {
     base_path: PathBuf,
-    maps: Mutex<HashMap<String, Arc<memmap2::Mmap>>>,
+    enable_mmap: bool,
+    cache: Mutex<HashMap<String, SegmentBytes>>,
 }
 
 impl FileStorageReader {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        FileStorageReader { base_path: path.into(), maps: Mutex::new(HashMap::new()) }
+    pub fn new(path: impl Into<PathBuf>, enable_mmap: bool) -> Self {
+        FileStorageReader {
+            base_path: path.into(),
+            enable_mmap,
+            cache: Mutex::new(HashMap::new()),
+        }
     }
 }
 
 impl CoreStorageReader for FileStorageReader {
     fn read_segment(&self, name: &str) -> ZResult<SegmentBytes> {
         let path = self.base_path.join(name);
-        if let Some(m) = self.maps.lock().get(name).cloned() {
-            return Ok(SegmentBytes::Mmap(m));
+        if let Some(b) = self.cache.lock().get(name).cloned() {
+            return Ok(b);
         }
 
-        let file = std::fs::File::open(&path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Status::not_found(format!("segment file '{}' not found", name))
-            } else {
-                Status::io_error(e.to_string())
-            }
-        })?;
-        let mmap = unsafe { memmap2::Mmap::map(&file) }
-            .map_err(|e| Status::io_error(e.to_string()))?;
-        let mmap = Arc::new(mmap);
-        self.maps.lock().insert(name.to_string(), mmap.clone());
-        Ok(SegmentBytes::Mmap(mmap))
+        let bytes = if self.enable_mmap {
+            let file = std::fs::File::open(&path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Status::not_found(format!("segment file '{}' not found", name))
+                } else {
+                    Status::io_error(e.to_string())
+                }
+            })?;
+            let mmap = unsafe { memmap2::Mmap::map(&file) }
+                .map_err(|e| Status::io_error(e.to_string()))?;
+            SegmentBytes::Mmap(Arc::new(mmap))
+        } else {
+            let data = std::fs::read(&path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Status::not_found(format!("segment file '{}' not found", name))
+                } else {
+                    Status::io_error(e.to_string())
+                }
+            })?;
+            SegmentBytes::Shared(Arc::new(data))
+        };
+        self.cache.lock().insert(name.to_string(), bytes.clone());
+        Ok(bytes)
     }
 
     fn exists(&self, name: &str) -> bool {
@@ -278,7 +294,22 @@ pub struct PersistedSegment {
 
 impl PersistedSegment {
     pub fn open(meta: &WrittenSegmentMeta) -> ZResult<Self> {
-        let forward_store = Arc::new(MmapForwardStore::open(&meta.forward_path)?);
+        Self::open_with_mmap(meta, true)
+    }
+
+    pub fn open_with_mmap(meta: &WrittenSegmentMeta, enable_mmap: bool) -> ZResult<Self> {
+        Self::open_with_forward_store_options(
+            meta,
+            ForwardStoreOpenOptions { enable_mmap, ..ForwardStoreOpenOptions::default() },
+        )
+    }
+
+    pub fn open_with_forward_store_options(
+        meta: &WrittenSegmentMeta,
+        forward_opts: ForwardStoreOpenOptions,
+    ) -> ZResult<Self> {
+        let forward_store =
+            Arc::new(MmapForwardStore::open_with_options(&meta.forward_path, forward_opts)?);
 
         // Persisted segments are immutable: open invert indexes read-only.
         let mut invert_indexes: HashMap<String, Arc<InvertIndex>> = HashMap::new();
@@ -310,7 +341,22 @@ impl PersistedSegment {
     /// RocksDB-backed invert indexes while the same segment is still the active
     /// writing segment (RocksDB file locks would conflict).
     pub fn open_forward_only(meta: &WrittenSegmentMeta) -> ZResult<Self> {
-        let forward_store = Arc::new(MmapForwardStore::open(&meta.forward_path)?);
+        Self::open_forward_only_with_mmap(meta, true)
+    }
+
+    pub fn open_forward_only_with_mmap(meta: &WrittenSegmentMeta, enable_mmap: bool) -> ZResult<Self> {
+        Self::open_forward_only_with_forward_store_options(
+            meta,
+            ForwardStoreOpenOptions { enable_mmap, ..ForwardStoreOpenOptions::default() },
+        )
+    }
+
+    pub fn open_forward_only_with_forward_store_options(
+        meta: &WrittenSegmentMeta,
+        forward_opts: ForwardStoreOpenOptions,
+    ) -> ZResult<Self> {
+        let forward_store =
+            Arc::new(MmapForwardStore::open_with_options(&meta.forward_path, forward_opts)?);
         Ok(PersistedSegment {
             id: meta.segment_id,
             min_doc_id: meta.min_doc_id,
@@ -1709,7 +1755,9 @@ mod tests {
         )
         .unwrap();
 
-        let meta = seg.dump(&base).unwrap();
+        let meta = seg
+            .dump(&base, finch_types::FileFormat::ArrowIpc)
+            .unwrap();
         drop(seg); // close RocksDB handles before opening persisted indexes
 
         assert_eq!(meta.doc_count, doc_count);
@@ -1784,7 +1832,9 @@ mod tests {
         )
         .unwrap();
 
-        let meta = seg.dump(&base).unwrap();
+        let meta = seg
+            .dump(&base, finch_types::FileFormat::ArrowIpc)
+            .unwrap();
         drop(seg);
 
         let persisted = PersistedSegment::open(&meta).unwrap();
@@ -1828,5 +1878,25 @@ mod tests {
 
         drop(persisted);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn test_file_storage_reader_honors_enable_mmap_flag() {
+        use finch_core::algorithm::flat::StorageReader as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "finch_test_file_storage_reader_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("META"), b"abc").unwrap();
+
+        let r = FileStorageReader::new(&dir, false);
+        let seg = r.read_segment("META").unwrap();
+        assert!(
+            !matches!(seg, SegmentBytes::Mmap(_)),
+            "expected non-mmap segment bytes when enable_mmap=false"
+        );
     }
 }
