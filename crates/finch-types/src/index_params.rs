@@ -12,6 +12,10 @@ pub struct HnswIndexParams {
     pub scaling_factor: usize,
     pub metric: MetricType,
     pub quantize: QuantizeType,
+    /// Number of threads for parallel HNSW construction.
+    /// `None` = all available cores, `Some(1)` = sequential.
+    #[serde(default)]
+    pub build_concurrency: Option<usize>,
 }
 
 impl HnswIndexParams {
@@ -23,6 +27,7 @@ impl HnswIndexParams {
             scaling_factor: m,
             metric,
             quantize: QuantizeType::Undefined,
+            build_concurrency: None,
         }
     }
 
@@ -44,6 +49,11 @@ impl HnswIndexParams {
 
     pub fn with_quantize(mut self, q: QuantizeType) -> Self {
         self.quantize = q;
+        self
+    }
+
+    pub fn with_build_concurrency(mut self, c: usize) -> Self {
+        self.build_concurrency = Some(c);
         self
     }
 }

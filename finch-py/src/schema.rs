@@ -220,6 +220,7 @@ impl PyHnswIndexParam {
                 scaling_factor: m,
                 metric: metric.into(),
                 quantize: quantize.into(),
+                build_concurrency: None,
             },
         }
     }

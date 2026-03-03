@@ -2,8 +2,11 @@
 
 use std::cell::RefCell;
 use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use parking_lot::Mutex;
 use rand::Rng;
+use rayon::prelude::*;
 use finch_types::{HnswIndexParams, MetricType, QuantizeType, Status, ZResult};
 use crate::metric::normalize_l2;
 use crate::quantizer::{
@@ -781,6 +784,647 @@ impl HnswBuilder {
 
         Ok(())
     }
+
+    /// Build an HNSW index in parallel using multiple threads.
+    ///
+    /// All vectors must be provided upfront. The build uses a sequential seed
+    /// phase for the first batch of nodes, then inserts the remainder in
+    /// parallel using rayon.
+    pub fn build_parallel(
+        keys: &[u64],
+        vectors: &[f32],
+        dim: usize,
+        params: HnswIndexParams,
+        concurrency: usize,
+    ) -> ZResult<Self> {
+        let n = keys.len();
+        if n == 0 {
+            return Ok(HnswBuilder::new(dim, params));
+        }
+        if vectors.len() != n * dim {
+            return Err(Status::invalid_argument(format!(
+                "vectors length {} != keys.len() {} * dim {}",
+                vectors.len(), n, dim,
+            )));
+        }
+
+        // For small inputs or single-threaded, fall back to sequential.
+        if concurrency <= 1 || n <= 1 {
+            let mut builder = HnswBuilder::new(dim, params);
+            for i in 0..n {
+                builder.add(keys[i], &vectors[i * dim..(i + 1) * dim])?;
+            }
+            return Ok(builder);
+        }
+
+        let metric_type = params.metric;
+        let normalize_cosine = metric_type == MetricType::Cosine;
+        let vec_stride_floats = aligned_vector_stride_floats(dim);
+        let heuristic_dim = std::env::var("FINCH_HNSW_HEURISTIC_DIM")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| dim.min(128))
+            .min(dim);
+        let m = params.m;
+        let ef_construction = params.ef_construction;
+        let l0_m = m * 2;
+
+        // Pre-roll random levels for all nodes (deterministic per build).
+        let scale = 1.0 / (params.scaling_factor as f64).ln();
+        let mut levels: Vec<u32> = Vec::with_capacity(n);
+        {
+            let mut rng = rand::thread_rng();
+            for _ in 0..n {
+                let mut level = 0u32;
+                while rng.gen::<f64>() < scale && level < 32 {
+                    level += 1;
+                }
+                levels.push(level);
+            }
+        }
+        let global_max_level = levels.iter().copied().max().unwrap_or(0) as usize;
+
+        // Pre-allocate and copy/normalize vectors into strided storage.
+        let mut graph_vectors = vec![0.0f32; n * vec_stride_floats];
+        if normalize_cosine {
+            for i in 0..n {
+                let src = &vectors[i * dim..(i + 1) * dim];
+                let dst_start = i * vec_stride_floats;
+                graph_vectors[dst_start..dst_start + dim].copy_from_slice(src);
+                normalize_l2(&mut graph_vectors[dst_start..dst_start + dim]);
+            }
+        } else {
+            for i in 0..n {
+                let src = &vectors[i * dim..(i + 1) * dim];
+                let dst_start = i * vec_stride_floats;
+                graph_vectors[dst_start..dst_start + dim].copy_from_slice(src);
+            }
+        }
+
+        // Build the shared graph structure.
+        let l0_neighbors = vec![u32::MAX; n * l0_m];
+        let mut upper_neighbors: Vec<SharedUpperLevel> = Vec::with_capacity(global_max_level);
+        for lv_idx in 0..global_max_level {
+            let level = lv_idx + 1;
+            let mut offsets = vec![u32::MAX; n];
+            let mut neighbor_count = 0usize;
+            for node in 0..n {
+                if (levels[node] as usize) > lv_idx {
+                    offsets[node] = (neighbor_count * m) as u32;
+                    neighbor_count += 1;
+                }
+            }
+            let neighbors = vec![u32::MAX; neighbor_count * m];
+            upper_neighbors.push(SharedUpperLevel {
+                offsets,
+                neighbors: neighbors.into_iter().map(|_| AtomicU32::new(u32::MAX)).collect(),
+                locks: (0..n).map(|_| Mutex::new(())).collect(),
+            });
+            let _ = level; // suppress unused
+        }
+
+        let graph = SharedGraph {
+            vectors: graph_vectors,
+            keys: keys.to_vec(),
+            levels,
+            l0_neighbors: l0_neighbors.into_iter().map(|v| AtomicU32::new(v)).collect(),
+            l0_locks: (0..n).map(|_| Mutex::new(())).collect(),
+            upper_neighbors,
+            entry_point: AtomicU32::new(u32::MAX),
+            max_level: AtomicUsize::new(0),
+            dim,
+            vec_stride_floats,
+            heuristic_dim,
+            m,
+            ef_construction,
+            l0_m,
+            metric_type,
+        };
+
+        // Sequential seed phase: insert the first batch to bootstrap the graph.
+        let seed_count = if n <= 2000 { n } else { (n / 100).max(1000).min(n) };
+
+        // Insert first node.
+        graph.entry_point.store(0, Ordering::Release);
+        graph.max_level.store(graph.levels[0] as usize, Ordering::Release);
+
+        // Insert remaining seed nodes sequentially.
+        {
+            let mut scratch = BuildScratch::new();
+            for node_id in 1..seed_count {
+                par_insert_node(&graph, node_id as u32, &mut scratch);
+            }
+        }
+
+        // Parallel phase.
+        if seed_count < n {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(concurrency)
+                .build()
+                .map_err(|e| Status::internal(format!("failed to create thread pool: {}", e)))?;
+
+            pool.install(|| {
+                (seed_count..n).into_par_iter().for_each_init(
+                    BuildScratch::new,
+                    |scratch, node_id| {
+                        par_insert_node(&graph, node_id as u32, scratch);
+                    },
+                );
+            });
+        }
+
+        // Convert SharedGraph back to HnswBuilder.
+        let final_l0: Vec<u32> = graph.l0_neighbors.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+        let final_upper: Vec<UpperLevelNeighbors> = graph.upper_neighbors.iter().map(|ul| {
+            UpperLevelNeighbors {
+                offsets: ul.offsets.clone(),
+                neighbors: ul.neighbors.iter().map(|a| a.load(Ordering::Relaxed)).collect(),
+            }
+        }).collect();
+
+        Ok(HnswBuilder {
+            params,
+            dim,
+            heuristic_dim,
+            vec_stride_floats,
+            normalize_cosine,
+            normalize_buf: Vec::new(),
+            vectors: graph.vectors,
+            keys: graph.keys,
+            levels: graph.levels,
+            l0_neighbors: final_l0,
+            upper_neighbors: final_upper,
+            entry_point: graph.entry_point.load(Ordering::Relaxed),
+            max_level: graph.max_level.load(Ordering::Relaxed),
+            metric_type,
+            beam_candidates: BinaryHeap::new(),
+            beam_results: BinaryHeap::new(),
+            beam_out: Vec::new(),
+            backlink_scored: Vec::new(),
+            backlink_selected: Vec::new(),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parallel build infrastructure
+// ---------------------------------------------------------------------------
+
+/// Per-thread scratch buffers for parallel HNSW insertion.
+struct BuildScratch {
+    candidates: BinaryHeap<MinDistNode>,
+    results: BinaryHeap<DistNode>,
+    out: Vec<(f32, u32)>,
+    visited: VisitedList,
+    backlink_scored: Vec<(f32, u32)>,
+    backlink_selected: Vec<u32>,
+    selected: Vec<u32>,
+}
+
+impl BuildScratch {
+    fn new() -> Self {
+        Self {
+            candidates: BinaryHeap::new(),
+            results: BinaryHeap::new(),
+            out: Vec::new(),
+            visited: VisitedList::new(),
+            backlink_scored: Vec::new(),
+            backlink_selected: Vec::new(),
+            selected: Vec::new(),
+        }
+    }
+}
+
+/// Upper-level neighbor data for one level, shared across threads.
+struct SharedUpperLevel {
+    /// offsets[node_id] = start index into `neighbors` (in AtomicU32 units),
+    /// or u32::MAX when node has no slot at this level.
+    offsets: Vec<u32>,
+    /// Concatenated fixed-size chunks (m entries per present node).
+    neighbors: Vec<AtomicU32>,
+    /// Per-node locks for backlink pruning at this level.
+    locks: Vec<Mutex<()>>,
+}
+
+/// Thread-safe graph structure for parallel HNSW construction.
+struct SharedGraph {
+    vectors: Vec<f32>,
+    keys: Vec<u64>,
+    levels: Vec<u32>,
+    l0_neighbors: Vec<AtomicU32>,
+    l0_locks: Vec<Mutex<()>>,
+    upper_neighbors: Vec<SharedUpperLevel>,
+    entry_point: AtomicU32,
+    max_level: AtomicUsize,
+    // Immutable params
+    dim: usize,
+    vec_stride_floats: usize,
+    heuristic_dim: usize,
+    m: usize,
+    ef_construction: usize,
+    l0_m: usize,
+    metric_type: MetricType,
+}
+
+// SAFETY: SharedGraph is safe to share across threads.
+// - `vectors`, `keys`, `levels` are read-only after construction.
+// - `l0_neighbors` uses AtomicU32 for concurrent access.
+// - `l0_locks` and upper level `locks` use parking_lot::Mutex for backlink writes.
+// - `entry_point` and `max_level` use atomics.
+unsafe impl Sync for SharedGraph {}
+
+impl SharedGraph {
+    #[inline]
+    fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
+        match self.metric_type {
+            MetricType::InnerProduct => -simd::ip_f32(a, b),
+            MetricType::Cosine => 1.0 - simd::ip_f32(a, b),
+            MetricType::MipsL2 => simd::mips_l2_f32(a, b),
+            MetricType::L2 | MetricType::Undefined | MetricType::Hamming => simd::l2_f32(a, b),
+        }
+    }
+
+    #[inline]
+    fn heuristic_distance(&self, a: &[f32], b: &[f32]) -> f32 {
+        let d = self.heuristic_dim;
+        if d == self.dim {
+            self.distance(a, b)
+        } else {
+            self.distance(&a[..d], &b[..d])
+        }
+    }
+
+    #[inline]
+    fn vec_slice(&self, node_id: u32) -> &[f32] {
+        let start = (node_id as usize) * self.vec_stride_floats;
+        &self.vectors[start..start + self.dim]
+    }
+
+    fn node_count(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Read L0 neighbors for a node (relaxed atomic loads — may see partial updates from
+    /// concurrent writers, but each individual u32 is always valid).
+    fn read_l0_neighbors(&self, node: u32, buf: &mut Vec<u32>) {
+        buf.clear();
+        let start = (node as usize) * self.l0_m;
+        for i in 0..self.l0_m {
+            let v = self.l0_neighbors[start + i].load(Ordering::Relaxed);
+            buf.push(v);
+        }
+    }
+
+    /// Read upper-level neighbors for a node.
+    fn read_upper_neighbors(&self, node: u32, level: usize, buf: &mut Vec<u32>) {
+        buf.clear();
+        let lv_idx = level - 1;
+        if lv_idx >= self.upper_neighbors.len() { return; }
+        let ul = &self.upper_neighbors[lv_idx];
+        let off = ul.offsets.get(node as usize).copied().unwrap_or(u32::MAX);
+        if off == u32::MAX { return; }
+        let off = off as usize;
+        for i in 0..self.m {
+            let v = ul.neighbors[off + i].load(Ordering::Relaxed);
+            buf.push(v);
+        }
+    }
+
+    /// Set neighbors for a newly inserted node (only the inserting thread writes to its own slots).
+    fn set_neighbors(&self, node: u32, level: usize, neighbors: &[u32]) {
+        if level == 0 {
+            let start = (node as usize) * self.l0_m;
+            for i in 0..self.l0_m {
+                let val = neighbors.get(i).copied().unwrap_or(u32::MAX);
+                self.l0_neighbors[start + i].store(val, Ordering::Relaxed);
+            }
+        } else {
+            let lv_idx = level - 1;
+            if lv_idx >= self.upper_neighbors.len() { return; }
+            let ul = &self.upper_neighbors[lv_idx];
+            let off = ul.offsets.get(node as usize).copied().unwrap_or(u32::MAX);
+            if off == u32::MAX { return; }
+            let off = off as usize;
+            for i in 0..self.m {
+                let val = neighbors.get(i).copied().unwrap_or(u32::MAX);
+                ul.neighbors[off + i].store(val, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Insert a single node into the shared graph (used by both sequential seed and parallel phases).
+fn par_insert_node(graph: &SharedGraph, node_id: u32, scratch: &mut BuildScratch) {
+    let level = graph.levels[node_id as usize] as usize;
+    let query = graph.vec_slice(node_id);
+    let m = graph.m;
+    let ef = graph.ef_construction;
+
+    let ep_id = graph.entry_point.load(Ordering::Acquire);
+    if ep_id == u32::MAX {
+        // Should not happen in normal flow (first node handled separately).
+        return;
+    }
+
+    let current_max_level = graph.max_level.load(Ordering::Acquire);
+
+    // Phase 1: Greedy descent from max_level to level+1
+    let mut ep = ep_id;
+    let mut ep_dist = graph.distance(query, graph.vec_slice(ep));
+
+    let mut nb_buf: Vec<u32> = Vec::with_capacity(m * 2);
+
+    for lv in (level + 1..=current_max_level).rev() {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            if lv == 0 {
+                graph.read_l0_neighbors(ep, &mut nb_buf);
+            } else {
+                graph.read_upper_neighbors(ep, lv, &mut nb_buf);
+            }
+            for &nb in &nb_buf {
+                if nb == u32::MAX { continue; }
+                let d = graph.distance(query, graph.vec_slice(nb));
+                if d < ep_dist {
+                    ep_dist = d;
+                    ep = nb;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Phase 2: Beam search + connect at each level from min(level, max_level) down to 0
+    scratch.selected.clear();
+
+    for lv in (0..=level.min(current_max_level)).rev() {
+        par_beam_search(graph, query, ep, ef, lv, scratch);
+
+        let next_ep = scratch.out.first().map(|(_, id)| *id);
+
+        // Select best M neighbors using heuristic
+        let max_m = if lv == 0 { m * 2 } else { m };
+        scratch.selected.clear();
+        par_select_neighbors(graph, &scratch.out, max_m, query, &mut scratch.selected);
+
+        // Connect new node to selected neighbors
+        graph.set_neighbors(node_id, lv, &scratch.selected);
+
+        // Update reverse links (backlinks) — under per-node lock
+        // Iterate by index to avoid holding an immutable borrow on scratch.selected
+        // while passing scratch mutably to par_add_backlink.
+        let selected_len = scratch.selected.len();
+        for i in 0..selected_len {
+            let nb = scratch.selected[i];
+            if nb == u32::MAX { continue; }
+            par_add_backlink(graph, nb, lv, node_id, max_m, scratch);
+        }
+
+        if let Some(next_ep) = next_ep {
+            ep = next_ep;
+        }
+    }
+
+    // Update entry point if this node has a higher level (CAS loop).
+    if level > current_max_level {
+        loop {
+            let cur = graph.max_level.load(Ordering::Acquire);
+            if level <= cur { break; }
+            match graph.max_level.compare_exchange_weak(cur, level, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    graph.entry_point.store(node_id, Ordering::Release);
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+/// Beam search on the shared graph, writing results into scratch.out (sorted by ascending distance).
+fn par_beam_search(
+    graph: &SharedGraph,
+    query: &[f32],
+    entry: u32,
+    ef: usize,
+    level: usize,
+    scratch: &mut BuildScratch,
+) {
+    let entry_dist = graph.distance(query, graph.vec_slice(entry));
+    let count = graph.node_count();
+
+    scratch.visited.reset_for_len(count);
+    scratch.candidates.clear();
+    scratch.results.clear();
+    scratch.candidates.reserve(ef + 8);
+    scratch.results.reserve(ef + 8);
+
+    scratch.candidates.push(MinDistNode(entry_dist, entry));
+    scratch.results.push(DistNode(entry_dist, entry));
+    scratch.visited.insert(entry);
+
+    let mut nb_buf: Vec<u32> = Vec::with_capacity(graph.l0_m);
+
+    while let Some(MinDistNode(dist, node)) = scratch.candidates.pop() {
+        if let Some(DistNode(worst, _)) = scratch.results.peek() {
+            if dist > *worst && scratch.results.len() >= ef {
+                break;
+            }
+        }
+
+        if level == 0 {
+            graph.read_l0_neighbors(node, &mut nb_buf);
+        } else {
+            graph.read_upper_neighbors(node, level, &mut nb_buf);
+        }
+
+        for &nb in &nb_buf {
+            if nb == u32::MAX || scratch.visited.contains(nb) {
+                continue;
+            }
+            scratch.visited.insert(nb);
+            let nb_dist = graph.distance(query, graph.vec_slice(nb));
+
+            let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
+            if nb_dist < worst || scratch.results.len() < ef {
+                scratch.candidates.push(MinDistNode(nb_dist, nb));
+                scratch.results.push(DistNode(nb_dist, nb));
+                if scratch.results.len() > ef {
+                    scratch.results.pop();
+                }
+            }
+        }
+    }
+
+    scratch.out.clear();
+    scratch.out.reserve(scratch.results.len());
+    while let Some(d) = scratch.results.pop() {
+        scratch.out.push((d.0, d.1));
+    }
+    scratch.out.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+}
+
+/// Select neighbors using the HNSW heuristic (diversification), reading from shared graph.
+fn par_select_neighbors(
+    graph: &SharedGraph,
+    candidates: &[(f32, u32)],
+    m: usize,
+    query: &[f32],
+    out: &mut Vec<u32>,
+) {
+    out.reserve(m);
+    for &(_, cand) in candidates.iter() {
+        if cand == u32::MAX { continue; }
+        let cand_vec = graph.vec_slice(cand);
+        let dist_to_query = graph.heuristic_distance(cand_vec, query);
+
+        let mut ok = true;
+        for &s in out.iter() {
+            let s_vec = graph.vec_slice(s);
+            let d = graph.heuristic_distance(cand_vec, s_vec);
+            if d < dist_to_query {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            out.push(cand);
+            if out.len() >= m { break; }
+        }
+    }
+}
+
+/// Add a backlink from `node` to `new_node` at `level`, pruning if full. Holds per-node lock.
+fn par_add_backlink(
+    graph: &SharedGraph,
+    node: u32,
+    level: usize,
+    new_node: u32,
+    max_m: usize,
+    scratch: &mut BuildScratch,
+) {
+    if level == 0 {
+        let _lock = graph.l0_locks[node as usize].lock();
+        let start = (node as usize) * graph.l0_m;
+
+        // Check if already linked.
+        for i in 0..graph.l0_m {
+            if graph.l0_neighbors[start + i].load(Ordering::Relaxed) == new_node {
+                return;
+            }
+        }
+
+        // Try to find an empty slot.
+        for i in 0..graph.l0_m {
+            if graph.l0_neighbors[start + i].load(Ordering::Relaxed) == u32::MAX {
+                graph.l0_neighbors[start + i].store(new_node, Ordering::Relaxed);
+                return;
+            }
+        }
+
+        // Slot is full — prune using heuristic.
+        let node_vec = graph.vec_slice(node);
+        scratch.backlink_scored.clear();
+        scratch.backlink_scored.reserve(max_m + 1);
+
+        for i in 0..graph.l0_m.min(max_m) {
+            let nb = graph.l0_neighbors[start + i].load(Ordering::Relaxed);
+            if nb == u32::MAX { continue; }
+            let d = graph.heuristic_distance(node_vec, graph.vec_slice(nb));
+            scratch.backlink_scored.push((d, nb));
+        }
+        let d_new = graph.heuristic_distance(node_vec, graph.vec_slice(new_node));
+        scratch.backlink_scored.push((d_new, new_node));
+
+        scratch.backlink_scored
+            .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        scratch.backlink_selected.clear();
+        par_select_neighbors_precomputed(graph, &scratch.backlink_scored, max_m, &mut scratch.backlink_selected);
+
+        // Write back.
+        for i in 0..graph.l0_m {
+            let val = scratch.backlink_selected.get(i).copied().unwrap_or(u32::MAX);
+            graph.l0_neighbors[start + i].store(val, Ordering::Relaxed);
+        }
+    } else {
+        let lv_idx = level - 1;
+        if lv_idx >= graph.upper_neighbors.len() { return; }
+        let ul = &graph.upper_neighbors[lv_idx];
+        let off = ul.offsets.get(node as usize).copied().unwrap_or(u32::MAX);
+        if off == u32::MAX { return; }
+        let off = off as usize;
+
+        let _lock = ul.locks[node as usize].lock();
+
+        // Check duplicate.
+        for i in 0..graph.m {
+            if ul.neighbors[off + i].load(Ordering::Relaxed) == new_node {
+                return;
+            }
+        }
+
+        // Try empty slot.
+        for i in 0..graph.m {
+            if ul.neighbors[off + i].load(Ordering::Relaxed) == u32::MAX {
+                ul.neighbors[off + i].store(new_node, Ordering::Relaxed);
+                return;
+            }
+        }
+
+        // Full — prune.
+        let node_vec = graph.vec_slice(node);
+        scratch.backlink_scored.clear();
+        scratch.backlink_scored.reserve(graph.m + 1);
+
+        for i in 0..graph.m {
+            let nb = ul.neighbors[off + i].load(Ordering::Relaxed);
+            if nb == u32::MAX { continue; }
+            let d = graph.heuristic_distance(node_vec, graph.vec_slice(nb));
+            scratch.backlink_scored.push((d, nb));
+        }
+        let d_new = graph.heuristic_distance(node_vec, graph.vec_slice(new_node));
+        scratch.backlink_scored.push((d_new, new_node));
+
+        scratch.backlink_scored
+            .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        scratch.backlink_selected.clear();
+        par_select_neighbors_precomputed(graph, &scratch.backlink_scored, graph.m, &mut scratch.backlink_selected);
+
+        for i in 0..graph.m {
+            let val = scratch.backlink_selected.get(i).copied().unwrap_or(u32::MAX);
+            ul.neighbors[off + i].store(val, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Heuristic neighbor selection for backlink pruning (parallel variant).
+fn par_select_neighbors_precomputed(
+    graph: &SharedGraph,
+    candidates: &[(f32, u32)],
+    m: usize,
+    out: &mut Vec<u32>,
+) {
+    out.reserve(m);
+    for &(dist_to_query, cand) in candidates.iter() {
+        if cand == u32::MAX { continue; }
+        let cand_vec = graph.vec_slice(cand);
+        let mut ok = true;
+        for &s in out.iter() {
+            let s_vec = graph.vec_slice(s);
+            let d = graph.heuristic_distance(cand_vec, s_vec);
+            if d < dist_to_query {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            out.push(cand);
+            if out.len() >= m { break; }
+        }
+    }
 }
 
 #[inline]
@@ -1359,5 +2003,162 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_build_parallel_basic() {
+        let params = HnswIndexParams::new(MetricType::L2);
+        let dim = 4;
+        let keys: Vec<u64> = vec![1, 2, 3, 4, 5];
+        let vectors: Vec<f32> = vec![
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            0.5, 0.5, 0.0, 0.0,
+        ];
+
+        let builder = HnswBuilder::build_parallel(&keys, &vectors, dim, params.clone(), 2).unwrap();
+
+        let mut storage = MemoryStorage::new();
+        builder.dump(&mut storage).unwrap();
+
+        let searcher = HnswSearcher::load(&storage, &params).unwrap();
+        let results = searcher.search(&[1.0, 0.0, 0.0, 0.0], 2, 10, None).unwrap();
+
+        assert!(!results.is_empty());
+        assert_eq!(results[0].0, 1);
+    }
+
+    #[test]
+    fn test_build_parallel_self_recall() {
+        // Build 1K vectors and verify 100% recall@1 (each vector finds itself).
+        let dim: usize = 128;
+        let n: usize = 1000;
+        let params = HnswIndexParams::new(MetricType::L2);
+        let keys: Vec<u64> = (0..n as u64).collect();
+        let mut rng = rand::thread_rng();
+        let vectors: Vec<f32> = (0..n * dim).map(|_| rng.gen::<f32>()).collect();
+
+        let builder = HnswBuilder::build_parallel(&keys, &vectors, dim, params.clone(), 4).unwrap();
+
+        let mut storage = MemoryStorage::new();
+        builder.dump(&mut storage).unwrap();
+
+        let searcher = HnswSearcher::load(&storage, &params).unwrap();
+
+        let mut miss = 0;
+        for i in 0..n {
+            let query = &vectors[i * dim..(i + 1) * dim];
+            let results = searcher.search(query, 1, 100, None).unwrap();
+            if results.is_empty() || results[0].0 != i as u64 {
+                miss += 1;
+            }
+        }
+        assert_eq!(miss, 0, "parallel build should have 100% recall@1 for self-lookup");
+    }
+
+    #[test]
+    fn test_build_parallel_edge_cases() {
+        let params = HnswIndexParams::new(MetricType::L2);
+        let dim = 4;
+
+        // N=0
+        let builder = HnswBuilder::build_parallel(&[], &[], dim, params.clone(), 4).unwrap();
+        assert_eq!(builder.keys.len(), 0);
+
+        // N=1
+        let builder = HnswBuilder::build_parallel(&[1], &[1.0, 0.0, 0.0, 0.0], dim, params.clone(), 4).unwrap();
+        assert_eq!(builder.keys.len(), 1);
+
+        // N=2
+        let builder = HnswBuilder::build_parallel(
+            &[1, 2], &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], dim, params.clone(), 4,
+        ).unwrap();
+        assert_eq!(builder.keys.len(), 2);
+
+        // concurrency > N
+        let builder = HnswBuilder::build_parallel(
+            &[1, 2, 3],
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            dim, params.clone(), 100,
+        ).unwrap();
+        assert_eq!(builder.keys.len(), 3);
+    }
+
+    #[test]
+    fn test_build_parallel_sequential_fallback() {
+        // concurrency=1 should use sequential fallback and produce valid results.
+        let params = HnswIndexParams::new(MetricType::L2);
+        let dim = 4;
+        let keys: Vec<u64> = vec![1, 2, 3, 4, 5];
+        let vectors: Vec<f32> = vec![
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            0.5, 0.5, 0.0, 0.0,
+        ];
+
+        let builder = HnswBuilder::build_parallel(&keys, &vectors, dim, params.clone(), 1).unwrap();
+
+        let mut storage = MemoryStorage::new();
+        builder.dump(&mut storage).unwrap();
+
+        let searcher = HnswSearcher::load(&storage, &params).unwrap();
+        let results = searcher.search(&[1.0, 0.0, 0.0, 0.0], 2, 10, None).unwrap();
+
+        assert!(!results.is_empty());
+        assert_eq!(results[0].0, 1);
+    }
+
+    #[test]
+    fn test_build_parallel_cosine() {
+        let params = HnswIndexParams::new(MetricType::Cosine);
+        let dim = 4;
+        let keys: Vec<u64> = vec![1, 2, 3, 4, 5];
+        let vectors: Vec<f32> = vec![
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            0.5, 0.5, 0.0, 0.0,
+        ];
+
+        let builder = HnswBuilder::build_parallel(&keys, &vectors, dim, params.clone(), 2).unwrap();
+
+        let mut storage = MemoryStorage::new();
+        builder.dump(&mut storage).unwrap();
+
+        let searcher = HnswSearcher::load(&storage, &params).unwrap();
+        let results = searcher.search(&[1.0, 0.0, 0.0, 0.0], 2, 10, None).unwrap();
+
+        assert!(!results.is_empty());
+        assert_eq!(results[0].0, 1);
+    }
+
+    #[test]
+    fn test_build_parallel_inner_product() {
+        let params = HnswIndexParams::new(MetricType::InnerProduct);
+        let dim = 4;
+        let keys: Vec<u64> = vec![1, 2, 3, 4, 5];
+        let vectors: Vec<f32> = vec![
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            0.5, 0.5, 0.0, 0.0,
+        ];
+
+        let builder = HnswBuilder::build_parallel(&keys, &vectors, dim, params.clone(), 2).unwrap();
+
+        let mut storage = MemoryStorage::new();
+        builder.dump(&mut storage).unwrap();
+
+        let searcher = HnswSearcher::load(&storage, &params).unwrap();
+        let results = searcher.search(&[1.0, 0.0, 0.0, 0.0], 2, 10, None).unwrap();
+
+        assert!(!results.is_empty());
+        assert_eq!(results[0].0, 1);
     }
 }

@@ -94,7 +94,8 @@ impl From<MHnsw> for TypesHnsw {
     fn from(p: MHnsw) -> Self {
         TypesHnsw { m: p.m as usize, ef_construction: p.ef_construction as usize,
                     scaling_factor: p.scaling_factor as usize,
-                    metric: decode_metric(p.metric), quantize: decode_quantize(p.quantize) }
+                    metric: decode_metric(p.metric), quantize: decode_quantize(p.quantize),
+                    build_concurrency: None }
     }
 }
 

@@ -669,6 +669,7 @@ mod builder_pruning_tests {
             scaling_factor: 50,
             metric: MetricType::InnerProduct,
             quantize: QuantizeType::Undefined,
+            build_concurrency: None,
         };
         let mut b = HnswSparseBuilder::new(params);
 
@@ -710,6 +711,7 @@ mod builder_pruning_tests {
             scaling_factor: 50,
             metric: MetricType::InnerProduct,
             quantize: QuantizeType::Undefined,
+            build_concurrency: None,
         };
         let mut b = HnswSparseBuilder::new(params);
         b.vectors = vec![
@@ -1213,6 +1215,7 @@ mod tests {
             scaling_factor: 2,
             metric: MetricType::InnerProduct,
             quantize: QuantizeType::Undefined,
+            build_concurrency: None,
         };
 
         let mut builder = HnswSparseBuilder::new(params.clone());

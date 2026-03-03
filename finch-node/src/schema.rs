@@ -60,6 +60,7 @@ impl TryFrom<FieldSchemaOptions> for finch_types::FieldSchema {
                 scaling_factor: hnsw.scaling_factor.unwrap_or(50) as usize,
                 metric: decode_metric(hnsw.metric)?,
                 quantize: decode_quantize(hnsw.quantize)?,
+                build_concurrency: None,
             }));
         } else if let Some(ivf) = opts.ivf_index {
             schema.index_params = Some(finch_types::IndexParams::Ivf(finch_types::IvfIndexParams {

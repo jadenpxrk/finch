@@ -245,8 +245,10 @@ impl IndexBuilder {
                 if kind != "dense" {
                     return Err(Status::invalid_argument("HNSW index requires dense vectors"));
                 }
-                let mut builder: Option<HnswBuilder> = None;
-                let mut scratch: Vec<f32> = Vec::new();
+                // Collect all vectors upfront for parallel build.
+                let mut all_keys: Vec<u64> = Vec::new();
+                let mut all_vectors: Vec<f32> = Vec::new();
+                let mut detected_dim: Option<usize> = None;
                 forward.scan_large_binary_column_rows(&col_dense, |doc_id, bytes| {
                     let Some(bytes) = bytes else { return Ok(()); };
                     if bytes.len() % 4 != 0 {
@@ -256,33 +258,35 @@ impl IndexBuilder {
                     if dim == 0 {
                         return Ok(());
                     }
-                    if builder.is_none() {
-                        builder = Some(HnswBuilder::new(dim, hnsw_params.clone()));
-                        scratch = vec![0.0f32; dim];
+                    if detected_dim.is_none() {
+                        detected_dim = Some(dim);
                     }
-                    let b = builder.as_mut().unwrap();
 
+                    all_keys.push(doc_id);
                     if cfg!(target_endian = "little")
                         && (bytes.as_ptr() as usize) % std::mem::align_of::<f32>() == 0
                     {
-                        // SAFETY: alignment checked; length is multiple of 4; buffer lives with batch.
                         let v = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, dim) };
-                        b.add(doc_id, v)?;
+                        all_vectors.extend_from_slice(v);
                     } else {
                         for i in 0..dim {
                             let off = i * 4;
-                            scratch[i] = f32::from_le_bytes([
+                            all_vectors.push(f32::from_le_bytes([
                                 bytes[off],
                                 bytes[off + 1],
                                 bytes[off + 2],
                                 bytes[off + 3],
-                            ]);
+                            ]));
                         }
-                        b.add(doc_id, &scratch)?;
                     }
                     Ok(())
                 })?;
-                let b = builder.ok_or_else(|| Status::invalid_argument("no vectors found"))?;
+                let dim = detected_dim.ok_or_else(|| Status::invalid_argument("no vectors found"))?;
+                let concurrency = hnsw_params.build_concurrency
+                    .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+                let b = HnswBuilder::build_parallel(
+                    &all_keys, &all_vectors, dim, hnsw_params.clone(), concurrency,
+                )?;
                 b.dump(&mut writer)?;
                 Ok(())
             }
@@ -426,12 +430,19 @@ impl IndexBuilder {
                     .find_map(|(_, doc)| doc.get_vec_f32(field).map(|v| v.len()))
                     .ok_or_else(|| Status::invalid_argument("no vectors found"))?;
 
-                let mut builder = HnswBuilder::new(dim, hnsw_params.clone());
+                let mut all_keys: Vec<u64> = Vec::with_capacity(docs.len());
+                let mut all_vectors: Vec<f32> = Vec::with_capacity(docs.len() * dim);
                 for (key, doc) in docs {
                     if let Some(vec) = doc.get_vec_f32(field) {
-                        builder.add(*key, vec)?;
+                        all_keys.push(*key);
+                        all_vectors.extend_from_slice(vec);
                     }
                 }
+                let concurrency = hnsw_params.build_concurrency
+                    .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+                let builder = HnswBuilder::build_parallel(
+                    &all_keys, &all_vectors, dim, hnsw_params.clone(), concurrency,
+                )?;
                 builder.dump(&mut writer)?;
             }
             IndexParams::Ivf(ivf_params) => {

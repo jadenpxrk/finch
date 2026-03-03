@@ -5887,6 +5887,7 @@ fn test_hnsw_index_search() {
             scaling_factor: 50,
             metric: MetricType::L2,
             quantize: Default::default(),
+            build_concurrency: None,
         }),
         CreateIndexOptions::default(),
     ).unwrap();
