@@ -58,37 +58,46 @@ impl Ord for MinDistNode {
     }
 }
 
+/// Software prefetch for read access. Fires a non-blocking cache-line load.
+#[inline(always)]
+unsafe fn prefetch_read(ptr: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr as *const i8);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // PRFM PLDL1KEEP: prefetch for read into L1 cache, temporal.
+        std::arch::asm!("prfm pldl1keep, [{ptr}]", ptr = in(reg) ptr, options(nostack, preserves_flags));
+    }
+}
+
 struct VisitedList {
-    marks: Vec<u32>,
-    tag: u32,
+    words: Vec<u64>,
 }
 
 impl VisitedList {
     fn new() -> Self {
-        Self { marks: Vec::new(), tag: 1 }
+        Self { words: Vec::new() }
     }
 
     fn reset_for_len(&mut self, len: usize) {
-        if self.marks.len() < len {
-            self.marks.resize(len, 0);
-        }
-        self.tag = self.tag.wrapping_add(1);
-        // If tag wraps to 0, clear and restart from 1.
-        if self.tag == 0 {
-            self.marks.fill(0);
-            self.tag = 1;
-        }
+        let n_words = (len + 63) / 64;
+        self.words.resize(n_words, 0);
+        self.words.fill(0);
     }
 
     #[inline]
     fn contains(&self, node: u32) -> bool {
-        self.marks.get(node as usize).copied().unwrap_or(0) == self.tag
+        let idx = node as usize;
+        self.words.get(idx / 64).map_or(false, |w| (w >> (idx % 64)) & 1 != 0)
     }
 
     #[inline]
     fn insert(&mut self, node: u32) {
-        if let Some(slot) = self.marks.get_mut(node as usize) {
-            *slot = self.tag;
+        let idx = node as usize;
+        if let Some(w) = self.words.get_mut(idx / 64) {
+            *w |= 1u64 << (idx % 64);
         }
     }
 }
@@ -103,6 +112,7 @@ struct SearchScratch {
     candidates: BinaryHeap<MinDistNode>,
     results: BinaryHeap<DistNode>,
     out: Vec<(f32, u32)>,
+    unvisited: Vec<u32>,
 }
 
 impl SearchScratch {
@@ -111,6 +121,7 @@ impl SearchScratch {
             candidates: BinaryHeap::new(),
             results: BinaryHeap::new(),
             out: Vec::new(),
+            unvisited: Vec::new(),
         }
     }
 
@@ -1771,18 +1782,59 @@ impl HnswSearcher {
             visited.insert(entry);
 
             while let Some(MinDistNode(dist, node)) = scratch.candidates.pop() {
+                // Prefetch this node's L0 neighbor list so it's warm by the time we iterate it.
+                if level == 0 {
+                    let l0_m = self.m * 2;
+                    let nb_ptr = unsafe {
+                        self.l0_neighbors.as_slice().as_ptr().add(node as usize * l0_m) as *const u8
+                    };
+                    unsafe { prefetch_read(nb_ptr); }
+                }
+
                 let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                 if dist > worst && scratch.results.len() >= ef {
                     break;
                 }
 
-                for &nb in self.get_neighbors(node, level) {
-                    if nb == u32::MAX || visited.contains(nb) {
-                        continue;
-                    }
-                    visited.insert(nb);
-                    let nb_dist = self.distance_to_with_query_sq_norm(query, query_sq_norm, nb);
+                let neighbors = self.get_neighbors(node, level);
 
+                // Phase 1: filter unvisited neighbors and prefetch their vectors.
+                scratch.unvisited.clear();
+                for &nb in neighbors {
+                    if nb != u32::MAX && !visited.contains(nb) {
+                        visited.insert(nb);
+                        scratch.unvisited.push(nb);
+                    }
+                }
+
+                // Issue prefetches for all unvisited neighbor vectors.
+                match &self.vectors {
+                    HnswVectorStorage::F32(ref vectors) => {
+                        let stride_floats = self.vec_stride / 4;
+                        let base_ptr = vectors.as_slice().as_ptr();
+                        for &nb in &scratch.unvisited {
+                            let ptr = unsafe { base_ptr.add(nb as usize * stride_floats) as *const u8 };
+                            unsafe {
+                                prefetch_read(ptr);
+                                prefetch_read(ptr.add(64));
+                            }
+                        }
+                    }
+                    HnswVectorStorage::Quantized { bytes, stride, .. } => {
+                        let base_ptr = bytes.as_slice().as_ptr();
+                        for &nb in &scratch.unvisited {
+                            let ptr = unsafe { base_ptr.add(nb as usize * *stride) };
+                            unsafe {
+                                prefetch_read(ptr);
+                                prefetch_read(ptr.add(64));
+                            }
+                        }
+                    }
+                }
+
+                // Phase 2: compute distances (prefetched data arriving in cache).
+                for &nb in &scratch.unvisited {
+                    let nb_dist = self.distance_to_with_query_sq_norm(query, query_sq_norm, nb);
                     let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                     if nb_dist < worst || scratch.results.len() < ef {
                         scratch.candidates.push(MinDistNode(nb_dist, nb));
