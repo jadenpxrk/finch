@@ -338,8 +338,8 @@ impl PersistedSegment {
     /// Open a persisted segment without opening any invert indexes.
     ///
     /// This is used during flush/index-build paths to avoid attempting to open
-    /// RocksDB-backed invert indexes while the same segment is still the active
-    /// writing segment (RocksDB file locks would conflict).
+    /// redb-backed invert indexes while the same segment is still the active
+    /// writing segment (redb file locks would conflict).
     pub fn open_forward_only(meta: &WrittenSegmentMeta) -> ZResult<Self> {
         Self::open_forward_only_with_mmap(meta, true)
     }
@@ -1758,7 +1758,7 @@ mod tests {
         let meta = seg
             .dump(&base, finch_types::FileFormat::ArrowIpc)
             .unwrap();
-        drop(seg); // close RocksDB handles before opening persisted indexes
+        drop(seg); // close redb handles before opening persisted indexes
 
         assert_eq!(meta.doc_count, doc_count);
         assert_eq!(meta.min_doc_id, 0);

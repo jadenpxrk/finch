@@ -1540,10 +1540,18 @@ impl WritingSegment {
         })
     }
 
-    /// Drop (close) all RocksDB-backed invert index handles for this writing segment.
+    /// Flush all Durability::None writes in every invert index to disk.
+    pub(crate) fn sync_invert_indexes(&self) -> ZResult<()> {
+        for idx in self.invert_indexes.values() {
+            idx.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Drop (close) all redb-backed invert index handles for this writing segment.
     ///
     /// This is used during flush/DDL paths to avoid having multiple writable
-    /// RocksDB instances open concurrently (which can fail under sandboxed
+    /// redb instances open concurrently (which can fail under sandboxed
     /// environments with strict file-lock limits).
     pub(crate) fn drop_invert_indexes(&mut self) {
         self.invert_indexes.clear();

@@ -17,7 +17,7 @@ use finch_types::{
     VectorFieldStats, VectorQuery, ZResult,
 };
 
-use crate::id_map::RocksDbIdMap;
+use crate::id_map::IdMap;
 use crate::delete_store::DeleteStore;
 use crate::segment::writing::WritingSegment;
 use crate::segment::persisted::PersistedSegment;
@@ -382,7 +382,7 @@ pub struct Collection {
     version_manager: VersionManager,
     writing_segment: RwLock<WritingSegment>,
     persisted_segments: RwLock<Vec<Arc<PersistedSegment>>>,
-    id_map: Arc<RocksDbIdMap>,
+    id_map: Arc<IdMap>,
     delete_store: RwLock<DeleteStore>,
     write_lock: Mutex<()>,
     doc_id_allocator: AtomicU64,
@@ -420,7 +420,7 @@ impl Collection {
         let lock_file = acquire_file_lock(path, false)?;
 
         let id_map_path = path.join("id_map");
-        let id_map = Arc::new(RocksDbIdMap::open(&id_map_path)?);
+        let id_map = Arc::new(IdMap::open(&id_map_path)?);
 
         let delete_store = DeleteStore::new(path, 0);
         // Flush an initial empty delete bitmap to disk (suffix 0) so the file
@@ -485,9 +485,9 @@ impl Collection {
             )));
         }
         let id_map = Arc::new(if options.read_only {
-            RocksDbIdMap::open_read_only(&id_map_path)?
+            IdMap::open_read_only(&id_map_path)?
         } else {
-            RocksDbIdMap::open(&id_map_path)?
+            IdMap::open(&id_map_path)?
         });
 
         let mut delete_store = DeleteStore::load(path, version.delete_suffix)?;
@@ -570,7 +570,7 @@ impl Collection {
         }
 
         // Create writing segment. For read-only opens, keep it in-memory only
-        // (no invert-index RocksDB handles) to avoid writer locks.
+        // (no invert-index redb handles) to avoid writer locks.
         let writing_seg_id = version.writing_segment_id.unwrap_or(version.next_segment_id);
         let mut writing_segment = make_writing_segment(writing_seg_id, &version.schema, path, options.read_only)?;
         let mut next_doc_id = max_doc_id.map(|v| v.saturating_add(1)).unwrap_or(0);
@@ -3807,8 +3807,10 @@ impl Collection {
                                 }
                             }
 
-                            // RocksDB holds an exclusive LOCK for writers; ensure the writer
-                            // handle is dropped before reopening read-only.
+                            // Flush Durability::None writes before reopening read-only.
+                            idx.sync()?;
+                            // Ensure the writer handle is dropped before reopening
+                            // (redb file lock is per-Database instance).
                             drop(idx);
 
                             // Swap a read-only handle into the segment.
@@ -3870,7 +3872,7 @@ impl Collection {
         self.version_manager.flush(&new_version)?;
 
         // Ensure the active writing segment uses the updated schema.
-        // For vector index-param changes, avoid re-opening RocksDB-backed invert
+        // For vector index-param changes, avoid re-opening redb-backed invert
         // indexes (can conflict with existing handles) and only refresh the
         // in-memory vector stores.
         if is_invert {
@@ -3965,7 +3967,7 @@ impl Collection {
                 .apply_schema_update(new_version.schema.clone())?;
         }
 
-        // For invert, also remove the old RocksDB directory after handles are closed.
+        // For invert, also remove the old redb directory after handles are closed.
         if is_invert {
             let writing_id = self.writing_segment.read().id;
             let writing_idx_path = self.path.join(format!("seg_{}/{}_invert", writing_id, field));
@@ -4975,7 +4977,7 @@ impl Collection {
             .and_then(|f| f.index_params.clone());
         if let Some(params) = params {
             let concurrency = options.concurrency;
-            // Avoid reopening the same RocksDB path twice when create_index_locked
+            // Avoid reopening the same redb path twice when create_index_locked
             // refreshes the active writing segment for invert indexes.
             self.writing_segment.write().drop_invert_indexes();
             let res = self.create_index_locked(&new_name, params, concurrency);
@@ -5003,6 +5005,8 @@ impl Collection {
             if writing.doc_count() == 0 {
                 return Ok(());
             }
+            // Flush Durability::None redb writes to disk before persisting.
+            writing.sync_invert_indexes()?;
             writing.dump(&self.path, effective_forward_file_format(&self.options))?
         };
 
@@ -5051,8 +5055,8 @@ impl Collection {
 
         self.version_manager.flush(&new_version)?;
 
-        // Avoid having multiple writable RocksDB-backed invert indexes open at
-        // once (old writing segment + new writing segment). Drop the current
+        // Avoid having multiple writable invert indexes open on the same file
+        // at once (old writing segment + new writing segment). Drop the current
         // writing segment's invert handles before opening the next one.
         self.writing_segment.write().drop_invert_indexes();
 
@@ -5124,7 +5128,7 @@ impl Collection {
         let writing_id = {
             let mut writing = self.writing_segment.write();
             let id = writing.id;
-            // Avoid holding multiple writable RocksDB-backed invert indexes at
+            // Avoid holding multiple writable redb-backed invert indexes at
             // once (old writing segment + refreshed writing segment).
             writing.drop_invert_indexes();
             id
@@ -5273,7 +5277,7 @@ impl Collection {
             .unwrap_or_else(|| crate::config::optimize_pool());
 
         // Avoid reusing the currently-open writing segment id. Reusing it causes
-        // RocksDB invert-index lock conflicts during optimize.
+        // redb invert-index lock conflicts during optimize.
         let active_writing_seg_id = self.writing_segment.read().id;
         let reserved_segment_ids: HashSet<u32> = version
             .persisted_segments
@@ -5732,11 +5736,20 @@ impl Collection {
     }
 
     pub fn destroy(self) -> ZResult<()> {
-        drop(self.writing_segment);
-        drop(self.persisted_segments);
-        drop(self.id_map);
-        drop(self.delete_store);
-        fs::remove_dir_all(&self.path).map_err(|e| Status::io_error(e.to_string()))
+        let path = self.path.clone();
+        // Drop self first to release all file handles (redb, lock file, etc.)
+        drop(self);
+        fs::remove_dir_all(&path).map_err(|e| Status::io_error(e.to_string()))
+    }
+}
+
+impl Drop for Collection {
+    fn drop(&mut self) {
+        // Flush Durability::None redb writes so data survives reopen.
+        if !self.options.read_only {
+            let _ = self.id_map.sync();
+            let _ = self.writing_segment.write().sync_invert_indexes();
+        }
     }
 }
 

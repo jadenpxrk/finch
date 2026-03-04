@@ -1,7 +1,8 @@
-//! Inverted index for scalar field filtering (backed by RocksDB)
+//! Inverted index for scalar field filtering (backed by fjall LSM-tree)
 
-use std::path::Path;
-use rocksdb::{DB, Options};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use fjall::{Database, KeyspaceCreateOptions, PersistMode};
 use roaring::RoaringTreemap;
 use finch_types::{DataType, InvertIndexParams, Status, Value, ZResult};
 use half::f16;
@@ -12,6 +13,31 @@ const NS_ARRAY_LEN: u8 = 3;
 const NS_NULL: u8 = 4;
 const NS_NONNULL: u8 = 5;
 const VALUE_DELIM: u8 = 0;
+
+static INV_RO_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Temp directory that is deleted on drop.
+struct CleanupDir(PathBuf);
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> ZResult<()> {
+    std::fs::create_dir_all(dst).map_err(|e| Status::io_error(e.to_string()))?;
+    for entry in std::fs::read_dir(src).map_err(|e| Status::io_error(e.to_string()))? {
+        let entry = entry.map_err(|e| Status::io_error(e.to_string()))?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            std::fs::copy(&src_path, &dst_path).map_err(|e| Status::io_error(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
 
 fn array_element_type(dt: DataType) -> Option<DataType> {
     use DataType as D;
@@ -33,7 +59,7 @@ fn is_array_type(dt: DataType) -> bool {
     array_element_type(dt).is_some()
 }
 
-/// Encode a field value to a byte key for RocksDB
+/// Encode a field value to a byte key for the KV store.
 /// Key format:
 ///   [field_name_len:2 little-endian][field_name_bytes][namespace:1]
 ///   [value_bytes][value_delim=0x00][doc_id:8 big-endian]
@@ -174,7 +200,9 @@ fn namespace_prefix(field: &str, namespace: u8) -> Vec<u8> {
 }
 
 pub struct InvertIndex {
-    db: DB,
+    db: Database,
+    items: fjall::Keyspace,
+    _ro_cleanup: Option<CleanupDir>,
     pub field_name: String,
     pub data_type: DataType,
     index_value_type: DataType,
@@ -186,10 +214,11 @@ pub struct InvertIndex {
 
 impl InvertIndex {
     pub fn open(path: &Path, field_name: String, data_type: DataType, params: InvertIndexParams) -> ZResult<Self> {
-        let mut opts = Options::default();
-        opts.create_if_missing(true);
-        opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
-        let db = DB::open(&opts, path).map_err(|e| Status::io_error(e.to_string()))?;
+        let db = Database::builder(path)
+            .open()
+            .map_err(|e| Status::io_error(e.to_string()))?;
+        let items = db.keyspace("invert", || KeyspaceCreateOptions::default())
+            .map_err(|e| Status::io_error(e.to_string()))?;
         let index_value_type = array_element_type(data_type).unwrap_or(data_type);
         let enable_range_optimization_terms = params.enable_range_optimization
             && !matches!(index_value_type, DataType::Bool);
@@ -198,6 +227,8 @@ impl InvertIndex {
             && matches!(index_value_type, DataType::String);
         Ok(InvertIndex {
             db,
+            items,
+            _ro_cleanup: None,
             field_name,
             data_type,
             index_value_type,
@@ -214,8 +245,19 @@ impl InvertIndex {
         data_type: DataType,
         params: InvertIndexParams,
     ) -> ZResult<Self> {
-        let opts = Options::default();
-        let db = DB::open_for_read_only(&opts, path, false)
+        // fjall holds an exclusive lock per Database, so read-only opens
+        // copy the database directory to a unique temp path.
+        let seq = INV_RO_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let ro_name = format!("invert_ro_{}_{}", std::process::id(), seq);
+        let dst = path.parent().unwrap_or(path).join(&ro_name);
+        copy_dir_recursive(path, &dst)?;
+        let db = Database::builder(&dst)
+            .open()
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&dst);
+                Status::io_error(e.to_string())
+            })?;
+        let items = db.keyspace("invert", || KeyspaceCreateOptions::default())
             .map_err(|e| Status::io_error(e.to_string()))?;
         let index_value_type = array_element_type(data_type).unwrap_or(data_type);
         let enable_range_optimization_terms = params.enable_range_optimization
@@ -225,6 +267,8 @@ impl InvertIndex {
             && matches!(index_value_type, DataType::String);
         Ok(InvertIndex {
             db,
+            items,
+            _ro_cleanup: Some(CleanupDir(dst)),
             field_name,
             data_type,
             index_value_type,
@@ -234,6 +278,39 @@ impl InvertIndex {
             enable_extended_wildcard,
         })
     }
+
+    /// Flush all writes to disk so they survive reopen.
+    pub fn sync(&self) -> ZResult<()> {
+        self.db.persist(PersistMode::SyncAll)
+            .map_err(|e| Status::io_error(e.to_string()))
+    }
+
+    // ── Write helpers ────────────────────────────────────────────────────
+
+    fn put_kv(&self, key: &[u8], value: &[u8]) -> ZResult<()> {
+        self.items.insert(key, value)
+            .map_err(|e| Status::io_error(e.to_string()))
+    }
+
+    fn del_kv(&self, key: &[u8]) -> ZResult<()> {
+        self.items.remove(key)
+            .map_err(|e| Status::io_error(e.to_string()))
+    }
+
+    /// Iterate all keys starting with `prefix` and collect doc_ids into a bitmap.
+    fn scan_prefix_doc_ids(&self, prefix: &[u8]) -> ZResult<RoaringTreemap> {
+        let mut bitmap = RoaringTreemap::new();
+        for item in self.items.prefix(prefix) {
+            let k = item.key().map_err(|e| Status::io_error(e.to_string()))?;
+            if k.len() < prefix.len() + 8 { continue; }
+            let Ok(doc_id_bytes): Result<[u8; 8], _> = k[k.len()-8..].try_into() else { continue };
+            let doc_id = u64::from_be_bytes(doc_id_bytes);
+            bitmap.insert(doc_id);
+        }
+        Ok(bitmap)
+    }
+
+    // ── Public API ───────────────────────────────────────────────────────
 
     pub fn insert(&self, doc_id: u64, value: &Value) -> ZResult<()> {
         if is_array_type(self.data_type) {
@@ -253,30 +330,30 @@ impl InvertIndex {
 
     pub fn insert_null_marker(&self, doc_id: u64) -> ZResult<()> {
         let key = encode_marker_key(&self.field_name, NS_NULL, doc_id);
-        self.db.put(&key, b"").map_err(|e| Status::io_error(e.to_string()))
+        self.put_kv(&key, b"")
     }
 
     pub fn delete_null_marker(&self, doc_id: u64) -> ZResult<()> {
         let key = encode_marker_key(&self.field_name, NS_NULL, doc_id);
-        let _ = self.db.delete(&key);
+        let _ = self.del_kv(&key);
         Ok(())
     }
 
     pub fn insert_nonnull_marker(&self, doc_id: u64) -> ZResult<()> {
         let key = encode_marker_key(&self.field_name, NS_NONNULL, doc_id);
-        self.db.put(&key, b"").map_err(|e| Status::io_error(e.to_string()))
+        self.put_kv(&key, b"")
     }
 
     pub fn delete_nonnull_marker(&self, doc_id: u64) -> ZResult<()> {
         let key = encode_marker_key(&self.field_name, NS_NONNULL, doc_id);
-        let _ = self.db.delete(&key);
+        let _ = self.del_kv(&key);
         Ok(())
     }
 
     fn insert_scalar(&self, doc_id: u64, value: &Value) -> ZResult<()> {
         let key = encode_full_key(&self.field_name, NS_TERMS, self.index_value_type, value, doc_id)
             .ok_or_else(|| Status::invalid_argument("invert index: unsupported value for field"))?;
-        self.db.put(&key, b"").map_err(|e| Status::io_error(e.to_string()))?;
+        self.put_kv(&key, b"")?;
 
         // Optional reversed-term index for suffix search.
         if self.enable_extended_wildcard && self.index_value_type == DataType::String {
@@ -290,7 +367,7 @@ impl InvertIndex {
                 &rev_val,
                 doc_id,
             ) {
-                let _ = self.db.put(&rev_key, b"");
+                let _ = self.put_kv(&rev_key, b"");
             }
         }
 
@@ -299,7 +376,7 @@ impl InvertIndex {
 
     fn delete_scalar(&self, doc_id: u64, value: &Value) -> ZResult<()> {
         if let Some(key) = encode_full_key(&self.field_name, NS_TERMS, self.index_value_type, value, doc_id) {
-            self.db.delete(&key).map_err(|e| Status::io_error(e.to_string()))?;
+            self.del_kv(&key)?;
         }
 
         if self.enable_extended_wildcard && self.index_value_type == DataType::String {
@@ -313,7 +390,7 @@ impl InvertIndex {
                     &rev_val,
                     doc_id,
                 ) {
-                    let _ = self.db.delete(&rev_key);
+                    let _ = self.del_kv(&rev_key);
                 }
             }
         }
@@ -325,13 +402,13 @@ impl InvertIndex {
         let v = Value::U32(len);
         let key = encode_full_key(&self.field_name, NS_ARRAY_LEN, DataType::Uint32, &v, doc_id)
             .ok_or_else(|| Status::invalid_argument("invert index: failed to encode array length"))?;
-        self.db.put(&key, b"").map_err(|e| Status::io_error(e.to_string()))
+        self.put_kv(&key, b"")
     }
 
     fn delete_array_len(&self, doc_id: u64, len: u32) -> ZResult<()> {
         let v = Value::U32(len);
         if let Some(key) = encode_full_key(&self.field_name, NS_ARRAY_LEN, DataType::Uint32, &v, doc_id) {
-            let _ = self.db.delete(&key);
+            let _ = self.del_kv(&key);
         }
         Ok(())
     }
@@ -508,18 +585,7 @@ impl InvertIndex {
         encode_value_bytes_ordered(self.index_value_type, value, &mut prefix)
             .ok_or_else(|| Status::invalid_argument("invert index: unsupported value for field"))?;
         prefix.push(VALUE_DELIM);
-        let mut bitmap = RoaringTreemap::new();
-
-        let iter = self.db.iterator(rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward));
-        for item in iter {
-            let (k, _) = item.map_err(|e| Status::io_error(e.to_string()))?;
-            if !k.starts_with(&prefix) { break; }
-            if k.len() < prefix.len() + 8 { continue; }
-            let Ok(doc_id_bytes): Result<[u8; 8], _> = k[k.len()-8..].try_into() else { continue };
-            let doc_id = u64::from_be_bytes(doc_id_bytes);
-            bitmap.insert(doc_id);
-        }
-        Ok(bitmap)
+        self.scan_prefix_doc_ids(&prefix)
     }
 
     /// Inequality lookup: return all doc_ids where field != value.
@@ -544,27 +610,7 @@ impl InvertIndex {
     fn lookup_marker(&self, namespace: u8) -> ZResult<RoaringTreemap> {
         let mut prefix = encode_header(&self.field_name, namespace);
         prefix.push(VALUE_DELIM);
-        let mut bitmap = RoaringTreemap::new();
-
-        let iter = self
-            .db
-            .iterator(rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward));
-        for item in iter {
-            let (k, _) = item.map_err(|e| Status::io_error(e.to_string()))?;
-            if !k.starts_with(&prefix) {
-                break;
-            }
-            if k.len() < prefix.len() + 8 {
-                continue;
-            }
-            let Ok(doc_id_bytes): Result<[u8; 8], _> = k[k.len() - 8..].try_into() else {
-                continue;
-            };
-            let doc_id = u64::from_be_bytes(doc_id_bytes);
-            bitmap.insert(doc_id);
-        }
-
-        Ok(bitmap)
+        self.scan_prefix_doc_ids(&prefix)
     }
 
     pub fn lookup_lt(&self, value: &Value, include_eq: bool) -> ZResult<RoaringTreemap> {
@@ -639,14 +685,10 @@ impl InvertIndex {
             ns_prefix.clone()
         };
 
-        let iter = self
-            .db
-            .iterator(rocksdb::IteratorMode::From(&start_key, rocksdb::Direction::Forward));
-
         let mut bitmap = RoaringTreemap::new();
         let mut seen: u64 = 0;
-        for item in iter {
-            let (k, _) = item.map_err(|e| Status::io_error(e.to_string()))?;
+        for item in self.items.range(start_key..) {
+            let k = item.key().map_err(|e| Status::io_error(e.to_string()))?;
             if !k.starts_with(&ns_prefix) {
                 break;
             }
@@ -665,7 +707,7 @@ impl InvertIndex {
 
             if let Some(b) = &min_bytes {
                 let (min_v, include_min) = min.unwrap();
-                let _ = min_v; // only to keep the pair used; bytes are authoritative
+                let _ = min_v;
                 if !include_min && val_bytes == b.as_slice() {
                     continue;
                 }
@@ -698,22 +740,16 @@ impl InvertIndex {
         if self.index_value_type != DataType::String || self.data_type != DataType::String {
             return Err(Status::invalid_argument("prefix lookup only valid for string fields"));
         }
-        let mut bitmap = RoaringTreemap::new();
         if prefix_str.as_bytes().contains(&VALUE_DELIM) {
-            return Ok(bitmap);
+            return Ok(RoaringTreemap::new());
         }
 
         let mut prefix = encode_header(&self.field_name, NS_TERMS);
         prefix.extend_from_slice(prefix_str.as_bytes());
 
-        let iter = self
-            .db
-            .iterator(rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward));
-        for item in iter {
-            let (k, _) = item.map_err(|e| Status::io_error(e.to_string()))?;
-            if !k.starts_with(&prefix) {
-                break;
-            }
+        let mut bitmap = RoaringTreemap::new();
+        for item in self.items.prefix(&prefix) {
+            let k = item.key().map_err(|e| Status::io_error(e.to_string()))?;
             if k.len() < prefix.len() + 1 + 8 {
                 continue;
             }
@@ -740,14 +776,8 @@ impl InvertIndex {
         prefix.extend_from_slice(rev.as_bytes());
 
         let mut bitmap = RoaringTreemap::new();
-        let iter = self
-            .db
-            .iterator(rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward));
-        for item in iter {
-            let (k, _) = item.map_err(|e| Status::io_error(e.to_string()))?;
-            if !k.starts_with(&prefix) {
-                break;
-            }
+        for item in self.items.prefix(&prefix) {
+            let k = item.key().map_err(|e| Status::io_error(e.to_string()))?;
             if k.len() < prefix.len() + 1 + 8 {
                 continue;
             }
@@ -823,17 +853,16 @@ impl InvertIndex {
 
     /// Contains substring lookup (linear scan - expensive)
     pub fn lookup_contains(&self, substr: &str) -> ZResult<RoaringTreemap> {
-        let mut bitmap = RoaringTreemap::new();
         if self.index_value_type != DataType::String || self.data_type != DataType::String {
             return Err(Status::invalid_argument("contains lookup only valid for string fields"));
         }
 
         let ns_prefix = namespace_prefix(&self.field_name, NS_TERMS);
         let header_len = ns_prefix.len();
-        let iter = self.db.iterator(rocksdb::IteratorMode::From(&ns_prefix, rocksdb::Direction::Forward));
-        for item in iter {
-            let (k, _) = item.map_err(|e| Status::io_error(e.to_string()))?;
-            if !k.starts_with(&ns_prefix) { break; }
+
+        let mut bitmap = RoaringTreemap::new();
+        for item in self.items.prefix(&ns_prefix) {
+            let k = item.key().map_err(|e| Status::io_error(e.to_string()))?;
             if k.len() < header_len + 1 + 8 { continue; }
             let doc_id_offset = k.len() - 8;
             let delim_pos = doc_id_offset - 1;
@@ -857,24 +886,7 @@ impl InvertIndex {
         encode_value_bytes_ordered(DataType::Uint32, &v, &mut prefix)
             .ok_or_else(|| Status::invalid_argument("invert index: unsupported array_len literal"))?;
         prefix.push(VALUE_DELIM);
-
-        let mut bitmap = RoaringTreemap::new();
-        let iter = self
-            .db
-            .iterator(rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward));
-        for item in iter {
-            let (k, _) = item.map_err(|e| Status::io_error(e.to_string()))?;
-            if !k.starts_with(&prefix) {
-                break;
-            }
-            if k.len() < prefix.len() + 8 {
-                continue;
-            }
-            let Ok(doc_id_bytes): Result<[u8; 8], _> = k[k.len() - 8..].try_into() else { continue };
-            let doc_id = u64::from_be_bytes(doc_id_bytes);
-            bitmap.insert(doc_id);
-        }
-        Ok(bitmap)
+        self.scan_prefix_doc_ids(&prefix)
     }
 
     pub fn lookup_array_len_ne(&self, len: u32) -> ZResult<RoaringTreemap> {
@@ -968,14 +980,10 @@ impl InvertIndex {
             ns_prefix.clone()
         };
 
-        let iter = self
-            .db
-            .iterator(rocksdb::IteratorMode::From(&start_key, rocksdb::Direction::Forward));
-
         let mut bitmap = RoaringTreemap::new();
         let mut seen: u64 = 0;
-        for item in iter {
-            let (k, _) = item.map_err(|e| Status::io_error(e.to_string()))?;
+        for item in self.items.range(start_key..) {
+            let k = item.key().map_err(|e| Status::io_error(e.to_string()))?;
             if !k.starts_with(&ns_prefix) {
                 break;
             }
@@ -1158,7 +1166,7 @@ fn normalize_f64(v: &Value) -> Option<f64> {
         _ => None,
     }?;
 
-    // Canonicalize -0.0 to +0.0. This avoids producing a distinct RocksDB key
+    // Canonicalize -0.0 to +0.0. This avoids producing a distinct key
     // for values that are equal under normal float equality semantics.
     if f == 0.0 {
         Some(0.0)
