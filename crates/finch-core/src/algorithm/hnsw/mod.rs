@@ -113,6 +113,10 @@ struct SearchScratch {
     results: BinaryHeap<DistNode>,
     out: Vec<(f32, u32)>,
     unvisited: Vec<u32>,
+    /// Reusable buffer for scatter-batch vector pointers.
+    ptr_buf: Vec<*const f32>,
+    /// Reusable buffer for scatter-batch distance results.
+    dist_buf: Vec<f32>,
 }
 
 impl SearchScratch {
@@ -122,6 +126,8 @@ impl SearchScratch {
             results: BinaryHeap::new(),
             out: Vec::new(),
             unvisited: Vec::new(),
+            ptr_buf: Vec::new(),
+            dist_buf: Vec::new(),
         }
     }
 
@@ -1729,6 +1735,7 @@ impl HnswSearcher {
         }
     }
 
+    #[inline]
     fn get_neighbors(&self, node: u32, level: usize) -> &[u32] {
         if level == 0 {
             let l0_m = self.m * 2;
@@ -1783,12 +1790,16 @@ impl HnswSearcher {
 
             while let Some(MinDistNode(dist, node)) = scratch.candidates.pop() {
                 // Prefetch this node's L0 neighbor list so it's warm by the time we iterate it.
+                // With M=50, L0 has 100 neighbors = 400 bytes ≈ 7 cache lines; prefetch first 2.
                 if level == 0 {
                     let l0_m = self.m * 2;
                     let nb_ptr = unsafe {
                         self.l0_neighbors.as_slice().as_ptr().add(node as usize * l0_m) as *const u8
                     };
-                    unsafe { prefetch_read(nb_ptr); }
+                    unsafe {
+                        prefetch_read(nb_ptr);
+                        prefetch_read(nb_ptr.add(64));
+                    }
                 }
 
                 let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
@@ -1807,20 +1818,85 @@ impl HnswSearcher {
                     }
                 }
 
-                // Issue prefetches for all unvisited neighbor vectors.
+                let n_unvisited = scratch.unvisited.len();
+                if n_unvisited == 0 {
+                    continue;
+                }
+
+                // Phase 2: compute distances via scatter-batch (F32) or one-at-a-time (Quantized).
                 match &self.vectors {
                     HnswVectorStorage::F32(ref vectors) => {
                         let stride_floats = self.vec_stride / 4;
                         let base_ptr = vectors.as_slice().as_ptr();
+
+                        // Gather pointers and prefetch.
+                        scratch.ptr_buf.clear();
+                        scratch.ptr_buf.reserve(n_unvisited);
                         for &nb in &scratch.unvisited {
-                            let ptr = unsafe { base_ptr.add(nb as usize * stride_floats) as *const u8 };
+                            let ptr = unsafe { base_ptr.add(nb as usize * stride_floats) };
+                            scratch.ptr_buf.push(ptr);
                             unsafe {
-                                prefetch_read(ptr);
-                                prefetch_read(ptr.add(64));
+                                prefetch_read(ptr as *const u8);
+                                prefetch_read((ptr as *const u8).add(64));
+                            }
+                        }
+
+                        // Batch distance computation.
+                        scratch.dist_buf.resize(n_unvisited, 0.0);
+                        match self.metric_type {
+                            MetricType::L2 | MetricType::Undefined | MetricType::Hamming => {
+                                unsafe {
+                                    simd::l2_scatter_f32(
+                                        &scratch.ptr_buf, query, self.dim, &mut scratch.dist_buf,
+                                    );
+                                }
+                            }
+                            MetricType::InnerProduct => {
+                                unsafe {
+                                    simd::ip_scatter_f32(
+                                        &scratch.ptr_buf, query, self.dim, &mut scratch.dist_buf,
+                                    );
+                                }
+                                // Negate for min-heap (smaller = better for IP).
+                                for d in scratch.dist_buf.iter_mut().take(n_unvisited) {
+                                    *d = -*d;
+                                }
+                            }
+                            MetricType::Cosine if self.cosine_normalized => {
+                                unsafe {
+                                    simd::ip_scatter_f32(
+                                        &scratch.ptr_buf, query, self.dim, &mut scratch.dist_buf,
+                                    );
+                                }
+                                for d in scratch.dist_buf.iter_mut().take(n_unvisited) {
+                                    *d = 1.0 - *d;
+                                }
+                            }
+                            // MipsL2 and unnormalized Cosine: fall back to per-vector.
+                            _ => {
+                                for (i, &nb) in scratch.unvisited.iter().enumerate() {
+                                    scratch.dist_buf[i] =
+                                        self.distance_to_with_query_sq_norm(query, query_sq_norm, nb);
+                                }
+                            }
+                        }
+
+                        // Insert results.
+                        for i in 0..n_unvisited {
+                            let nb = scratch.unvisited[i];
+                            let nb_dist = scratch.dist_buf[i];
+                            let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
+                            if nb_dist < worst || scratch.results.len() < ef {
+                                scratch.candidates.push(MinDistNode(nb_dist, nb));
+                                scratch.results.push(DistNode(nb_dist, nb));
+                                if scratch.results.len() > ef {
+                                    scratch.results.pop();
+                                }
                             }
                         }
                     }
                     HnswVectorStorage::Quantized { bytes, stride, .. } => {
+                        // Quantized: prefetch + one-at-a-time (no scatter batch for quantized).
                         let base_ptr = bytes.as_slice().as_ptr();
                         for &nb in &scratch.unvisited {
                             let ptr = unsafe { base_ptr.add(nb as usize * *stride) };
@@ -1829,18 +1905,35 @@ impl HnswSearcher {
                                 prefetch_read(ptr.add(64));
                             }
                         }
+                        for &nb in &scratch.unvisited {
+                            let nb_dist = self.distance_to_with_query_sq_norm(query, query_sq_norm, nb);
+                            let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
+                            if nb_dist < worst || scratch.results.len() < ef {
+                                scratch.candidates.push(MinDistNode(nb_dist, nb));
+                                scratch.results.push(DistNode(nb_dist, nb));
+                                if scratch.results.len() > ef {
+                                    scratch.results.pop();
+                                }
+                            }
+                        }
                     }
                 }
 
-                // Phase 2: compute distances (prefetched data arriving in cache).
-                for &nb in &scratch.unvisited {
-                    let nb_dist = self.distance_to_with_query_sq_norm(query, query_sq_norm, nb);
-                    let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
-                    if nb_dist < worst || scratch.results.len() < ef {
-                        scratch.candidates.push(MinDistNode(nb_dist, nb));
-                        scratch.results.push(DistNode(nb_dist, nb));
-                        if scratch.results.len() > ef {
-                            scratch.results.pop();
+                // Cross-iteration prefetch: warm up the next candidate's neighbor
+                // list so it's in cache when we read it at the top of the next
+                // iteration.  Issued here (after results insertion) to maximise the
+                // time window between the prefetch and the actual read.
+                if level == 0 {
+                    if let Some(&MinDistNode(_, next_node)) = scratch.candidates.peek() {
+                        let l0_m = self.m * 2;
+                        let nb_ptr = unsafe {
+                            self.l0_neighbors.as_slice().as_ptr()
+                                .add(next_node as usize * l0_m) as *const u8
+                        };
+                        unsafe {
+                            prefetch_read(nb_ptr);
+                            prefetch_read(nb_ptr.add(64));
+                            prefetch_read(nb_ptr.add(128));
                         }
                     }
                 }
@@ -1851,9 +1944,8 @@ impl HnswSearcher {
             while let Some(d) = scratch.results.pop() {
                 scratch.out.push((d.0, d.1));
             }
-            scratch
-                .out
-                .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            // Heap pop gives largest-first; reverse to get smallest-first.
+            scratch.out.reverse();
         })
     }
 
@@ -1891,7 +1983,22 @@ impl HnswSearcher {
                     let mut changed = true;
                     while changed {
                         changed = false;
-                        for &nb in self.get_neighbors(ep, lv) {
+                        let neighbors = self.get_neighbors(ep, lv);
+                        // Prefetch vector data for all neighbors before computing distances.
+                        if let HnswVectorStorage::F32(ref vectors) = self.vectors {
+                            let stride_floats = self.vec_stride / 4;
+                            let base = vectors.as_slice().as_ptr();
+                            for &nb in neighbors {
+                                if nb != u32::MAX {
+                                    let ptr = unsafe { base.add(nb as usize * stride_floats) };
+                                    unsafe {
+                                        prefetch_read(ptr as *const u8);
+                                        prefetch_read((ptr as *const u8).add(64));
+                                    }
+                                }
+                            }
+                        }
+                        for &nb in neighbors {
                             if nb == u32::MAX { continue; }
                             let d = self.distance_to_with_query_sq_norm(q, q2, nb);
                             if d < ep_dist {

@@ -97,38 +97,45 @@ impl PyCollection {
 
     // ── DQL ──────────────────────────────────────────────────────────────────
 
-    fn query(&self, query: &PyVectorQuery) -> PyResult<Vec<PyDoc>> {
-        let results = self.inner_arc()?.query(query.inner.clone()).map_err(to_py_err)?;
+    fn query(&self, py: Python<'_>, query: &PyVectorQuery) -> PyResult<Vec<PyDoc>> {
+        let inner = self.inner_arc()?.clone();
+        let q = query.inner.clone();
+        let results = py.allow_threads(|| inner.query(q)).map_err(to_py_err)?;
         Ok(results.into_iter().map(|doc| PyDoc { inner: (*doc).clone() }).collect())
     }
 
-    fn query_sql(&self, sql: &str) -> PyResult<Vec<PyDoc>> {
-        let results = self.inner_arc()?.query_sql(sql).map_err(to_py_err)?;
+    fn query_sql(&self, py: Python<'_>, sql: &str) -> PyResult<Vec<PyDoc>> {
+        let inner = self.inner_arc()?.clone();
+        let sql = sql.to_string();
+        let results = py.allow_threads(|| inner.query_sql(&sql)).map_err(to_py_err)?;
         Ok(results
             .into_iter()
             .map(|doc| PyDoc { inner: (*doc).clone() })
             .collect())
     }
 
-    fn fetch(&self, pks: Vec<String>) -> PyResult<std::collections::HashMap<String, PyDoc>> {
-        let results = self.inner_arc()?.fetch(pks).map_err(to_py_err)?;
+    fn fetch(&self, py: Python<'_>, pks: Vec<String>) -> PyResult<std::collections::HashMap<String, PyDoc>> {
+        let inner = self.inner_arc()?.clone();
+        let results = py.allow_threads(|| inner.fetch(pks)).map_err(to_py_err)?;
         Ok(results.into_iter().map(|(pk, doc)| (pk, PyDoc { inner: (*doc).clone() })).collect())
     }
 
     fn group_by_query(
         &self,
+        py: Python<'_>,
         query: &PyVectorQuery,
         group_by_field: &str,
         group_count: usize,
         group_topk: usize,
     ) -> PyResult<Vec<PyGroupResult>> {
+        let inner = self.inner_arc()?.clone();
         let gbq = finch_types::GroupByVectorQuery {
             base: query.inner.clone(),
             group_by_field: group_by_field.to_string(),
             group_count,
             group_topk,
         };
-        let results = self.inner_arc()?.group_by_query(gbq).map_err(to_py_err)?;
+        let results = py.allow_threads(|| inner.group_by_query(gbq)).map_err(to_py_err)?;
         Ok(results.into_iter().map(|r| PyGroupResult { inner: r }).collect())
     }
 

@@ -13,7 +13,7 @@ pub struct QueryParams {
     /// Per-query concurrency override (number of worker threads).
     ///
     /// If not set, Finch uses the process-wide `GlobalConfigData.query_thread_count`
-    /// to size the Rayon global thread pool at initialization time.
+    /// to size Finch's dedicated query thread pool.
     pub concurrency: Option<usize>,
     /// Restrict a brute-force scan to a provided list of primary keys.
     ///

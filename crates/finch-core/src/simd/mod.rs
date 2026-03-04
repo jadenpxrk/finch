@@ -143,3 +143,55 @@ pub fn mips_l2_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, ou
     debug_assert_eq!(out.len(), m);
     scalar::mips_l2_batch_f32_scalar(matrix, query, m, dim, out);
 }
+
+// ---------------------------------------------------------------------------
+// Scatter-pointer batch: vectors at arbitrary (non-contiguous) addresses
+// ---------------------------------------------------------------------------
+
+/// Scatter-pointer L2 batch: computes L2 squared distance from `query` to
+/// each vector pointed to by `ptrs[i]`. Results written to `out[i]`.
+///
+/// # Safety
+/// Each `ptrs[i]` must point to at least `dim` readable f32s.
+pub unsafe fn l2_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
+    debug_assert!(query.len() >= dim);
+    debug_assert!(out.len() >= ptrs.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            x86::avx2::l2_scatter_f32(ptrs, query, dim, out);
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64::neon::l2_scatter_f32(ptrs, query, dim, out);
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    scalar::l2_scatter_f32_scalar(ptrs, query, dim, out);
+}
+
+/// Scatter-pointer IP batch: computes inner product from `query` to
+/// each vector pointed to by `ptrs[i]`. Results written to `out[i]`.
+///
+/// # Safety
+/// Each `ptrs[i]` must point to at least `dim` readable f32s.
+pub unsafe fn ip_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
+    debug_assert!(query.len() >= dim);
+    debug_assert!(out.len() >= ptrs.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            x86::avx2::ip_scatter_f32(ptrs, query, dim, out);
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64::neon::ip_scatter_f32(ptrs, query, dim, out);
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    scalar::ip_scatter_f32_scalar(ptrs, query, dim, out);
+}

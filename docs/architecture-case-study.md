@@ -2,6 +2,8 @@
 
 Finch is a Rust-native vector database. This document covers the key architectural decisions, tradeoffs, and invariants that shape Finch's design—from storage layout and crash recovery to vector indexing, filter semantics, and language bindings.
 
+If you’re looking for a shorter **what/how** overview, start with `docs/architecture.md`.
+
 ## 1) Non‑Negotiables (Project Constraints)
 
 1. **Correctness over internal convenience.**
@@ -845,7 +847,7 @@ Finch originally implemented the more "obvious" meaning (`group_count = groups`,
 Separately, Finch's group-by has two more user-visible behaviors:
 
 1. **NULL group keys are ignored** (no "NULL group" is produced).
-2. System columns like `_finch_uid_`, `_reference_row_id_`, and `_reference_g_doc_id_` behave like forward fields in analyzer-driven code paths, so grouping by them should be supported.
+2. System columns like `_finch_uid_`, `_finch_row_id_`, and `_finch_g_doc_id_` behave like forward fields in analyzer-driven code paths, so grouping by them should be supported.
 
 Finally, Finch's analyzer ensures the group-by field is fetched even when it is not explicitly selected, while the returned docs still honor the user's `output_fields` projection.
 
@@ -856,13 +858,13 @@ Finch's `Collection::group_by_query` now uses correct semantics:
 - Interpret `GroupByVectorQuery.group_topk` as **max groups** (top groups),
 - interpret `GroupByVectorQuery.group_count` as **max docs per group**,
 - ignore NULL/missing group keys (skip those docs for grouping),
-- allow grouping by `_reference_uid_`, `_reference_row_id_`, `_reference_g_doc_id_` by deriving values from `Doc.pk` / `Doc.doc_id` / segment-local row-id,
+- allow grouping by `_finch_uid_`, `_finch_row_id_`, `_finch_g_doc_id_` by deriving values from `Doc.pk` / `Doc.doc_id` / segment-local row-id,
 - ensure the group-by field is fetched as an internal dependency even if the user doesn't select it, then strip it back out of returned docs when necessary (so projection remains correct).
 
 ### Validation
 
 - Updated `test_group_by_query` to assert the correct meaning of `group_topk` vs `group_count` and to cover "NULL key is ignored".
-- Added `test_group_by_system_column_does_not_leak_doc_id_by_default` to ensure grouping by `_reference_g_doc_id_` works while still honoring `include_doc_id=false`.
+- Added `test_group_by_system_column_does_not_leak_doc_id_by_default` to ensure grouping by `_finch_g_doc_id_` works while still honoring `include_doc_id=false`.
 
 ## 6.29) Case Study: `array_length(...)` Error-Surface + Dialect "Syntax Error" Shaping
 
@@ -1267,12 +1269,12 @@ Added unit tests in `crates/finch-db/src/sqlengine/query.rs` and end-to-end cove
 
 Finch has a set of built-in **system columns** that are always-present metadata and can be referenced in filters and queries:
 
-- `_reference_uid_` (primary key)
-- `_reference_row_id_` (segment-local row id)
-- `_reference_g_doc_id_` (global doc id)
-- `_reference_score` (vector distance/similarity score; produced by vector recall)
+- `_finch_uid_` (primary key)
+- `_finch_row_id_` (segment-local row id)
+- `_finch_g_doc_id_` (global doc id)
+- `_finch_score` (vector distance/similarity score; produced by vector recall)
 
-Finch stores primary key and global doc id as dedicated fields on `Doc` (`pk`, `doc_id`) and does not persist a `_reference_row_id_` column.
+Finch stores primary key and global doc id as dedicated fields on `Doc` (`pk`, `doc_id`) and does not persist a `_finch_row_id_` column.
 
 ### Decision
 
@@ -1280,17 +1282,17 @@ Finch models system columns as **virtual columns** at the query/filter boundary:
 
 1) **Schema reservation**
    - `finch-types` rejects user-defined fields named:
-     - `_reference_uid_`, `_reference_row_id_`, `_reference_g_doc_id_`, `_reference_score`
+     - `_finch_uid_`, `_finch_row_id_`, `_finch_g_doc_id_`, `_finch_score`
      - any `__*` column (reserved for Arrow IPC storage like `__doc_id__`, `__pk__`, and vector payload columns)
    - Finch also reserves Finch SQL-engine internal column names (planner record-batch columns) to prevent schema collisions:
-     - `_reference_vector`, `_reference_sindices`, `_reference_svalues`, `_reference_is_valid`, `_reference_group_id`
+     - `_finch_vector`, `_finch_sindices`, `_finch_svalues`, `_finch_is_valid`, `_finch_group_id`
 
 2) **Filter semantics**
    - `crates/finch-db/src/sqlengine/parser.rs` validation/normalization treats the system columns as typed fields:
-     - `_reference_uid_` → `STRING`
-     - `_reference_row_id_`, `_reference_g_doc_id_` → `UINT64`
+     - `_finch_uid_` → `STRING`
+     - `_finch_row_id_`, `_finch_g_doc_id_` → `UINT64`
    - `crates/finch-db/src/sqlengine/executor.rs` evaluates them without needing them in `doc.fields`.
-   - `_reference_row_id_` is computed as a **segment-local row index** (0-based):
+   - `_finch_row_id_` is computed as a **segment-local row index** (0-based):
      - **persisted segments:** computed as the row ordinal within the Arrow IPC forward store by locating `doc_id` in the `__doc_id__` column and converting `(batch,row)` → `row_index` (via `MmapForwardStore::row_index_of_doc_id`).
      - **writing segment:** computed as append-order `doc_id - writing.min_doc_id`.
 
@@ -1298,17 +1300,17 @@ Finch models system columns as **virtual columns** at the query/filter boundary:
 
 3) **SQL projection**
    - `Collection::query_sql()` injects requested system columns into `doc.fields` *after* running the base query, so projection rules don't accidentally drop them.
-   - `Collection::query()` supports selecting `_reference_*` system columns via `VectorQuery.output_fields` as well, using the same post-projection injection strategy.
-   - `_reference_score` is treated as an **output-only virtual column** backed by `Doc.score`. Finch intentionally does **not** treat `_reference_score` as a typed/filterable column in the WHERE filter engine, because filter evaluation happens before final score materialization (and allowing it would create surprising "always 0.0" behaviors in filter-only paths).
+   - `Collection::query()` supports selecting `_finch_*` system columns via `VectorQuery.output_fields` as well, using the same post-projection injection strategy.
+   - `_finch_score` is treated as an **output-only virtual column** backed by `Doc.score`. Finch intentionally does **not** treat `_finch_score` as a typed/filterable column in the WHERE filter engine, because filter evaluation happens before final score materialization (and allowing it would create surprising "always 0.0" behaviors in filter-only paths).
 
 ### Validation
 
 Added end-to-end tests in `crates/finch-db/tests/integration_test.rs`:
 
 - reserved-name rejection
-- `_reference_*` system columns in filter-only queries
-- `_reference_*` projection via SQL `SELECT`
-- `_reference_row_id_` remains dense after optimize rebuild compaction
+- `_finch_*` system columns in filter-only queries
+- `_finch_*` projection via SQL `SELECT`
+- `_finch_row_id_` remains dense after optimize rebuild compaction
 
 ## 6.43) Case Study: Filter-Only Query Detection — `field_name` vs Query-Vector Payload
 
@@ -1338,21 +1340,21 @@ For group-by queries, Finch tightens validation further: group-by now requires b
 
 Added `test_query_empty_query_vector_is_treated_as_filter_only_like_reference` in `crates/finch-db/tests/integration_test.rs` and extended `test_group_by_validation_matches_reference`.
 
-## 6.44) Case Study: Bindings and "Virtual Columns" — Don't Drop `_reference_*` at the Last Mile
+## 6.44) Case Study: Bindings and "Virtual Columns" — Don't Drop `_finch_*` at the Last Mile
 
 ### Problem statement
 
-Finch models several system columns as *virtual* at the DB boundary (e.g. `_reference_uid_`, `_reference_row_id_`, `_reference_g_doc_id_`, `_reference_score`). Internally, Finch computes/injects them during query execution rather than storing them as user schema fields.
+Finch models several system columns as *virtual* at the DB boundary (e.g. `_finch_uid_`, `_finch_row_id_`, `_finch_g_doc_id_`, `_finch_score`). Internally, Finch computes/injects them during query execution rather than storing them as user schema fields.
 
 The Python wrapper layer (`finch-py/python/finch/model/convert.py`) originally enforced a strict rule:
 
 - any column not present in the user schema is dropped when converting core docs → Python `Doc`
 
-That is reasonable in the general case, but it accidentally defeats the purpose of virtual columns: even if the Rust core returns `_reference_*` fields (because the user explicitly requested them via `output_fields` or SQL), the Python conversion would silently discard them.
+That is reasonable in the general case, but it accidentally defeats the purpose of virtual columns: even if the Rust core returns `_finch_*` fields (because the user explicitly requested them via `output_fields` or SQL), the Python conversion would silently discard them.
 
 ### Decision
 
-1) **Keep schema-based dropping as the default** for normal query results, but **whitelist `_reference_*` virtual columns** so that explicitly requested system columns are preserved in Python `Doc.fields`.
+1) **Keep schema-based dropping as the default** for normal query results, but **whitelist `_finch_*` virtual columns** so that explicitly requested system columns are preserved in Python `Doc.fields`.
 
 2) For SQL SELECT (`Collection.query_sql(...)`), introduce a separate conversion path (`convert_to_py_doc_sql`) that preserves **all projected scalar fields**, including aliases and virtual columns, while still classifying known vector fields into `Doc.vectors`.
 
@@ -1362,13 +1364,13 @@ This preserves ergonomics for the common query API while keeping Finch's SQL pro
 
 Added `finch-py/python/tests/test_sql_query_and_system_columns.py` to assert:
 
-- requested `_reference_*` fields survive Python conversion
-- SQL aliases and `_reference_score` survive SQL conversion
+- requested `_finch_*` fields survive Python conversion
+- SQL aliases and `_finch_score` survive SQL conversion
 
 ### Node.js note: 64-bit integer JSON encoding
 
 Node's `DocObject.fields` is JSON, and JavaScript cannot represent all `u64`
 values exactly as numbers. Finch therefore encodes `u64` scalars (including
-system columns like `_reference_g_doc_id_` / `_reference_row_id_`) as **decimal strings**
+system columns like `_finch_g_doc_id_` / `_finch_row_id_`) as **decimal strings**
 in Node results. This matches the existing `queryVectorU64` and `VecU64`
 conventions in the Node binding and avoids silent precision loss.

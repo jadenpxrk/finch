@@ -218,4 +218,157 @@ pub mod neon {
             out[i] = ip_f32(&matrix[i * dim..(i + 1) * dim], query);
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Scatter-pointer batch: vectors at arbitrary (non-contiguous) addresses.
+    //
+    // Processes 4 vectors simultaneously, sharing the query vector in registers
+    // across all 4 distance computations (4 independent FMA chains).
+    // -----------------------------------------------------------------------
+
+    /// NEON scatter L2 batch.
+    ///
+    /// # Safety
+    /// Each `ptrs[i]` must point to at least `dim` readable f32s.
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    pub unsafe fn l2_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
+        let n = ptrs.len();
+        let chunks = dim / 4;
+        let q_ptr = query.as_ptr();
+        // Prefetch distance: 16 cache lines ahead (1024 bytes = 256 floats).
+        const PF_DIST: usize = 256;
+
+        // Process groups of 4 vectors at a time.
+        let quads = n / 4;
+        for g in 0..quads {
+            let p0 = ptrs[g * 4];
+            let p1 = ptrs[g * 4 + 1];
+            let p2 = ptrs[g * 4 + 2];
+            let p3 = ptrs[g * 4 + 3];
+            // Prefetch first cache lines of next group's vectors.
+            if g + 1 < quads {
+                std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptrs[(g+1)*4], options(nostack, preserves_flags));
+                std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptrs[(g+1)*4+1], options(nostack, preserves_flags));
+                std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptrs[(g+1)*4+2], options(nostack, preserves_flags));
+                std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptrs[(g+1)*4+3], options(nostack, preserves_flags));
+            }
+            let mut s0 = vdupq_n_f32(0.0);
+            let mut s1 = vdupq_n_f32(0.0);
+            let mut s2 = vdupq_n_f32(0.0);
+            let mut s3 = vdupq_n_f32(0.0);
+            for c in 0..chunks {
+                let off = c * 4;
+                // Prefetch ahead every 4 chunks (every cache line boundary).
+                if c & 3 == 0 {
+                    let pf = off + PF_DIST;
+                    if pf < dim {
+                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p0.add(pf), options(nostack, preserves_flags));
+                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p1.add(pf), options(nostack, preserves_flags));
+                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p2.add(pf), options(nostack, preserves_flags));
+                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p3.add(pf), options(nostack, preserves_flags));
+                    }
+                }
+                let q = vld1q_f32(q_ptr.add(off));
+                let d0 = vsubq_f32(vld1q_f32(p0.add(off)), q);
+                let d1 = vsubq_f32(vld1q_f32(p1.add(off)), q);
+                let d2 = vsubq_f32(vld1q_f32(p2.add(off)), q);
+                let d3 = vsubq_f32(vld1q_f32(p3.add(off)), q);
+                s0 = vfmaq_f32(s0, d0, d0);
+                s1 = vfmaq_f32(s1, d1, d1);
+                s2 = vfmaq_f32(s2, d2, d2);
+                s3 = vfmaq_f32(s3, d3, d3);
+            }
+            let mut r0 = vaddvq_f32(s0);
+            let mut r1 = vaddvq_f32(s1);
+            let mut r2 = vaddvq_f32(s2);
+            let mut r3 = vaddvq_f32(s3);
+            for j in (chunks * 4)..dim {
+                let qv = *q_ptr.add(j);
+                let d0 = *p0.add(j) - qv;
+                let d1 = *p1.add(j) - qv;
+                let d2 = *p2.add(j) - qv;
+                let d3 = *p3.add(j) - qv;
+                r0 += d0 * d0;
+                r1 += d1 * d1;
+                r2 += d2 * d2;
+                r3 += d3 * d3;
+            }
+            out[g * 4]     = r0;
+            out[g * 4 + 1] = r1;
+            out[g * 4 + 2] = r2;
+            out[g * 4 + 3] = r3;
+        }
+        for i in (quads * 4)..n {
+            let vec = std::slice::from_raw_parts(ptrs[i], dim);
+            out[i] = l2_f32(vec, query);
+        }
+    }
+
+    /// NEON scatter IP batch.
+    ///
+    /// # Safety
+    /// Each `ptrs[i]` must point to at least `dim` readable f32s.
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    pub unsafe fn ip_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
+        let n = ptrs.len();
+        let chunks = dim / 4;
+        let q_ptr = query.as_ptr();
+        const PF_DIST: usize = 256;
+
+        let quads = n / 4;
+        for g in 0..quads {
+            let p0 = ptrs[g * 4];
+            let p1 = ptrs[g * 4 + 1];
+            let p2 = ptrs[g * 4 + 2];
+            let p3 = ptrs[g * 4 + 3];
+            if g + 1 < quads {
+                std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptrs[(g+1)*4], options(nostack, preserves_flags));
+                std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptrs[(g+1)*4+1], options(nostack, preserves_flags));
+                std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptrs[(g+1)*4+2], options(nostack, preserves_flags));
+                std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptrs[(g+1)*4+3], options(nostack, preserves_flags));
+            }
+            let mut s0 = vdupq_n_f32(0.0);
+            let mut s1 = vdupq_n_f32(0.0);
+            let mut s2 = vdupq_n_f32(0.0);
+            let mut s3 = vdupq_n_f32(0.0);
+            for c in 0..chunks {
+                let off = c * 4;
+                if c & 3 == 0 {
+                    let pf = off + PF_DIST;
+                    if pf < dim {
+                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p0.add(pf), options(nostack, preserves_flags));
+                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p1.add(pf), options(nostack, preserves_flags));
+                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p2.add(pf), options(nostack, preserves_flags));
+                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p3.add(pf), options(nostack, preserves_flags));
+                    }
+                }
+                let q = vld1q_f32(q_ptr.add(off));
+                s0 = vfmaq_f32(s0, vld1q_f32(p0.add(off)), q);
+                s1 = vfmaq_f32(s1, vld1q_f32(p1.add(off)), q);
+                s2 = vfmaq_f32(s2, vld1q_f32(p2.add(off)), q);
+                s3 = vfmaq_f32(s3, vld1q_f32(p3.add(off)), q);
+            }
+            let mut r0 = vaddvq_f32(s0);
+            let mut r1 = vaddvq_f32(s1);
+            let mut r2 = vaddvq_f32(s2);
+            let mut r3 = vaddvq_f32(s3);
+            for j in (chunks * 4)..dim {
+                let qv = *q_ptr.add(j);
+                r0 += *p0.add(j) * qv;
+                r1 += *p1.add(j) * qv;
+                r2 += *p2.add(j) * qv;
+                r3 += *p3.add(j) * qv;
+            }
+            out[g * 4]     = r0;
+            out[g * 4 + 1] = r1;
+            out[g * 4 + 2] = r2;
+            out[g * 4 + 3] = r3;
+        }
+        for i in (quads * 4)..n {
+            let vec = std::slice::from_raw_parts(ptrs[i], dim);
+            out[i] = ip_f32(vec, query);
+        }
+    }
 }

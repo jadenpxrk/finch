@@ -107,3 +107,29 @@ pub fn mips_l2_batch_f32_scalar(matrix: &[f32], query: &[f32], m: usize, dim: us
         out[i] = 2.0 - 2.0 * ip / denom;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Scatter-pointer batch: vectors at arbitrary (non-contiguous) addresses
+// ---------------------------------------------------------------------------
+
+/// Scalar scatter-pointer L2 batch.
+///
+/// # Safety
+/// Each `ptrs[i]` must point to at least `dim` readable f32s.
+pub unsafe fn l2_scatter_f32_scalar(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
+    for (i, &p) in ptrs.iter().enumerate() {
+        let vec = std::slice::from_raw_parts(p, dim);
+        out[i] = l2_f32_scalar(vec, query);
+    }
+}
+
+/// Scalar scatter-pointer inner product batch.
+///
+/// # Safety
+/// Each `ptrs[i]` must point to at least `dim` readable f32s.
+pub unsafe fn ip_scatter_f32_scalar(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
+    for (i, &p) in ptrs.iter().enumerate() {
+        let vec = std::slice::from_raw_parts(p, dim);
+        out[i] = ip_f32_scalar(vec, query);
+    }
+}

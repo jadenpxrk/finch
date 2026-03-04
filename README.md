@@ -22,4 +22,4 @@ See `docs/vectordbbench.md`.
 
 ## Architecture notes
 
-See `docs/architecture-case-study.md`.
+Start with `docs/architecture.md`, then see `docs/architecture-case-study.md` for deeper rationale.
