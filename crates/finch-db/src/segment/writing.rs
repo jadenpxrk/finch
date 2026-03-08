@@ -868,6 +868,16 @@ impl WritingSegment {
         self.docs.read().clone()
     }
 
+    /// Direct access to flat dense vectors for a field, avoiding the all_docs() clone.
+    /// Returns (keys, flat_vectors, dim) or None if the field has no dense index.
+    pub fn dense_vectors(&self, field: &str) -> Option<(&[u64], &[f32], usize)> {
+        let idx = self.dense_indexes.get(field)?;
+        if idx.keys.is_empty() {
+            return None;
+        }
+        Some((&idx.keys, &idx.vectors, idx.dim))
+    }
+
     fn invert_prefilter_plan(&self, expr: &FilterExpr) -> ZResult<InvertPrefilterPlan> {
         fn plan_for(
             expr: &FilterExpr,

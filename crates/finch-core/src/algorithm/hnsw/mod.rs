@@ -996,6 +996,7 @@ struct BuildScratch {
     backlink_scored: Vec<(f32, u32)>,
     backlink_selected: Vec<u32>,
     selected: Vec<u32>,
+    unvisited: Vec<u32>,
 }
 
 impl BuildScratch {
@@ -1008,6 +1009,7 @@ impl BuildScratch {
             backlink_scored: Vec::new(),
             backlink_selected: Vec::new(),
             selected: Vec::new(),
+            unvisited: Vec::new(),
         }
     }
 }
@@ -1075,6 +1077,13 @@ impl SharedGraph {
     fn vec_slice(&self, node_id: u32) -> &[f32] {
         let start = (node_id as usize) * self.vec_stride_floats;
         &self.vectors[start..start + self.dim]
+    }
+
+    /// Raw pointer to the start of a node's vector data, for prefetching.
+    #[inline]
+    fn vec_ptr(&self, node_id: u32) -> *const u8 {
+        let start = (node_id as usize) * self.vec_stride_floats;
+        unsafe { (self.vectors.as_ptr() as *const u8).add(start * std::mem::size_of::<f32>()) }
     }
 
     fn node_count(&self) -> usize {
@@ -1159,6 +1168,12 @@ fn par_insert_node(graph: &SharedGraph, node_id: u32, scratch: &mut BuildScratch
                 graph.read_l0_neighbors(ep, &mut nb_buf);
             } else {
                 graph.read_upper_neighbors(ep, lv, &mut nb_buf);
+            }
+            // Prefetch all valid neighbor vectors before computing distances.
+            for &nb in &nb_buf {
+                if nb != u32::MAX {
+                    unsafe { prefetch_read(graph.vec_ptr(nb)); }
+                }
             }
             for &nb in &nb_buf {
                 if nb == u32::MAX { continue; }
@@ -1256,11 +1271,19 @@ fn par_beam_search(
             graph.read_upper_neighbors(node, level, &mut nb_buf);
         }
 
+        // Phase 1: filter unvisited neighbors and issue prefetches.
+        scratch.unvisited.clear();
         for &nb in &nb_buf {
             if nb == u32::MAX || scratch.visited.contains(nb) {
                 continue;
             }
             scratch.visited.insert(nb);
+            scratch.unvisited.push(nb);
+            unsafe { prefetch_read(graph.vec_ptr(nb)); }
+        }
+
+        // Phase 2: compute distances (data should now be in cache).
+        for &nb in &scratch.unvisited {
             let nb_dist = graph.distance(query, graph.vec_slice(nb));
 
             let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
@@ -1345,6 +1368,13 @@ fn par_add_backlink(
         scratch.backlink_scored.clear();
         scratch.backlink_scored.reserve(max_m + 1);
 
+        // Prefetch neighbor vectors before scoring.
+        for i in 0..graph.l0_m.min(max_m) {
+            let nb = graph.l0_neighbors[start + i].load(Ordering::Relaxed);
+            if nb != u32::MAX {
+                unsafe { prefetch_read(graph.vec_ptr(nb)); }
+            }
+        }
         for i in 0..graph.l0_m.min(max_m) {
             let nb = graph.l0_neighbors[start + i].load(Ordering::Relaxed);
             if nb == u32::MAX { continue; }
@@ -1395,6 +1425,13 @@ fn par_add_backlink(
         scratch.backlink_scored.clear();
         scratch.backlink_scored.reserve(graph.m + 1);
 
+        // Prefetch neighbor vectors before scoring.
+        for i in 0..graph.m {
+            let nb = ul.neighbors[off + i].load(Ordering::Relaxed);
+            if nb != u32::MAX {
+                unsafe { prefetch_read(graph.vec_ptr(nb)); }
+            }
+        }
         for i in 0..graph.m {
             let nb = ul.neighbors[off + i].load(Ordering::Relaxed);
             if nb == u32::MAX { continue; }

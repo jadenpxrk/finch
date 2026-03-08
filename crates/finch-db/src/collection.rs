@@ -5000,19 +5000,67 @@ impl Collection {
     }
 
     fn flush_writing_segment_locked(&self) -> ZResult<()> {
-        let meta = {
+        let (meta, indexed_fields) = {
             let writing = self.writing_segment.write();
             if writing.doc_count() == 0 {
                 return Ok(());
             }
             // Flush Durability::None redb writes to disk before persisting.
             writing.sync_invert_indexes()?;
-            writing.dump(&self.path, effective_forward_file_format(&self.options))?
+            let meta = writing.dump(&self.path, effective_forward_file_format(&self.options))?;
+
+            // Build vector indexes directly from in-memory writing segment (same
+            // pattern as compaction).  This avoids a full disk round-trip when
+            // optimize() runs later.
+            let version = self.cur_version();
+            let indexed_field_params: Vec<(String, IndexParams)> = version
+                .schema
+                .indexed_vector_fields()
+                .filter_map(|f| f.index_params.clone().map(|p| (f.name.clone(), p)))
+                .collect();
+
+            let mut built_fields: Vec<String> = Vec::new();
+            if !indexed_field_params.is_empty() {
+                let seg_dir = self.path.join(format!("seg_{}", meta.segment_id));
+                for (field_name, params) in &indexed_field_params {
+                    // Skip HNSW during flush — it's expensive and likely to be
+                    // rebuilt during optimize's compaction when multiple segments
+                    // are merged.  Only build cheap index types (Flat, etc.).
+                    if matches!(params, IndexParams::Hnsw(_) | IndexParams::HnswSparse(_)) {
+                        continue;
+                    }
+                    let index_path = seg_dir.join(format!("idx_{}", field_name));
+                    if !index_path.exists() {
+                        if IndexBuilder::build_from_writing(&*writing, field_name, params, &index_path).is_ok() {
+                            built_fields.push(field_name.clone());
+                        }
+                    }
+                }
+            }
+
+            (meta, built_fields)
         };
 
 	        let seg = PersistedSegment::open_forward_only_with_mmap(&meta, self.options.enable_mmap)?;
 
         let version = self.cur_version();
+        let index_enable_mmap = effective_index_enable_mmap(&self.options)?;
+
+        // Load vector indexes that were built above so query paths can use them.
+        for field_name in &indexed_fields {
+            if let Some(field) = version.schema.get_field(field_name) {
+                if let Some(index_params) = &field.index_params {
+                    let index_path = self.path.join(format!(
+                        "seg_{}/idx_{}", meta.segment_id, field_name
+                    ));
+                    if let Ok(idx) = IndexBuilder::load_index(
+                        field_name, index_params, &index_path, index_enable_mmap,
+                    ) {
+                        seg.add_vector_index(field_name.clone(), idx);
+                    }
+                }
+            }
+        }
 
         // Snapshot delete bitmap before truncating WAL. This guarantees that
         // any tombstones (update/upsert replacements) become durable even if
@@ -5026,10 +5074,6 @@ impl Collection {
                 old_delete_suffix
             }
         };
-
-        // flushing persists data, but does not necessarily build vector indexes.
-        // Indexes are typically built during `create_index()` or `optimize()`.
-        let indexed_fields: Vec<String> = Vec::new();
 
         let mut new_version = (*version).clone();
         new_version.delete_suffix = new_delete_suffix;

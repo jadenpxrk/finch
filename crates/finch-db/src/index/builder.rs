@@ -37,13 +37,36 @@ impl CoreStorageWriter for FileStorageWriter {
 pub struct IndexBuilder;
 
 impl IndexBuilder {
-    /// Build a vector index from all docs in a WritingSegment
+    /// Build a vector index from all docs in a WritingSegment.
+    /// For HNSW indexes on dense fields, uses the flat in-memory vectors directly
+    /// to avoid cloning all docs.
     pub fn build_from_writing(
         seg: &WritingSegment,
         field: &str,
         params: &IndexParams,
         output_path: &Path,
     ) -> ZResult<()> {
+        // Fast path: HNSW on dense vectors — read flat buffers directly.
+        if let IndexParams::Hnsw(hnsw_params) = params {
+            if let Some((keys, vectors, dim)) = seg.dense_vectors(field) {
+                std::fs::create_dir_all(output_path)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+                let mut writer = FileStorageWriter::new(output_path)?;
+                let concurrency = hnsw_params
+                    .build_concurrency
+                    .unwrap_or_else(|| {
+                        std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(1)
+                    });
+                let builder = HnswBuilder::build_parallel(
+                    keys, vectors, dim, hnsw_params.clone(), concurrency,
+                )?;
+                builder.dump(&mut writer)?;
+                return Ok(());
+            }
+        }
+        // Fallback: clone all docs (non-HNSW types, or field not in dense index).
         let docs = seg.all_docs();
         Self::build_from_docs(&docs, field, params, output_path)
     }
