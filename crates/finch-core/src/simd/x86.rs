@@ -1,4 +1,281 @@
-//! x86_64 SIMD implementations (AVX2 and SSE4)
+//! x86_64 SIMD implementations (AVX-512, AVX2, and SSE4)
+
+pub mod avx512 {
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    /// AVX-512 L2 squared distance for f32 vectors.
+    ///
+    /// Processes 64 floats per iteration with 4 independent accumulators,
+    /// leveraging 32 ZMM registers to eliminate spills.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len();
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+
+        let mut sum0 = _mm512_setzero_ps();
+        let mut sum1 = _mm512_setzero_ps();
+        let mut sum2 = _mm512_setzero_ps();
+        let mut sum3 = _mm512_setzero_ps();
+
+        // 4x unrolled: 64 floats per iteration across 4 independent accumulators.
+        let chunks4 = n / 64;
+        for i in 0..chunks4 {
+            let base = i * 64;
+            let d0 = _mm512_sub_ps(_mm512_loadu_ps(a_ptr.add(base)),      _mm512_loadu_ps(b_ptr.add(base)));
+            let d1 = _mm512_sub_ps(_mm512_loadu_ps(a_ptr.add(base + 16)), _mm512_loadu_ps(b_ptr.add(base + 16)));
+            let d2 = _mm512_sub_ps(_mm512_loadu_ps(a_ptr.add(base + 32)), _mm512_loadu_ps(b_ptr.add(base + 32)));
+            let d3 = _mm512_sub_ps(_mm512_loadu_ps(a_ptr.add(base + 48)), _mm512_loadu_ps(b_ptr.add(base + 48)));
+            sum0 = _mm512_fmadd_ps(d0, d0, sum0);
+            sum1 = _mm512_fmadd_ps(d1, d1, sum1);
+            sum2 = _mm512_fmadd_ps(d2, d2, sum2);
+            sum3 = _mm512_fmadd_ps(d3, d3, sum3);
+        }
+
+        let mut acc = _mm512_add_ps(_mm512_add_ps(sum0, sum1), _mm512_add_ps(sum2, sum3));
+        // Handle remaining 16-wide chunks.
+        let chunks = n / 16;
+        for i in (chunks4 * 4)..chunks {
+            let d = _mm512_sub_ps(_mm512_loadu_ps(a_ptr.add(i * 16)), _mm512_loadu_ps(b_ptr.add(i * 16)));
+            acc = _mm512_fmadd_ps(d, d, acc);
+        }
+
+        let mut result = _mm512_reduce_add_ps(acc);
+        for i in (chunks * 16)..n {
+            let d = a[i] - b[i];
+            result += d * d;
+        }
+        result
+    }
+
+    /// AVX-512 inner product for f32 vectors (4-accumulator unrolled).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn ip_f32(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len();
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+
+        let mut sum0 = _mm512_setzero_ps();
+        let mut sum1 = _mm512_setzero_ps();
+        let mut sum2 = _mm512_setzero_ps();
+        let mut sum3 = _mm512_setzero_ps();
+
+        let chunks4 = n / 64;
+        for i in 0..chunks4 {
+            let base = i * 64;
+            sum0 = _mm512_fmadd_ps(_mm512_loadu_ps(a_ptr.add(base)),      _mm512_loadu_ps(b_ptr.add(base)),      sum0);
+            sum1 = _mm512_fmadd_ps(_mm512_loadu_ps(a_ptr.add(base + 16)), _mm512_loadu_ps(b_ptr.add(base + 16)), sum1);
+            sum2 = _mm512_fmadd_ps(_mm512_loadu_ps(a_ptr.add(base + 32)), _mm512_loadu_ps(b_ptr.add(base + 32)), sum2);
+            sum3 = _mm512_fmadd_ps(_mm512_loadu_ps(a_ptr.add(base + 48)), _mm512_loadu_ps(b_ptr.add(base + 48)), sum3);
+        }
+
+        let mut acc = _mm512_add_ps(_mm512_add_ps(sum0, sum1), _mm512_add_ps(sum2, sum3));
+        let chunks = n / 16;
+        for i in (chunks4 * 4)..chunks {
+            acc = _mm512_fmadd_ps(_mm512_loadu_ps(a_ptr.add(i * 16)), _mm512_loadu_ps(b_ptr.add(i * 16)), acc);
+        }
+
+        let mut result = _mm512_reduce_add_ps(acc);
+        for i in (chunks * 16)..n {
+            result += a[i] * b[i];
+        }
+        result
+    }
+
+    /// AVX-512 cosine distance
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len();
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+
+        let mut vdot0    = _mm512_setzero_ps();
+        let mut vdot1    = _mm512_setzero_ps();
+        let mut vnorm_a0 = _mm512_setzero_ps();
+        let mut vnorm_a1 = _mm512_setzero_ps();
+        let mut vnorm_b0 = _mm512_setzero_ps();
+        let mut vnorm_b1 = _mm512_setzero_ps();
+
+        let chunks2 = n / 32;
+        for i in 0..chunks2 {
+            let base = i * 32;
+            let va0 = _mm512_loadu_ps(a_ptr.add(base));
+            let vb0 = _mm512_loadu_ps(b_ptr.add(base));
+            let va1 = _mm512_loadu_ps(a_ptr.add(base + 16));
+            let vb1 = _mm512_loadu_ps(b_ptr.add(base + 16));
+            vdot0    = _mm512_fmadd_ps(va0, vb0, vdot0);
+            vdot1    = _mm512_fmadd_ps(va1, vb1, vdot1);
+            vnorm_a0 = _mm512_fmadd_ps(va0, va0, vnorm_a0);
+            vnorm_a1 = _mm512_fmadd_ps(va1, va1, vnorm_a1);
+            vnorm_b0 = _mm512_fmadd_ps(vb0, vb0, vnorm_b0);
+            vnorm_b1 = _mm512_fmadd_ps(vb1, vb1, vnorm_b1);
+        }
+
+        let mut vdot    = _mm512_add_ps(vdot0, vdot1);
+        let mut vnorm_a = _mm512_add_ps(vnorm_a0, vnorm_a1);
+        let mut vnorm_b = _mm512_add_ps(vnorm_b0, vnorm_b1);
+        let chunks = n / 16;
+        for i in (chunks2 * 2)..chunks {
+            let va = _mm512_loadu_ps(a_ptr.add(i * 16));
+            let vb = _mm512_loadu_ps(b_ptr.add(i * 16));
+            vdot    = _mm512_fmadd_ps(va, vb, vdot);
+            vnorm_a = _mm512_fmadd_ps(va, va, vnorm_a);
+            vnorm_b = _mm512_fmadd_ps(vb, vb, vnorm_b);
+        }
+
+        let mut dot    = _mm512_reduce_add_ps(vdot);
+        let mut norm_a = _mm512_reduce_add_ps(vnorm_a);
+        let mut norm_b = _mm512_reduce_add_ps(vnorm_b);
+        for i in (chunks * 16)..n {
+            dot    += a[i] * b[i];
+            norm_a += a[i] * a[i];
+            norm_b += b[i] * b[i];
+        }
+
+        let denom = (norm_a * norm_b).sqrt();
+        if denom < 1e-10 { 0.0 } else { 1.0 - (dot / denom) }
+    }
+
+    /// AVX-512 scatter L2 batch
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn l2_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
+        let n = ptrs.len();
+        let chunks = dim / 16;
+        let q_ptr = query.as_ptr();
+        const PF_DIST: usize = 256;
+
+        let quads = n / 4;
+        for g in 0..quads {
+            let p0 = ptrs[g * 4];
+            let p1 = ptrs[g * 4 + 1];
+            let p2 = ptrs[g * 4 + 2];
+            let p3 = ptrs[g * 4 + 3];
+            if g + 1 < quads {
+                _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4] as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4 + 1] as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4 + 2] as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4 + 3] as *const i8);
+            }
+            let mut s0 = _mm512_setzero_ps();
+            let mut s1 = _mm512_setzero_ps();
+            let mut s2 = _mm512_setzero_ps();
+            let mut s3 = _mm512_setzero_ps();
+            for c in 0..chunks {
+                let off = c * 16;
+                if c & 1 == 0 {
+                    let pf = off + PF_DIST;
+                    if pf < dim {
+                        _mm_prefetch::<_MM_HINT_T0>(p0.add(pf) as *const i8);
+                        _mm_prefetch::<_MM_HINT_T0>(p1.add(pf) as *const i8);
+                        _mm_prefetch::<_MM_HINT_T0>(p2.add(pf) as *const i8);
+                        _mm_prefetch::<_MM_HINT_T0>(p3.add(pf) as *const i8);
+                    }
+                }
+                let q = _mm512_loadu_ps(q_ptr.add(off));
+                let d0 = _mm512_sub_ps(_mm512_loadu_ps(p0.add(off)), q);
+                let d1 = _mm512_sub_ps(_mm512_loadu_ps(p1.add(off)), q);
+                let d2 = _mm512_sub_ps(_mm512_loadu_ps(p2.add(off)), q);
+                let d3 = _mm512_sub_ps(_mm512_loadu_ps(p3.add(off)), q);
+                s0 = _mm512_fmadd_ps(d0, d0, s0);
+                s1 = _mm512_fmadd_ps(d1, d1, s1);
+                s2 = _mm512_fmadd_ps(d2, d2, s2);
+                s3 = _mm512_fmadd_ps(d3, d3, s3);
+            }
+            let mut r0 = _mm512_reduce_add_ps(s0);
+            let mut r1 = _mm512_reduce_add_ps(s1);
+            let mut r2 = _mm512_reduce_add_ps(s2);
+            let mut r3 = _mm512_reduce_add_ps(s3);
+            for j in (chunks * 16)..dim {
+                let qv = *q_ptr.add(j);
+                let d0 = *p0.add(j) - qv;
+                let d1 = *p1.add(j) - qv;
+                let d2 = *p2.add(j) - qv;
+                let d3 = *p3.add(j) - qv;
+                r0 += d0 * d0;
+                r1 += d1 * d1;
+                r2 += d2 * d2;
+                r3 += d3 * d3;
+            }
+            out[g * 4]     = r0;
+            out[g * 4 + 1] = r1;
+            out[g * 4 + 2] = r2;
+            out[g * 4 + 3] = r3;
+        }
+        for i in (quads * 4)..n {
+            let vec = std::slice::from_raw_parts(ptrs[i], dim);
+            out[i] = l2_f32(vec, query);
+        }
+    }
+
+    /// AVX-512 scatter IP batch
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn ip_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
+        let n = ptrs.len();
+        let chunks = dim / 16;
+        let q_ptr = query.as_ptr();
+        const PF_DIST: usize = 256;
+
+        let quads = n / 4;
+        for g in 0..quads {
+            let p0 = ptrs[g * 4];
+            let p1 = ptrs[g * 4 + 1];
+            let p2 = ptrs[g * 4 + 2];
+            let p3 = ptrs[g * 4 + 3];
+            if g + 1 < quads {
+                _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4] as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4 + 1] as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4 + 2] as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4 + 3] as *const i8);
+            }
+            let mut s0 = _mm512_setzero_ps();
+            let mut s1 = _mm512_setzero_ps();
+            let mut s2 = _mm512_setzero_ps();
+            let mut s3 = _mm512_setzero_ps();
+            for c in 0..chunks {
+                let off = c * 16;
+                if c & 1 == 0 {
+                    let pf = off + PF_DIST;
+                    if pf < dim {
+                        _mm_prefetch::<_MM_HINT_T0>(p0.add(pf) as *const i8);
+                        _mm_prefetch::<_MM_HINT_T0>(p1.add(pf) as *const i8);
+                        _mm_prefetch::<_MM_HINT_T0>(p2.add(pf) as *const i8);
+                        _mm_prefetch::<_MM_HINT_T0>(p3.add(pf) as *const i8);
+                    }
+                }
+                let q = _mm512_loadu_ps(q_ptr.add(off));
+                s0 = _mm512_fmadd_ps(_mm512_loadu_ps(p0.add(off)), q, s0);
+                s1 = _mm512_fmadd_ps(_mm512_loadu_ps(p1.add(off)), q, s1);
+                s2 = _mm512_fmadd_ps(_mm512_loadu_ps(p2.add(off)), q, s2);
+                s3 = _mm512_fmadd_ps(_mm512_loadu_ps(p3.add(off)), q, s3);
+            }
+            let mut r0 = _mm512_reduce_add_ps(s0);
+            let mut r1 = _mm512_reduce_add_ps(s1);
+            let mut r2 = _mm512_reduce_add_ps(s2);
+            let mut r3 = _mm512_reduce_add_ps(s3);
+            for j in (chunks * 16)..dim {
+                let qv = *q_ptr.add(j);
+                r0 += *p0.add(j) * qv;
+                r1 += *p1.add(j) * qv;
+                r2 += *p2.add(j) * qv;
+                r3 += *p3.add(j) * qv;
+            }
+            out[g * 4]     = r0;
+            out[g * 4 + 1] = r1;
+            out[g * 4 + 2] = r2;
+            out[g * 4 + 3] = r3;
+        }
+        for i in (quads * 4)..n {
+            let vec = std::slice::from_raw_parts(ptrs[i], dim);
+            out[i] = ip_f32(vec, query);
+        }
+    }
+}
 
 pub mod avx2 {
     #[cfg(target_arch = "x86_64")]

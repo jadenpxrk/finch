@@ -1,3 +1,8 @@
+use mimalloc::MiMalloc;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
+
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 

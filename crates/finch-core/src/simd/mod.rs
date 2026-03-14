@@ -15,6 +15,9 @@ pub fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "x86_64")]
     {
+        if is_x86_feature_detected!("avx512f") {
+            return unsafe { x86::avx512::l2_f32(a, b) };
+        }
         if is_x86_feature_detected!("avx2") {
             return unsafe { x86::avx2::l2_f32(a, b) };
         }
@@ -35,6 +38,9 @@ pub fn ip_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "x86_64")]
     {
+        if is_x86_feature_detected!("avx512f") {
+            return unsafe { x86::avx512::ip_f32(a, b) };
+        }
         if is_x86_feature_detected!("avx2") {
             return unsafe { x86::avx2::ip_f32(a, b) };
         }
@@ -62,6 +68,9 @@ pub fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "x86_64")]
     {
+        if is_x86_feature_detected!("avx512f") {
+            return unsafe { x86::avx512::cosine_f32(a, b) };
+        }
         if is_x86_feature_detected!("avx2") {
             return unsafe { x86::avx2::cosine_f32(a, b) };
         }
@@ -158,6 +167,10 @@ pub unsafe fn l2_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out
     debug_assert!(out.len() >= ptrs.len());
     #[cfg(target_arch = "x86_64")]
     {
+        if is_x86_feature_detected!("avx512f") {
+            x86::avx512::l2_scatter_f32(ptrs, query, dim, out);
+            return;
+        }
         if is_x86_feature_detected!("avx2") {
             x86::avx2::l2_scatter_f32(ptrs, query, dim, out);
             return;
@@ -182,6 +195,10 @@ pub unsafe fn ip_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out
     debug_assert!(out.len() >= ptrs.len());
     #[cfg(target_arch = "x86_64")]
     {
+        if is_x86_feature_detected!("avx512f") {
+            x86::avx512::ip_scatter_f32(ptrs, query, dim, out);
+            return;
+        }
         if is_x86_feature_detected!("avx2") {
             x86::avx2::ip_scatter_f32(ptrs, query, dim, out);
             return;

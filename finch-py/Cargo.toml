@@ -13,6 +13,7 @@ finch-db.workspace = true
 pyo3.workspace = true
 thiserror.workspace = true
 half.workspace = true
+mimalloc = { version = "0.1", default-features = false }
 
 [features]
 default = ["extension-module"]
