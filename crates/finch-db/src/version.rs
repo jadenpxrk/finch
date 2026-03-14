@@ -127,8 +127,21 @@ impl VersionManager {
 }
 
 fn sync_dir(path: &Path) -> ZResult<()> {
-    let dir = fs::File::open(path).map_err(|e| Status::io_error(e.to_string()))?;
-    dir.sync_all().map_err(|e| Status::io_error(e.to_string()))?;
+    let dir = match fs::File::open(path) {
+        Ok(dir) => dir,
+        Err(e) => {
+            if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied {
+                return Ok(());
+            }
+            return Err(Status::io_error(e.to_string()));
+        }
+    };
+    if let Err(e) = dir.sync_all() {
+        if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied {
+            return Ok(());
+        }
+        return Err(Status::io_error(e.to_string()));
+    }
     Ok(())
 }
 
