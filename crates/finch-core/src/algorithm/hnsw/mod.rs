@@ -532,7 +532,8 @@ impl HnswBuilder {
         // comparable.
         let vecs = &self.vectors;
         out.reserve(m);
-        for &(_, cand) in candidates.iter() {
+        let mut pruned: Vec<usize> = Vec::new();
+        for (idx, &(_, cand)) in candidates.iter().enumerate() {
             if cand == u32::MAX {
                 continue;
             }
@@ -552,6 +553,20 @@ impl HnswBuilder {
                 out.push(cand);
                 if out.len() >= m {
                     break;
+                }
+            } else {
+                pruned.push(idx);
+            }
+        }
+        // keepPrunedConnections backfill.
+        if out.len() < m {
+            for &idx in &pruned {
+                let (_, cand) = candidates[idx];
+                if cand != u32::MAX {
+                    out.push(cand);
+                    if out.len() >= m {
+                        break;
+                    }
                 }
             }
         }
@@ -1549,7 +1564,9 @@ fn aligned_vector_stride_floats(dim: usize) -> usize {
     }
 
     out.reserve(m);
-    for &(dist_to_query, cand) in candidates.iter() {
+    // Track pruned candidates (by index into `candidates`) for keepPrunedConnections backfill.
+    let mut pruned: Vec<usize> = Vec::new();
+    for (idx, &(dist_to_query, cand)) in candidates.iter().enumerate() {
         if cand == u32::MAX {
             continue;
         }
@@ -1567,6 +1584,23 @@ fn aligned_vector_stride_floats(dim: usize) -> usize {
             out.push(cand);
             if out.len() >= m {
                 break;
+            }
+        } else {
+            pruned.push(idx);
+        }
+    }
+    // keepPrunedConnections: backfill with closest pruned candidates when
+    // the heuristic didn't fill all M slots (common in high dimensions).
+    // Candidates are already sorted by ascending distance, so pruned indices
+    // are in distance order — just take them in order.
+    if out.len() < m {
+        for &idx in &pruned {
+            let (_, cand) = candidates[idx];
+            if cand != u32::MAX {
+                out.push(cand);
+                if out.len() >= m {
+                    break;
+                }
             }
         }
     }
