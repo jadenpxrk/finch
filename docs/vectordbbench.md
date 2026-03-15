@@ -18,8 +18,12 @@ python -m venv .venv
 . .venv/bin/activate
 python -m pip install --upgrade pip maturin
 cd finch/finch-py
-maturin develop
+maturin develop --release
 ```
+
+For local machine-vs-machine comparisons on x86_64, you can also build with
+`RUSTFLAGS="-C target-cpu=native"` so Rust emits code tuned for the host CPU.
+That is appropriate for local benchmarks, but not for portable artifacts.
 
 ## Run a Finch-only smoke benchmark (offline)
 

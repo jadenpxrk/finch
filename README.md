@@ -12,9 +12,13 @@ cargo test -p finch-db --tests
 
 ```bash
 cd finch-py
-python -m maturin develop
+python -m maturin develop --release
 python -c "import finch; print(finch.CollectionSchema)"
 ```
+
+For local benchmarking on a specific machine, an x86_64 build can also benefit
+from `RUSTFLAGS="-C target-cpu=native"` so Rust emits code tuned for that CPU.
+Keep that flag for local-only builds, not portable wheels.
 
 ## Benchmark (VectorDBBench)
 

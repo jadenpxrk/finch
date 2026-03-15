@@ -184,7 +184,7 @@ impl HnswBuilder {
         let heuristic_dim = std::env::var("FINCH_HNSW_HEURISTIC_DIM")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| dim.min(128))
+            .unwrap_or(dim)
             .min(dim);
         // align the in-memory vector stride and avoid 1024-byte
         // multiples which can cause severe cache conflict slowdowns (notably at
@@ -840,7 +840,7 @@ impl HnswBuilder {
         let heuristic_dim = std::env::var("FINCH_HNSW_HEURISTIC_DIM")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| dim.min(128))
+            .unwrap_or(dim)
             .min(dim);
         let m = params.m;
         let ef_construction = params.ef_construction;
