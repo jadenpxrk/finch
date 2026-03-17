@@ -1,4 +1,8 @@
 //! SIMD-accelerated distance functions with runtime dispatch.
+//!
+//! Function pointers are resolved once at first use via `OnceLock`, eliminating
+//! per-call `is_x86_feature_detected!` overhead in tight loops (HNSW beam search,
+//! heuristic neighbor selection).
 
 mod scalar;
 
@@ -10,79 +14,146 @@ mod aarch64;
 
 pub use scalar::*;
 
+#[cfg(target_arch = "x86_64")]
+use std::sync::OnceLock;
+
+// ---------------------------------------------------------------------------
+// Function pointer types
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+type DistFn = fn(&[f32], &[f32]) -> f32;
+#[cfg(target_arch = "x86_64")]
+type ScatterFn = unsafe fn(&[*const f32], &[f32], usize, &mut [f32]);
+
+// ---------------------------------------------------------------------------
+// Resolver: pick the best implementation once, cache forever.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+fn resolve_l2() -> DistFn {
+    // Wrappers that are plain `fn` (not `unsafe fn`) so they match `DistFn`.
+    fn avx512(a: &[f32], b: &[f32]) -> f32 { unsafe { x86::avx512::l2_f32(a, b) } }
+    fn avx2(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::avx2::l2_f32(a, b) } }
+    fn sse4(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::sse4::l2_f32(a, b) } }
+
+    if is_x86_feature_detected!("avx512f") { return avx512; }
+    if is_x86_feature_detected!("avx2")    { return avx2; }
+    if is_x86_feature_detected!("sse4.1")  { return sse4; }
+    scalar::l2_f32_scalar
+}
+
+#[cfg(target_arch = "x86_64")]
+fn resolve_ip() -> DistFn {
+    fn avx512(a: &[f32], b: &[f32]) -> f32 { unsafe { x86::avx512::ip_f32(a, b) } }
+    fn avx2(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::avx2::ip_f32(a, b) } }
+    fn sse4(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::sse4::ip_f32(a, b) } }
+
+    if is_x86_feature_detected!("avx512f") { return avx512; }
+    if is_x86_feature_detected!("avx2")    { return avx2; }
+    if is_x86_feature_detected!("sse4.1")  { return sse4; }
+    scalar::ip_f32_scalar
+}
+
+#[cfg(target_arch = "x86_64")]
+fn resolve_cosine() -> DistFn {
+    fn avx512(a: &[f32], b: &[f32]) -> f32 { unsafe { x86::avx512::cosine_f32(a, b) } }
+    fn avx2(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::avx2::cosine_f32(a, b) } }
+    fn sse4(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::sse4::cosine_f32(a, b) } }
+
+    if is_x86_feature_detected!("avx512f") { return avx512; }
+    if is_x86_feature_detected!("avx2")    { return avx2; }
+    if is_x86_feature_detected!("sse4.1")  { return sse4; }
+    scalar::cosine_f32_scalar
+}
+
+#[cfg(target_arch = "x86_64")]
+fn resolve_l2_scatter() -> ScatterFn {
+    if is_x86_feature_detected!("avx512f") { return x86::avx512::l2_scatter_f32; }
+    if is_x86_feature_detected!("avx2")    { return x86::avx2::l2_scatter_f32; }
+    scalar::l2_scatter_f32_scalar
+}
+
+#[cfg(target_arch = "x86_64")]
+fn resolve_ip_scatter() -> ScatterFn {
+    if is_x86_feature_detected!("avx512f") { return x86::avx512::ip_scatter_f32; }
+    if is_x86_feature_detected!("avx2")    { return x86::avx2::ip_scatter_f32; }
+    scalar::ip_scatter_f32_scalar
+}
+
+// ---------------------------------------------------------------------------
+// Cached function pointers (one-time init)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+static L2_FN: OnceLock<DistFn> = OnceLock::new();
+#[cfg(target_arch = "x86_64")]
+static IP_FN: OnceLock<DistFn> = OnceLock::new();
+#[cfg(target_arch = "x86_64")]
+static COSINE_FN: OnceLock<DistFn> = OnceLock::new();
+#[cfg(target_arch = "x86_64")]
+static L2_SCATTER_FN: OnceLock<ScatterFn> = OnceLock::new();
+#[cfg(target_arch = "x86_64")]
+static IP_SCATTER_FN: OnceLock<ScatterFn> = OnceLock::new();
+
+// ---------------------------------------------------------------------------
+// Public API — single-vector distances
+// ---------------------------------------------------------------------------
+
 /// L2 (squared Euclidean) distance between two f32 vectors
+#[inline]
 pub fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx512f") {
-            return unsafe { x86::avx512::l2_f32(a, b) };
-        }
-        if is_x86_feature_detected!("avx2") {
-            return unsafe { x86::avx2::l2_f32(a, b) };
-        }
-        if is_x86_feature_detected!("sse4.1") {
-            return unsafe { x86::sse4::l2_f32(a, b) };
-        }
+        let f = L2_FN.get_or_init(resolve_l2);
+        return f(a, b);
     }
     #[cfg(target_arch = "aarch64")]
     {
         return unsafe { aarch64::neon::l2_f32(a, b) };
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     scalar::l2_f32_scalar(a, b)
 }
 
 /// Inner product (dot product) between two f32 vectors
+#[inline]
 pub fn ip_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx512f") {
-            return unsafe { x86::avx512::ip_f32(a, b) };
-        }
-        if is_x86_feature_detected!("avx2") {
-            return unsafe { x86::avx2::ip_f32(a, b) };
-        }
-        if is_x86_feature_detected!("sse4.1") {
-            return unsafe { x86::sse4::ip_f32(a, b) };
-        }
+        let f = IP_FN.get_or_init(resolve_ip);
+        return f(a, b);
     }
     #[cfg(target_arch = "aarch64")]
     {
         return unsafe { aarch64::neon::ip_f32(a, b) };
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     scalar::ip_f32_scalar(a, b)
 }
 
 /// MIPS-L2 distance (localized spherical injection, e2=0.0).
 pub fn mips_l2_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
-    // No specialized SIMD implementation yet; keep behavior centralized here.
     scalar::mips_l2_f32_scalar(a, b)
 }
 
 /// Cosine distance (1 - cosine_similarity) between two f32 vectors
+#[inline]
 pub fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx512f") {
-            return unsafe { x86::avx512::cosine_f32(a, b) };
-        }
-        if is_x86_feature_detected!("avx2") {
-            return unsafe { x86::avx2::cosine_f32(a, b) };
-        }
-        if is_x86_feature_detected!("sse4.1") {
-            return unsafe { x86::sse4::cosine_f32(a, b) };
-        }
+        let f = COSINE_FN.get_or_init(resolve_cosine);
+        return f(a, b);
     }
     #[cfg(target_arch = "aarch64")]
     {
         return unsafe { aarch64::neon::cosine_f32(a, b) };
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     scalar::cosine_f32_scalar(a, b)
 }
 
@@ -92,8 +163,11 @@ pub fn hamming_u8(a: &[u8], b: &[u8]) -> u32 {
     scalar::hamming_u8_scalar(a, b)
 }
 
+// ---------------------------------------------------------------------------
+// Batch distances (contiguous matrix)
+// ---------------------------------------------------------------------------
+
 /// Batch L2 distances: `matrix` is `m` row vectors of `dim` f32s, `query` is one vector.
-/// Writes distances into `out` (length m).
 pub fn l2_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
     debug_assert_eq!(matrix.len(), m * dim);
     debug_assert_eq!(query.len(), dim);
@@ -162,26 +236,22 @@ pub fn mips_l2_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, ou
 ///
 /// # Safety
 /// Each `ptrs[i]` must point to at least `dim` readable f32s.
+#[inline]
 pub unsafe fn l2_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
     debug_assert!(query.len() >= dim);
     debug_assert!(out.len() >= ptrs.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx512f") {
-            x86::avx512::l2_scatter_f32(ptrs, query, dim, out);
-            return;
-        }
-        if is_x86_feature_detected!("avx2") {
-            x86::avx2::l2_scatter_f32(ptrs, query, dim, out);
-            return;
-        }
+        let f = L2_SCATTER_FN.get_or_init(resolve_l2_scatter);
+        f(ptrs, query, dim, out);
+        return;
     }
     #[cfg(target_arch = "aarch64")]
     {
         aarch64::neon::l2_scatter_f32(ptrs, query, dim, out);
         return;
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     scalar::l2_scatter_f32_scalar(ptrs, query, dim, out);
 }
 
@@ -190,25 +260,21 @@ pub unsafe fn l2_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out
 ///
 /// # Safety
 /// Each `ptrs[i]` must point to at least `dim` readable f32s.
+#[inline]
 pub unsafe fn ip_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
     debug_assert!(query.len() >= dim);
     debug_assert!(out.len() >= ptrs.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx512f") {
-            x86::avx512::ip_scatter_f32(ptrs, query, dim, out);
-            return;
-        }
-        if is_x86_feature_detected!("avx2") {
-            x86::avx2::ip_scatter_f32(ptrs, query, dim, out);
-            return;
-        }
+        let f = IP_SCATTER_FN.get_or_init(resolve_ip_scatter);
+        f(ptrs, query, dim, out);
+        return;
     }
     #[cfg(target_arch = "aarch64")]
     {
         aarch64::neon::ip_scatter_f32(ptrs, query, dim, out);
         return;
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     scalar::ip_scatter_f32_scalar(ptrs, query, dim, out);
 }

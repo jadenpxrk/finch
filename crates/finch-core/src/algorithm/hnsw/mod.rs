@@ -72,32 +72,40 @@ unsafe fn prefetch_read(ptr: *const u8) {
     }
 }
 
+/// Generation-counter visited list.
+///
+/// Instead of zeroing the entire bitset on every search (~125KB for 1M vectors),
+/// we store a generation stamp per node and bump the generation each search.
+/// `contains` / `insert` are O(1) with no per-search clearing cost.
 struct VisitedList {
-    words: Vec<u64>,
+    stamps: Vec<u32>,
+    generation: u32,
 }
 
 impl VisitedList {
     fn new() -> Self {
-        Self { words: Vec::new() }
+        Self { stamps: Vec::new(), generation: 0 }
     }
 
     fn reset_for_len(&mut self, len: usize) {
-        let n_words = (len + 63) / 64;
-        self.words.resize(n_words, 0);
-        self.words.fill(0);
+        self.stamps.resize(len, 0);
+        self.generation = self.generation.wrapping_add(1);
+        // On the rare wrap-around (every ~4 billion searches), clear all stamps.
+        if self.generation == 0 {
+            self.stamps.fill(0);
+            self.generation = 1;
+        }
     }
 
     #[inline]
     fn contains(&self, node: u32) -> bool {
-        let idx = node as usize;
-        self.words.get(idx / 64).map_or(false, |w| (w >> (idx % 64)) & 1 != 0)
+        self.stamps.get(node as usize).map_or(false, |&s| s == self.generation)
     }
 
     #[inline]
     fn insert(&mut self, node: u32) {
-        let idx = node as usize;
-        if let Some(w) = self.words.get_mut(idx / 64) {
-            *w |= 1u64 << (idx % 64);
+        if let Some(s) = self.stamps.get_mut(node as usize) {
+            *s = self.generation;
         }
     }
 }
@@ -1952,16 +1960,18 @@ impl HnswSearcher {
                             }
                         }
 
-                        // Insert results.
+                        // Insert results (worst distance cached across loop to avoid
+                        // repeated heap peeks — saves thousands of pointer chases per search).
+                        let mut worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                         for i in 0..n_unvisited {
                             let nb = scratch.unvisited[i];
                             let nb_dist = scratch.dist_buf[i];
-                            let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                             if nb_dist < worst || scratch.results.len() < ef {
                                 scratch.candidates.push(MinDistNode(nb_dist, nb));
                                 scratch.results.push(DistNode(nb_dist, nb));
                                 if scratch.results.len() > ef {
                                     scratch.results.pop();
+                                    worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                                 }
                             }
                         }
@@ -1976,14 +1986,15 @@ impl HnswSearcher {
                                 prefetch_read(ptr.add(64));
                             }
                         }
+                        let mut worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                         for &nb in &scratch.unvisited {
                             let nb_dist = self.distance_to_with_query_sq_norm(query, query_sq_norm, nb);
-                            let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                             if nb_dist < worst || scratch.results.len() < ef {
                                 scratch.candidates.push(MinDistNode(nb_dist, nb));
                                 scratch.results.push(DistNode(nb_dist, nb));
                                 if scratch.results.len() > ef {
                                     scratch.results.pop();
+                                    worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                                 }
                             }
                         }
