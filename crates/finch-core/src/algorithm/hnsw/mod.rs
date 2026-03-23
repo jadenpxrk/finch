@@ -1337,6 +1337,7 @@ fn par_select_neighbors(
     out: &mut Vec<u32>,
 ) {
     out.reserve(m);
+    let mut pruned: Vec<u32> = Vec::new();
     for &(_, cand) in candidates.iter() {
         if cand == u32::MAX { continue; }
         let cand_vec = graph.vec_slice(cand);
@@ -1352,6 +1353,14 @@ fn par_select_neighbors(
             }
         }
         if ok {
+            out.push(cand);
+            if out.len() >= m { break; }
+        } else {
+            pruned.push(cand);
+        }
+    }
+    if out.len() < m {
+        for &cand in &pruned {
             out.push(cand);
             if out.len() >= m { break; }
         }
