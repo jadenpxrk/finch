@@ -1169,13 +1169,18 @@ fn par_insert_node(graph: &SharedGraph, node_id: u32, scratch: &mut BuildScratch
     let m = graph.m;
     let ef = graph.ef_construction;
 
-    let ep_id = graph.entry_point.load(Ordering::Acquire);
+    let (ep_id, current_max_level) = loop {
+        let max_level_before = graph.max_level.load(Ordering::Acquire);
+        let ep_id = graph.entry_point.load(Ordering::Acquire);
+        let max_level_after = graph.max_level.load(Ordering::Acquire);
+        if max_level_before == max_level_after {
+            break (ep_id, max_level_after);
+        }
+    };
     if ep_id == u32::MAX {
         // Should not happen in normal flow (first node handled separately).
         return;
     }
-
-    let current_max_level = graph.max_level.load(Ordering::Acquire);
 
     // Phase 1: Greedy descent from max_level to level+1
     let mut ep = ep_id;
