@@ -1242,20 +1242,33 @@ fn par_insert_node(graph: &SharedGraph, node_id: u32, scratch: &mut BuildScratch
     }
 
     // Publish reverse links only after the new node has all of its levels connected.
+    // If this node is going to become the new entry point, publish that promotion as
+    // soon as its dense L0 backlinks are in place, rather than waiting for all upper
+    // backlink publication. That keeps partial-node visibility control from the low-to-high
+    // scheme while letting concurrent inserts start routing from a fully grounded base layer.
+    let mut promoted = false;
     for (lv, max_m, selected) in pending_backlinks.into_iter().rev() {
         for nb in selected {
             if nb == u32::MAX { continue; }
             par_add_backlink(graph, nb, lv, node_id, max_m, scratch);
         }
+        if !promoted && lv == 0 && level > current_max_level {
+            loop {
+                let cur = graph.max_level.load(Ordering::Acquire);
+                if level <= cur { break; }
+                graph.entry_point.store(node_id, Ordering::Release);
+                match graph.max_level.compare_exchange_weak(cur, level, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => {
+                        promoted = true;
+                        break;
+                    }
+                    Err(_) => continue,
+                }
+            }
+        }
     }
 
-    // Update entry point if this node has a higher level (CAS loop).
-    // Publish the new entry point before raising max_level so concurrent readers
-    // never observe a higher advertised level paired with a stale lower-level
-    // entry point. Seeing the new entry point with the old max_level is safe;
-    // seeing the old entry point with the new max_level can skip useful upper-level
-    // routing during concurrent insertion.
-    if level > current_max_level {
+    if !promoted && level > current_max_level {
         loop {
             let cur = graph.max_level.load(Ordering::Acquire);
             if level <= cur { break; }
