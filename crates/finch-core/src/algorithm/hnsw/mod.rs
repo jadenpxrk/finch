@@ -1242,7 +1242,7 @@ fn par_insert_node(graph: &SharedGraph, node_id: u32, scratch: &mut BuildScratch
     }
 
     // Publish reverse links only after the new node has all of its levels connected.
-    for (lv, max_m, selected) in pending_backlinks {
+    for (lv, max_m, selected) in pending_backlinks.into_iter().rev() {
         for nb in selected {
             if nb == u32::MAX { continue; }
             par_add_backlink(graph, nb, lv, node_id, max_m, scratch);
