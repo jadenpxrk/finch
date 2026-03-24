@@ -1215,8 +1215,12 @@ fn par_insert_node(graph: &SharedGraph, node_id: u32, scratch: &mut BuildScratch
         }
     }
 
-    // Phase 2: Beam search + connect at each level from min(level, max_level) down to 0
+    // Phase 2: Beam search + connect at each level from min(level, max_level) down to 0.
+    // Defer backlink publication until all levels of the new node are connected so
+    // concurrent inserts do not route through a partially constructed node.
     scratch.selected.clear();
+    let mut pending_backlinks: Vec<(usize, usize, Vec<u32>)> =
+        Vec::with_capacity(level.min(current_max_level) + 1);
 
     for lv in (0..=level.min(current_max_level)).rev() {
         par_beam_search(graph, query, ep, ef, lv, scratch);
@@ -1230,19 +1234,18 @@ fn par_insert_node(graph: &SharedGraph, node_id: u32, scratch: &mut BuildScratch
 
         // Connect new node to selected neighbors
         graph.set_neighbors(node_id, lv, &scratch.selected);
-
-        // Update reverse links (backlinks) — under per-node lock
-        // Iterate by index to avoid holding an immutable borrow on scratch.selected
-        // while passing scratch mutably to par_add_backlink.
-        let selected_len = scratch.selected.len();
-        for i in 0..selected_len {
-            let nb = scratch.selected[i];
-            if nb == u32::MAX { continue; }
-            par_add_backlink(graph, nb, lv, node_id, max_m, scratch);
-        }
+        pending_backlinks.push((lv, max_m, scratch.selected.clone()));
 
         if let Some(next_ep) = next_ep {
             ep = next_ep;
+        }
+    }
+
+    // Publish reverse links only after the new node has all of its levels connected.
+    for (lv, max_m, selected) in pending_backlinks {
+        for nb in selected {
+            if nb == u32::MAX { continue; }
+            par_add_backlink(graph, nb, lv, node_id, max_m, scratch);
         }
     }
 
