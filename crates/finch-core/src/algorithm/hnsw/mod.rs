@@ -1242,15 +1242,18 @@ fn par_insert_node(graph: &SharedGraph, node_id: u32, scratch: &mut BuildScratch
     }
 
     // Update entry point if this node has a higher level (CAS loop).
+    // Publish the new entry point before raising max_level so concurrent readers
+    // never observe a higher advertised level paired with a stale lower-level
+    // entry point. Seeing the new entry point with the old max_level is safe;
+    // seeing the old entry point with the new max_level can skip useful upper-level
+    // routing during concurrent insertion.
     if level > current_max_level {
         loop {
             let cur = graph.max_level.load(Ordering::Acquire);
             if level <= cur { break; }
+            graph.entry_point.store(node_id, Ordering::Release);
             match graph.max_level.compare_exchange_weak(cur, level, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => {
-                    graph.entry_point.store(node_id, Ordering::Release);
-                    break;
-                }
+                Ok(_) => break,
                 Err(_) => continue,
             }
         }
