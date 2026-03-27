@@ -11,14 +11,14 @@ Finch benchmarks cleanly via the VectorDBBench framework. The recommended setup 
 
 ## Build/install Finch Python bindings
 
-From the Finch repo:
+From the Finch repo (`finch/` in this workspace):
 
 ```bash
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install --upgrade pip maturin
-cd finch/finch-py
-maturin develop --release
+cd finch-py
+python -m maturin develop --release
 ```
 
 For local machine-vs-machine comparisons on x86_64, you can also build with
@@ -82,6 +82,10 @@ python run_finch_bench.py --index hnsw --case 50k_1536
 ```
 
 ## Run via the VectorDBBench CLI
+
+The `vectordbbench` command is available when VectorDBBench is installed into the
+active Python environment. For a local checkout, run `python -m pip install -e .`
+from `VectorDBBench/` first.
 
 ```bash
 vectordbbench finch --path /tmp/finch_bench --db-label local

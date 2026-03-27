@@ -6,19 +6,19 @@ Finch exposes a process-wide global configuration (`GlobalConfigData`) that is b
 
 - `query_thread_count` and `optimize_thread_count` configure Finch-owned Rayon thread pools (query + optimize).
 - Finch does not depend on Rayon's global thread pool, so these thread counts are honored even if other crates initialize Rayon first.
-- Call `init_global_config` once early (before issuing queries/optimize/DDL) so the configured thread counts are applied.
+- Initialize Finch global config once early (before issuing queries/optimize/DDL) so the configured thread counts are applied.
 
 ## Python
 
 ```py
 import finch
 
-finch.init_global_config(
-    query_thread_count=8,
-    optimize_thread_count=8,
+finch.init(
+    query_threads=8,
+    optimize_threads=8,
     invert_to_forward_scan_ratio=0.9,
     brute_force_by_keys_ratio=0.1,
-    log_to_file=True,
+    log_type=finch.LogType.FILE,
     log_dir="./logs",
     log_basename="finch.log",
     wal_flush_every_docs=1,
@@ -29,7 +29,7 @@ finch.init_global_config(
 ## Node
 
 ```ts
-import { initGlobalConfig } from "finch";
+import { initGlobalConfig } from "@finch/finch";
 
 initGlobalConfig({
   queryThreadCount: 8,

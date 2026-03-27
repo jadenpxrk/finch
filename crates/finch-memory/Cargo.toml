@@ -1,0 +1,8 @@
+[package]
+name = "finch-memory"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+finch-types.workspace = true
+serde.workspace = true

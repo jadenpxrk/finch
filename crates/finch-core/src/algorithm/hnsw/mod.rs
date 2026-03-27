@@ -958,16 +958,25 @@ impl HnswBuilder {
 
         // Parallel phase.
         if seed_count < n {
+            // Insert higher-level nodes earlier so the parallel phase starts from a stronger
+            // long-range routing scaffold, while still preserving broad concurrency.
+            let mut parallel_nodes: Vec<u32> = (seed_count as u32..n as u32).collect();
+            parallel_nodes.sort_unstable_by(|&a, &b| {
+                graph.levels[b as usize]
+                    .cmp(&graph.levels[a as usize])
+                    .then_with(|| a.cmp(&b))
+            });
+
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(concurrency)
                 .build()
                 .map_err(|e| Status::internal(format!("failed to create thread pool: {}", e)))?;
 
             pool.install(|| {
-                (seed_count..n).into_par_iter().for_each_init(
+                parallel_nodes.into_par_iter().for_each_init(
                     BuildScratch::new,
                     |scratch, node_id| {
-                        par_insert_node(&graph, node_id as u32, scratch);
+                        par_insert_node(&graph, node_id, scratch);
                     },
                 );
             });

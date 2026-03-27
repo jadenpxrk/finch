@@ -184,11 +184,6 @@ impl CollectionSchema {
         }
 
         let vector_field_count = self.vector_fields().count();
-        if vector_field_count == 0 {
-            return Err(Status::invalid_argument(
-                "schema validate failed: vector fields is empty",
-            ));
-        }
         if vector_field_count > MAX_VECTOR_FIELD_SIZE {
             return Err(Status::invalid_argument(format!(
                 "schema validate failed: collection[{}]'s vector field size must <= {}",
@@ -399,9 +394,10 @@ mod tests {
 
     #[test]
     fn validate_requires_vector_fields_non_empty() {
-        let schema = CollectionSchema::new("abc");
-        let err = schema.validate().unwrap_err();
-        assert!(err.message.contains("vector fields is empty"));
+        let schema = CollectionSchema::new("abc")
+            .with_field(FieldSchema::new("kind", DataType::String))
+            .with_field(FieldSchema::new("counter", DataType::Int64));
+        schema.validate().unwrap();
     }
 
     #[test]

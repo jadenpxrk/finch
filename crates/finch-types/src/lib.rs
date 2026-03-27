@@ -5,6 +5,7 @@ pub mod schema;
 pub mod index_params;
 pub mod query;
 pub mod config;
+pub mod agent;
 pub mod system_columns;
 
 // Re-export most commonly used items
@@ -29,6 +30,11 @@ pub use query::{
 };
 pub use config::GlobalConfigData;
 pub use config::LogLevel;
+pub use agent::{
+    AgentContext, AgentPermissions, AuditEntry, AuditOperation, AuditResult, ContextValue,
+    DbPermissions, FsPermissions, NetworkPermissions, OperationBudget, SessionId, ToolCallRecord,
+    ToolDefinition,
+};
 pub use system_columns::{
     FINCH_IPC_DOC_ID, FINCH_IPC_PK, SYS_GLOBAL_DOC_ID, SYS_INTERNAL_GROUP_ID, SYS_INTERNAL_IS_VALID,
     SYS_INTERNAL_SPARSE_INDICES, SYS_INTERNAL_SPARSE_VALUES, SYS_INTERNAL_VECTOR, SYS_LOCAL_ROW_ID,

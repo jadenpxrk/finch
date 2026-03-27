@@ -593,6 +593,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "finch-memory"
+version = "0.1.0"
+dependencies = [
+ "finch-types",
+ "serde",
+]
+
+[[package]]
 name = "finch-node"
 version = "0.1.0"
 dependencies = [
@@ -650,6 +658,7 @@ dependencies = [
  "half",
  "libc",
  "serde",
+ "serde_json",
  "thiserror",
  "windows-sys 0.59.0",
 ]

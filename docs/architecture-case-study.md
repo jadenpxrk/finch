@@ -221,7 +221,7 @@ This is a deliberate "correctness over convenience" tradeoff: a more permissive 
 
 ### Problem statement
 
-Finch's RocksDB-backed invert index persists float keys in an order-preserving encoding, but Finch intentionally disabled float literal normalization for prefilter planning (to avoid NaN/Inf edge cases).
+Finch's fjall-backed invert index persists float keys in an order-preserving encoding, but Finch intentionally disabled float literal normalization for prefilter planning (to avoid NaN/Inf edge cases).
 
 That "safety skip" left a gap:
 
@@ -238,7 +238,7 @@ This covers the practical contract (finite numeric ranges) while keeping Finch's
 
 ### Ordered encoding invariant
 
-To make RocksDB range scans meaningful, float keys are encoded into bytes that preserve numeric ordering under lexicographic comparison:
+To make lexicographic range scans meaningful, float keys are encoded into bytes that preserve numeric ordering under lexicographic comparison:
 
 - integer types use sign-bit flips (two's-complement order normalization),
 - float types use the standard IEEE-754 "flip sign bit / invert negatives" transform so that lexicographic ordering matches numeric ordering for finite values.
@@ -310,7 +310,7 @@ This change is exercised transitively by all tests that call `finch.init()` (Pyt
 
 ### Problem statement
 
-Finch's inverted index stores numeric terms in RocksDB using an order-preserving byte encoding so that range scans can be implemented via lexicographic iteration. For floats, this requires encoding IEEE-754 bits in a way that preserves numeric ordering.
+Finch's inverted index stores numeric terms in fjall using an order-preserving byte encoding so that range scans can be implemented via lexicographic iteration. For floats, this requires encoding IEEE-754 bits in a way that preserves numeric ordering.
 
 One subtle correctness trap is **negative zero**:
 
@@ -323,7 +323,7 @@ If the inverted index encodes floats purely by bits, `field = 0.0` can fail to m
 
 Finch canonicalizes negative zero to positive zero when:
 
-- encoding float values into RocksDB keys, and
+- encoding float values into fjall keys, and
 - normalizing float filter literals for invert-index prefiltering.
 
 This keeps the ordered encoding invariant *and* preserves the expected equality semantics.
@@ -342,7 +342,7 @@ Finch's inverted column indexer exposes higher-level set operations beyond simpl
 - `CONTAIN_ANY` / `CONTAIN_ALL` for array fields,
 - `NOT_CONTAIN_ANY` / `NOT_CONTAIN_ALL`, with specific semantics for empty lists.
 
-Finch already supported these operators at the SQL/filter layer, but Finch's RocksDB-backed `InvertIndex` originally only exposed `lookup_eq(...)` plus a few range/prefix helpers. That limited future planner optimizations that could safely delegate these operations to the inverted index.
+Finch already supported these operators at the SQL/filter layer, but Finch's fjall-backed `InvertIndex` originally only exposed `lookup_eq(...)` plus a few range/prefix helpers. That limited future planner optimizations that could safely delegate these operations to the inverted index.
 
 There was also a subtle internal mismatch: Finch disabled "range optimization" whenever the indexed value type was `BOOL`. That is correct for term ranges (booleans are not range-ordered), but it accidentally disabled **array-length** range lookups for `ARRAY_BOOL`, which Finch explicitly tests and supports.
 
@@ -364,7 +364,7 @@ This keeps the safety property ("don't pretend booleans have a total order for v
 
 ### Validation
 
-Ported inverted-column indexer tests into Finch as direct tests over the RocksDB-backed `InvertIndex` (sequential numbers, cyclic numbers across integer/float types, string prefix/suffix, array numbers, and bool/bool-array semantics). See `crates/finch-db/tests/inverted_column_indexer_parity_test.rs`.
+Ported inverted-column indexer tests into Finch as direct tests over the fjall-backed `InvertIndex` (sequential numbers, cyclic numbers across integer/float types, string prefix/suffix, array numbers, and bool/bool-array semantics). See `crates/finch-db/tests/inverted_column_indexer_parity_test.rs`.
 
 ## 6.13) Case Study: WAL Replay Corruption Semantics (Stop at First Error)
 

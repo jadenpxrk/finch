@@ -211,6 +211,53 @@ fn test_open_fails_when_segment_vector_index_is_missing() {
 }
 
 #[test]
+fn test_scalar_only_collection_lifecycle_fetch_and_sql() {
+    let path = temp_dir("scalar_only");
+    let schema = CollectionSchema::new("state")
+        .with_field(FieldSchema::new("kind", DataType::String))
+        .with_field(FieldSchema::new("counter", DataType::Int64))
+        .with_field(FieldSchema::new("active", DataType::Bool));
+
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    let docs = vec![
+        Doc::new("s1")
+            .set("kind", "session")
+            .set("counter", 1i64)
+            .set("active", true),
+        Doc::new("s2")
+            .set("kind", "session")
+            .set("counter", 2i64)
+            .set("active", false),
+    ];
+    let st = col.insert(docs).unwrap();
+    assert!(st.iter().all(|s| s.is_ok()), "expected insert to succeed, got {st:?}");
+
+    let fetched = col.fetch(vec!["s1".to_string(), "s2".to_string()]).unwrap();
+    assert_eq!(fetched.len(), 2);
+    assert_eq!(
+        fetched.get("s1").and_then(|d| d.get("kind")),
+        Some(&Value::String("session".to_string()))
+    );
+    assert_eq!(fetched.get("s2").and_then(|d| d.get("counter")), Some(&Value::I64(2)));
+
+    let sql = col
+        .query_sql("SELECT kind, counter FROM state WHERE counter = 2 LIMIT 10")
+        .unwrap();
+    assert_eq!(sql.len(), 1);
+    assert_eq!(sql[0].pk, "s2");
+    assert_eq!(sql[0].get("kind"), Some(&Value::String("session".to_string())));
+    assert_eq!(sql[0].get("counter"), Some(&Value::I64(2)));
+
+    col.flush().unwrap();
+    drop(col);
+
+    let reopened = Collection::open(&path, CollectionOptions::default()).unwrap();
+    let fetched = reopened.fetch(vec!["s2".to_string()]).unwrap();
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched.get("s2").and_then(|d| d.get("active")), Some(&Value::Bool(false)));
+}
+
+#[test]
 fn test_open_fails_when_delete_bitmap_missing_for_manifest_suffix() {
     let path = temp_dir("open_missing_delete_bitmap");
     let schema = basic_schema(4);

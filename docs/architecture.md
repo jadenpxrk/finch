@@ -22,7 +22,7 @@ At runtime a collection is the combination of:
 
 - a **mutable writing segment** (in-memory forward store + in-memory vector search for recent writes),
 - zero or more **persisted segments** (immutable forward stores + on-disk vector indexes),
-- a **primary-key → doc_id** mapping (RocksDB),
+- a **primary-key → doc_id** mapping (fjall LSM-tree),
 - a **delete bitmap** (Roaring bitmap snapshot files),
 - a **manifest** describing the current version (schema + segment set + suffix pointers).
 
@@ -85,7 +85,7 @@ Segments are the unit of persistence/immutability.
   - Immutable.
   - Forward store is opened as `MmapForwardStore` (mmap or buffered depending on options).
   - Vector indexes are loaded per vector field as `VectorIndex` (HNSW/IVF/FLAT/…).
-  - Scalar filter acceleration uses read-only inverted indexes (RocksDB).
+  - Scalar filter acceleration uses read-only inverted indexes (fjall).
 
 ### Forward store
 
@@ -119,7 +119,7 @@ There are two distinct “index” families:
    - Persisted on disk under `seg_{id}/idx_{field}/...` as algorithm-specific segment files (e.g. `HNSW_*`).
 
 2) **Inverted indexes for scalar filtering** (`crates/finch-db/src/invert.rs`)
-   - Per-field RocksDB databases under `seg_{id}/{field}_invert`.
+   - Per-field fjall keyspaces under `seg_{id}/{field}_invert`.
    - Ordered key encoding is used to support efficient prefix/range scans when enabled.
 
 #### Vector index persistence model
@@ -147,7 +147,7 @@ Finch uses two layers for durability:
 Additionally:
 
 - Deletes are persisted via a **roaring bitmap snapshot** (`crates/finch-db/src/delete_store.rs`, `delete_{suffix}.bitmap`).
-- Primary key mapping is in RocksDB, and Finch can create **checkpoint directories** to get a point-in-time snapshot (`crates/finch-db/src/id_map.rs`, `id_map_{suffix}`).
+- Primary key mapping is in fjall, and Finch can create **snapshot directories** to get a point-in-time copy (`crates/finch-db/src/id_map.rs`, `id_map_{suffix}`).
 
 The manifest records suffix pointers (id-map suffix and delete-bitmap suffix) so recovery can reopen the correct snapshots.
 
@@ -166,12 +166,13 @@ The collection path is a directory with a predictable layout (names are referenc
   LOCK                       # process-level file lock (shared read / exclusive write)
   manifest.<n>               # current manifest (rolling)
   delete_<suffix>.bitmap     # delete bitmap snapshots
-  id_map/                    # RocksDB pk->doc_id mapping (legacy suffix 0)
-  id_map_<suffix>/           # newer RocksDB checkpoints
+  id_map/                    # fjall pk->doc_id mapping (legacy suffix 0)
+  id_map_<suffix>/           # newer fjall snapshots
   wal_<writing_seg_id>.log   # write-ahead log for the active writing segment
   seg_<id>/
-    forward.arrow|parquet    # forward store for this persisted segment
-    <field>_invert/          # optional per-field inverted index (RocksDB)
+    forward.arrow|forward.parquet
+                              # forward store for this persisted segment
+    <field>_invert/          # optional per-field inverted index (fjall)
     idx_<vector_field>/      # optional per-field vector index directory (algorithm-specific segments)
       ...                    # e.g. HNSW_KEYS, HNSW_META, IVF_*, etc.
 ```
@@ -195,7 +196,7 @@ At a high level (`crates/finch-db/src/collection.rs`):
 The writing segment is not just a buffer for persistence; it is also queryable:
 
 - Forward store: `MemoryForwardStore` (append-only, schema-shaped, holds scalar + vector payloads).
-- Inverted indexes: for fields with `IndexParams::Invert`, Finch opens writable RocksDB instances under the writing segment directory (`seg_{writing_id}/{field}_invert`) so filter acceleration works even before flush.
+- Inverted indexes: for fields with `IndexParams::Invert`, Finch opens writable fjall instances under the writing segment directory (`seg_{writing_id}/{field}_invert`) so filter acceleration works even before flush.
 - In-memory vector recall: Finch maintains per-vector-field in-memory “flat” indexes so recent writes participate in recall immediately:
   - dense vectors: store f32 vectors and (optionally) quantized bytes (so approximate search can be refined exactly),
   - binary vectors: store u32/u64 word rows and use Hamming distance,
@@ -205,7 +206,7 @@ This is why a collection can answer queries before any persisted segments exist.
 
 When the writing segment is flushed:
 
-- the writing segment dumps to a new `seg_<id>/forward.*`,
+- the writing segment dumps to a new `seg_<id>/forward.arrow` (or `forward.parquet`),
 - the delete bitmap may be snapshotted (advancing `delete_suffix`),
 - the id_map is checkpointed (advancing `id_map_suffix`),
 - the manifest is updated atomically to include the new persisted segment and updated suffix pointers,
@@ -214,7 +215,7 @@ When the writing segment is flushed:
 Two subtle but important ordering constraints in the flush path:
 
 - delete bitmap and id_map checkpoints are updated **before** the manifest is committed, so after a crash the manifest’s suffix pointers can be reopened without divergence.
-- invert indexes are writable only in the writing segment; Finch explicitly drops those writable handles before opening the same on-disk paths read-only for the newly persisted segment (RocksDB file locks).
+- invert indexes are writable only in the writing segment; Finch explicitly drops those writable handles before opening the same on-disk paths read-only for the newly persisted segment (fjall database locks).
 
 ### Write path diagram
 
@@ -223,7 +224,7 @@ sequenceDiagram
   participant Client
   participant Collection as finch-db: Collection
   participant WAL as WAL
-  participant IdMap as RocksDB id_map
+  participant IdMap as fjall id_map
   participant WS as WritingSegment (mem)
   participant Delete as delete bitmap
   participant Disk as seg_N + manifest
@@ -355,7 +356,7 @@ Finch is designed for multi-threaded query execution, but it also enforces coars
 
 Guideline for callers/bindings:
 
-- call `init_global_config(...)` once early so the thread pools are created with intended sizes (`docs/global-config.md`).
+- initialize Finch global config once early so the thread pools are created with intended sizes (`docs/global-config.md`).
 
 ---
 

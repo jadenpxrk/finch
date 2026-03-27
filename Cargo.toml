@@ -4,6 +4,7 @@ members = [
     "crates/finch-types",
     "crates/finch-proto",
     "crates/finch-core",
+    "crates/finch-memory",
     "crates/finch-storage",
     "crates/finch-db",
     "finch-py",
@@ -21,6 +22,7 @@ repository = "https://github.com/example/finch"
 finch-types = { path = "crates/finch-types" }
 finch-proto = { path = "crates/finch-proto" }
 finch-core = { path = "crates/finch-core" }
+finch-memory = { path = "crates/finch-memory" }
 finch-storage = { path = "crates/finch-storage" }
 finch-db = { path = "crates/finch-db" }
 
