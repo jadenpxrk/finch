@@ -1916,6 +1916,7 @@ impl HnswSearcher {
                 unsafe {
                     prefetch_read(nb_ptr);
                     prefetch_read(nb_ptr.add(64));
+                    prefetch_read(nb_ptr.add(128));
                 }
 
                 let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
