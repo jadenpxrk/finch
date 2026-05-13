@@ -144,10 +144,6 @@ impl SearchScratch {
         self.candidates.clear();
         self.results.clear();
         self.out.clear();
-        // Keep a little headroom to avoid frequent reallocations.
-        self.candidates.reserve(ef + 8);
-        self.results.reserve(ef + 8);
-        self.out.reserve(ef);
     }
 }
 
