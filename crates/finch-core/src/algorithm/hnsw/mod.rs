@@ -1894,7 +1894,6 @@ impl HnswSearcher {
         query_sq_norm: f32,
         entry: u32,
         ef: usize,
-        level: usize,
         scratch: &mut SearchScratch,
     ) {
         let entry_dist = self.distance_to_with_query_sq_norm(query, query_sq_norm, entry);
@@ -1910,17 +1909,17 @@ impl HnswSearcher {
             visited.insert(entry);
 
             while let Some(MinDistNode(dist, node)) = scratch.candidates.pop() {
-                // Prefetch this node's L0 neighbor list so it's warm by the time we iterate it.
-                // With M=50, L0 has 100 neighbors = 400 bytes ≈ 7 cache lines; prefetch first 2.
-                if level == 0 {
-                    let l0_m = self.m * 2;
-                    let nb_ptr = unsafe {
-                        self.l0_neighbors.as_slice().as_ptr().add(node as usize * l0_m) as *const u8
-                    };
-                    unsafe {
-                        prefetch_read(nb_ptr);
-                        prefetch_read(nb_ptr.add(64));
-                    }
+                // Search-time beam search only traverses level 0. Read the L0
+                // neighbor slice directly instead of going through the generic
+                // get_neighbors path used by upper-layer greedy descent.
+                let l0_m = self.m * 2;
+                let nb_start = node as usize * l0_m;
+                let nb_ptr = unsafe {
+                    self.l0_neighbors.as_slice().as_ptr().add(nb_start) as *const u8
+                };
+                unsafe {
+                    prefetch_read(nb_ptr);
+                    prefetch_read(nb_ptr.add(64));
                 }
 
                 let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
@@ -1928,7 +1927,7 @@ impl HnswSearcher {
                     break;
                 }
 
-                let neighbors = self.get_neighbors(node, level);
+                let neighbors = &self.l0_neighbors.as_slice()[nb_start..nb_start + l0_m];
 
                 // Phase 1: filter unvisited neighbors and prefetch their vectors.
                 scratch.unvisited.clear();
@@ -2047,18 +2046,15 @@ impl HnswSearcher {
                 // list so it's in cache when we read it at the top of the next
                 // iteration.  Issued here (after results insertion) to maximise the
                 // time window between the prefetch and the actual read.
-                if level == 0 {
-                    if let Some(&MinDistNode(_, next_node)) = scratch.candidates.peek() {
-                        let l0_m = self.m * 2;
-                        let nb_ptr = unsafe {
-                            self.l0_neighbors.as_slice().as_ptr()
-                                .add(next_node as usize * l0_m) as *const u8
-                        };
-                        unsafe {
-                            prefetch_read(nb_ptr);
-                            prefetch_read(nb_ptr.add(64));
-                            prefetch_read(nb_ptr.add(128));
-                        }
+                if let Some(&MinDistNode(_, next_node)) = scratch.candidates.peek() {
+                    let nb_ptr = unsafe {
+                        self.l0_neighbors.as_slice().as_ptr()
+                            .add(next_node as usize * l0_m) as *const u8
+                    };
+                    unsafe {
+                        prefetch_read(nb_ptr);
+                        prefetch_read(nb_ptr.add(64));
+                        prefetch_read(nb_ptr.add(128));
                     }
                 }
             }
@@ -2135,7 +2131,7 @@ impl HnswSearcher {
                 }
 
                 // Beam search at level 0
-                self.beam_search_into(q, q2, ep, ef, 0, scratch);
+                self.beam_search_into(q, q2, ep, ef, scratch);
 
                 // Apply filter and collect topk
                 for (dist, node) in scratch.out.iter().copied() {
