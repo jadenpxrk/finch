@@ -1954,6 +1954,7 @@ impl HnswSearcher {
                             unsafe {
                                 prefetch_read(ptr as *const u8);
                                 prefetch_read((ptr as *const u8).add(64));
+                                prefetch_read((ptr as *const u8).add(128));
                                 prefetch_read((ptr as *const u8).add(256));
                             }
                         }
