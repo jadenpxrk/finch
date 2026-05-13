@@ -1951,7 +1951,6 @@ impl HnswSearcher {
 
                         // Gather pointers and prefetch.
                         scratch.ptr_buf.clear();
-                        scratch.ptr_buf.reserve(n_unvisited);
                         for &nb in &scratch.unvisited {
                             let ptr = unsafe { base_ptr.add(nb as usize * stride_floats) };
                             scratch.ptr_buf.push(ptr);
