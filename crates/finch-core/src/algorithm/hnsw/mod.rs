@@ -1958,6 +1958,10 @@ impl HnswSearcher {
                             unsafe {
                                 prefetch_read(ptr as *const u8);
                                 prefetch_read((ptr as *const u8).add(64));
+                                if self.dim >= 512 {
+                                    prefetch_read((ptr as *const u8).add(256));
+                                    prefetch_read((ptr as *const u8).add(512));
+                                }
                             }
                         }
 
