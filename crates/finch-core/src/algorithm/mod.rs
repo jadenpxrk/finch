@@ -44,6 +44,15 @@ impl TopkHeap {
         TopkHeap { k, heap: std::collections::BinaryHeap::with_capacity(k + 1) }
     }
 
+    pub fn reset(&mut self, k: usize) {
+        self.k = k;
+        self.heap.clear();
+        let needed = k + 1;
+        if self.heap.capacity() < needed {
+            self.heap.reserve(needed - self.heap.capacity());
+        }
+    }
+
     pub fn push(&mut self, dist: f32, key: u64) {
         if self.heap.len() < self.k {
             self.heap.push(OrderedPair(dist, key));
@@ -62,6 +71,12 @@ impl TopkHeap {
     /// Drain into sorted (ascending distance) result list
     pub fn into_sorted(self) -> Vec<(u64, f32)> {
         let mut v: Vec<(u64, f32)> = self.heap.into_iter().map(|p| (p.1, p.0)).collect();
+        v.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        v
+    }
+
+    pub fn drain_sorted(&mut self) -> Vec<(u64, f32)> {
+        let mut v: Vec<(u64, f32)> = self.heap.drain().map(|p| (p.1, p.0)).collect();
         v.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         v
     }

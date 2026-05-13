@@ -125,6 +125,8 @@ struct SearchScratch {
     ptr_buf: Vec<*const f32>,
     /// Reusable buffer for scatter-batch distance results.
     dist_buf: Vec<f32>,
+    /// Reusable top-k heap for final filtered result collection.
+    topk_heap: TopkHeap,
 }
 
 impl SearchScratch {
@@ -136,6 +138,7 @@ impl SearchScratch {
             unvisited: Vec::new(),
             ptr_buf: Vec::new(),
             dist_buf: Vec::new(),
+            topk_heap: TopkHeap::new(0),
         }
     }
 
@@ -2084,9 +2087,10 @@ impl HnswSearcher {
         }
 
         let ef = ef.max(topk);
-        let mut heap = TopkHeap::new(topk);
+        let mut result = Vec::new();
         HNSW_SEARCH_SCRATCH.with(|scratch_cell| {
             let mut scratch = scratch_cell.borrow_mut();
+            scratch.topk_heap.reset(topk);
             let mut run = |q: &[f32], scratch: &mut SearchScratch| {
                 let q2 = if matches!(self.metric_type, MetricType::Cosine | MetricType::MipsL2) {
                     q.iter().take(self.dim).map(|v| v * v).sum::<f32>()
@@ -2136,7 +2140,7 @@ impl HnswSearcher {
                     let key = self.keys.as_slice()[node as usize];
                     let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
                     if allowed {
-                        heap.push(dist, key);
+                        scratch.topk_heap.push(dist, key);
                     }
                 }
             };
@@ -2152,9 +2156,10 @@ impl HnswSearcher {
             } else {
                 run(query, &mut scratch);
             }
+            result = scratch.topk_heap.drain_sorted();
         });
 
-        Ok(heap.into_sorted())
+        Ok(result)
     }
 
     pub fn len(&self) -> usize {
