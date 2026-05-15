@@ -243,7 +243,7 @@ impl HnswBuilder {
     fn random_level(&self) -> usize {
         let mut rng = rand::thread_rng();
         let mut level = 0;
-        let level_prob = 1.0 / self.params.scaling_factor as f64;
+        let level_prob = 1.0 / (self.params.scaling_factor as f64).sqrt();
         while rng.gen::<f64>() < level_prob && level < 32 {
             level += 1;
         }
@@ -869,7 +869,7 @@ impl HnswBuilder {
         let l0_m = m * 2;
 
         // Pre-roll random levels for all nodes (deterministic per build).
-        let level_prob = 1.0 / params.scaling_factor as f64;
+        let level_prob = 1.0 / (params.scaling_factor as f64).sqrt();
         let mut levels: Vec<u32> = Vec::with_capacity(n);
         {
             let mut rng = rand::thread_rng();
