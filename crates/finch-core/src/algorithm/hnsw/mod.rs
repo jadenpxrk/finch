@@ -947,10 +947,18 @@ impl HnswBuilder {
         graph.entry_point.store(0, Ordering::Release);
         graph.max_level.store(graph.levels[0] as usize, Ordering::Release);
 
-        // Insert remaining seed nodes sequentially.
+        // Insert remaining seed nodes sequentially, prioritizing higher-level nodes
+        // within the bootstrap window to establish upper routing layers before the
+        // lower-level seed graph fills in.
         {
+            let mut seed_nodes: Vec<usize> = (1..seed_count).collect();
+            seed_nodes.sort_unstable_by(|&a, &b| {
+                graph.levels[b]
+                    .cmp(&graph.levels[a])
+                    .then_with(|| a.cmp(&b))
+            });
             let mut scratch = BuildScratch::new();
-            for node_id in 1..seed_count {
+            for node_id in seed_nodes {
                 par_insert_node(&graph, node_id as u32, &mut scratch);
             }
         }
