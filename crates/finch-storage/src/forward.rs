@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::fs::File;
 
 use arrow::array::*;
@@ -19,6 +19,17 @@ use parquet::arrow::arrow_writer::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use finch_types::{CollectionSchema, DataType, Doc, MetricType, Status, Value, ZResult};
 use crate::arrow_schema::data_type_to_arrow;
+
+const PK_I64_SIDECAR_MAGIC: &[u8; 8] = b"FINPKI64";
+const PK_I64_SIDECAR_HEADER_LEN: usize = 16;
+
+fn pk_i64_sidecar_path(forward_path: &Path) -> std::path::PathBuf {
+    let file_name = forward_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "forward".to_string());
+    forward_path.with_file_name(format!("{}.pk_i64", file_name))
+}
 
 fn is_persisted_dense_vector(dt: DataType) -> bool {
     matches!(
@@ -292,6 +303,7 @@ impl MemoryForwardStore {
         // Replace any existing file (Windows-compatible).
         let _ = std::fs::remove_file(path);
         std::fs::rename(&tmp_path, path).map_err(|e| Status::io_error(e.to_string()))?;
+        self.dump_i64_pk_sidecar(path)?;
 
         if let Ok(dir) = File::open(parent) {
             let _ = dir.sync_all();
@@ -336,11 +348,54 @@ impl MemoryForwardStore {
         // Replace any existing file (Windows-compatible).
         let _ = std::fs::remove_file(path);
         std::fs::rename(&tmp_path, path).map_err(|e| Status::io_error(e.to_string()))?;
+        self.dump_i64_pk_sidecar(path)?;
 
         if let Ok(dir) = File::open(parent) {
             let _ = dir.sync_all();
         }
 
+        Ok(())
+    }
+
+    fn dump_i64_pk_sidecar(&self, forward_path: &Path) -> ZResult<()> {
+        let sidecar_path = pk_i64_sidecar_path(forward_path);
+        let mut parsed_pks: Vec<i64> = Vec::with_capacity(self.pks.len());
+        for pk in &self.pks {
+            match pk.parse::<i64>() {
+                Ok(v) => parsed_pks.push(v),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&sidecar_path);
+                    return Ok(());
+                }
+            }
+        }
+
+        let parent = forward_path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = sidecar_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "forward.pk_i64".to_string());
+        let tmp_path = parent.join(format!("{}.tmp", file_name));
+        let mut file = File::create(&tmp_path).map_err(|e| Status::io_error(e.to_string()))?;
+
+        use std::io::Write;
+        file.write_all(PK_I64_SIDECAR_MAGIC)
+            .map_err(|e| Status::io_error(e.to_string()))?;
+        file.write_all(&(self.doc_ids.len() as u64).to_le_bytes())
+            .map_err(|e| Status::io_error(e.to_string()))?;
+        for &doc_id in &self.doc_ids {
+            file.write_all(&doc_id.to_le_bytes())
+                .map_err(|e| Status::io_error(e.to_string()))?;
+        }
+        for pk in parsed_pks {
+            file.write_all(&pk.to_le_bytes())
+                .map_err(|e| Status::io_error(e.to_string()))?;
+        }
+        let _ = file.sync_all();
+
+        let _ = std::fs::remove_file(&sidecar_path);
+        std::fs::rename(&tmp_path, &sidecar_path)
+            .map_err(|e| Status::io_error(e.to_string()))?;
         Ok(())
     }
 
@@ -857,9 +912,93 @@ struct ParquetBufferedForwardStore {
     cache: std::sync::Mutex<ParquetRowGroupCacheLru>,
 }
 
+struct I64PkSidecar {
+    mmap: Arc<memmap2::Mmap>,
+    len: usize,
+    first_doc_id: u64,
+    contiguous_doc_ids: bool,
+}
+
+impl I64PkSidecar {
+    fn open(forward_path: &Path) -> Option<Self> {
+        let path = pk_i64_sidecar_path(forward_path);
+        let file = File::open(path).ok()?;
+        let mmap = unsafe { memmap2::Mmap::map(&file).ok()? };
+        let raw = mmap.as_ref();
+        if raw.len() < PK_I64_SIDECAR_HEADER_LEN || &raw[..8] != PK_I64_SIDECAR_MAGIC {
+            return None;
+        }
+        let len = u64::from_le_bytes(raw[8..16].try_into().ok()?) as usize;
+        let expected = PK_I64_SIDECAR_HEADER_LEN.checked_add(len.checked_mul(16)?)?;
+        if raw.len() != expected {
+            return None;
+        }
+
+        let first_doc_id = if len == 0 {
+            0
+        } else {
+            let doc_id_bytes = &raw[PK_I64_SIDECAR_HEADER_LEN..PK_I64_SIDECAR_HEADER_LEN + 8];
+            u64::from_le_bytes(doc_id_bytes.try_into().ok()?)
+        };
+        let doc_ids = {
+            let raw = &raw[PK_I64_SIDECAR_HEADER_LEN
+                ..PK_I64_SIDECAR_HEADER_LEN + len * 8];
+            unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u64, len) }
+        };
+        let contiguous_doc_ids = doc_ids
+            .iter()
+            .enumerate()
+            .all(|(idx, &doc_id)| doc_id == first_doc_id.saturating_add(idx as u64));
+
+        Some(I64PkSidecar {
+            mmap: Arc::new(mmap),
+            len,
+            first_doc_id,
+            contiguous_doc_ids,
+        })
+    }
+
+    fn doc_ids(&self) -> &[u64] {
+        let raw = &self.mmap[PK_I64_SIDECAR_HEADER_LEN
+            ..PK_I64_SIDECAR_HEADER_LEN + self.len * 8];
+        unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u64, self.len) }
+    }
+
+    fn pks(&self) -> &[i64] {
+        let start = PK_I64_SIDECAR_HEADER_LEN + self.len * 8;
+        let raw = &self.mmap[start..start + self.len * 8];
+        unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const i64, self.len) }
+    }
+
+    fn get_by_doc_ids(&self, ids: &[u64]) -> Vec<Option<i64>> {
+        let pks = self.pks();
+        if self.contiguous_doc_ids {
+            return ids
+                .iter()
+                .map(|id| {
+                    let idx = id.checked_sub(self.first_doc_id)? as usize;
+                    (idx < self.len).then(|| pks[idx])
+                })
+                .collect();
+        }
+
+        let doc_ids = self.doc_ids();
+        ids.iter()
+            .map(|id| doc_ids.binary_search(id).ok().map(|idx| pks[idx]))
+            .collect()
+    }
+}
+
+struct LazyIpcForwardStore {
+    path: std::path::PathBuf,
+    enable_mmap: bool,
+    inner: OnceLock<Result<Box<ForwardStoreInner>, String>>,
+}
+
 enum ForwardStoreInner {
     InMemory(InMemoryForwardStore),
     ParquetBuffered(ParquetBufferedForwardStore),
+    LazyIpc(LazyIpcForwardStore),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -877,11 +1016,12 @@ pub enum ParquetReadMode {
 pub struct ForwardStoreOpenOptions {
     pub enable_mmap: bool,
     pub parquet_read_mode: ParquetReadMode,
+    pub lazy_ipc: bool,
 }
 
 impl Default for ForwardStoreOpenOptions {
     fn default() -> Self {
-        Self { enable_mmap: true, parquet_read_mode: ParquetReadMode::Buffered }
+        Self { enable_mmap: true, parquet_read_mode: ParquetReadMode::Buffered, lazy_ipc: false }
     }
 }
 
@@ -892,6 +1032,7 @@ impl Default for ForwardStoreOpenOptions {
 ///   loading the full file into memory on open
 pub struct MmapForwardStore {
     inner: ForwardStoreInner,
+    i64_pk_sidecar: Option<I64PkSidecar>,
 }
 
 impl MmapForwardStore {
@@ -907,6 +1048,7 @@ impl MmapForwardStore {
     }
 
     pub fn open_with_options(path: &Path, options: ForwardStoreOpenOptions) -> ZResult<Self> {
+        let i64_pk_sidecar = I64PkSidecar::open(path);
         // Sniff file header for Parquet magic bytes.
         //
         // This allows opening files regardless of extension (including `.tmp`)
@@ -922,7 +1064,34 @@ impl MmapForwardStore {
                 ParquetReadMode::Eager => Self::open_parquet_eager(path),
             };
         }
+        if options.lazy_ipc {
+            return Ok(MmapForwardStore {
+                inner: ForwardStoreInner::LazyIpc(LazyIpcForwardStore {
+                    path: path.to_path_buf(),
+                    enable_mmap: options.enable_mmap,
+                    inner: OnceLock::new(),
+                }),
+                i64_pk_sidecar,
+            });
+        }
         Self::open_ipc(path, options.enable_mmap)
+    }
+
+    fn materialized_inner(&self) -> ZResult<&ForwardStoreInner> {
+        match &self.inner {
+            ForwardStoreInner::LazyIpc(lazy) => {
+                let loaded = lazy.inner.get_or_init(|| {
+                    Self::open_ipc_inner(&lazy.path, lazy.enable_mmap)
+                        .map(Box::new)
+                        .map_err(|e| e.to_string())
+                });
+                match loaded {
+                    Ok(inner) => Ok(inner.as_ref()),
+                    Err(e) => Err(Status::io_error(e.clone())),
+                }
+            }
+            inner => Ok(inner),
+        }
     }
 
     fn compute_batch_ranges(
@@ -953,19 +1122,13 @@ impl MmapForwardStore {
                 batch_doc_id_ranges.push((0, 0));
             } else {
                 let min = id_col.value(0);
-                let mut prev = min;
-                for row in 1..id_col.len() {
-                    let v = id_col.value(row);
-                    if v <= prev {
-                        return Err(Status::io_error(format!(
-                            "forward store __doc_id__ column must be strictly increasing (batch={}, row={})",
-                            batch_idx,
-                            row
-                        )));
-                    }
-                    prev = v;
+                let max = id_col.value(id_col.len() - 1);
+                if max < min {
+                    return Err(Status::io_error(format!(
+                        "forward store __doc_id__ column range is invalid (batch={})",
+                        batch_idx,
+                    )));
                 }
-                let max = prev;
                 if let Some(prev_max) = prev_max_doc_id {
                     if prev_max >= min {
                         return Err(Status::io_error(format!(
@@ -1128,6 +1291,7 @@ impl MmapForwardStore {
                 doc_count,
                 cache: std::sync::Mutex::new(ParquetRowGroupCacheLru::new(PARQUET_ROW_GROUP_CACHE_CAP)),
             }),
+            i64_pk_sidecar: I64PkSidecar::open(path),
         })
     }
 
@@ -1153,10 +1317,18 @@ impl MmapForwardStore {
                 batch_row_offsets,
                 doc_count,
             }),
+            i64_pk_sidecar: I64PkSidecar::open(path),
         })
     }
 
     fn open_ipc(path: &Path, enable_mmap: bool) -> ZResult<Self> {
+        Ok(MmapForwardStore {
+            inner: Self::open_ipc_inner(path, enable_mmap)?,
+            i64_pk_sidecar: I64PkSidecar::open(path),
+        })
+    }
+
+    fn open_ipc_inner(path: &Path, enable_mmap: bool) -> ZResult<ForwardStoreInner> {
         let bytes = if enable_mmap {
             // Zero-copy IPC read:
             // - mmap the IPC file
@@ -1232,22 +1404,21 @@ impl MmapForwardStore {
         let (batch_doc_id_ranges, batch_row_offsets, doc_count) =
             Self::compute_batch_ranges(&batches)?;
 
-        Ok(MmapForwardStore {
-            inner: ForwardStoreInner::InMemory(InMemoryForwardStore {
-                batches,
-                batch_doc_id_ranges,
-                batch_row_offsets,
-                doc_count,
-            }),
-        })
+        Ok(ForwardStoreInner::InMemory(InMemoryForwardStore {
+            batches,
+            batch_doc_id_ranges,
+            batch_row_offsets,
+            doc_count,
+        }))
     }
 
     /// Return the segment-local row index for `doc_id` (0-based), or `None` if
     /// the doc_id is not present in this forward store.
     pub fn row_index_of_doc_id(&self, doc_id: u64) -> Option<u64> {
-        match &self.inner {
+        match self.materialized_inner().ok()? {
             ForwardStoreInner::InMemory(s) => s.row_index_of_doc_id(doc_id),
             ForwardStoreInner::ParquetBuffered(s) => s.row_index_of_doc_id(doc_id),
+            ForwardStoreInner::LazyIpc(_) => None,
         }
     }
 
@@ -1259,9 +1430,10 @@ impl MmapForwardStore {
     where
         F: FnMut(u64, &RecordBatch, usize) -> ZResult<()>,
     {
-        match &self.inner {
+        match self.materialized_inner()? {
             ForwardStoreInner::InMemory(s) => s.scan_rows(f),
             ForwardStoreInner::ParquetBuffered(s) => s.scan_rows(f),
+            ForwardStoreInner::LazyIpc(_) => unreachable!("lazy forward store must materialize"),
         }
     }
 
@@ -1273,9 +1445,10 @@ impl MmapForwardStore {
     where
         F: FnMut(u64, Option<&[u8]>) -> ZResult<()>,
     {
-        match &self.inner {
+        match self.materialized_inner()? {
             ForwardStoreInner::InMemory(s) => s.scan_large_binary_column_rows(col_name, f),
             ForwardStoreInner::ParquetBuffered(s) => s.scan_large_binary_column_rows(col_name, f),
+            ForwardStoreInner::LazyIpc(_) => unreachable!("lazy forward store must materialize"),
         }
     }
 
@@ -1284,16 +1457,18 @@ impl MmapForwardStore {
     /// The Arrow IPC schema is consistent across record batches, so checking
     /// the first batch is sufficient.
     pub fn has_column(&self, name: &str) -> bool {
-        match &self.inner {
-            ForwardStoreInner::InMemory(s) => s.has_column(name),
-            ForwardStoreInner::ParquetBuffered(s) => s.has_column(name),
+        match self.materialized_inner() {
+            Ok(ForwardStoreInner::InMemory(s)) => s.has_column(name),
+            Ok(ForwardStoreInner::ParquetBuffered(s)) => s.has_column(name),
+            Ok(ForwardStoreInner::LazyIpc(_)) | Err(_) => false,
         }
     }
 
     pub fn get_by_doc_ids(&self, ids: &[u64]) -> ZResult<Vec<Option<Doc>>> {
-        match &self.inner {
+        match self.materialized_inner()? {
             ForwardStoreInner::InMemory(s) => s.get_by_doc_ids(ids),
             ForwardStoreInner::ParquetBuffered(s) => s.get_by_doc_ids(ids),
+            ForwardStoreInner::LazyIpc(_) => unreachable!("lazy forward store must materialize"),
         }
     }
 
@@ -1308,13 +1483,14 @@ impl MmapForwardStore {
         metric: MetricType,
         ids: &[u64],
     ) -> ZResult<Vec<Option<f32>>> {
-        match &self.inner {
+        match self.materialized_inner()? {
             ForwardStoreInner::InMemory(s) => {
                 s.compute_dense_distance_by_doc_ids(field, query, metric, ids)
             }
             ForwardStoreInner::ParquetBuffered(s) => {
                 s.compute_dense_distance_by_doc_ids(field, query, metric, ids)
             }
+            ForwardStoreInner::LazyIpc(_) => unreachable!("lazy forward store must materialize"),
         }
     }
 
@@ -1323,9 +1499,22 @@ impl MmapForwardStore {
     /// This avoids extracting scalar/vector fields from Arrow and is much faster
     /// than `get_by_doc_ids()` when callers only need `pk`.
     pub fn get_pks_by_doc_ids(&self, ids: &[u64]) -> ZResult<Vec<Option<String>>> {
-        match &self.inner {
+        match self.materialized_inner()? {
             ForwardStoreInner::InMemory(s) => s.get_pks_by_doc_ids(ids),
             ForwardStoreInner::ParquetBuffered(s) => s.get_pks_by_doc_ids(ids),
+            ForwardStoreInner::LazyIpc(_) => unreachable!("lazy forward store must materialize"),
+        }
+    }
+
+    /// Fetch integer primary keys for each doc_id without allocating strings.
+    pub fn get_i64_pks_by_doc_ids(&self, ids: &[u64]) -> ZResult<Vec<Option<i64>>> {
+        if let Some(sidecar) = &self.i64_pk_sidecar {
+            return Ok(sidecar.get_by_doc_ids(ids));
+        }
+        match self.materialized_inner()? {
+            ForwardStoreInner::InMemory(s) => s.get_i64_pks_by_doc_ids(ids),
+            ForwardStoreInner::ParquetBuffered(s) => s.get_i64_pks_by_doc_ids(ids),
+            ForwardStoreInner::LazyIpc(_) => unreachable!("lazy forward store must materialize"),
         }
     }
 
@@ -1334,9 +1523,18 @@ impl MmapForwardStore {
     /// Used by DDL/index builders to iterate docs without assuming contiguous
     /// ranges.
     pub fn all_doc_ids(&self) -> Vec<u64> {
-        match &self.inner {
-            ForwardStoreInner::InMemory(s) => s.all_doc_ids(),
-            ForwardStoreInner::ParquetBuffered(s) => s.all_doc_ids(),
+        match self.materialized_inner() {
+            Ok(ForwardStoreInner::InMemory(s)) => s.all_doc_ids(),
+            Ok(ForwardStoreInner::ParquetBuffered(s)) => s.all_doc_ids(),
+            Ok(ForwardStoreInner::LazyIpc(_)) | Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self.materialized_inner() {
+            Ok(ForwardStoreInner::InMemory(s)) => s.len(),
+            Ok(ForwardStoreInner::ParquetBuffered(s)) => s.len(),
+            Ok(ForwardStoreInner::LazyIpc(_)) | Err(_) => 0,
         }
     }
 
@@ -1433,12 +1631,6 @@ impl MmapForwardStore {
         doc
     }
 
-    pub fn len(&self) -> usize {
-        match &self.inner {
-            ForwardStoreInner::InMemory(s) => s.len(),
-            ForwardStoreInner::ParquetBuffered(s) => s.len(),
-        }
-    }
 }
 
 fn find_range_index(ranges: &[(u64, u64)], doc_id: u64) -> Option<usize> {
@@ -1650,6 +1842,31 @@ impl InMemoryForwardStore {
                     .and_then(|arr| (!arr.is_null(row)).then(|| arr.value(row).to_string()))
             })
             .collect())
+    }
+
+    fn get_i64_pks_by_doc_ids(&self, ids: &[u64]) -> ZResult<Vec<Option<i64>>> {
+        ids.iter()
+            .map(|&id| {
+                let Some((batch_idx, row)) =
+                    locate_in_batches(&self.batches, &self.batch_doc_id_ranges, id)
+                else {
+                    return Ok(None);
+                };
+                let batch = &self.batches[batch_idx];
+                let Some(arr) = batch
+                    .column_by_name("__pk__")
+                    .and_then(|col| col.as_any().downcast_ref::<StringArray>())
+                else {
+                    return Ok(None);
+                };
+                if arr.is_null(row) {
+                    return Ok(None);
+                }
+                arr.value(row).parse::<i64>().map(Some).map_err(|e| {
+                    Status::invalid_argument(format!("primary key is not an integer: {}", e))
+                })
+            })
+            .collect()
     }
 
     fn all_doc_ids(&self) -> Vec<u64> {
@@ -1915,6 +2132,39 @@ impl ParquetBufferedForwardStore {
                 {
                     out[pos] = Some(pk);
                 }
+            }
+        }
+
+        Ok(out)
+    }
+
+    fn get_i64_pks_by_doc_ids(&self, ids: &[u64]) -> ZResult<Vec<Option<i64>>> {
+        let mut out: Vec<Option<i64>> = vec![None; ids.len()];
+        let mut groups: HashMap<usize, Vec<(usize, u64)>> = HashMap::new();
+
+        for (pos, &id) in ids.iter().enumerate() {
+            if let Some(rg_idx) = self.find_row_group(id) {
+                groups.entry(rg_idx).or_default().push((pos, id));
+            }
+        }
+
+        for (rg_idx, items) in groups {
+            let cache = self.get_or_load_row_group(rg_idx)?;
+            for (pos, id) in items {
+                let Some((batch_idx, row)) = cache.locate(id) else { continue; };
+                let batch = &cache.batches[batch_idx];
+                let Some(arr) = batch
+                    .column_by_name("__pk__")
+                    .and_then(|col| col.as_any().downcast_ref::<StringArray>())
+                else {
+                    continue;
+                };
+                if arr.is_null(row) {
+                    continue;
+                }
+                out[pos] = Some(arr.value(row).parse::<i64>().map_err(|e| {
+                    Status::invalid_argument(format!("primary key is not an integer: {}", e))
+                })?);
             }
         }
 
@@ -2329,12 +2579,20 @@ mod tests {
 
         let buffered = MmapForwardStore::open_with_options(
             &path,
-            ForwardStoreOpenOptions { enable_mmap: true, parquet_read_mode: ParquetReadMode::Buffered },
+            ForwardStoreOpenOptions {
+                enable_mmap: true,
+                parquet_read_mode: ParquetReadMode::Buffered,
+                lazy_ipc: false,
+            },
         )
         .unwrap();
         let eager = MmapForwardStore::open_with_options(
             &path,
-            ForwardStoreOpenOptions { enable_mmap: true, parquet_read_mode: ParquetReadMode::Eager },
+            ForwardStoreOpenOptions {
+                enable_mmap: true,
+                parquet_read_mode: ParquetReadMode::Eager,
+                lazy_ipc: false,
+            },
         )
         .unwrap();
 
@@ -2385,7 +2643,7 @@ mod tests {
             Err(e) => e,
         };
         assert!(
-            err.message.contains("strictly increasing"),
+            err.message.contains("range is invalid"),
             "err={err:?}"
         );
 

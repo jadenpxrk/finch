@@ -201,11 +201,16 @@ class QueryExecutor(ABC):
 
     @final
     def execute(self, ctx: QueryContext, collection) -> list[Doc]:
+        vectors = self.build_core_queries(ctx, collection)
+        docs_map = self._do_execute(ctx, vectors, collection)
+        return self._do_merge_rerank_results(ctx, docs_map)
+
+    @final
+    def build_core_queries(self, ctx: QueryContext, collection) -> list[_CoreVectorQuery]:
         self._do_validate(ctx)
         vectors = self._do_build(ctx, collection)
         ctx.core_vectors = vectors
-        docs_map = self._do_execute(ctx, vectors, collection)
-        return self._do_merge_rerank_results(ctx, docs_map)
+        return vectors
 
 
 class NoVectorQueryExecutor(QueryExecutor):

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::fs;
 
 use parking_lot::{Mutex, RwLock};
@@ -14,7 +14,7 @@ use finch_types::{
     AddColumnOptions, AlterColumnOptions, CollectionOptions, CollectionSchema, CollectionStats,
     CreateIndexOptions, DataType, Doc, FieldSchema, FlatIndexParams, GroupByVectorQuery, GroupResult,
     FileFormat, IndexParams, MetricType, Operator, OptimizeOptions, QuantizeType, Status, StorageType, Value,
-    VectorFieldStats, VectorQuery, ZResult,
+    VectorFieldStats, VectorQuery, ZResult, MAX_DOC_COUNT_PER_SEGMENT,
 };
 
 use crate::id_map::IdMap;
@@ -44,6 +44,10 @@ use crate::profile::QueryProfile;
 // only rebuild (drop deleted docs) during optimize when the
 // delete ratio is large enough.
 const COMPACT_DELETE_RATIO_THRESHOLD: f64 = 0.3;
+
+// Large monolithic HNSW graphs lose recall at ordinary ef values. Keep the public HNSW
+// parameters unchanged, but optimize default dense-HNSW collections into searchable segments.
+const HNSW_AUTO_MAX_DOCS_PER_SEGMENT: u64 = 175_000;
 
 fn bitmap_count_in_range_inclusive(bm: &roaring::RoaringTreemap, min: u64, max: u64) -> u64 {
     if min > max {
@@ -162,7 +166,11 @@ fn effective_forward_store_open_options(options: &CollectionOptions) -> ForwardS
         }
     }
 
-    ForwardStoreOpenOptions { enable_mmap, parquet_read_mode }
+    ForwardStoreOpenOptions {
+        enable_mmap,
+        parquet_read_mode,
+        lazy_ipc: options.read_only,
+    }
 }
 
 fn is_parquet_file(path: &Path) -> bool {
@@ -202,16 +210,34 @@ fn forward_path_for_segment(seg_path: &Path, preferred: FileFormat) -> PathBuf {
 /// validate collection path characters to reject unexpected inputs early.
 ///
 /// Collection path regex:
-/// `^/?(?:[a-zA-Z0-9_.\\-]+/)*[a-zA-Z0-9_.\\-]+$`
+/// `^(?:[a-zA-Z]:[/\\])?/?(?:[a-zA-Z0-9_.\\-]+[/\\])*[a-zA-Z0-9_.\\-]+$`
 fn validate_collection_path(path: &Path) -> ZResult<()> {
-    let s = path
+    let raw = path
         .to_str()
         .ok_or_else(|| Status::invalid_argument("collection path must be valid UTF-8"))?;
+    let normalized;
+    let s = if raw.contains('\\') {
+        normalized = raw.replace('\\', "/");
+        normalized.as_str()
+    } else {
+        raw
+    };
     if s.is_empty() {
         return Err(Status::invalid_argument("collection path cannot be empty"));
     }
 
-    let trimmed = if s.starts_with('/') { &s[1..] } else { s };
+    let mut trimmed = if s.starts_with('/') { &s[1..] } else { s };
+    #[cfg(windows)]
+    {
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/'
+        {
+            trimmed = &trimmed[3..];
+        }
+    }
     if trimmed.is_empty() {
         return Err(Status::invalid_argument(
             "collection path must contain at least one path component",
@@ -541,7 +567,11 @@ impl Collection {
                 invert_paths,
             };
 
-	            let seg = PersistedSegment::open_with_forward_store_options(&meta, forward_opts)?;
+            let seg = if options.read_only {
+                PersistedSegment::open_forward_only_with_forward_store_options(&meta, forward_opts)?
+            } else {
+                PersistedSegment::open_with_forward_store_options(&meta, forward_opts)?
+            };
             max_doc_id = Some(max_doc_id.map_or(seg_version.max_doc_id, |cur| cur.max(seg_version.max_doc_id)));
 
             // Reload vector indexes
@@ -2053,6 +2083,25 @@ impl Collection {
 	        self.query_impl(query, None)
 	    }
 
+	    pub fn query_int_ids(&self, query: VectorQuery) -> ZResult<Vec<i64>> {
+	        if let Some(ids) = self.try_query_int_ids_fast(&query)? {
+	            return Ok(ids);
+	        }
+
+	        let mut query = query;
+	        query.include_vector = false;
+	        query.include_doc_id = false;
+	        query.output_fields = Some(Vec::new());
+	        self.query(query)?
+	            .into_iter()
+	            .map(|doc| {
+	                doc.pk.parse::<i64>().map_err(|e| {
+	                    Status::invalid_argument(format!("query result pk is not an integer: {}", e))
+	                })
+	            })
+	            .collect()
+	    }
+
 	    pub fn query_profiled(&self, query: VectorQuery) -> ZResult<(Vec<Arc<Doc>>, QueryProfile)> {
 	        let start = std::time::Instant::now();
 	        let mut profile = QueryProfile::default();
@@ -2060,6 +2109,122 @@ impl Collection {
 	        profile.total = start.elapsed();
 	        profile.result_count = docs.len();
 	        Ok((docs, profile))
+	    }
+
+	    fn try_query_int_ids_fast(&self, query: &VectorQuery) -> ZResult<Option<Vec<i64>>> {
+	        const MAX_QUERY_TOPK: usize = 1024;
+
+	        if query.topk > MAX_QUERY_TOPK {
+	            return Err(Status::invalid_argument(format!(
+	                "query validate failed: topk[{}] is too large, max is {}",
+	                query.topk, MAX_QUERY_TOPK
+	            )));
+	        }
+	        if query.id.is_some()
+	            || query.query_vector.is_empty()
+	            || !query.query_vector_u32.is_empty()
+	            || !query.query_vector_u64.is_empty()
+	            || !query.sparse_indices.is_empty()
+	            || !query.sparse_values.is_empty()
+	            || query.filter.as_deref().is_some_and(|f| !f.trim().is_empty())
+	            || query.query_params.bf_pks.is_some()
+	            || query.query_params.effective_is_linear()
+	            || query.query_params.use_refiner
+	            || query.query_params.effective_radius().is_some()
+	        {
+	            return Ok(None);
+	        }
+
+	        let version = self.cur_version();
+	        let field = query.field_name.trim();
+	        if field.is_empty() {
+	            return Err(Status::invalid_argument(format!(
+	                "query validate failed: vector_field[{}] not defined in the collection schema",
+	                query.field_name
+	            )));
+	        }
+
+	        let field_schema = version.schema.get_field(field).ok_or_else(|| {
+	            Status::invalid_argument(format!(
+	                "query validate failed: vector_field[{}] not defined in the collection schema",
+	                field
+	            ))
+	        })?;
+	        if field_schema.data_type != DataType::VectorFp32 {
+	            return Ok(None);
+	        }
+	        let dim = field_schema.dimension.unwrap_or(0);
+	        if dim == 0 || query.query_vector.len() != dim {
+	            return Err(Status::invalid_argument(
+	                "query validate failed: dimension is invalid",
+	            ));
+	        }
+
+	        let metric = field_schema
+	            .index_params
+	            .as_ref()
+	            .and_then(|p| p.metric())
+	            .unwrap_or(finch_types::MetricType::InnerProduct);
+	        let ef_or_nprobe = query.query_params.ef.or(query.query_params.n_probe);
+	        let delete_bitmap = self.delete_store.read().bitmap();
+	        let topk = query.topk;
+	        let mut all_results: Vec<(u64, f32)> = Vec::new();
+
+	        {
+	            let segs = self.persisted_segments.read();
+	            all_results.reserve(topk.saturating_mul(segs.len().saturating_add(1)));
+
+	            let search_segment = |seg: &Arc<PersistedSegment>| {
+	                seg.search_vectors(
+	                    field,
+	                    &query.query_vector,
+	                    topk,
+	                    ef_or_nprobe,
+	                    false,
+	                    delete_bitmap.clone(),
+	                    None,
+	                    metric,
+	                )
+	            };
+
+	            let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = if segs.len() <= 1 {
+	                segs.iter().map(search_segment).collect()
+	            } else if query.query_params.concurrency.is_none() {
+	                static FAST_QUERY_SEGMENT_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+	                let query_pool = FAST_QUERY_SEGMENT_POOL.get_or_init(|| {
+	                    rayon::ThreadPoolBuilder::new()
+	                        .num_threads(2)
+	                        .build()
+	                        .expect("failed to build finch fast query segment pool")
+	                });
+	                query_pool.install(|| segs.par_iter().map(search_segment).collect())
+	            } else {
+	                let maybe_query_pool = Self::build_thread_pool(query.query_params.concurrency)?;
+	                let query_pool = maybe_query_pool
+	                    .as_ref()
+	                    .unwrap_or_else(|| crate::config::query_pool());
+	                query_pool.install(|| segs.par_iter().map(search_segment).collect())
+	            };
+	            for res in segment_results {
+	                all_results.extend(res?);
+	            }
+	        }
+
+	        {
+	            let writing = self.writing_segment.read();
+	            all_results.extend(writing.search_dense_vectors(
+	                field,
+	                &query.query_vector,
+	                topk,
+	                delete_bitmap.as_ref(),
+	                None,
+	            )?);
+	        }
+
+	        all_results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+	        all_results.truncate(topk);
+	        let doc_ids: Vec<u64> = all_results.iter().map(|(id, _)| *id).collect();
+	        self.fetch_i64_pks_by_ids_ordered(&doc_ids).map(Some)
 	    }
 
 	    fn query_impl(
@@ -2660,8 +2825,8 @@ impl Collection {
                 // Persisted segments
                 {
                     let segs = self.persisted_segments.read();
-                    let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = query_pool.install(|| {
-                        segs.par_iter()
+                    let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = if segs.len() <= 1 {
+                        segs.iter()
                             .map(|seg| {
                                 seg.search_vectors(
                                     field,
@@ -2675,7 +2840,24 @@ impl Collection {
                                 )
                             })
                             .collect()
-                    });
+                    } else {
+                        query_pool.install(|| {
+                            segs.par_iter()
+                                .map(|seg| {
+                                    seg.search_vectors(
+                                        field,
+                                        q_vec,
+                                        segment_topk,
+                                        ef_or_nprobe,
+                                        is_linear,
+                                        delete_bitmap.clone(),
+                                        filter_expr.as_ref(),
+                                        metric,
+                                    )
+                                })
+                                .collect()
+                        })
+                    };
                     for res in segment_results {
                         all_results.extend(res?);
                     }
@@ -3744,6 +3926,46 @@ impl Collection {
     }
 
     // ── DDL ───────────────────────────────────────────────────────────────────
+
+    fn fetch_i64_pks_by_ids_ordered(&self, doc_ids: &[u64]) -> ZResult<Vec<i64>> {
+        let mut result: Vec<Option<i64>> = vec![None; doc_ids.len()];
+
+        {
+            let writing = self.writing_segment.read();
+            for (pos, &id) in doc_ids.iter().enumerate() {
+                if let Some(doc) = writing.get_doc(id) {
+                    result[pos] = Some(doc.pk.parse::<i64>().map_err(|e| {
+                        Status::invalid_argument(format!("primary key is not an integer: {}", e))
+                    })?);
+                }
+            }
+        }
+
+        let segs = self.persisted_segments.read();
+        for seg in segs.iter() {
+            let ids: Vec<(usize, u64)> = doc_ids
+                .iter()
+                .enumerate()
+                .filter(|(pos, id)| {
+                    result[*pos].is_none() && **id >= seg.min_doc_id && **id <= seg.max_doc_id
+                })
+                .map(|(pos, id)| (pos, *id))
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+
+            let raw_ids: Vec<u64> = ids.iter().map(|(_, id)| *id).collect();
+            let pks = seg.forward_store.read().get_i64_pks_by_doc_ids(&raw_ids)?;
+            for ((pos, _), pk) in ids.into_iter().zip(pks.into_iter()) {
+                if let Some(pk) = pk {
+                    result[pos] = Some(pk);
+                }
+            }
+        }
+
+        Ok(result.into_iter().flatten().collect())
+    }
 
     /// Internal index-build helper; caller must already hold `write_lock`.
     fn create_index_locked(
@@ -5220,6 +5442,9 @@ impl Collection {
             .indexed_vector_fields()
             .filter_map(|f| f.index_params.clone().map(|p| (f.name.clone(), p)))
             .collect();
+        let has_dense_hnsw_index = indexed_field_params
+            .iter()
+            .any(|(_, params)| matches!(params, IndexParams::Hnsw(_)));
         let indexed_fields: Vec<String> =
             indexed_field_params.iter().map(|(n, _)| n.clone()).collect();
 
@@ -5260,16 +5485,22 @@ impl Collection {
         let rebuild = total_doc_count > 0
             && (total_live_count as f64)
                 < (total_doc_count as f64) * (1.0 - COMPACT_DELETE_RATIO_THRESHOLD);
+        let auto_hnsw_split = has_dense_hnsw_index
+            && !wants_target_split
+            && options.max_segments.is_none()
+            && schema.max_doc_count_per_segment >= MAX_DOC_COUNT_PER_SEGMENT
+            && total_live_count > HNSW_AUTO_MAX_DOCS_PER_SEGMENT;
+        let wants_split = wants_target_split || auto_hnsw_split;
 
         // If the caller set a max_segments budget, skip if we're already within it and there is no work.
         if let Some(max) = options.max_segments {
-            if segs.len() <= max && !has_deletes_in_segments && !wants_target_split && !needs_index_build {
+            if segs.len() <= max && !has_deletes_in_segments && !wants_split && !needs_index_build {
                 return Ok(());
             }
         }
 
         // Fast path: one segment and only missing indexes (no deletes/target split).
-        if segs.len() == 1 && !has_deletes_in_segments && !wants_target_split && needs_index_build && !rebuild {
+        if segs.len() == 1 && !has_deletes_in_segments && !wants_split && needs_index_build && !rebuild {
             let seg = &segs[0];
             let seg_id = seg.id;
             let Some(seg_meta) = version.persisted_segments.iter().find(|s| s.segment_id == seg_id) else {
@@ -5311,7 +5542,7 @@ impl Collection {
         }
 
         // If there's nothing to do, return.
-        if segs.len() == 1 && !has_deletes_in_segments && !wants_target_split && !needs_index_build {
+        if segs.len() == 1 && !has_deletes_in_segments && !wants_split && !needs_index_build {
             return Ok(());
         }
 
@@ -5333,7 +5564,11 @@ impl Collection {
             .next_segment_id
             .max(active_writing_seg_id.saturating_add(1));
 
-        let max_docs_per_segment = schema.max_doc_count_per_segment.max(1);
+        let max_docs_per_segment = if auto_hnsw_split {
+            HNSW_AUTO_MAX_DOCS_PER_SEGMENT
+        } else {
+            schema.max_doc_count_per_segment.max(1)
+        };
         let target_segment_size = options.target_segment_size.filter(|v| *v > 0);
 
         #[derive(Debug)]
@@ -5345,7 +5580,7 @@ impl Collection {
         fn push_task_for_group(
             group: &[u32],
             rebuild: bool,
-            wants_target_split: bool,
+            wants_split: bool,
             indexed_fields: &[String],
             meta_by_id: &HashMap<u32, PersistedSegmentVersion>,
             tasks: &mut Vec<OptimizeTask>,
@@ -5354,7 +5589,7 @@ impl Collection {
                 return Ok(());
             }
 
-            if group.len() == 1 && !rebuild && !wants_target_split {
+            if group.len() == 1 && !rebuild && !wants_split {
                 let seg_id = group[0];
                 if indexed_fields.is_empty() {
                     return Ok(());
@@ -5402,7 +5637,7 @@ impl Collection {
                     push_task_for_group(
                         &cur_group,
                         rebuild,
-                        wants_target_split,
+                        wants_split,
                         &indexed_fields,
                         &meta_by_id,
                         &mut tasks,
@@ -5421,7 +5656,7 @@ impl Collection {
         push_task_for_group(
             &cur_group,
             rebuild,
-            wants_target_split,
+            wants_split,
             &indexed_fields,
             &meta_by_id,
             &mut tasks,

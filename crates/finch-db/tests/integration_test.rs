@@ -370,6 +370,20 @@ fn test_collection_path_validation_matches_reference() {
     let col = Collection::create_and_open(&good, schema, CollectionOptions::default()).unwrap();
     drop(col);
 
+    #[cfg(windows)]
+    {
+        let good_backslash = std::path::PathBuf::from(format!("{}\\ok_backslash", base.display()));
+        let schema = CollectionSchema::new("test")
+            .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4));
+        let col = Collection::create_and_open(
+            &good_backslash,
+            schema,
+            CollectionOptions::default(),
+        )
+        .unwrap();
+        drop(col);
+    }
+
     let bad = base.join("bad dir"); // contains space
     let schema = CollectionSchema::new("test")
         .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4));

@@ -376,6 +376,25 @@ class Collection:
         )
         return self._querier.execute(ctx, self)
 
+    def query_ids(
+        self,
+        vectors: Optional[Union[VectorQuery, list[VectorQuery]]] = None,
+        *,
+        topk: int = 10,
+        filter: Optional[str] = None,
+    ) -> list[int]:
+        ctx = QueryContext(
+            topk=topk,
+            filter=filter,
+            queries=[vectors] if isinstance(vectors, VectorQuery) else (vectors or []),
+            include_vector=False,
+            output_fields=[],
+        )
+        core_vectors = self._querier.build_core_queries(ctx, self)
+        if len(core_vectors) != 1:
+            raise ValueError("query_ids requires exactly one vector query")
+        return self._obj.query_ids(core_vectors[0])
+
     def query_sql(self, sql: str) -> list[Doc]:
         """Execute a SQL SELECT statement.
 

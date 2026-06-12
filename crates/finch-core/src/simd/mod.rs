@@ -49,8 +49,8 @@ fn resolve_ip() -> DistFn {
     fn avx2(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::avx2::ip_f32(a, b) } }
     fn sse4(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::sse4::ip_f32(a, b) } }
 
-    if is_x86_feature_detected!("avx512f") { return avx512; }
     if is_x86_feature_detected!("avx2")    { return avx2; }
+    if is_x86_feature_detected!("avx512f") { return avx512; }
     if is_x86_feature_detected!("sse4.1")  { return sse4; }
     scalar::ip_f32_scalar
 }
@@ -76,8 +76,8 @@ fn resolve_l2_scatter() -> ScatterFn {
 
 #[cfg(target_arch = "x86_64")]
 fn resolve_ip_scatter() -> ScatterFn {
-    if is_x86_feature_detected!("avx512f") { return x86::avx512::ip_scatter_f32; }
     if is_x86_feature_detected!("avx2")    { return x86::avx2::ip_scatter_f32; }
+    if is_x86_feature_detected!("avx512f") { return x86::avx512::ip_scatter_f32; }
     scalar::ip_scatter_f32_scalar
 }
 

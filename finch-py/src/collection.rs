@@ -104,6 +104,12 @@ impl PyCollection {
         Ok(results.into_iter().map(|doc| PyDoc { inner: (*doc).clone() }).collect())
     }
 
+    fn query_ids(&self, py: Python<'_>, query: &PyVectorQuery) -> PyResult<Vec<i64>> {
+        let inner = self.inner_arc()?.clone();
+        let q = query.inner.clone();
+        py.allow_threads(|| inner.query_int_ids(q)).map_err(to_py_err)
+    }
+
     fn query_sql(&self, py: Python<'_>, sql: &str) -> PyResult<Vec<PyDoc>> {
         let inner = self.inner_arc()?.clone();
         let sql = sql.to_string();

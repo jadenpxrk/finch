@@ -1005,8 +1005,12 @@ impl PersistedSegment {
                         index.search(query, topk, ef_or_nprobe, Some(&filter))
                     }
                 } else {
-                    let filter = DeletedDocFilter::new(delete_bitmap, None);
-                    index.search(query, topk, ef_or_nprobe, Some(&filter))
+                    if delete_bitmap.is_empty() {
+                        index.search(query, topk, ef_or_nprobe, None)
+                    } else {
+                        let filter = DeletedDocFilter::new(delete_bitmap, None);
+                        index.search(query, topk, ef_or_nprobe, Some(&filter))
+                    }
                 }
             }
             None => {
@@ -1098,8 +1102,12 @@ impl PersistedSegment {
                         index.search(query, topk, Some(&filter))
                     }
                 } else {
-                    let filter = DeletedDocFilter::new(delete_bitmap, None);
-                    index.search(query, topk, Some(&filter))
+                    if delete_bitmap.is_empty() {
+                        index.search(query, topk, None)
+                    } else {
+                        let filter = DeletedDocFilter::new(delete_bitmap, None);
+                        index.search(query, topk, Some(&filter))
+                    }
                 }
             }
             _ => self.search_binary_u32_brute_force(field, query, topk, delete_bitmap, filter_expr),
@@ -1186,8 +1194,12 @@ impl PersistedSegment {
                         index.search(query, topk, Some(&filter))
                     }
                 } else {
-                    let filter = DeletedDocFilter::new(delete_bitmap, None);
-                    index.search(query, topk, Some(&filter))
+                    if delete_bitmap.is_empty() {
+                        index.search(query, topk, None)
+                    } else {
+                        let filter = DeletedDocFilter::new(delete_bitmap, None);
+                        index.search(query, topk, Some(&filter))
+                    }
                 }
             }
             _ => self.search_binary_u64_brute_force(field, query, topk, delete_bitmap, filter_expr),
@@ -1395,8 +1407,12 @@ impl PersistedSegment {
                         index.search_sparse(query, topk, ef_or_nprobe, Some(&filter))
                     }
                 } else {
-                    let filter = DeletedDocFilter::new(delete_bitmap, None);
-                    index.search_sparse(query, topk, ef_or_nprobe, Some(&filter))
+                    if delete_bitmap.is_empty() {
+                        index.search_sparse(query, topk, ef_or_nprobe, None)
+                    } else {
+                        let filter = DeletedDocFilter::new(delete_bitmap, None);
+                        index.search_sparse(query, topk, ef_or_nprobe, Some(&filter))
+                    }
                 }
             }
             None => {

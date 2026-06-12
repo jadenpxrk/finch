@@ -2,7 +2,10 @@
 
 use std::cell::RefCell;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    OnceLock,
+};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use parking_lot::Mutex;
 use rand::Rng;
@@ -25,8 +28,186 @@ const SEG_KEYS: &str = "HNSW_KEYS";
 const SEG_VECTORS: &str = "HNSW_VECTORS";
 const SEG_L0_NEIGHBORS: &str = "HNSW_L0_NEIGHBORS";
 const SEG_UPPER_NEIGHBORS: &str = "HNSW_UPPER_NEIGHBORS";
+const SEG_UPPER_INDEX: &str = "HNSW_UPPER_INDEX";
 const SEG_META: &str = "HNSW_META";
 const SEG_LEVELS: &str = "HNSW_LEVELS";
+
+#[inline]
+fn random_level_with_scaling<R: Rng + ?Sized>(rng: &mut R, scaling_factor: usize) -> usize {
+    // Match Qdrant's HNSW level distribution:
+    // level = round(-ln(U) / ln(M)).
+    //
+    // This keeps the first upper layer at about 1/sqrt(M) of points while
+    // thinning higher layers much more aggressively than a repeated Bernoulli
+    // sampler. With M=16 that means P(level >= 2) is ~1/64 rather than 1/16,
+    // which avoids overpopulated upper routing layers.
+    let level_factor = 1.0 / (scaling_factor.max(2) as f64).ln();
+    let sample = rng.gen::<f64>().max(f64::MIN_POSITIVE);
+    ((-sample.ln() * level_factor).round() as usize).min(32)
+}
+
+#[inline]
+fn simple_neighbor_select_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FINCH_HNSW_SIMPLE_SELECT").is_some())
+}
+
+#[inline]
+fn keep_pruned_connections_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FINCH_HNSW_NO_KEEP_PRUNED").is_none())
+}
+
+#[inline]
+fn l0_refinement_candidate_cap() -> Option<usize> {
+    static CAP: OnceLock<Option<usize>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("FINCH_HNSW_REFINE_L0")
+            .ok()
+            .map(|value| value.parse::<usize>().unwrap_or(256).max(1))
+    })
+}
+
+#[inline]
+fn upper_layer_beam_width() -> Option<usize> {
+    static WIDTH: OnceLock<Option<usize>> = OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        std::env::var("FINCH_HNSW_UPPER_EF")
+            .ok()
+            .map(|value| value.parse::<usize>().unwrap_or(16).max(1))
+    })
+}
+
+#[inline]
+fn prune_alpha() -> f32 {
+    static ALPHA: OnceLock<f32> = OnceLock::new();
+    *ALPHA.get_or_init(|| {
+        std::env::var("FINCH_HNSW_PRUNE_ALPHA")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(1.0)
+    })
+}
+
+#[inline]
+fn should_prune_neighbor(dist_between: f32, dist_to_query: f32) -> bool {
+    dist_between * prune_alpha() < dist_to_query
+}
+
+#[inline]
+fn l0_seed_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("FINCH_HNSW_L0_SEEDS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(24)
+    })
+}
+
+#[inline]
+fn qdrant_backlink_heuristic_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FINCH_HNSW_QDRANT_BACKLINK").is_some())
+}
+
+fn select_backlink_preserving_existing_order<F>(
+    existing: &[(f32, u32)],
+    new_item: (f32, u32),
+    m: usize,
+    out: &mut Vec<u32>,
+    out_is_new: &mut Vec<bool>,
+    mut distance_between: F,
+)
+where
+    F: FnMut(u32, u32) -> f32,
+{
+    #[inline]
+    fn try_push<F>(
+        cand_dist: f32,
+        cand: u32,
+        cand_is_new: bool,
+        out: &mut Vec<u32>,
+        out_is_new: &mut Vec<bool>,
+        distance_between: &mut F,
+    )
+    where
+        F: FnMut(u32, u32) -> f32,
+    {
+        for (idx, &selected) in out.iter().enumerate() {
+            // Existing links have already passed the heuristic in a previous
+            // backlink update. Match Qdrant's incremental path by preserving
+            // that old-old relationship and only testing pairs involving the
+            // candidate new link.
+            if !cand_is_new && !out_is_new[idx] {
+                continue;
+            }
+            if should_prune_neighbor(distance_between(cand, selected), cand_dist) {
+                return;
+            }
+        }
+        out.push(cand);
+        out_is_new.push(cand_is_new);
+    }
+
+    out.clear();
+    out_is_new.clear();
+    out.reserve(m);
+    out_is_new.reserve(m);
+
+    let (new_dist, new_node) = new_item;
+    let mut inserted_new = false;
+    for &(old_dist, old_node) in existing {
+        if !inserted_new && new_dist < old_dist {
+            try_push(new_dist, new_node, true, out, out_is_new, &mut distance_between);
+            inserted_new = true;
+            if out.len() >= m {
+                return;
+            }
+        }
+        try_push(old_dist, old_node, false, out, out_is_new, &mut distance_between);
+        if out.len() >= m {
+            return;
+        }
+    }
+
+    if !inserted_new && out.len() < m {
+        try_push(new_dist, new_node, true, out, out_is_new, &mut distance_between);
+    }
+}
+
+#[inline]
+fn hnsw_distance(metric_type: MetricType, a: &[f32], b: &[f32]) -> f32 {
+    match metric_type {
+        MetricType::InnerProduct => -simd::ip_f32(a, b),
+        MetricType::Cosine => 1.0 - simd::ip_f32(a, b),
+        MetricType::MipsL2 => simd::mips_l2_f32(a, b),
+        MetricType::L2 | MetricType::Undefined | MetricType::Hamming => simd::l2_f32(a, b),
+    }
+}
+
+#[inline]
+fn vec_slice_raw(vectors: &[f32], vec_stride_floats: usize, dim: usize, node_id: u32) -> &[f32] {
+    let start = (node_id as usize) * vec_stride_floats;
+    &vectors[start..start + dim]
+}
+
+#[inline]
+fn hnsw_heuristic_distance(
+    metric_type: MetricType,
+    heuristic_dim: usize,
+    dim: usize,
+    a: &[f32],
+    b: &[f32],
+) -> f32 {
+    if heuristic_dim >= dim {
+        hnsw_distance(metric_type, a, b)
+    } else {
+        hnsw_distance(metric_type, &a[..heuristic_dim], &b[..heuristic_dim])
+    }
+}
 
 /// Ordered pair for BinaryHeap (max-heap by distance)
 #[derive(PartialEq)]
@@ -98,15 +279,22 @@ impl VisitedList {
     }
 
     #[inline]
-    fn contains(&self, node: u32) -> bool {
-        self.stamps.get(node as usize).map_or(false, |&s| s == self.generation)
-    }
-
-    #[inline]
     fn insert(&mut self, node: u32) {
         if let Some(s) = self.stamps.get_mut(node as usize) {
             *s = self.generation;
         }
+    }
+
+    #[inline]
+    fn insert_if_absent(&mut self, node: u32) -> bool {
+        let Some(s) = self.stamps.get_mut(node as usize) else {
+            return false;
+        };
+        if *s == self.generation {
+            return false;
+        }
+        *s = self.generation;
+        true
     }
 }
 
@@ -127,6 +315,8 @@ struct SearchScratch {
     dist_buf: Vec<f32>,
     /// Reusable top-k heap for final filtered result collection.
     topk_heap: TopkHeap,
+    /// Entry candidates for optional multi-seed level-0 search.
+    entry_seeds: Vec<u32>,
 }
 
 impl SearchScratch {
@@ -139,11 +329,12 @@ impl SearchScratch {
             ptr_buf: Vec::new(),
             dist_buf: Vec::new(),
             topk_heap: TopkHeap::new(0),
+            entry_seeds: Vec::new(),
         }
     }
 
     #[inline]
-    fn reset(&mut self, ef: usize) {
+    fn reset(&mut self, _ef: usize) {
         self.candidates.clear();
         self.results.clear();
         self.out.clear();
@@ -176,6 +367,7 @@ pub struct HnswBuilder {
     // Scratch space to avoid per-backlink allocations during pruning.
     backlink_scored: Vec<(f32, u32)>,
     backlink_selected: Vec<u32>,
+    backlink_selected_is_new: Vec<bool>,
 }
 
 struct UpperLevelNeighbors {
@@ -222,6 +414,7 @@ impl HnswBuilder {
             beam_out: Vec::new(),
             backlink_scored: Vec::new(),
             backlink_selected: Vec::new(),
+            backlink_selected_is_new: Vec::new(),
         }
     }
 
@@ -242,12 +435,7 @@ impl HnswBuilder {
     /// Assign a random level to a new node
     fn random_level(&self) -> usize {
         let mut rng = rand::thread_rng();
-        let mut level = 0;
-        let level_prob = 1.0 / (self.params.scaling_factor as f64).sqrt();
-        while rng.gen::<f64>() < level_prob && level < 32 {
-            level += 1;
-        }
-        level
+        random_level_with_scaling(&mut rng, self.params.scaling_factor)
     }
 
     #[inline]
@@ -459,10 +647,9 @@ impl HnswBuilder {
                     }
                 };
                 for &nb in neighbors {
-                    if nb == u32::MAX || visited.contains(nb) {
+                    if nb == u32::MAX || !visited.insert_if_absent(nb) {
                         continue;
                     }
-                    visited.insert(nb);
                     let nb_dist = self.distance(query, self.vec_slice(&self.vectors, nb));
 
                     let worst = self
@@ -511,7 +698,7 @@ impl HnswBuilder {
             let mut ok = true;
             for &s in selected.iter() {
                 let d = dist_between(cand, s);
-                if d < dist_to_query {
+                if should_prune_neighbor(d, dist_to_query) {
                     ok = false;
                     break;
                 }
@@ -539,6 +726,18 @@ impl HnswBuilder {
         // comparable.
         let vecs = &self.vectors;
         out.reserve(m);
+        if simple_neighbor_select_enabled() {
+            for &(_, cand) in candidates.iter() {
+                if cand == u32::MAX {
+                    continue;
+                }
+                out.push(cand);
+                if out.len() >= m {
+                    break;
+                }
+            }
+            return;
+        }
         let mut pruned: Vec<usize> = Vec::new();
         for (idx, &(_, cand)) in candidates.iter().enumerate() {
             if cand == u32::MAX {
@@ -551,7 +750,7 @@ impl HnswBuilder {
             for &s in out.iter() {
                 let s_vec = self.vec_slice(vecs, s);
                 let d = self.heuristic_distance(cand_vec, s_vec);
-                if d < dist_to_query {
+                if should_prune_neighbor(d, dist_to_query) {
                     ok = false;
                     break;
                 }
@@ -566,7 +765,7 @@ impl HnswBuilder {
             }
         }
         // keepPrunedConnections backfill.
-        if out.len() < m {
+        if keep_pruned_connections_enabled() && out.len() < m {
             for &idx in &pruned {
                 let (_, cand) = candidates[idx];
                 if cand != u32::MAX {
@@ -614,22 +813,46 @@ impl HnswBuilder {
             }
             // Candidate new node.
             let d_new = self.heuristic_distance(node_vec, self.vec_slice(vecs, new_node));
-            self.backlink_scored.push((d_new, new_node));
-
-            self.backlink_scored
-                .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
             self.backlink_selected.clear();
-            select_neighbors_precomputed_into(
-                self.metric_type,
-                &self.vectors,
-                self.vec_stride_floats,
-                self.dim,
-                self.heuristic_dim,
-                &self.backlink_scored,
-                max_m,
-                &mut self.backlink_selected,
-            );
+            if qdrant_backlink_heuristic_enabled() {
+                let metric_type = self.metric_type;
+                let vec_stride_floats = self.vec_stride_floats;
+                let dim = self.dim;
+                let heuristic_dim = self.heuristic_dim;
+                let vectors = &self.vectors;
+                select_backlink_preserving_existing_order(
+                    &self.backlink_scored,
+                    (d_new, new_node),
+                    max_m,
+                    &mut self.backlink_selected,
+                    &mut self.backlink_selected_is_new,
+                    |a, b| {
+                        hnsw_heuristic_distance(
+                            metric_type,
+                            heuristic_dim,
+                            dim,
+                            vec_slice_raw(vectors, vec_stride_floats, dim, a),
+                            vec_slice_raw(vectors, vec_stride_floats, dim, b),
+                        )
+                    },
+                );
+            } else {
+                self.backlink_scored.push((d_new, new_node));
+                self.backlink_scored
+                    .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+                select_neighbors_precomputed_into(
+                    self.metric_type,
+                    &self.vectors,
+                    self.vec_stride_floats,
+                    self.dim,
+                    self.heuristic_dim,
+                    &self.backlink_scored,
+                    max_m,
+                    &mut self.backlink_selected,
+                );
+            }
 
             {
                 let slot = &mut self.l0_neighbors[start..start + l0_m];
@@ -683,22 +906,46 @@ impl HnswBuilder {
             self.backlink_scored.push((d, nb));
         }
         let d_new = self.heuristic_distance(node_vec, self.vec_slice(vecs, new_node));
-        self.backlink_scored.push((d_new, new_node));
-
-        self.backlink_scored
-            .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
         self.backlink_selected.clear();
-        select_neighbors_precomputed_into(
-            self.metric_type,
-            &self.vectors,
-            self.vec_stride_floats,
-            self.dim,
-            self.heuristic_dim,
-            &self.backlink_scored,
-            max_m,
-            &mut self.backlink_selected,
-        );
+        if qdrant_backlink_heuristic_enabled() {
+            let metric_type = self.metric_type;
+            let vec_stride_floats = self.vec_stride_floats;
+            let dim = self.dim;
+            let heuristic_dim = self.heuristic_dim;
+            let vectors = &self.vectors;
+            select_backlink_preserving_existing_order(
+                &self.backlink_scored,
+                (d_new, new_node),
+                max_m,
+                &mut self.backlink_selected,
+                &mut self.backlink_selected_is_new,
+                |a, b| {
+                    hnsw_heuristic_distance(
+                        metric_type,
+                        heuristic_dim,
+                        dim,
+                        vec_slice_raw(vectors, vec_stride_floats, dim, a),
+                        vec_slice_raw(vectors, vec_stride_floats, dim, b),
+                    )
+                },
+            );
+        } else {
+            self.backlink_scored.push((d_new, new_node));
+            self.backlink_scored
+                .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            select_neighbors_precomputed_into(
+                self.metric_type,
+                &self.vectors,
+                self.vec_stride_floats,
+                self.dim,
+                self.heuristic_dim,
+                &self.backlink_scored,
+                max_m,
+                &mut self.backlink_selected,
+            );
+        }
 
         {
             let slot = &mut self.upper_neighbors[lv_idx].neighbors[slot_range];
@@ -734,6 +981,80 @@ impl HnswBuilder {
             let slot = &mut self.upper_neighbors[lv_idx].neighbors[off..off + m];
             slot.iter_mut().for_each(|x| *x = u32::MAX);
             for (i, &nb) in neighbors.iter().enumerate().take(m) {
+                slot[i] = nb;
+            }
+        }
+    }
+
+    fn refine_l0_neighbors(&mut self) {
+        let Some(candidate_cap) = l0_refinement_candidate_cap() else {
+            return;
+        };
+        let n = self.keys.len();
+        if n <= 1 {
+            return;
+        }
+        let l0_m = self.params.m * 2;
+        let original = self.l0_neighbors.clone();
+        let mut candidates: Vec<u32> = Vec::with_capacity(candidate_cap.min(l0_m * l0_m));
+        let mut scored: Vec<(f32, u32)> = Vec::with_capacity(candidate_cap.min(l0_m * l0_m));
+        let mut selected: Vec<u32> = Vec::with_capacity(l0_m);
+
+        for node in 0..n {
+            let node_id = node as u32;
+            candidates.clear();
+            let base = node * l0_m;
+
+            for &nb in &original[base..base + l0_m] {
+                if nb != u32::MAX && nb != node_id && !candidates.contains(&nb) {
+                    candidates.push(nb);
+                }
+            }
+
+            let direct_len = candidates.len();
+            for i in 0..direct_len {
+                if candidates.len() >= candidate_cap {
+                    break;
+                }
+                let nb = candidates[i] as usize;
+                let nb_base = nb * l0_m;
+                for &hop2 in &original[nb_base..nb_base + l0_m] {
+                    if hop2 == u32::MAX || hop2 == node_id || candidates.contains(&hop2) {
+                        continue;
+                    }
+                    candidates.push(hop2);
+                    if candidates.len() >= candidate_cap {
+                        break;
+                    }
+                }
+            }
+
+            let node_vec = self.vec_slice(&self.vectors, node_id);
+            scored.clear();
+            for &cand in &candidates {
+                let d = self.heuristic_distance(node_vec, self.vec_slice(&self.vectors, cand));
+                scored.push((d, cand));
+            }
+            scored.sort_unstable_by(|a, b| {
+                a.0.partial_cmp(&b.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            selected.clear();
+            select_neighbors_precomputed_into(
+                self.metric_type,
+                &self.vectors,
+                self.vec_stride_floats,
+                self.dim,
+                self.heuristic_dim,
+                &scored,
+                l0_m,
+                &mut selected,
+            );
+
+            let slot = &mut self.l0_neighbors[base..base + l0_m];
+            slot.fill(u32::MAX);
+            for (i, &nb) in selected.iter().enumerate().take(l0_m) {
                 slot[i] = nb;
             }
         }
@@ -787,16 +1108,22 @@ impl HnswBuilder {
         // Write upper neighbors (variable length per level)
         let max_level = self.max_level;
         let mut upper_buf: Vec<u8> = Vec::new();
+        let mut upper_idx_buf: Vec<u8> = Vec::new();
         upper_buf.write_u32::<LittleEndian>(max_level as u32).unwrap();
+        upper_idx_buf.write_u32::<LittleEndian>(max_level as u32).unwrap();
         for lv_idx in 0..upper.len() {
             upper_buf.write_u32::<LittleEndian>(upper[lv_idx].offsets.len() as u32).unwrap();
+            upper_idx_buf.write_u32::<LittleEndian>(upper[lv_idx].offsets.len() as u32).unwrap();
+            upper_idx_buf.write_u32::<LittleEndian>(self.params.m as u32).unwrap();
             for node in 0..upper[lv_idx].offsets.len() {
                 let off = upper[lv_idx].offsets[node];
                 if off == u32::MAX {
                     upper_buf.write_u32::<LittleEndian>(0).unwrap();
+                    upper_idx_buf.write_u32::<LittleEndian>(u32::MAX).unwrap();
                     continue;
                 }
                 upper_buf.write_u32::<LittleEndian>(self.params.m as u32).unwrap();
+                upper_idx_buf.write_u32::<LittleEndian>(upper_buf.len() as u32).unwrap();
                 let off = off as usize;
                 for &nb in upper[lv_idx].neighbors[off..off + self.params.m].iter() {
                     upper_buf.write_u32::<LittleEndian>(nb).unwrap();
@@ -804,6 +1131,7 @@ impl HnswBuilder {
             }
         }
         storage.write_segment(SEG_UPPER_NEIGHBORS, &upper_buf)?;
+        storage.write_segment(SEG_UPPER_INDEX, &upper_idx_buf)?;
 
         // Write meta
         let ep = self.entry_point;
@@ -853,6 +1181,7 @@ impl HnswBuilder {
             for i in 0..n {
                 builder.add(keys[i], &vectors[i * dim..(i + 1) * dim])?;
             }
+            builder.refine_l0_neighbors();
             return Ok(builder);
         }
 
@@ -869,16 +1198,11 @@ impl HnswBuilder {
         let l0_m = m * 2;
 
         // Pre-roll random levels for all nodes (deterministic per build).
-        let level_prob = 1.0 / (params.scaling_factor as f64).sqrt();
         let mut levels: Vec<u32> = Vec::with_capacity(n);
         {
             let mut rng = rand::thread_rng();
             for _ in 0..n {
-                let mut level = 0u32;
-                while rng.gen::<f64>() < level_prob && level < 32 {
-                    level += 1;
-                }
-                levels.push(level);
+                levels.push(random_level_with_scaling(&mut rng, params.scaling_factor) as u32);
             }
         }
         let global_max_level = levels.iter().copied().max().unwrap_or(0) as usize;
@@ -929,8 +1253,10 @@ impl HnswBuilder {
             l0_neighbors: l0_neighbors.into_iter().map(|v| AtomicU32::new(v)).collect(),
             l0_locks: (0..n).map(|_| Mutex::new(())).collect(),
             upper_neighbors,
+            ready: (0..n).map(|_| AtomicBool::new(false)).collect(),
             entry_point: AtomicU32::new(u32::MAX),
             max_level: AtomicUsize::new(0),
+            promotion_lock: Mutex::new(()),
             dim,
             vec_stride_floats,
             heuristic_dim,
@@ -940,39 +1266,29 @@ impl HnswBuilder {
             metric_type,
         };
 
-        // Sequential seed phase: insert the first batch to bootstrap the graph.
-        let seed_count = if n <= 2000 { n } else { (n / 100).max(1000).min(n) };
+        // Sequential seed phase: insert the first few points to bootstrap the graph.
+        // Qdrant uses a small fixed single-threaded prefix in release builds to
+        // avoid disconnected components, then lets the remaining points build in
+        // their natural iteration order. Keeping insertion order stable matters:
+        // level-sorting the whole build over-emphasizes upper-layer points early
+        // and changes the bottom-layer graph shape under the same HNSW params.
+        let seed_count = n.min(256);
 
         // Insert first node.
         graph.entry_point.store(0, Ordering::Release);
         graph.max_level.store(graph.levels[0] as usize, Ordering::Release);
+        graph.ready[0].store(true, Ordering::Release);
 
-        // Insert remaining seed nodes sequentially, prioritizing higher-level nodes
-        // within the bootstrap window to establish upper routing layers before the
-        // lower-level seed graph fills in.
         {
-            let mut seed_nodes: Vec<usize> = (1..seed_count).collect();
-            seed_nodes.sort_unstable_by(|&a, &b| {
-                graph.levels[b]
-                    .cmp(&graph.levels[a])
-                    .then_with(|| a.cmp(&b))
-            });
             let mut scratch = BuildScratch::new();
-            for node_id in seed_nodes {
+            for node_id in 1..seed_count {
                 par_insert_node(&graph, node_id as u32, &mut scratch);
             }
         }
 
         // Parallel phase.
         if seed_count < n {
-            // Insert higher-level nodes earlier so the parallel phase starts from a stronger
-            // long-range routing scaffold, while still preserving broad concurrency.
-            let mut parallel_nodes: Vec<u32> = (seed_count as u32..n as u32).collect();
-            parallel_nodes.sort_unstable_by(|&a, &b| {
-                graph.levels[b as usize]
-                    .cmp(&graph.levels[a as usize])
-                    .then_with(|| a.cmp(&b))
-            });
+            let parallel_nodes: Vec<u32> = (seed_count as u32..n as u32).collect();
 
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(concurrency)
@@ -998,7 +1314,7 @@ impl HnswBuilder {
             }
         }).collect();
 
-        Ok(HnswBuilder {
+        let mut builder = HnswBuilder {
             params,
             dim,
             heuristic_dim,
@@ -1018,7 +1334,10 @@ impl HnswBuilder {
             beam_out: Vec::new(),
             backlink_scored: Vec::new(),
             backlink_selected: Vec::new(),
-        })
+            backlink_selected_is_new: Vec::new(),
+        };
+        builder.refine_l0_neighbors();
+        Ok(builder)
     }
 }
 
@@ -1034,6 +1353,7 @@ struct BuildScratch {
     visited: VisitedList,
     backlink_scored: Vec<(f32, u32)>,
     backlink_selected: Vec<u32>,
+    backlink_selected_is_new: Vec<bool>,
     selected: Vec<u32>,
     unvisited: Vec<u32>,
 }
@@ -1047,6 +1367,7 @@ impl BuildScratch {
             visited: VisitedList::new(),
             backlink_scored: Vec::new(),
             backlink_selected: Vec::new(),
+            backlink_selected_is_new: Vec::new(),
             selected: Vec::new(),
             unvisited: Vec::new(),
         }
@@ -1072,8 +1393,10 @@ struct SharedGraph {
     l0_neighbors: Vec<AtomicU32>,
     l0_locks: Vec<Mutex<()>>,
     upper_neighbors: Vec<SharedUpperLevel>,
+    ready: Vec<AtomicBool>,
     entry_point: AtomicU32,
     max_level: AtomicUsize,
+    promotion_lock: Mutex<()>,
     // Immutable params
     dim: usize,
     vec_stride_floats: usize,
@@ -1129,6 +1452,13 @@ impl SharedGraph {
         self.keys.len()
     }
 
+    #[inline]
+    fn is_ready(&self, node: u32) -> bool {
+        self.ready
+            .get(node as usize)
+            .is_some_and(|ready| ready.load(Ordering::Acquire))
+    }
+
     /// Read L0 neighbors for a node (relaxed atomic loads — may see partial updates from
     /// concurrent writers, but each individual u32 is always valid).
     fn read_l0_neighbors(&self, node: u32, buf: &mut Vec<u32>) {
@@ -1136,7 +1466,9 @@ impl SharedGraph {
         let start = (node as usize) * self.l0_m;
         for i in 0..self.l0_m {
             let v = self.l0_neighbors[start + i].load(Ordering::Relaxed);
-            buf.push(v);
+            if v != u32::MAX && self.is_ready(v) {
+                buf.push(v);
+            }
         }
     }
 
@@ -1151,7 +1483,9 @@ impl SharedGraph {
         let off = off as usize;
         for i in 0..self.m {
             let v = ul.neighbors[off + i].load(Ordering::Relaxed);
-            buf.push(v);
+            if v != u32::MAX && self.is_ready(v) {
+                buf.push(v);
+            }
         }
     }
 
@@ -1258,41 +1592,21 @@ fn par_insert_node(graph: &SharedGraph, node_id: u32, scratch: &mut BuildScratch
     }
 
     // Publish reverse links only after the new node has all of its levels connected.
-    // If this node is going to become the new entry point, publish that promotion as
-    // soon as its dense L0 backlinks are in place, rather than waiting for all upper
-    // backlink publication. That keeps partial-node visibility control from the low-to-high
-    // scheme while letting concurrent inserts start routing from a fully grounded base layer.
-    let mut promoted = false;
     for (lv, max_m, selected) in pending_backlinks.into_iter().rev() {
         for nb in selected {
             if nb == u32::MAX { continue; }
             par_add_backlink(graph, nb, lv, node_id, max_m, scratch);
         }
-        if !promoted && lv == 0 && level > current_max_level {
-            loop {
-                let cur = graph.max_level.load(Ordering::Acquire);
-                if level <= cur { break; }
-                graph.entry_point.store(node_id, Ordering::Release);
-                match graph.max_level.compare_exchange_weak(cur, level, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => {
-                        promoted = true;
-                        break;
-                    }
-                    Err(_) => continue,
-                }
-            }
-        }
     }
 
-    if !promoted && level > current_max_level {
-        loop {
-            let cur = graph.max_level.load(Ordering::Acquire);
-            if level <= cur { break; }
+    graph.ready[node_id as usize].store(true, Ordering::Release);
+
+    if level > current_max_level {
+        let _lock = graph.promotion_lock.lock();
+        let cur = graph.max_level.load(Ordering::Acquire);
+        if level > cur {
             graph.entry_point.store(node_id, Ordering::Release);
-            match graph.max_level.compare_exchange_weak(cur, level, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break,
-                Err(_) => continue,
-            }
+            graph.max_level.store(level, Ordering::Release);
         }
     }
 }
@@ -1337,12 +1651,10 @@ fn par_beam_search(
         // Phase 1: filter unvisited neighbors and issue prefetches.
         scratch.unvisited.clear();
         for &nb in &nb_buf {
-            if nb == u32::MAX || scratch.visited.contains(nb) {
-                continue;
+            if nb != u32::MAX && scratch.visited.insert_if_absent(nb) {
+                scratch.unvisited.push(nb);
+                unsafe { prefetch_read(graph.vec_ptr(nb)); }
             }
-            scratch.visited.insert(nb);
-            scratch.unvisited.push(nb);
-            unsafe { prefetch_read(graph.vec_ptr(nb)); }
         }
 
         // Phase 2: compute distances (data should now be in cache).
@@ -1377,6 +1689,16 @@ fn par_select_neighbors(
     out: &mut Vec<u32>,
 ) {
     out.reserve(m);
+    if simple_neighbor_select_enabled() {
+        for &(_, cand) in candidates.iter() {
+            if cand == u32::MAX {
+                continue;
+            }
+            out.push(cand);
+            if out.len() >= m { break; }
+        }
+        return;
+    }
     let mut pruned: Vec<u32> = Vec::new();
     for &(_, cand) in candidates.iter() {
         if cand == u32::MAX { continue; }
@@ -1387,7 +1709,7 @@ fn par_select_neighbors(
         for &s in out.iter() {
             let s_vec = graph.vec_slice(s);
             let d = graph.heuristic_distance(cand_vec, s_vec);
-            if d < dist_to_query {
+            if should_prune_neighbor(d, dist_to_query) {
                 ok = false;
                 break;
             }
@@ -1399,7 +1721,7 @@ fn par_select_neighbors(
             pruned.push(cand);
         }
     }
-    if out.len() < m {
+    if keep_pruned_connections_enabled() && out.len() < m {
         for &cand in &pruned {
             out.push(cand);
             if out.len() >= m { break; }
@@ -1454,13 +1776,29 @@ fn par_add_backlink(
             scratch.backlink_scored.push((d, nb));
         }
         let d_new = graph.heuristic_distance(node_vec, graph.vec_slice(new_node));
-        scratch.backlink_scored.push((d_new, new_node));
-
-        scratch.backlink_scored
-            .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
         scratch.backlink_selected.clear();
-        par_select_neighbors_precomputed(graph, &scratch.backlink_scored, max_m, &mut scratch.backlink_selected);
+        if qdrant_backlink_heuristic_enabled() {
+            select_backlink_preserving_existing_order(
+                &scratch.backlink_scored,
+                (d_new, new_node),
+                max_m,
+                &mut scratch.backlink_selected,
+                &mut scratch.backlink_selected_is_new,
+                |a, b| graph.heuristic_distance(graph.vec_slice(a), graph.vec_slice(b)),
+            );
+        } else {
+            scratch.backlink_scored.push((d_new, new_node));
+            scratch.backlink_scored
+                .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            par_select_neighbors_precomputed(
+                graph,
+                &scratch.backlink_scored,
+                max_m,
+                &mut scratch.backlink_selected,
+            );
+        }
 
         // Write back.
         for i in 0..graph.l0_m {
@@ -1511,13 +1849,24 @@ fn par_add_backlink(
             scratch.backlink_scored.push((d, nb));
         }
         let d_new = graph.heuristic_distance(node_vec, graph.vec_slice(new_node));
-        scratch.backlink_scored.push((d_new, new_node));
-
-        scratch.backlink_scored
-            .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
         scratch.backlink_selected.clear();
-        par_select_neighbors_precomputed(graph, &scratch.backlink_scored, graph.m, &mut scratch.backlink_selected);
+        if qdrant_backlink_heuristic_enabled() {
+            select_backlink_preserving_existing_order(
+                &scratch.backlink_scored,
+                (d_new, new_node),
+                graph.m,
+                &mut scratch.backlink_selected,
+                &mut scratch.backlink_selected_is_new,
+                |a, b| graph.heuristic_distance(graph.vec_slice(a), graph.vec_slice(b)),
+            );
+        } else {
+            scratch.backlink_scored.push((d_new, new_node));
+            scratch.backlink_scored
+                .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            par_select_neighbors_precomputed(graph, &scratch.backlink_scored, graph.m, &mut scratch.backlink_selected);
+        }
 
         for i in 0..graph.m {
             let val = scratch.backlink_selected.get(i).copied().unwrap_or(u32::MAX);
@@ -1534,19 +1883,40 @@ fn par_select_neighbors_precomputed(
     out: &mut Vec<u32>,
 ) {
     out.reserve(m);
-    for &(dist_to_query, cand) in candidates.iter() {
+    if simple_neighbor_select_enabled() {
+        for &(_, cand) in candidates.iter() {
+            if cand == u32::MAX { continue; }
+            out.push(cand);
+            if out.len() >= m { break; }
+        }
+        return;
+    }
+    let mut pruned: Vec<usize> = Vec::new();
+    for (idx, &(dist_to_query, cand)) in candidates.iter().enumerate() {
         if cand == u32::MAX { continue; }
         let cand_vec = graph.vec_slice(cand);
         let mut ok = true;
         for &s in out.iter() {
             let s_vec = graph.vec_slice(s);
             let d = graph.heuristic_distance(cand_vec, s_vec);
-            if d < dist_to_query {
+            if should_prune_neighbor(d, dist_to_query) {
                 ok = false;
                 break;
             }
         }
         if ok {
+            out.push(cand);
+            if out.len() >= m { break; }
+        } else {
+            pruned.push(idx);
+        }
+    }
+    if keep_pruned_connections_enabled() && out.len() < m {
+        for &idx in &pruned {
+            let (_, cand) = candidates[idx];
+            if cand == u32::MAX {
+                continue;
+            }
             out.push(cand);
             if out.len() >= m { break; }
         }
@@ -1578,7 +1948,7 @@ fn aligned_vector_stride_floats(dim: usize) -> usize {
 ///
 /// `candidates` must be sorted by ascending precomputed distance-to-query,
 /// which is stored in `candidates[i].0` (computed using `heuristic_dim`).
-    fn select_neighbors_precomputed_into(
+fn select_neighbors_precomputed_into(
     metric_type: MetricType,
     vectors: &[f32],
     vec_stride_floats: usize,
@@ -1587,7 +1957,7 @@ fn aligned_vector_stride_floats(dim: usize) -> usize {
     candidates: &[(f32, u32)],
     m: usize,
     out: &mut Vec<u32>,
-    ) {
+) {
     #[inline]
     fn distance(metric_type: MetricType, a: &[f32], b: &[f32]) -> f32 {
         match metric_type {
@@ -1621,6 +1991,18 @@ fn aligned_vector_stride_floats(dim: usize) -> usize {
     }
 
     out.reserve(m);
+    if simple_neighbor_select_enabled() {
+        for &(_, cand) in candidates.iter() {
+            if cand == u32::MAX {
+                continue;
+            }
+            out.push(cand);
+            if out.len() >= m {
+                break;
+            }
+        }
+        return;
+    }
     // Track pruned candidates (by index into `candidates`) for keepPrunedConnections backfill.
     let mut pruned: Vec<usize> = Vec::new();
     for (idx, &(dist_to_query, cand)) in candidates.iter().enumerate() {
@@ -1632,7 +2014,7 @@ fn aligned_vector_stride_floats(dim: usize) -> usize {
         for &s in out.iter() {
             let s_vec = vec_slice(vectors, vec_stride_floats, dim, s);
             let d = heuristic_distance(metric_type, heuristic_dim, dim, cand_vec, s_vec);
-            if d < dist_to_query {
+            if should_prune_neighbor(d, dist_to_query) {
                 ok = false;
                 break;
             }
@@ -1650,7 +2032,7 @@ fn aligned_vector_stride_floats(dim: usize) -> usize {
     // the heuristic didn't fill all M slots (common in high dimensions).
     // Candidates are already sorted by ascending distance, so pruned indices
     // are in distance order — just take them in order.
-    if out.len() < m {
+    if keep_pruned_connections_enabled() && out.len() < m {
         for &idx in &pruned {
             let (_, cand) = candidates[idx];
             if cand != u32::MAX {
@@ -1664,7 +2046,8 @@ fn aligned_vector_stride_floats(dim: usize) -> usize {
 }
 
 struct UpperLevelIndex {
-    node_offsets: Vec<(u32, u32)>,
+    node_offsets: Vec<u32>,
+    fixed_len: u32,
 }
 
 pub struct HnswSearcher {
@@ -1760,7 +2143,6 @@ impl HnswSearcher {
             }
             HnswVectorStorage::Quantized { bytes: vec_data, quantize, stride: vec_stride }
         };
-
         // Load levels (persisted for compatibility; used only for validation).
         let lev_data = storage.read_segment(SEG_LEVELS)?;
         let levels = segment_array_u32(lev_data)?;
@@ -1781,29 +2163,75 @@ impl HnswSearcher {
             return Err(Status::unimplemented("HNSW mmap load not supported on big-endian targets"));
         }
         let upper_bytes = storage.read_segment(SEG_UPPER_NEIGHBORS)?;
-        let mut ucur = Cursor::new(upper_bytes.as_slice());
-        let num_levels = ucur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
-        let mut upper_index: Vec<UpperLevelIndex> = Vec::with_capacity(num_levels);
-        for _ in 0..num_levels {
-            let node_count = ucur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
-            let mut offsets: Vec<(u32, u32)> = Vec::with_capacity(node_count);
-            for _ in 0..node_count {
-                let nb_count = ucur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
-                let start = ucur.position() as usize;
-                let skip = nb_count
-                    .checked_mul(4)
-                    .ok_or_else(|| Status::io_error("upper neighbor segment overflow"))?;
-                let end = start
-                    .checked_add(skip)
-                    .ok_or_else(|| Status::io_error("upper neighbor segment overflow"))?;
-                if end > upper_bytes.as_slice().len() {
-                    return Err(Status::io_error("upper neighbor segment truncated"));
+        let upper_index = if storage.exists(SEG_UPPER_INDEX) {
+            let idx_data = storage.read_segment(SEG_UPPER_INDEX)?;
+            let raw = idx_data.as_slice();
+            let mut pos = 0usize;
+            let read_u32_at = |raw: &[u8], pos: &mut usize| -> ZResult<u32> {
+                if pos.checked_add(4).is_none_or(|end| end > raw.len()) {
+                    return Err(Status::io_error("HNSW upper index segment truncated"));
                 }
-                offsets.push((start as u32, nb_count as u32));
-                ucur.set_position(end as u64);
+                let v = u32::from_le_bytes(raw[*pos..*pos + 4].try_into().unwrap());
+                *pos += 4;
+                Ok(v)
+            };
+            let num_levels = read_u32_at(raw, &mut pos)? as usize;
+            let mut out: Vec<UpperLevelIndex> = Vec::with_capacity(num_levels);
+            for _ in 0..num_levels {
+                let node_count = read_u32_at(raw, &mut pos)? as usize;
+                let fixed_len = read_u32_at(raw, &mut pos)?;
+                let byte_len = node_count
+                    .checked_mul(4)
+                    .ok_or_else(|| Status::io_error("HNSW upper index segment overflow"))?;
+                let end = pos
+                    .checked_add(byte_len)
+                    .ok_or_else(|| Status::io_error("HNSW upper index segment overflow"))?;
+                if end > raw.len() {
+                    return Err(Status::io_error("HNSW upper index segment truncated"));
+                }
+                let mut offsets = Vec::with_capacity(node_count);
+                for chunk in raw[pos..end].chunks_exact(4) {
+                    let off = u32::from_le_bytes(chunk.try_into().unwrap());
+                    if off != u32::MAX {
+                        let end = (off as usize)
+                            .checked_add(fixed_len as usize * 4)
+                            .ok_or_else(|| Status::io_error("HNSW upper index offset overflow"))?;
+                        if end > upper_bytes.as_slice().len() {
+                            return Err(Status::io_error("HNSW upper index offset out of bounds"));
+                        }
+                    }
+                    offsets.push(off);
+                }
+                pos = end;
+                out.push(UpperLevelIndex { node_offsets: offsets, fixed_len });
             }
-            upper_index.push(UpperLevelIndex { node_offsets: offsets });
-        }
+            out
+        } else {
+            let mut ucur = Cursor::new(upper_bytes.as_slice());
+            let num_levels = ucur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
+            let mut out: Vec<UpperLevelIndex> = Vec::with_capacity(num_levels);
+            for _ in 0..num_levels {
+                let node_count = ucur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
+                let mut offsets: Vec<u32> = Vec::with_capacity(node_count);
+                for _ in 0..node_count {
+                    let nb_count = ucur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
+                    let start = ucur.position() as usize;
+                    let skip = nb_count
+                        .checked_mul(4)
+                        .ok_or_else(|| Status::io_error("upper neighbor segment overflow"))?;
+                    let end = start
+                        .checked_add(skip)
+                        .ok_or_else(|| Status::io_error("upper neighbor segment overflow"))?;
+                    if end > upper_bytes.as_slice().len() {
+                        return Err(Status::io_error("upper neighbor segment truncated"));
+                    }
+                    offsets.push(if nb_count == 0 { u32::MAX } else { start as u32 });
+                    ucur.set_position(end as u64);
+                }
+                out.push(UpperLevelIndex { node_offsets: offsets, fixed_len: m as u32 });
+            }
+            out
+        };
 
         Ok(HnswSearcher {
             keys,
@@ -1875,14 +2303,14 @@ impl HnswSearcher {
         if lv_idx >= self.upper_index.len() {
             return &[];
         }
-        let Some((off, len)) = self.upper_index[lv_idx].node_offsets.get(node as usize) else {
+        let Some(&off) = self.upper_index[lv_idx].node_offsets.get(node as usize) else {
             return &[];
         };
-        if *len == 0 {
+        if off == u32::MAX {
             return &[];
         }
-        let off = *off as usize;
-        let len = *len as usize;
+        let off = off as usize;
+        let len = self.upper_index[lv_idx].fixed_len as usize;
         let byte_len = len * 4;
         let bytes = self.upper_bytes.as_slice();
         if off + byte_len > bytes.len() {
@@ -1903,17 +2331,34 @@ impl HnswSearcher {
         ef: usize,
         scratch: &mut SearchScratch,
     ) {
-        let entry_dist = self.distance_to_with_query_sq_norm(query, query_sq_norm, entry);
+        scratch.entry_seeds.clear();
+        scratch.entry_seeds.push(entry);
+        self.beam_search_seeded_into(query, query_sq_norm, ef, scratch);
+    }
 
+    fn beam_search_seeded_into(
+        &self,
+        query: &[f32],
+        query_sq_norm: f32,
+        ef: usize,
+        scratch: &mut SearchScratch,
+    ) {
+        let seed_count = scratch.entry_seeds.len();
         VISITED_LIST.with(|visited_cell| {
             let mut visited = visited_cell.borrow_mut();
             visited.reset_for_len(self.count as usize);
 
             scratch.reset(ef);
 
-            scratch.candidates.push(MinDistNode(entry_dist, entry));
-            scratch.results.push(DistNode(entry_dist, entry));
-            visited.insert(entry);
+            for i in 0..seed_count {
+                let entry = scratch.entry_seeds[i];
+                if !visited.insert_if_absent(entry) {
+                    continue;
+                }
+                let entry_dist = self.distance_to_with_query_sq_norm(query, query_sq_norm, entry);
+                scratch.candidates.push(MinDistNode(entry_dist, entry));
+                scratch.results.push(DistNode(entry_dist, entry));
+            }
 
             while let Some(MinDistNode(dist, node)) = scratch.candidates.pop() {
                 // Search-time beam search only traverses level 0. Read the L0
@@ -1940,8 +2385,7 @@ impl HnswSearcher {
                 // Phase 1: filter unvisited neighbors and prefetch their vectors.
                 scratch.unvisited.clear();
                 for &nb in neighbors {
-                    if nb != u32::MAX && !visited.contains(nb) {
-                        visited.insert(nb);
+                    if nb != u32::MAX && visited.insert_if_absent(nb) {
                         scratch.unvisited.push(nb);
                     }
                 }
@@ -2016,13 +2460,18 @@ impl HnswSearcher {
                         for i in 0..n_unvisited {
                             let nb = scratch.unvisited[i];
                             let nb_dist = scratch.dist_buf[i];
-                            if nb_dist < worst || scratch.results.len() < ef {
+                            if scratch.results.len() < ef {
                                 scratch.candidates.push(MinDistNode(nb_dist, nb));
                                 scratch.results.push(DistNode(nb_dist, nb));
-                                if scratch.results.len() > ef {
-                                    scratch.results.pop();
+                                if scratch.results.len() == ef {
                                     worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                                 }
+                            } else if nb_dist < worst {
+                                scratch.candidates.push(MinDistNode(nb_dist, nb));
+                                if let Some(mut top) = scratch.results.peek_mut() {
+                                    *top = DistNode(nb_dist, nb);
+                                }
+                                worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                             }
                         }
                     }
@@ -2039,13 +2488,18 @@ impl HnswSearcher {
                         let mut worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                         for &nb in &scratch.unvisited {
                             let nb_dist = self.distance_to_with_query_sq_norm(query, query_sq_norm, nb);
-                            if nb_dist < worst || scratch.results.len() < ef {
+                            if scratch.results.len() < ef {
                                 scratch.candidates.push(MinDistNode(nb_dist, nb));
                                 scratch.results.push(DistNode(nb_dist, nb));
-                                if scratch.results.len() > ef {
-                                    scratch.results.pop();
+                                if scratch.results.len() == ef {
                                     worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                                 }
+                            } else if nb_dist < worst {
+                                scratch.candidates.push(MinDistNode(nb_dist, nb));
+                                if let Some(mut top) = scratch.results.peek_mut() {
+                                    *top = DistNode(nb_dist, nb);
+                                }
+                                worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
                             }
                         }
                     }
@@ -2078,6 +2532,60 @@ impl HnswSearcher {
         })
     }
 
+    fn beam_search_layer_into(
+        &self,
+        query: &[f32],
+        query_sq_norm: f32,
+        entry: u32,
+        ef: usize,
+        level: usize,
+        scratch: &mut SearchScratch,
+    ) {
+        let entry_dist = self.distance_to_with_query_sq_norm(query, query_sq_norm, entry);
+
+        VISITED_LIST.with(|visited_cell| {
+            let mut visited = visited_cell.borrow_mut();
+            visited.reset_for_len(self.count);
+            scratch.reset(ef);
+
+            scratch.candidates.push(MinDistNode(entry_dist, entry));
+            scratch.results.push(DistNode(entry_dist, entry));
+            visited.insert(entry);
+
+            while let Some(MinDistNode(dist, node)) = scratch.candidates.pop() {
+                let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
+                if dist > worst && scratch.results.len() >= ef {
+                    break;
+                }
+
+                let neighbors = self.get_neighbors(node, level);
+                for &nb in neighbors {
+                    if nb == u32::MAX || !visited.insert_if_absent(nb) {
+                        continue;
+                    }
+                    let nb_dist = self.distance_to_with_query_sq_norm(query, query_sq_norm, nb);
+                    let worst = scratch.results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
+                    if scratch.results.len() < ef {
+                        scratch.candidates.push(MinDistNode(nb_dist, nb));
+                        scratch.results.push(DistNode(nb_dist, nb));
+                    } else if nb_dist < worst {
+                        scratch.candidates.push(MinDistNode(nb_dist, nb));
+                        if let Some(mut top) = scratch.results.peek_mut() {
+                            *top = DistNode(nb_dist, nb);
+                        }
+                    }
+                }
+            }
+
+            scratch.out.clear();
+            scratch.out.reserve(scratch.results.len());
+            while let Some(d) = scratch.results.pop() {
+                scratch.out.push((d.0, d.1));
+            }
+            scratch.out.reverse();
+        })
+    }
+
     pub fn search(
         &self,
         query: &[f32],
@@ -2098,9 +2606,10 @@ impl HnswSearcher {
         let mut result = Vec::new();
         HNSW_SEARCH_SCRATCH.with(|scratch_cell| {
             let mut scratch = scratch_cell.borrow_mut();
-            scratch.topk_heap.reset(topk);
             let mut run = |q: &[f32], scratch: &mut SearchScratch| {
-                let q2 = if matches!(self.metric_type, MetricType::Cosine | MetricType::MipsL2) {
+                let q2 = if matches!(&self.vectors, HnswVectorStorage::Quantized { .. })
+                    && matches!(self.metric_type, MetricType::Cosine | MetricType::MipsL2)
+                {
                     q.iter().take(self.dim).map(|v| v * v).sum::<f32>()
                 } else {
                     0.0
@@ -2109,49 +2618,84 @@ impl HnswSearcher {
                 let mut ep_dist = self.distance_to_with_query_sq_norm(q, q2, ep);
 
                 // Greedy descent to level 1
-                for lv in (1..=self.max_level).rev() {
-                    let mut changed = true;
-                    while changed {
-                        changed = false;
-                        let neighbors = self.get_neighbors(ep, lv);
-                        // Prefetch vector data for all neighbors before computing distances.
-                        if let HnswVectorStorage::F32(ref vectors) = self.vectors {
-                            let stride_floats = self.vec_stride / 4;
-                            let base = vectors.as_slice().as_ptr();
-                            for &nb in neighbors {
-                                if nb != u32::MAX {
-                                    let ptr = unsafe { base.add(nb as usize * stride_floats) };
-                                    unsafe {
-                                        prefetch_read(ptr as *const u8);
-                                        prefetch_read((ptr as *const u8).add(64));
+                if let Some(upper_ef) = upper_layer_beam_width() {
+                    for lv in (1..=self.max_level).rev() {
+                        self.beam_search_layer_into(q, q2, ep, upper_ef, lv, scratch);
+                        if let Some(&(_, node)) = scratch.out.first() {
+                            ep = node;
+                        }
+                    }
+                } else {
+                    for lv in (1..=self.max_level).rev() {
+                        let mut changed = true;
+                        while changed {
+                            changed = false;
+                            let neighbors = self.get_neighbors(ep, lv);
+                            // Prefetch vector data for all neighbors before computing distances.
+                            if let HnswVectorStorage::F32(ref vectors) = self.vectors {
+                                let stride_floats = self.vec_stride / 4;
+                                let base = vectors.as_slice().as_ptr();
+                                for &nb in neighbors {
+                                    if nb != u32::MAX {
+                                        let ptr = unsafe { base.add(nb as usize * stride_floats) };
+                                        unsafe {
+                                            prefetch_read(ptr as *const u8);
+                                            prefetch_read((ptr as *const u8).add(64));
+                                        }
                                     }
                                 }
                             }
-                        }
-                        for &nb in neighbors {
-                            if nb == u32::MAX { continue; }
-                            let d = self.distance_to_with_query_sq_norm(q, q2, nb);
-                            if d < ep_dist {
-                                ep_dist = d;
-                                ep = nb;
-                                changed = true;
+                            for &nb in neighbors {
+                                if nb == u32::MAX { continue; }
+                                let d = self.distance_to_with_query_sq_norm(q, q2, nb);
+                                if d < ep_dist {
+                                    ep_dist = d;
+                                    ep = nb;
+                                    changed = true;
+                                }
                             }
                         }
                     }
                 }
 
-                // Beam search at level 0
-                self.beam_search_into(q, q2, ep, ef, scratch);
-
-                // Apply filter and collect topk
-                for (dist, node) in scratch.out.iter().copied() {
-                    let key = self.keys.as_slice()[node as usize];
-                    let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
-                    if allowed {
-                        scratch.topk_heap.push(dist, key);
+                // Beam search at level 0. Seed L0 with several best level-1
+                // routing points without changing the level-0 ef width.
+                let l0_seeds = l0_seed_count().min(ef);
+                if l0_seeds > 1 && self.max_level >= 1 {
+                    self.beam_search_layer_into(q, q2, ep, l0_seeds, 1, scratch);
+                    scratch.entry_seeds.clear();
+                    for &(_, node) in scratch.out.iter().take(l0_seeds) {
+                        if !scratch.entry_seeds.contains(&node) {
+                            scratch.entry_seeds.push(node);
+                        }
+                    }
+                    if scratch.entry_seeds.is_empty() {
+                        scratch.entry_seeds.push(ep);
+                    }
+                    self.beam_search_seeded_into(q, q2, ef, scratch);
+                } else {
+                    self.beam_search_into(q, q2, ep, ef, scratch);
+                }
+                if let Some(filter) = filter {
+                    for (dist, node) in scratch.out.iter().copied() {
+                        let key = self.keys.as_slice()[node as usize];
+                        if filter.is_valid(key) {
+                            scratch.topk_heap.push(dist, key);
+                        }
+                    }
+                } else {
+                    result.clear();
+                    result.reserve(topk);
+                    for &(dist, node) in scratch.out.iter().take(topk) {
+                        let key = self.keys.as_slice()[node as usize];
+                        result.push((key, dist));
                     }
                 }
             };
+
+            if filter.is_some() {
+                scratch.topk_heap.reset(topk);
+            }
 
             if self.metric_type == MetricType::Cosine && self.cosine_normalized {
                 HNSW_QUERY_BUF.with(|buf_cell| {
@@ -2164,7 +2708,9 @@ impl HnswSearcher {
             } else {
                 run(query, &mut scratch);
             }
-            result = scratch.topk_heap.drain_sorted();
+            if filter.is_some() {
+                result = scratch.topk_heap.drain_sorted();
+            }
         });
 
         Ok(result)
