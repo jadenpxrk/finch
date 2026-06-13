@@ -20,6 +20,22 @@ Finch and SochDB do not share a compatible license posture for code copying.
 
 That means Finch should treat SochDB as a product and design reference, not as a code donor.
 
+## Current SochDB Snapshot
+
+Checked against the vendored SochDB tree at `08239d4`, matching `origin/main`.
+
+Since the first pass, the SochDB plan has become more concrete in four areas:
+
+- `sochdb-fusion`: a new crate for compositional query execution across attribute filters, vector search, graph traversal, and temporal predicates.
+- `KnowledgeObject`: an object-centric memory model with content-addressed IDs, embedded edges, multi-space embeddings, bitemporal metadata, and provenance.
+- Agent operations: graph overlay, policy hooks, and tool routing are now described as SDK-facing features instead of only server-side wrappers.
+- Context query: the changelog now describes token budgeting, deduplication, provenance, priority-ordered selection, and `SIMILAR_TO` vector predicates.
+
+Important maturity note:
+
+- The fusion engine is still mostly an in-process architecture: the object store is in-memory today and the comments call out future ART/HNSW backends.
+- The direction is useful for Finch, but it should be adopted as a staged architecture, not as an immediate implementation target.
+
 ## What Finch Already Has
 
 Finch already provides a strong base:
@@ -47,11 +63,12 @@ The most reusable SochDB ideas are not its gRPC wrappers. The interesting parts 
 - tool registry and routing primitives
 - hybrid retrieval concepts
 - memory-oriented schemas and summaries
+- object-centric memory records with explicit identity, provenance, temporal metadata, and embeddings
+- candidate-mask based fusion as a future query execution model
 
 Several SochDB server surfaces are not strong implementation targets:
 
 - the gRPC context server is mostly placeholder formatting and simple character-count budgeting
-- the graph server is in-memory only
 - the MCP server simulates tool execution instead of performing real dispatch
 
 So the right move for Finch is to build a Finch-native runtime/memory layer, not to clone those servers.
@@ -83,13 +100,15 @@ Recommended new layers:
 - `finch-types`: shared agent/context/runtime data types
 - `finch-memory`: persistence model for sessions, traces, tool calls, summaries, and memory records
 - `finch-agent`: local runtime, tool registry, routing, and budget enforcement
+- `finch-context`: token-budgeted context assembly on top of Finch retrieval and memory
+- optional later `finch-fusion`: candidate-mask based composition across filters, vector hits, graph edges, and temporal predicates
 - optional later `finch-server` or `finch-mcp`: network wrappers around the local runtime
 
 The key rule is that `finch-db` stays the database engine. Agent orchestration lives above it.
 
 ## Feature Mapping
 
-## Immediate Engine Constraint
+### Immediate Engine Constraint
 
 Memory/runtime records are often scalar-first:
 
@@ -135,6 +154,17 @@ Suggested memory record categories:
 
 This should be built on Finch collections, not a separate storage subsystem.
 
+The memory item model should now be closer to SochDB's Knowledge Object direction, but simplified for Finch:
+
+- stable record ID
+- kind
+- content
+- optional summary
+- source/provenance fields
+- valid time and system time fields
+- optional embedding
+- optional edge references stored separately at first
+
 ### 3. Context Builder
 
 Add a Finch-native context builder that can assemble:
@@ -151,7 +181,34 @@ under a configurable token budget.
 
 The first version does not need a new query language. A Rust builder API is enough.
 
-### 4. Hybrid Retrieval
+### 4. Policy Hooks
+
+Add policy primitives before general tool execution becomes broad.
+
+Deliverables:
+
+- before/after read/write/delete hook points for memory/runtime operations
+- policy action enum: allow, deny, audit, modify
+- audit record integration
+- optional token/rate budget enforcement per session
+
+This should start in `finch-agent` or `finch-memory`, not inside `finch-db`.
+
+### 5. Tool Routing
+
+Build local tool routing after policy/audit primitives exist.
+
+Deliverables:
+
+- tool registry
+- capability/category matching
+- local handler dispatch
+- basic routing strategies: priority and least-loaded first
+- tool-call records written into `finch-memory`
+
+Remote dispatch can wait.
+
+### 6. Hybrid Retrieval
 
 Finch already has vector retrieval and result fusion primitives. The missing retrieval piece is keyword/BM25 support plus a first-class hybrid query API.
 
@@ -162,7 +219,7 @@ Deliverables:
 - fusion of vector + keyword candidates
 - explain/debug output for ranking decisions
 
-### 5. Local Agent Runtime
+### 7. Local Agent Runtime
 
 Build an optional local runtime with:
 
@@ -175,7 +232,7 @@ Build an optional local runtime with:
 
 This should stay local first. Do not begin with gRPC.
 
-### 6. Graph Overlay
+### 8. Graph Overlay
 
 Graph memory should come after the base memory/context layer.
 
@@ -186,6 +243,19 @@ Suggested model:
 - traversal/query helpers layered above storage
 
 Avoid building a separate in-memory graph service first.
+
+### 9. Knowledge Fusion
+
+SochDB's newer `sochdb-fusion` direction is valuable, but it is not the next Finch milestone.
+
+Finch should reach for fusion only after:
+
+- memory records are durable
+- context building works
+- graph edges are represented
+- hybrid retrieval has a keyword side
+
+The Finch version should use its existing query/filter/index machinery and introduce candidate masks only where they remove real cross-stage materialization.
 
 ## Phased Roadmap
 
@@ -226,7 +296,20 @@ Exit criteria:
 
 - application code can ask Finch for a token-bounded prompt payload
 
-### Phase 3: Local Runtime MVP
+### Phase 3: Policy And Tool Routing MVP
+
+Deliverables:
+
+- policy action model
+- audit records
+- tool registry
+- local dispatch and route-result records
+
+Exit criteria:
+
+- tools can be registered and invoked with budget/audit/policy state persisted through `finch-memory`
+
+### Phase 4: Local Runtime MVP
 
 Deliverables:
 
@@ -240,7 +323,7 @@ Exit criteria:
 
 - a local agent loop can use Finch as its persistent runtime substrate
 
-### Phase 4: Hybrid Retrieval
+### Phase 5: Hybrid Retrieval
 
 Deliverables:
 
@@ -252,7 +335,7 @@ Exit criteria:
 
 - Finch can power memory/document retrieval beyond pure vectors
 
-### Phase 5: Graph Memory
+### Phase 6: Graph Memory
 
 Deliverables:
 
@@ -264,7 +347,19 @@ Exit criteria:
 
 - Finch can represent and traverse durable graph-shaped memory
 
-### Phase 6: Optional Server Surfaces
+### Phase 7: Knowledge Fusion
+
+Deliverables:
+
+- object-centric memory record envelope
+- temporal/provenance filters
+- candidate-mask composition where it fits Finch's existing execution engine
+
+Exit criteria:
+
+- Finch can answer compositional memory queries without repeatedly materializing and re-filtering intermediate document sets
+
+### Phase 8: Optional Server Surfaces
 
 Deliverables:
 
@@ -282,10 +377,13 @@ If the goal is "agent runtime and stuff" as quickly as possible, the best order 
 1. shared types
 2. memory persistence
 3. context builder
-4. local runtime
-5. hybrid retrieval improvements
-6. graph overlay
-7. server wrappers
+4. policy hooks and audit
+5. tool routing
+6. local runtime
+7. hybrid retrieval improvements
+8. graph overlay
+9. knowledge fusion
+10. server wrappers
 
 This order produces usable agent features early without blocking on full retrieval parity.
 
