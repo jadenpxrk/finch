@@ -107,6 +107,34 @@ fn l0_seed_count() -> usize {
     })
 }
 
+const L0_REPAIR_PASSES: usize = 3;
+const L0_REPAIR_CANDIDATE_CAP: usize = 1024;
+const L0_REPAIR_SEARCH_PASSES: usize = 1;
+
+#[inline]
+fn push_l0_repair_candidate(
+    candidates: &mut Vec<u32>,
+    marks: &mut [u32],
+    mark: u32,
+    self_node: u32,
+    candidate: u32,
+    cap: usize,
+) -> bool {
+    if candidates.len() >= cap || candidate == u32::MAX || candidate == self_node {
+        return candidates.len() >= cap;
+    }
+    let idx = candidate as usize;
+    let Some(slot) = marks.get_mut(idx) else {
+        return false;
+    };
+    if *slot == mark {
+        return false;
+    }
+    *slot = mark;
+    candidates.push(candidate);
+    candidates.len() >= cap
+}
+
 #[inline]
 fn qdrant_backlink_heuristic_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1060,6 +1088,265 @@ impl HnswBuilder {
         }
     }
 
+    fn repair_l0_entry_for_query(&self, query: &[f32]) -> u32 {
+        let mut ep = self.entry_point;
+        if ep == u32::MAX {
+            return ep;
+        }
+
+        let mut ep_dist = self.distance(query, self.vec_slice(&self.vectors, ep));
+        for lv in (1..=self.max_level).rev() {
+            let lv_idx = lv - 1;
+            let mut changed = true;
+            while changed {
+                changed = false;
+                if lv_idx >= self.upper_neighbors.len() {
+                    continue;
+                }
+                let off = self.upper_neighbors[lv_idx]
+                    .offsets
+                    .get(ep as usize)
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                if off == u32::MAX {
+                    continue;
+                }
+                let off = off as usize;
+                for &nb in &self.upper_neighbors[lv_idx].neighbors[off..off + self.params.m] {
+                    if nb == u32::MAX {
+                        continue;
+                    }
+                    let d = self.distance(query, self.vec_slice(&self.vectors, nb));
+                    if d < ep_dist {
+                        ep_dist = d;
+                        ep = nb;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        ep
+    }
+
+    fn collect_l0_repair_search_candidates(
+        &self,
+        current: &[u32],
+        query: &[f32],
+        entry: u32,
+        self_node: u32,
+        ef: usize,
+        candidates: &mut Vec<u32>,
+        marks: &mut [u32],
+        mark: u32,
+        cap: usize,
+        visited: &mut VisitedList,
+        search_candidates: &mut BinaryHeap<MinDistNode>,
+        search_results: &mut BinaryHeap<DistNode>,
+    ) {
+        let n = self.keys.len();
+        if entry == u32::MAX || entry as usize >= n || ef == 0 || candidates.len() >= cap {
+            return;
+        }
+
+        let l0_m = self.params.m * 2;
+        visited.reset_for_len(n);
+        search_candidates.clear();
+        search_results.clear();
+        search_candidates.reserve(ef + 8);
+        search_results.reserve(ef + 8);
+
+        let entry_dist = self.distance(query, self.vec_slice(&self.vectors, entry));
+        search_candidates.push(MinDistNode(entry_dist, entry));
+        search_results.push(DistNode(entry_dist, entry));
+        visited.insert(entry);
+
+        while let Some(MinDistNode(dist, node)) = search_candidates.pop() {
+            if let Some(DistNode(worst, _)) = search_results.peek() {
+                if dist > *worst && search_results.len() >= ef {
+                    break;
+                }
+            }
+
+            let base = node as usize * l0_m;
+            if base + l0_m > current.len() {
+                continue;
+            }
+            for &nb in &current[base..base + l0_m] {
+                if nb == u32::MAX || nb as usize >= n || !visited.insert_if_absent(nb) {
+                    continue;
+                }
+                let nb_dist = self.distance(query, self.vec_slice(&self.vectors, nb));
+                let worst = search_results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
+                if nb_dist < worst || search_results.len() < ef {
+                    search_candidates.push(MinDistNode(nb_dist, nb));
+                    search_results.push(DistNode(nb_dist, nb));
+                    if search_results.len() > ef {
+                        search_results.pop();
+                    }
+                }
+            }
+        }
+
+        while let Some(DistNode(_, node)) = search_results.pop() {
+            if push_l0_repair_candidate(candidates, marks, mark, self_node, node, cap) {
+                break;
+            }
+        }
+    }
+
+    fn repair_l0_neighbors(&mut self) {
+        let n = self.keys.len();
+        if n <= 1 || L0_REPAIR_PASSES == 0 {
+            return;
+        }
+
+        let l0_m = self.params.m * 2;
+        let candidate_cap = L0_REPAIR_CANDIDATE_CAP.max(l0_m);
+        let mut current = self.l0_neighbors.clone();
+        let mut next = vec![u32::MAX; current.len()];
+        let mut incoming: Vec<Vec<u32>> = (0..n).map(|_| Vec::new()).collect();
+        let mut marks = vec![0u32; n];
+        let mut mark = 1u32;
+        let mut candidates: Vec<u32> = Vec::with_capacity(candidate_cap);
+        let mut scored: Vec<(f32, u32)> = Vec::with_capacity(candidate_cap);
+        let mut selected: Vec<u32> = Vec::with_capacity(l0_m);
+        let mut search_visited = VisitedList::new();
+        let mut search_candidates: BinaryHeap<MinDistNode> = BinaryHeap::new();
+        let mut search_results: BinaryHeap<DistNode> = BinaryHeap::new();
+
+        for pass in 0..L0_REPAIR_PASSES {
+            for links in incoming.iter_mut() {
+                links.clear();
+            }
+            for node in 0..n {
+                let base = node * l0_m;
+                for &nb in &current[base..base + l0_m] {
+                    if nb == u32::MAX || nb as usize >= n {
+                        continue;
+                    }
+                    incoming[nb as usize].push(node as u32);
+                }
+            }
+
+            next.fill(u32::MAX);
+            for node in 0..n {
+                mark = mark.wrapping_add(1);
+                if mark == 0 {
+                    marks.fill(0);
+                    mark = 1;
+                }
+
+                let node_id = node as u32;
+                candidates.clear();
+                let base = node * l0_m;
+                let node_vec = self.vec_slice(&self.vectors, node_id);
+
+                for &nb in &current[base..base + l0_m] {
+                    if push_l0_repair_candidate(
+                        &mut candidates,
+                        &mut marks,
+                        mark,
+                        node_id,
+                        nb,
+                        candidate_cap,
+                    ) {
+                        break;
+                    }
+                }
+                if candidates.len() < candidate_cap {
+                    for &nb in &incoming[node] {
+                        if push_l0_repair_candidate(
+                            &mut candidates,
+                            &mut marks,
+                            mark,
+                            node_id,
+                            nb,
+                            candidate_cap,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+
+                let direct_len = candidates.len();
+                for idx in 0..direct_len {
+                    if candidates.len() >= candidate_cap {
+                        break;
+                    }
+                    let nb = candidates[idx] as usize;
+                    if nb >= n {
+                        continue;
+                    }
+                    let nb_base = nb * l0_m;
+                    for &hop2 in &current[nb_base..nb_base + l0_m] {
+                        if push_l0_repair_candidate(
+                            &mut candidates,
+                            &mut marks,
+                            mark,
+                            node_id,
+                            hop2,
+                            candidate_cap,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+
+                if pass + L0_REPAIR_SEARCH_PASSES >= L0_REPAIR_PASSES
+                    && candidates.len() < candidate_cap
+                {
+                    let entry = self.repair_l0_entry_for_query(node_vec);
+                    self.collect_l0_repair_search_candidates(
+                        &current,
+                        node_vec,
+                        entry,
+                        node_id,
+                        self.params.ef_construction,
+                        &mut candidates,
+                        &mut marks,
+                        mark,
+                        candidate_cap,
+                        &mut search_visited,
+                        &mut search_candidates,
+                        &mut search_results,
+                    );
+                }
+
+                scored.clear();
+                for &cand in &candidates {
+                    let d = self.heuristic_distance(node_vec, self.vec_slice(&self.vectors, cand));
+                    scored.push((d, cand));
+                }
+                scored.sort_unstable_by(|a, b| {
+                    a.0.partial_cmp(&b.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+
+                selected.clear();
+                select_neighbors_precomputed_into(
+                    self.metric_type,
+                    &self.vectors,
+                    self.vec_stride_floats,
+                    self.dim,
+                    self.heuristic_dim,
+                    &scored,
+                    l0_m,
+                    &mut selected,
+                );
+
+                let out = &mut next[base..base + l0_m];
+                out.fill(u32::MAX);
+                for (i, &nb) in selected.iter().enumerate().take(l0_m) {
+                    out[i] = nb;
+                }
+            }
+
+            std::mem::swap(&mut current, &mut next);
+        }
+
+        self.l0_neighbors = current;
+    }
+
     pub fn dump(&self, storage: &mut dyn StorageWriter) -> ZResult<()> {
         let keys = &self.keys;
         let vectors = &self.vectors;
@@ -1181,6 +1468,7 @@ impl HnswBuilder {
             for i in 0..n {
                 builder.add(keys[i], &vectors[i * dim..(i + 1) * dim])?;
             }
+            builder.repair_l0_neighbors();
             builder.refine_l0_neighbors();
             return Ok(builder);
         }
@@ -1336,6 +1624,7 @@ impl HnswBuilder {
             backlink_selected: Vec::new(),
             backlink_selected_is_new: Vec::new(),
         };
+        builder.repair_l0_neighbors();
         builder.refine_l0_neighbors();
         Ok(builder)
     }
