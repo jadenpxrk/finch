@@ -36,10 +36,13 @@ use crate::sqlengine::query::{
 use crate::ddl_expr::{bind_expression, parse_expression, BoundExpr};
 use finch_storage::{ForwardStoreOpenOptions, MmapForwardStore, ParquetReadMode};
 use crate::wal::{Wal, WalEntry, WalOp};
-use finch_types::system_columns::is_system_column;
 use finch_types::{SYS_GLOBAL_DOC_ID, SYS_LOCAL_ROW_ID, SYS_SCORE, SYS_USER_ID};
 use finch_core::mixed_reducer::{RrfReducer, WeightedReducer};
+use crate::multi_query::MultiQuerySetup;
+use crate::output_projection::{validate_and_normalize_output_fields, OutputFieldProjection};
 use crate::profile::QueryProfile;
+use crate::row_locator::RowLocator;
+use crate::system_projection::SystemColumnOutputs;
 
 // only rebuild (drop deleted docs) during optimize when the
 // delete ratio is large enough.
@@ -48,6 +51,22 @@ const COMPACT_DELETE_RATIO_THRESHOLD: f64 = 0.3;
 // Large monolithic HNSW graphs lose recall at ordinary ef values. Keep the public HNSW
 // parameters unchanged, but optimize default dense-HNSW collections into searchable segments.
 const HNSW_AUTO_MAX_DOCS_PER_SEGMENT: u64 = 175_000;
+const MAX_QUERY_TOPK: usize = 1024;
+const MAX_OUTPUT_FIELDS: usize = 1024;
+
+struct VectorSearchField<'a> {
+    name: &'a str,
+    schema: &'a FieldSchema,
+    is_sparse: bool,
+    is_binary32: bool,
+    is_binary64: bool,
+    metric: MetricType,
+}
+
+struct QueryOutputSelection {
+    system_outputs: SystemColumnOutputs,
+    expose_doc_id_member: bool,
+}
 
 fn bitmap_count_in_range_inclusive(bm: &roaring::RoaringTreemap, min: u64, max: u64) -> u64 {
     if min > max {
@@ -226,9 +245,10 @@ fn validate_collection_path(path: &Path) -> ZResult<()> {
         return Err(Status::invalid_argument("collection path cannot be empty"));
     }
 
-    let mut trimmed = if s.starts_with('/') { &s[1..] } else { s };
+    let trimmed = if s.starts_with('/') { &s[1..] } else { s };
     #[cfg(windows)]
-    {
+    let trimmed = {
+        let mut trimmed = trimmed;
         let bytes = trimmed.as_bytes();
         if bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
@@ -237,7 +257,8 @@ fn validate_collection_path(path: &Path) -> ZResult<()> {
         {
             trimmed = &trimmed[3..];
         }
-    }
+        trimmed
+    };
     if trimmed.is_empty() {
         return Err(Status::invalid_argument(
             "collection path must contain at least one path component",
@@ -721,6 +742,16 @@ impl Collection {
 
     fn cur_version(&self) -> Arc<Version> {
         self.version_manager.current()
+    }
+
+    fn row_locator(&self) -> RowLocator {
+        let persisted_segments = self.persisted_segments.read();
+        let writing_segment = self.writing_segment.read();
+        RowLocator::new(
+            persisted_segments.as_slice(),
+            writing_segment.min_doc_id.load(Ordering::Relaxed),
+            writing_segment.max_doc_id.load(Ordering::Relaxed),
+        )
     }
 
     fn allocate_doc_id(&self) -> u64 {
@@ -1210,13 +1241,7 @@ impl Collection {
     pub fn delete_by_filter(&self, filter_str: &str) -> ZResult<Status> {
         self.check_not_readonly()?;
         let version = self.cur_version();
-        // parse failures are surfaced as `Invalid filter: <parser error>`.
-        let filter = parse_filter(filter_str)
-            .map_err(|e| Status::invalid_argument(format!("Invalid filter: {}", e.message)))?;
-        validate_filter_expr(&filter, &version.schema)?;
-        let filter = rewrite_expressions(filter);
-        enforce_max_filter_terms(&filter)?;
-        let filter = crate::sqlengine::normalize_filter_expr_literals(filter, &version.schema)?;
+        let filter = Self::prepare_required_filter_expr(&version.schema, filter_str)?;
         let _guard = self.write_lock.lock();
         let mut delete_store = self.delete_store.write();
         let delete_bitmap = delete_store.bitmap();
@@ -1681,12 +1706,18 @@ impl Collection {
         scalar_sources.dedup();
 
         let include_vector = !vector_sources.is_empty();
+        let system_outputs = SystemColumnOutputs::new(
+            uid_outputs,
+            row_id_outputs,
+            global_doc_id_outputs,
+            score_outputs,
+        );
         // SQL execution uses `doc_id` internally for system columns and ordering,
         // but only exposes it on the returned `Doc` when `_finch_g_doc_id_` is
         // selected.
-        let expose_doc_id_member = !global_doc_id_outputs.is_empty();
+        let expose_doc_id_member = system_outputs.wants_global_doc_id();
         let include_doc_id = expose_doc_id_member
-            || !row_id_outputs.is_empty()
+            || system_outputs.wants_row_id()
             || needs_row_id_base
             || needs_doc_id_for_order_by;
 
@@ -1786,10 +1817,7 @@ impl Collection {
         let mut docs = self.query(query)?;
 
         let needs_projection = include_vector
-            || !uid_outputs.is_empty()
-            || !row_id_outputs.is_empty()
-            || !global_doc_id_outputs.is_empty()
-            || !score_outputs.is_empty()
+            || system_outputs.wants_any()
             || !order_by.is_empty()
             || scalar_selects.iter().any(|(s, o)| s != o)
             || vector_selects.iter().any(|(s, o)| s != o);
@@ -1855,47 +1883,7 @@ impl Collection {
                 if desc { ord.reverse() } else { ord }
             }
 
-            // Precompute segment ranges for `_finch_row_id_` derivation:
-            // - persisted segments: segment-local row index within the forward store
-            // - writing segment: doc_id - writing_min_doc_id (append-order row index)
-            let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> = {
-                let segs = self.persisted_segments.read();
-                segs.iter()
-                    .map(|s| (s.min_doc_id, s.max_doc_id, s.clone()))
-                    .collect()
-            };
-            persisted_ranges.sort_by_key(|(min, _, _)| *min);
-            let (writing_min, writing_max) = {
-                let w = self.writing_segment.read();
-                (
-                    w.min_doc_id.load(Ordering::Relaxed),
-                    w.max_doc_id.load(Ordering::Relaxed),
-                )
-            };
-            let row_id_for_doc_id = |id: u64| -> Option<u64> {
-                // Binary-search by max doc_id (ranges are ordered, non-overlapping).
-                let mut lo = 0usize;
-                let mut hi = persisted_ranges.len();
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    let (_min, max, _seg) = &persisted_ranges[mid];
-                    if *max < id {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                if lo < persisted_ranges.len() {
-                    let (min, max, seg) = &persisted_ranges[lo];
-                    if id >= *min && id <= *max {
-                        return seg.forward_store.read().row_index_of_doc_id(id);
-                    }
-                }
-                if writing_min != u64::MAX && id >= writing_min && id <= writing_max {
-                    return Some(id.saturating_sub(writing_min));
-                }
-                None
-            };
+            let row_locator = self.row_locator();
 
             let vector_source_set: std::collections::HashSet<&str> =
                 vector_sources.iter().map(|s| s.as_str()).collect();
@@ -1914,7 +1902,7 @@ impl Collection {
                                 OrderBySystem::GlobalDocId => OrderKey::U64(d.doc_id),
                                 OrderBySystem::Score => OrderKey::F64(d.score as f64),
                                 OrderBySystem::RowId => {
-                                    let row_id = row_id_for_doc_id(d.doc_id).ok_or_else(|| {
+                                    let row_id = row_locator.row_id(d.doc_id).ok_or_else(|| {
                                         Status::internal(format!(
                                             "failed to resolve segment for doc_id={}",
                                             d.doc_id
@@ -2028,28 +2016,7 @@ impl Collection {
                     }
                 }
 
-                // System columns (virtual).
-                for out_name in &uid_outputs {
-                    d.fields
-                        .insert(out_name.clone(), Value::String(d.pk.clone()));
-                }
-                for out_name in &global_doc_id_outputs {
-                    d.fields.insert(out_name.clone(), Value::U64(d.doc_id));
-                }
-                for out_name in &score_outputs {
-                    d.fields.insert(out_name.clone(), Value::F32(d.score));
-                }
-                if !row_id_outputs.is_empty() {
-                    let row_id = row_id_for_doc_id(d.doc_id).ok_or_else(|| {
-                        Status::internal(format!(
-                            "failed to resolve segment for doc_id={}",
-                            d.doc_id
-                        ))
-                    })?;
-                    for out_name in &row_id_outputs {
-                        d.fields.insert(out_name.clone(), Value::U64(row_id));
-                    }
-                }
+                system_outputs.insert_into_doc(&mut d, Some(&row_locator))?;
 
                 if !expose_doc_id_member {
                     d.doc_id = 0;
@@ -2227,226 +2194,333 @@ impl Collection {
 	        self.fetch_i64_pks_by_ids_ordered(&doc_ids).map(Some)
 	    }
 
-	    fn query_impl(
-	        &self,
-	        query: VectorQuery,
-	        mut profile: Option<&mut QueryProfile>,
-	    ) -> ZResult<Vec<Arc<Doc>>> {
-	        use crate::segment::persisted::compute_distance;
-	        use crate::segment::persisted::{compute_hamming_u32, compute_hamming_u64};
-	        use finch_core::algorithm::flat_sparse::SparseVector;
-	        use half::f16;
+    #[inline]
+    fn has_query_vector_payload(query: &VectorQuery) -> bool {
+        !query.query_vector.is_empty()
+            || !query.query_vector_u32.is_empty()
+            || !query.query_vector_u64.is_empty()
+            || !query.sparse_indices.is_empty()
+            || !query.sparse_values.is_empty()
+    }
 
-	        const MAX_QUERY_TOPK: usize = 1024;
-	        const MAX_OUTPUT_FIELDS: usize = 1024;
-	        const MAX_SPARSE_DIM: usize = 4096;
+    #[inline]
+    fn wants_pk_only_output(
+        include_vector: bool,
+        include_doc_id: bool,
+        output_fields: Option<&[String]>,
+    ) -> bool {
+        output_fields.is_some_and(|fields| fields.is_empty()) && !include_vector && !include_doc_id
+    }
 
-	        let mut query = query;
-	        let prepare_start = std::time::Instant::now();
+    #[inline]
+    fn public_score(dist: f32, metric: MetricType) -> f32 {
+        match metric {
+            MetricType::InnerProduct => -dist,
+            _ => dist,
+        }
+    }
 
-        // system columns can be selected even though they are not part of the
-        // user-defined schema.
-        let wants_uid = query
-            .output_fields
-            .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == SYS_USER_ID));
-        let wants_row_id = query
-            .output_fields
-            .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == SYS_LOCAL_ROW_ID));
-        let wants_global_doc_id = query
-            .output_fields
-            .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == SYS_GLOBAL_DOC_ID));
-        let wants_score = query
-            .output_fields
-            .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == SYS_SCORE));
-        let original_include_doc_id = query.include_doc_id;
-        let expose_doc_id_member = original_include_doc_id || wants_global_doc_id;
-        if wants_row_id || wants_global_doc_id {
-            // Keep doc_id available internally for system column injection; we
-            // may still hide it on the returned Doc depending on
-            // `expose_doc_id_member`.
-            query.include_doc_id = true;
+    fn resolve_query_id_payload(
+        &self,
+        query: &mut VectorQuery,
+        schema: &CollectionSchema,
+    ) -> ZResult<()> {
+        let Some(pk) = query.id.clone() else {
+            return Ok(());
+        };
+
+        if Self::has_query_vector_payload(query) {
+            return Err(Status::invalid_argument("Cannot provide both id and vector"));
         }
 
-        if query.topk > MAX_QUERY_TOPK {
-            return Err(Status::invalid_argument(format!(
-                "query validate failed: topk[{}] is too large, max is {}",
-                query.topk, MAX_QUERY_TOPK
-            )));
+        let field = query.field_name.trim();
+        if field.is_empty() {
+            return Err(Status::invalid_argument(
+                "query validate failed: vector_field[] not defined in the collection schema",
+            ));
         }
-        if let Some(fields) = query.output_fields.as_ref() {
-            if fields.len() > MAX_OUTPUT_FIELDS {
-                return Err(Status::invalid_argument(format!(
-                    "query validate failed: output_fields is too large, max is {}",
-                    MAX_OUTPUT_FIELDS
-                )));
+
+        let doc = self
+            .fetch(vec![pk.clone()])?
+            .remove(&pk)
+            .ok_or_else(|| Status::invalid_argument("query validate failed: id not found"))?;
+
+        let field_schema = schema.get_field(field).ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "query validate failed: vector_field[{}] not defined in the collection schema",
+                field
+            ))
+        })?;
+        if !field_schema.data_type.is_vector() {
+            return Err(Status::invalid_argument(
+                "query validate failed: field is not vector",
+            ));
+        }
+
+        match field_schema.data_type {
+            DataType::VectorBinary32 => {
+                let v = doc.get_vec_u32(field).ok_or_else(|| {
+                    Status::invalid_argument("query validate failed: id doc missing vector value")
+                })?;
+                query.query_vector_u32 = v.to_vec();
+            }
+            DataType::VectorBinary64 => {
+                let v = doc.get_vec_u64(field).ok_or_else(|| {
+                    Status::invalid_argument("query validate failed: id doc missing vector value")
+                })?;
+                query.query_vector_u64 = v.to_vec();
+            }
+            DataType::SparseFp16 | DataType::SparseFp32 => {
+                let (idx, val) = doc.get_sparse_f32(field).ok_or_else(|| {
+                    Status::invalid_argument("query validate failed: id doc missing vector value")
+                })?;
+                query.sparse_indices = idx.to_vec();
+                query.sparse_values = val.to_vec();
+            }
+            _ => {
+                let v = doc.get_vec_f32(field).ok_or_else(|| {
+                    Status::invalid_argument("query validate failed: id doc missing vector value")
+                })?;
+                query.query_vector = v.to_vec();
             }
         }
 
-        let version = self.cur_version();
+        Ok(())
+    }
 
-        // output_fields are validated against the schema and may
-        // include "*" (asterisk). Asterisk means "select all scalar fields";
-        // vector fields are controlled independently by `include_vector`.
-        if let Some(fields) = query.output_fields.as_ref() {
-            for f in fields.iter().filter(|f| f.as_str() != "*") {
-                if is_system_column(f.as_str()) || f.as_str() == SYS_SCORE {
-                    continue;
+    fn materialize_vector_query_results(
+        &self,
+        results: &[(u64, f32)],
+        query: &VectorQuery,
+        metric: MetricType,
+        system_outputs: &SystemColumnOutputs,
+        expose_doc_id_member: bool,
+    ) -> ZResult<Vec<Arc<Doc>>> {
+        let wants_pk_only = Self::wants_pk_only_output(
+            query.include_vector,
+            query.include_doc_id,
+            query.output_fields.as_deref(),
+        );
+
+        let mut output: Vec<Doc> = Vec::with_capacity(results.len());
+        if wants_pk_only {
+            let doc_ids: Vec<u64> = results.iter().map(|(id, _)| *id).collect();
+            let pks = self.fetch_pks_by_ids(&doc_ids)?;
+            for (doc_id, score) in results {
+                if let Some(pk) = pks.get(doc_id) {
+                    let mut doc = Doc::new(pk.clone());
+                    doc.score = Self::public_score(*score, metric);
+                    output.push(doc);
                 }
-                if !version.schema.has_field(f) {
-                    return Err(Status::invalid_argument(format!("{f} not defined in schema")));
-                }
             }
-            if fields.iter().any(|f| f == "*") {
-                query.output_fields = None;
+        } else {
+            let doc_ids: Vec<u64> = results.iter().map(|(id, _)| *id).collect();
+            let mut fetched_docs = self.fetch_by_ids(&doc_ids)?;
+
+            for (doc_id, score) in results {
+                if let Some(mut doc) = fetched_docs.remove(doc_id) {
+                    doc.score = Self::public_score(*score, metric);
+                    output.push(doc);
+                }
             }
         }
 
-        // parse failures are surfaced as `Invalid filter: <parser error>`.
-        let filter_expr = query
-            .filter
-            .as_deref()
+        if !query.include_doc_id {
+            for doc in &mut output {
+                doc.doc_id = 0;
+            }
+        }
+
+        let field_projection =
+            OutputFieldProjection::new(query.include_vector, query.output_fields.as_deref());
+        for doc in &mut output {
+            field_projection.apply(doc);
+        }
+
+        if system_outputs.wants_any() {
+            let row_locator = if system_outputs.wants_row_id() {
+                Some(self.row_locator())
+            } else {
+                None
+            };
+            for doc in &mut output {
+                system_outputs.insert_into_doc(doc, row_locator.as_ref())?;
+                if !expose_doc_id_member {
+                    doc.doc_id = 0;
+                }
+            }
+        }
+
+        Ok(output.into_iter().map(Arc::new).collect())
+    }
+
+    fn materialize_filter_only_results(
+        &self,
+        matched_ids: &[u64],
+        query: &VectorQuery,
+        system_outputs: &SystemColumnOutputs,
+        expose_doc_id_member: bool,
+    ) -> ZResult<Vec<Arc<Doc>>> {
+        let wants_pk_only = Self::wants_pk_only_output(
+            query.include_vector,
+            query.include_doc_id,
+            query.output_fields.as_deref(),
+        );
+
+        let mut output: Vec<Doc> = Vec::with_capacity(matched_ids.len());
+        if wants_pk_only {
+            let pks = self.fetch_pks_by_ids(matched_ids)?;
+            for doc_id in matched_ids {
+                if let Some(pk) = pks.get(doc_id) {
+                    let mut doc = Doc::new(pk.clone());
+                    doc.doc_id = *doc_id;
+                    doc.score = 0.0;
+                    output.push(doc);
+                }
+            }
+        } else {
+            let mut fetched_docs = self.fetch_by_ids(matched_ids)?;
+            for doc_id in matched_ids {
+                if let Some(mut doc) = fetched_docs.remove(doc_id) {
+                    doc.score = 0.0;
+                    output.push(doc);
+                }
+            }
+        }
+
+        if !query.include_doc_id {
+            for doc in &mut output {
+                doc.doc_id = 0;
+            }
+        }
+
+        let field_projection =
+            OutputFieldProjection::new(query.include_vector, query.output_fields.as_deref());
+        for doc in &mut output {
+            field_projection.apply(doc);
+        }
+
+        if system_outputs.wants_any() {
+            let row_locator = if system_outputs.wants_row_id() {
+                Some(self.row_locator())
+            } else {
+                None
+            };
+            for doc in &mut output {
+                system_outputs.insert_into_doc(doc, row_locator.as_ref())?;
+                if !expose_doc_id_member {
+                    doc.doc_id = 0;
+                }
+            }
+        }
+
+        Ok(output.into_iter().map(Arc::new).collect())
+    }
+
+    fn collect_filter_only_doc_ids(
+        &self,
+        filter_expr: Option<&FilterExpr>,
+        delete_bitmap: &roaring::RoaringTreemap,
+        topk: usize,
+    ) -> ZResult<Vec<u64>> {
+        let mut matched_ids: Vec<u64> = Vec::new();
+
+        // Scan persisted segments first (older doc_ids), then the writing segment.
+        {
+            let segs = self.persisted_segments.read();
+            for seg in segs.iter() {
+                if matched_ids.len() >= topk {
+                    break;
+                }
+                let remain = topk - matched_ids.len();
+                let mut ids = seg.scan_filter_ids_limit(filter_expr, delete_bitmap, remain)?;
+                matched_ids.append(&mut ids);
+            }
+        }
+
+        if matched_ids.len() < topk {
+            let writing = self.writing_segment.read();
+            let limit = topk - matched_ids.len();
+            let mut ids = writing.scan_filter_ids_limit(filter_expr, delete_bitmap, limit);
+            matched_ids.append(&mut ids);
+        }
+
+        matched_ids.sort_unstable();
+        matched_ids.dedup();
+        matched_ids.truncate(topk);
+
+        Ok(matched_ids)
+    }
+
+    fn prepare_filter_expr(
+        schema: &CollectionSchema,
+        filter: Option<&str>,
+    ) -> ZResult<Option<FilterExpr>> {
+        let filter_expr = filter
             .map(|filter| {
                 parse_filter(filter)
                     .map_err(|e| Status::invalid_argument(format!("Invalid filter: {}", e.message)))
             })
             .transpose()?;
         if let Some(expr) = filter_expr.as_ref() {
-            validate_filter_expr(expr, &version.schema)?;
+            validate_filter_expr(expr, schema)?;
         }
+
         let filter_expr = filter_expr.map(rewrite_expressions);
         if let Some(expr) = filter_expr.as_ref() {
             enforce_max_filter_terms(expr)?;
         }
-	        let filter_expr = filter_expr
-	            .map(|expr| crate::sqlengine::normalize_filter_expr_literals(expr, &version.schema))
-	            .transpose()?;
-	        let delete_bitmap = self.delete_store.read().bitmap();
 
-	        if let Some(p) = profile.as_deref_mut() {
-	            p.prepare = prepare_start.elapsed();
-	            // Vector queries always consider the writing segment plus any persisted segments.
-	            p.segments_searched = self.persisted_segments.read().len().saturating_add(1);
-	        }
+        filter_expr
+            .map(|expr| crate::sqlengine::normalize_filter_expr_literals(expr, schema))
+            .transpose()
+    }
 
-	        let topk = query.topk;
-	        let field = query.field_name.trim();
+    fn prepare_required_filter_expr(
+        schema: &CollectionSchema,
+        filter: &str,
+    ) -> ZResult<FilterExpr> {
+        Self::prepare_filter_expr(schema, Some(filter))?.ok_or_else(|| {
+            Status::invalid_argument("filter is required")
+        })
+    }
 
-	        // Resolve "query by id" into an explicit query-vector payload.
-	        if let Some(pk) = query.id.clone() {
-	            let resolve_start = std::time::Instant::now();
-	            let has_payload = !query.query_vector.is_empty()
-	                || !query.query_vector_u32.is_empty()
-	                || !query.query_vector_u64.is_empty()
-	                || !query.sparse_indices.is_empty()
-	                || !query.sparse_values.is_empty();
-	            if has_payload {
-	                return Err(Status::invalid_argument("Cannot provide both id and vector"));
-	            }
-	            if field.is_empty() {
-	                return Err(Status::invalid_argument(
-	                    "query validate failed: vector_field[] not defined in the collection schema",
-	                ));
-	            }
-
-	            let doc = self
-	                .fetch(vec![pk.clone()])?
-	                .remove(&pk)
-	                .ok_or_else(|| Status::invalid_argument("query validate failed: id not found"))?;
-
-	            let field_schema = version.schema.get_field(field).ok_or_else(|| {
-	                Status::invalid_argument(format!(
-	                    "query validate failed: vector_field[{}] not defined in the collection schema",
-	                    field
-	                ))
-	            })?;
-	            if !field_schema.data_type.is_vector() {
-	                return Err(Status::invalid_argument(
-	                    "query validate failed: field is not vector",
-	                ));
-	            }
-
-	            match field_schema.data_type {
-	                DataType::VectorBinary32 => {
-	                    let v = doc.get_vec_u32(field).ok_or_else(|| {
-	                        Status::invalid_argument("query validate failed: id doc missing vector value")
-	                    })?;
-	                    query.query_vector_u32 = v.to_vec();
-	                }
-	                DataType::VectorBinary64 => {
-	                    let v = doc.get_vec_u64(field).ok_or_else(|| {
-	                        Status::invalid_argument("query validate failed: id doc missing vector value")
-	                    })?;
-	                    query.query_vector_u64 = v.to_vec();
-	                }
-	                DataType::SparseFp16 | DataType::SparseFp32 => {
-	                    let (idx, val) = doc.get_sparse_f32(field).ok_or_else(|| {
-	                        Status::invalid_argument("query validate failed: id doc missing vector value")
-	                    })?;
-	                    query.sparse_indices = idx.to_vec();
-	                    query.sparse_values = val.to_vec();
-	                }
-	                _ => {
-	                    let v = doc.get_vec_f32(field).ok_or_else(|| {
-	                        Status::invalid_argument("query validate failed: id doc missing vector value")
-	                    })?;
-	                    query.query_vector = v.to_vec();
-	                }
-	            }
-
-	            if let Some(p) = profile.as_deref_mut() {
-	                p.resolve_id = resolve_start.elapsed();
-	            }
-	        }
-
-	        let has_query_vector_payload = !query.query_vector.is_empty()
-	            || !query.query_vector_u32.is_empty()
-	            || !query.query_vector_u64.is_empty()
-	            || !query.sparse_indices.is_empty()
-            || !query.sparse_values.is_empty();
-
-	        // treat the query as filter-only unless it includes an
-	        // actual query-vector payload.
-	        // behavior, which allows field_name to be set while query_vector is empty.
-	        if !has_query_vector_payload {
-	            if let Some(p) = profile.as_deref_mut() {
-	                let t = std::time::Instant::now();
-	                let out = self.query_filter_only(
-	                    &version.schema,
-	                    query,
-	                    filter_expr.as_ref(),
-	                    delete_bitmap.as_ref(),
-	                )?;
-	                p.filter_only = t.elapsed();
-	                p.result_count = out.len();
-	                return Ok(out);
-	            }
-	            return self.query_filter_only(
-	                &version.schema,
-	                query,
-	                filter_expr.as_ref(),
-	                delete_bitmap.as_ref(),
-	            );
-	        }
-        if field.is_empty() {
-            return Err(Status::invalid_argument(format!(
-                "query validate failed: vector_field[{}] not defined in the collection schema",
-                query.field_name
-            )));
+    fn prepare_query_output_selection(
+        schema: &CollectionSchema,
+        query: &mut VectorQuery,
+        max_output_fields: usize,
+    ) -> ZResult<QueryOutputSelection> {
+        let system_outputs = SystemColumnOutputs::from_output_fields(query.output_fields.as_deref());
+        let wants_row_id = system_outputs.wants_row_id();
+        let wants_global_doc_id = system_outputs.wants_global_doc_id();
+        let original_include_doc_id = query.include_doc_id;
+        let expose_doc_id_member = original_include_doc_id || wants_global_doc_id;
+        if wants_row_id || wants_global_doc_id {
+            query.include_doc_id = true;
         }
 
-        let ef_or_nprobe = query.query_params.ef.or(query.query_params.n_probe);
-        let bf_pks = query.query_params.bf_pks.clone();
-        let use_refiner_requested = query.query_params.use_refiner && bf_pks.is_none();
-        let is_linear = query.query_params.effective_is_linear();
-        let radius = query.query_params.effective_radius();
-        let refiner_k = query.query_params.effective_refiner_k(topk);
+        if let Some(fields) = query.output_fields.as_ref() {
+            if fields.len() > max_output_fields {
+                return Err(Status::invalid_argument(format!(
+                    "query validate failed: output_fields is too large, max is {}",
+                    max_output_fields
+                )));
+            }
+        }
 
-        // Determine field metric and whether this is a sparse query.
-        let field_schema = version.schema.get_field(field).ok_or_else(|| {
+        validate_and_normalize_output_fields(schema, &mut query.output_fields)?;
+
+        Ok(QueryOutputSelection {
+            system_outputs,
+            expose_doc_id_member,
+        })
+    }
+
+    fn resolve_vector_search_field<'a>(
+        schema: &'a CollectionSchema,
+        field: &'a str,
+    ) -> ZResult<VectorSearchField<'a>> {
+        let field_schema = schema.get_field(field).ok_or_else(|| {
             Status::invalid_argument(format!(
                 "query validate failed: vector_field[{}] not defined in the collection schema",
                 field
@@ -2463,7 +2537,6 @@ impl Collection {
         let is_binary64 = field_schema.data_type == DataType::VectorBinary64;
         let is_binary = is_binary32 || is_binary64;
 
-        // Binary vectors are queried with Hamming distance.
         if is_binary {
             let configured = field_schema
                 .index_params
@@ -2484,41 +2557,41 @@ impl Collection {
                 .index_params
                 .as_ref()
                 .and_then(|p| p.metric())
-                // when no index params exist (e.g. after drop_index),
-                // default to inner-product scoring.
                 .unwrap_or(finch_types::MetricType::InnerProduct)
         };
 
-        // Refinement is only meaningful for indexed dense f32-family vectors.
-	        let use_refiner = use_refiner_requested && !is_binary && !is_sparse;
+        Ok(VectorSearchField {
+            name: field,
+            schema: field_schema,
+            is_sparse,
+            is_binary32,
+            is_binary64,
+            metric,
+        })
+    }
 
-	        let mut segment_topk = if use_refiner {
-            // Pull a larger candidate set per segment before global refine.
-            refiner_k as usize
-        } else {
-            topk
-        };
-        if radius.is_some() {
-            // Radius is a post-filter; expand the candidate set to avoid
-            // trivially returning < topk results when some of the top-k are
-            // outside the radius.
-            segment_topk = segment_topk.max(((topk as u32).saturating_mul(10)).min(10_000) as usize);
-        }
+    fn validate_and_normalize_query_payload(
+        field_schema: &FieldSchema,
+        is_sparse: bool,
+        is_binary32: bool,
+        is_binary64: bool,
+        query_vector: &mut Vec<f32>,
+        query_vector_u32: &[u32],
+        query_vector_u64: &[u64],
+        sparse_indices: &mut Vec<u32>,
+        sparse_values: &mut Vec<f32>,
+    ) -> ZResult<()> {
+        use half::f16;
 
-	        let mut all_results: Vec<(u64, f32)> = Vec::new();
-	        let search_start = std::time::Instant::now();
-        let maybe_query_pool = Self::build_thread_pool(query.query_params.concurrency)?;
-        let query_pool = maybe_query_pool
-            .as_ref()
-            .unwrap_or_else(|| crate::config::query_pool());
+        const MAX_SPARSE_DIM: usize = 4096;
 
         if is_sparse {
-            if query.sparse_indices.len() != query.sparse_values.len() {
+            if sparse_indices.len() != sparse_values.len() {
                 return Err(Status::invalid_argument(
                     "query validate failed: sparse indices/values length mismatch",
                 ));
             }
-            if query.sparse_indices.len() > MAX_SPARSE_DIM {
+            if sparse_indices.len() > MAX_SPARSE_DIM {
                 return Err(Status::invalid_argument(
                     "query validate failed: sparse indices size is too large",
                 ));
@@ -2531,18 +2604,18 @@ impl Collection {
                 ));
             }
             if is_binary32 {
-                if query.query_vector_u32.len() != dim {
+                if query_vector_u32.len() != dim {
                     return Err(Status::invalid_argument(
                         "query validate failed: dimension is invalid",
                     ));
                 }
             } else if is_binary64 {
-                if query.query_vector_u64.len() != dim {
+                if query_vector_u64.len() != dim {
                     return Err(Status::invalid_argument(
                         "query validate failed: dimension is invalid",
                     ));
                 }
-            } else if query.query_vector.len() != dim {
+            } else if query_vector.len() != dim {
                 return Err(Status::invalid_argument(
                     "query validate failed: dimension is invalid",
                 ));
@@ -2551,19 +2624,17 @@ impl Collection {
 
         // fp16 vector fields treat the query vector as fp16.
         if field_schema.data_type == DataType::VectorFp16 {
-            for x in &mut query.query_vector {
+            for x in query_vector.iter_mut() {
                 *x = f16::from_f32(*x).to_f32();
             }
         } else if field_schema.data_type == DataType::SparseFp16 {
-            for x in &mut query.sparse_values {
+            for x in sparse_values.iter_mut() {
                 *x = f16::from_f32(*x).to_f32();
             }
         } else if matches!(
             field_schema.data_type,
             DataType::VectorInt8 | DataType::VectorInt16 | DataType::VectorInt4
         ) {
-            // integer vector fields behave as integer payloads. Finch's public query
-            // surface uses `Vec<f32>` for dense vectors, so normalize to the declared dtype.
             let cast_i8 = |x: f32| -> i8 {
                 if x.is_nan() {
                     0
@@ -2589,17 +2660,17 @@ impl Collection {
 
             match field_schema.data_type {
                 DataType::VectorInt8 => {
-                    for x in &mut query.query_vector {
+                    for x in query_vector.iter_mut() {
                         *x = cast_i8(*x) as f32;
                     }
                 }
                 DataType::VectorInt16 => {
-                    for x in &mut query.query_vector {
+                    for x in query_vector.iter_mut() {
                         *x = cast_i16(*x) as f32;
                     }
                 }
                 DataType::VectorInt4 => {
-                    for x in &mut query.query_vector {
+                    for x in query_vector.iter_mut() {
                         let v = cast_i8(*x);
                         let v = v.clamp(-8, 7);
                         *x = v as f32;
@@ -2611,486 +2682,639 @@ impl Collection {
 
         if is_sparse {
             let (idx, vals) = Self::normalize_sparse_f32_pairs(
-                std::mem::take(&mut query.sparse_indices),
-                std::mem::take(&mut query.sparse_values),
+                std::mem::take(sparse_indices),
+                std::mem::take(sparse_values),
             );
-            query.sparse_indices = idx;
-            query.sparse_values = vals;
+            *sparse_indices = idx;
+            *sparse_values = vals;
         }
 
-        if let Some(pks) = bf_pks.as_ref() {
-            if is_sparse {
-                return Err(Status::invalid_argument("bf_pks is only supported for dense vector queries"));
-            }
-            if pks.len() > 1_000_000 {
-                return Err(Status::invalid_argument("bf_pks is too large"));
-            }
+        Ok(())
+    }
 
-            // Resolve PKs -> doc_ids (skip unknown + deleted), then brute-force
-            // only over that restricted candidate set.
-            let mut ids: Vec<u64> = Vec::with_capacity(pks.len());
-            for pk in pks {
-                if let Ok(Some(id)) = self.id_map.get(pk) {
-                    if !delete_bitmap.contains(id) {
-                        ids.push(id);
-                    }
-                }
-            }
-            ids.sort_unstable();
-            ids.dedup();
+    fn append_query_results(
+        &self,
+        results: &mut Vec<(u64, f32)>,
+        query: &VectorQuery,
+        vector_field: &VectorSearchField<'_>,
+        segment_topk: usize,
+        ef_or_nprobe: Option<u32>,
+        is_linear: bool,
+        bf_pks: Option<&[String]>,
+        filter_expr: Option<&FilterExpr>,
+        delete_bitmap: &Arc<roaring::RoaringTreemap>,
+        query_pool: &rayon::ThreadPool,
+    ) -> ZResult<()> {
+        use finch_core::algorithm::flat_sparse::SparseVector;
 
-            if !ids.is_empty() {
-                let docs = self.fetch_by_ids(&ids)?;
-                let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> = {
-                    let segs = self.persisted_segments.read();
-                    segs.iter()
-                        .map(|s| (s.min_doc_id, s.max_doc_id, s.clone()))
-                        .collect()
-                };
-                persisted_ranges.sort_by_key(|(min, _, _)| *min);
-                let (writing_min, writing_max) = {
-                    let w = self.writing_segment.read();
-                    (
-                        w.min_doc_id.load(Ordering::Relaxed),
-                        w.max_doc_id.load(Ordering::Relaxed),
-                    )
-                };
-                let row_id_for_doc_id = |id: u64| -> Option<u64> {
-                    let mut lo = 0usize;
-                    let mut hi = persisted_ranges.len();
-                    while lo < hi {
-                        let mid = (lo + hi) / 2;
-                        let (_min, max, _seg) = &persisted_ranges[mid];
-                        if *max < id {
-                            lo = mid + 1;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    if lo < persisted_ranges.len() {
-                        let (min, max, seg) = &persisted_ranges[lo];
-                        if id >= *min && id <= *max {
-                            return seg.forward_store.read().row_index_of_doc_id(id);
-                        }
-                    }
-                    if writing_min != u64::MAX && id >= writing_min && id <= writing_max {
-                        return Some(id.saturating_sub(writing_min));
-                    }
-                    None
-                };
-                for id in ids {
-                    let Some(doc) = docs.get(&id) else { continue; };
-                    if let Some(expr) = &filter_expr {
-                        let row_id = row_id_for_doc_id(id);
-                        if !DocFilterEvaluator::passes(expr, doc, Some(delete_bitmap.as_ref()), row_id) {
-                            continue;
-                        }
-                    }
-                    if is_binary32 {
-                        if let Some(vec) = doc.get_vec_u32(field) {
-                            let dist = compute_hamming_u32(vec, &query.query_vector_u32);
-                            all_results.push((id, dist));
-                        }
-                    } else if is_binary64 {
-                        if let Some(vec) = doc.get_vec_u64(field) {
-                            let dist = compute_hamming_u64(vec, &query.query_vector_u64);
-                            all_results.push((id, dist));
-                        }
-                    } else if let Some(vec) = doc.get_vec_f32(field) {
-                        let dist = compute_distance(vec, &query.query_vector, metric);
-                        all_results.push((id, dist));
-                    }
-                }
+        if let Some(pks) = bf_pks {
+            if vector_field.is_sparse {
+                return Err(Status::invalid_argument(
+                    "bf_pks is only supported for dense vector queries",
+                ));
             }
-        } else
-        if is_sparse {
-            // ── Sparse query path ────────────────────────────────────────────
-            let q_sparse = SparseVector::new(
-                query.sparse_indices.clone(),
-                query.sparse_values.clone(),
+            return self.append_dense_bf_pk_results(
+                results,
+                pks,
+                vector_field.name,
+                query,
+                vector_field.metric,
+                vector_field.is_binary32,
+                vector_field.is_binary64,
+                filter_expr,
+                delete_bitmap.as_ref(),
             );
+        }
 
-            // Persisted segments
-            {
-                let segs = self.persisted_segments.read();
-                let q_sparse_ref = &q_sparse;
-                let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = query_pool.install(|| {
+        if vector_field.is_sparse {
+            let q_sparse =
+                SparseVector::new(query.sparse_indices.clone(), query.sparse_values.clone());
+
+            return self.append_sparse_query_results(
+                results,
+                vector_field.name,
+                &q_sparse,
+                segment_topk,
+                ef_or_nprobe,
+                is_linear,
+                filter_expr,
+                delete_bitmap,
+                query_pool,
+            );
+        }
+
+        if vector_field.is_binary32 {
+            self.append_binary_u32_query_results(
+                results,
+                vector_field.name,
+                &query.query_vector_u32,
+                segment_topk,
+                is_linear,
+                filter_expr,
+                delete_bitmap,
+                query_pool,
+            )
+        } else if vector_field.is_binary64 {
+            self.append_binary_u64_query_results(
+                results,
+                vector_field.name,
+                &query.query_vector_u64,
+                segment_topk,
+                is_linear,
+                filter_expr,
+                delete_bitmap,
+                query_pool,
+            )
+        } else {
+            self.append_dense_query_results(
+                results,
+                vector_field.name,
+                &query.query_vector,
+                segment_topk,
+                ef_or_nprobe,
+                is_linear,
+                filter_expr,
+                vector_field.metric,
+                delete_bitmap,
+                query_pool,
+            )
+        }
+    }
+
+    fn append_dense_bf_pk_results(
+        &self,
+        results: &mut Vec<(u64, f32)>,
+        pks: &[String],
+        field: &str,
+        query: &VectorQuery,
+        metric: MetricType,
+        is_binary32: bool,
+        is_binary64: bool,
+        filter_expr: Option<&FilterExpr>,
+        delete_bitmap: &roaring::RoaringTreemap,
+    ) -> ZResult<()> {
+        use crate::segment::persisted::{
+            compute_distance, compute_hamming_u32, compute_hamming_u64,
+        };
+
+        if pks.len() > 1_000_000 {
+            return Err(Status::invalid_argument("bf_pks is too large"));
+        }
+
+        let mut ids: Vec<u64> = Vec::with_capacity(pks.len());
+        for pk in pks {
+            if let Ok(Some(id)) = self.id_map.get(pk) {
+                if !delete_bitmap.contains(id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        let docs = self.fetch_by_ids(&ids)?;
+        let row_locator = self.row_locator();
+        for id in ids {
+            let Some(doc) = docs.get(&id) else { continue; };
+            if let Some(expr) = filter_expr {
+                let row_id = row_locator.row_id(id);
+                if !DocFilterEvaluator::passes(expr, doc, Some(delete_bitmap), row_id) {
+                    continue;
+                }
+            }
+            if is_binary32 {
+                if let Some(vec) = doc.get_vec_u32(field) {
+                    let dist = compute_hamming_u32(vec, &query.query_vector_u32);
+                    results.push((id, dist));
+                }
+            } else if is_binary64 {
+                if let Some(vec) = doc.get_vec_u64(field) {
+                    let dist = compute_hamming_u64(vec, &query.query_vector_u64);
+                    results.push((id, dist));
+                }
+            } else if let Some(vec) = doc.get_vec_f32(field) {
+                let dist = compute_distance(vec, &query.query_vector, metric);
+                results.push((id, dist));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn append_sparse_query_results(
+        &self,
+        results: &mut Vec<(u64, f32)>,
+        field: &str,
+        query_vector: &finch_core::algorithm::flat_sparse::SparseVector,
+        segment_topk: usize,
+        ef_or_nprobe: Option<u32>,
+        is_linear: bool,
+        filter_expr: Option<&FilterExpr>,
+        delete_bitmap: &Arc<roaring::RoaringTreemap>,
+        query_pool: &rayon::ThreadPool,
+    ) -> ZResult<()> {
+        {
+            let segs = self.persisted_segments.read();
+            let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = query_pool.install(|| {
+                segs.par_iter()
+                    .map(|seg| {
+                        seg.search_sparse_vectors(
+                            field,
+                            query_vector,
+                            segment_topk,
+                            ef_or_nprobe,
+                            is_linear,
+                            delete_bitmap.clone(),
+                            filter_expr,
+                        )
+                    })
+                    .collect()
+            });
+            for res in segment_results {
+                results.extend(res?);
+            }
+        }
+
+        {
+            let writing = self.writing_segment.read();
+            results.extend(writing.search_sparse_vectors(
+                field,
+                query_vector,
+                segment_topk,
+                delete_bitmap.as_ref(),
+                filter_expr,
+            )?);
+        }
+
+        Ok(())
+    }
+
+    fn append_binary_u32_query_results(
+        &self,
+        results: &mut Vec<(u64, f32)>,
+        field: &str,
+        query_vector: &[u32],
+        segment_topk: usize,
+        is_linear: bool,
+        filter_expr: Option<&FilterExpr>,
+        delete_bitmap: &Arc<roaring::RoaringTreemap>,
+        query_pool: &rayon::ThreadPool,
+    ) -> ZResult<()> {
+        {
+            let segs = self.persisted_segments.read();
+            let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = query_pool.install(|| {
+                segs.par_iter()
+                    .map(|seg| {
+                        seg.search_binary_vectors_u32(
+                            field,
+                            query_vector,
+                            segment_topk,
+                            is_linear,
+                            delete_bitmap.clone(),
+                            filter_expr,
+                        )
+                    })
+                    .collect()
+            });
+            for res in segment_results {
+                results.extend(res?);
+            }
+        }
+
+        {
+            let writing = self.writing_segment.read();
+            results.extend(writing.search_binary_u32(
+                field,
+                query_vector,
+                segment_topk,
+                delete_bitmap.as_ref(),
+                filter_expr,
+            )?);
+        }
+
+        Ok(())
+    }
+
+    fn append_binary_u64_query_results(
+        &self,
+        results: &mut Vec<(u64, f32)>,
+        field: &str,
+        query_vector: &[u64],
+        segment_topk: usize,
+        is_linear: bool,
+        filter_expr: Option<&FilterExpr>,
+        delete_bitmap: &Arc<roaring::RoaringTreemap>,
+        query_pool: &rayon::ThreadPool,
+    ) -> ZResult<()> {
+        {
+            let segs = self.persisted_segments.read();
+            let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = query_pool.install(|| {
+                segs.par_iter()
+                    .map(|seg| {
+                        seg.search_binary_vectors_u64(
+                            field,
+                            query_vector,
+                            segment_topk,
+                            is_linear,
+                            delete_bitmap.clone(),
+                            filter_expr,
+                        )
+                    })
+                    .collect()
+            });
+            for res in segment_results {
+                results.extend(res?);
+            }
+        }
+
+        {
+            let writing = self.writing_segment.read();
+            results.extend(writing.search_binary_u64(
+                field,
+                query_vector,
+                segment_topk,
+                delete_bitmap.as_ref(),
+                filter_expr,
+            )?);
+        }
+
+        Ok(())
+    }
+
+    fn append_dense_query_results(
+        &self,
+        results: &mut Vec<(u64, f32)>,
+        field: &str,
+        query_vector: &[f32],
+        segment_topk: usize,
+        ef_or_nprobe: Option<u32>,
+        is_linear: bool,
+        filter_expr: Option<&FilterExpr>,
+        metric: MetricType,
+        delete_bitmap: &Arc<roaring::RoaringTreemap>,
+        query_pool: &rayon::ThreadPool,
+    ) -> ZResult<()> {
+        {
+            let segs = self.persisted_segments.read();
+            let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = if segs.len() <= 1 {
+                segs.iter()
+                    .map(|seg| {
+                        seg.search_vectors(
+                            field,
+                            query_vector,
+                            segment_topk,
+                            ef_or_nprobe,
+                            is_linear,
+                            delete_bitmap.clone(),
+                            filter_expr,
+                            metric,
+                        )
+                    })
+                    .collect()
+            } else {
+                query_pool.install(|| {
                     segs.par_iter()
                         .map(|seg| {
-                            seg.search_sparse_vectors(
+                            seg.search_vectors(
                                 field,
-                                q_sparse_ref,
+                                query_vector,
                                 segment_topk,
                                 ef_or_nprobe,
                                 is_linear,
                                 delete_bitmap.clone(),
-                                filter_expr.as_ref(),
+                                filter_expr,
+                                metric,
                             )
                         })
                         .collect()
-                });
-                for res in segment_results {
-                    all_results.extend(res?);
+                })
+            };
+            for res in segment_results {
+                results.extend(res?);
+            }
+        }
+
+        {
+            let writing = self.writing_segment.read();
+            results.extend(writing.search_dense_vectors(
+                field,
+                query_vector,
+                segment_topk,
+                delete_bitmap.as_ref(),
+                filter_expr,
+            )?);
+        }
+
+        Ok(())
+    }
+
+    fn refine_dense_results(
+        &self,
+        results: &mut Vec<(u64, f32)>,
+        field: &str,
+        query_vector: &[f32],
+        metric: MetricType,
+        refiner_k: u32,
+    ) -> ZResult<()> {
+        use crate::segment::persisted::compute_distance;
+
+        results.truncate(refiner_k as usize);
+        let candidate_ids: Vec<u64> = results.iter().map(|(id, _)| *id).collect();
+
+        let mut refined: HashMap<u64, f32> = HashMap::with_capacity(candidate_ids.len());
+
+        {
+            let segs = self.persisted_segments.read();
+            for seg in segs.iter() {
+                let ids: Vec<u64> = candidate_ids
+                    .iter()
+                    .cloned()
+                    .filter(|&id| id >= seg.min_doc_id && id <= seg.max_doc_id)
+                    .collect();
+                if ids.is_empty() {
+                    continue;
+                }
+                let dists =
+                    seg.compute_dense_distances_by_doc_ids(field, query_vector, metric, &ids)?;
+                for (id, dist) in ids.into_iter().zip(dists.into_iter()) {
+                    if let Some(dist) = dist {
+                        refined.insert(id, dist);
+                    }
                 }
             }
+        }
 
-            // Writing segment (in-memory flat stores)
-            {
-                let writing = self.writing_segment.read();
-                all_results.extend(writing.search_sparse_vectors(
-                    field,
-                    &q_sparse,
-                    segment_topk,
-                    delete_bitmap.as_ref(),
+        {
+            let writing = self.writing_segment.read();
+            for &id in &candidate_ids {
+                if refined.contains_key(&id) {
+                    continue;
+                }
+                if let Some(doc) = writing.get_doc(id) {
+                    if let Some(vector) = doc.get_vec_f32(field) {
+                        refined.insert(id, compute_distance(vector, query_vector, metric));
+                    }
+                }
+            }
+        }
+
+        for (id, dist) in results.iter_mut() {
+            if let Some(refined_dist) = refined.get(id) {
+                *dist = *refined_dist;
+            }
+        }
+        results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        Ok(())
+    }
+
+    fn segment_search_topk(
+        topk: usize,
+        refiner_k: u32,
+        use_refiner: bool,
+        radius: Option<f32>,
+    ) -> usize {
+        let mut segment_topk = if use_refiner {
+            // Pull a larger candidate set per segment before global refine.
+            refiner_k as usize
+        } else {
+            topk
+        };
+        if radius.is_some() {
+            // Radius is a post-filter; expand the candidate set to avoid
+            // trivially returning < topk results when some of the top-k are
+            // outside the radius.
+            segment_topk = segment_topk.max(((topk as u32).saturating_mul(10)).min(10_000) as usize);
+        }
+
+        segment_topk
+    }
+
+    fn finalize_vector_results(
+        &self,
+        results: &mut Vec<(u64, f32)>,
+        field: &str,
+        query_vector: &[f32],
+        metric: MetricType,
+        use_refiner: bool,
+        refiner_k: u32,
+        radius: Option<f32>,
+        topk: usize,
+    ) -> ZResult<(usize, Option<std::time::Duration>)> {
+        // Global topk merge
+        results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut refine_duration = None;
+        if use_refiner && !results.is_empty() {
+            let refine_start = std::time::Instant::now();
+            self.refine_dense_results(results, field, query_vector, metric, refiner_k)?;
+            refine_duration = Some(refine_start.elapsed());
+        }
+
+        if let Some(r) = radius {
+            results.retain(|(_, d)| *d <= r);
+        }
+        let candidate_count = results.len();
+        results.truncate(topk);
+
+        Ok((candidate_count, refine_duration))
+    }
+
+    fn query_impl(
+        &self,
+        query: VectorQuery,
+        mut profile: Option<&mut QueryProfile>,
+    ) -> ZResult<Vec<Arc<Doc>>> {
+        let mut query = query;
+        let prepare_start = std::time::Instant::now();
+
+        if query.topk > MAX_QUERY_TOPK {
+            return Err(Status::invalid_argument(format!(
+                "query validate failed: topk[{}] is too large, max is {}",
+                query.topk, MAX_QUERY_TOPK
+            )));
+        }
+
+        let version = self.cur_version();
+        let output_selection =
+            Self::prepare_query_output_selection(&version.schema, &mut query, MAX_OUTPUT_FIELDS)?;
+
+        let filter_expr = Self::prepare_filter_expr(&version.schema, query.filter.as_deref())?;
+        let delete_bitmap = self.delete_store.read().bitmap();
+
+        if let Some(p) = profile.as_deref_mut() {
+            p.prepare = prepare_start.elapsed();
+            // Vector queries always consider the writing segment plus any persisted segments.
+            p.segments_searched = self.persisted_segments.read().len().saturating_add(1);
+        }
+
+        let topk = query.topk;
+
+        if query.id.is_some() {
+            let resolve_start = std::time::Instant::now();
+            self.resolve_query_id_payload(&mut query, &version.schema)?;
+            if let Some(p) = profile.as_deref_mut() {
+                p.resolve_id = resolve_start.elapsed();
+            }
+        }
+
+        let field = query.field_name.trim();
+
+        // Treat the query as filter-only unless it includes an actual query-vector
+        // payload. This preserves behavior that allows field_name to be set while
+        // query_vector is empty.
+        if !Self::has_query_vector_payload(&query) {
+            if let Some(p) = profile.as_deref_mut() {
+                let t = std::time::Instant::now();
+                let out = self.query_filter_only(
+                    &version.schema,
+                    query,
                     filter_expr.as_ref(),
-                )?);
+                    delete_bitmap.as_ref(),
+                )?;
+                p.filter_only = t.elapsed();
+                p.result_count = out.len();
+                return Ok(out);
             }
-        } else {
-            // ── Dense query path ─────────────────────────────────────────────
-            if is_binary32 {
-                let q_vec = &query.query_vector_u32;
-
-                // Persisted segments
-                {
-                    let segs = self.persisted_segments.read();
-                    let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = query_pool.install(|| {
-                        segs.par_iter()
-                            .map(|seg| {
-                                seg.search_binary_vectors_u32(
-                                    field,
-                                    q_vec,
-                                    segment_topk,
-                                    is_linear,
-                                    delete_bitmap.clone(),
-                                    filter_expr.as_ref(),
-                                )
-                            })
-                            .collect()
-                    });
-                    for res in segment_results {
-                        all_results.extend(res?);
-                    }
-                }
-
-                // Writing segment (in-memory flat stores)
-                {
-                    let writing = self.writing_segment.read();
-                    all_results.extend(writing.search_binary_u32(
-                        field,
-                        q_vec,
-                        segment_topk,
-                        delete_bitmap.as_ref(),
-                        filter_expr.as_ref(),
-                    )?);
-                }
-            } else if is_binary64 {
-                let q_vec = &query.query_vector_u64;
-
-                // Persisted segments
-                {
-                    let segs = self.persisted_segments.read();
-                    let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = query_pool.install(|| {
-                        segs.par_iter()
-                            .map(|seg| {
-                                seg.search_binary_vectors_u64(
-                                    field,
-                                    q_vec,
-                                    segment_topk,
-                                    is_linear,
-                                    delete_bitmap.clone(),
-                                    filter_expr.as_ref(),
-                                )
-                            })
-                            .collect()
-                    });
-                    for res in segment_results {
-                        all_results.extend(res?);
-                    }
-                }
-
-                // Writing segment (in-memory flat stores)
-                {
-                    let writing = self.writing_segment.read();
-                    all_results.extend(writing.search_binary_u64(
-                        field,
-                        q_vec,
-                        segment_topk,
-                        delete_bitmap.as_ref(),
-                        filter_expr.as_ref(),
-                    )?);
-                }
-            } else {
-                let q_vec = &query.query_vector;
-
-                // Persisted segments
-                {
-                    let segs = self.persisted_segments.read();
-                    let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = if segs.len() <= 1 {
-                        segs.iter()
-                            .map(|seg| {
-                                seg.search_vectors(
-                                    field,
-                                    q_vec,
-                                    segment_topk,
-                                    ef_or_nprobe,
-                                    is_linear,
-                                    delete_bitmap.clone(),
-                                    filter_expr.as_ref(),
-                                    metric,
-                                )
-                            })
-                            .collect()
-                    } else {
-                        query_pool.install(|| {
-                            segs.par_iter()
-                                .map(|seg| {
-                                    seg.search_vectors(
-                                        field,
-                                        q_vec,
-                                        segment_topk,
-                                        ef_or_nprobe,
-                                        is_linear,
-                                        delete_bitmap.clone(),
-                                        filter_expr.as_ref(),
-                                        metric,
-                                    )
-                                })
-                                .collect()
-                        })
-                    };
-                    for res in segment_results {
-                        all_results.extend(res?);
-                    }
-                }
-
-                // Writing segment (in-memory flat stores)
-                {
-                    let writing = self.writing_segment.read();
-                    all_results.extend(writing.search_dense_vectors(
-                        field,
-                        q_vec,
-                        segment_topk,
-                        delete_bitmap.as_ref(),
-                        filter_expr.as_ref(),
-                    )?);
-                }
-            }
+            return self.query_filter_only(
+                &version.schema,
+                query,
+                filter_expr.as_ref(),
+                delete_bitmap.as_ref(),
+            );
+        }
+        if field.is_empty() {
+            return Err(Status::invalid_argument(format!(
+                "query validate failed: vector_field[{}] not defined in the collection schema",
+                query.field_name
+            )));
         }
 
-	        // Global topk merge
-	        all_results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-	        if use_refiner && !all_results.is_empty() {
-	            let refine_start = std::time::Instant::now();
-	            // Refiner: rerank a candidate prefix by exact distances from stored vectors.
-            //
-            // We avoid fetching full docs from Arrow; persisted segments compute exact
-            // distances directly from the vector column bytes.
-            all_results.truncate(refiner_k as usize);
-            let candidate_ids: Vec<u64> = all_results.iter().map(|(id, _)| *id).collect();
+        let ef_or_nprobe = query.query_params.ef.or(query.query_params.n_probe);
+        let bf_pks = query.query_params.bf_pks.clone();
+        let use_refiner_requested = query.query_params.use_refiner && bf_pks.is_none();
+        let is_linear = query.query_params.effective_is_linear();
+        let radius = query.query_params.effective_radius();
+        let refiner_k = query.query_params.effective_refiner_k(topk);
 
-            let mut refined: std::collections::HashMap<u64, f32> =
-                std::collections::HashMap::with_capacity(candidate_ids.len());
+        let vector_field = Self::resolve_vector_search_field(&version.schema, field)?;
+        let is_binary = vector_field.is_binary32 || vector_field.is_binary64;
+        let metric = vector_field.metric;
 
-            // Persisted segments
-            {
-                let segs = self.persisted_segments.read();
-                for seg in segs.iter() {
-                    let ids: Vec<u64> = candidate_ids
-                        .iter()
-                        .cloned()
-                        .filter(|&id| id >= seg.min_doc_id && id <= seg.max_doc_id)
-                        .collect();
-                    if ids.is_empty() {
-                        continue;
-                    }
-                    let dists = seg.compute_dense_distances_by_doc_ids(field, &query.query_vector, metric, &ids)?;
-                    for (id, d) in ids.into_iter().zip(dists.into_iter()) {
-                        if let Some(d) = d {
-                            refined.insert(id, d);
-                        }
-                    }
-                }
+        // Refinement is only meaningful for indexed dense f32-family vectors.
+        let use_refiner = use_refiner_requested && !is_binary && !vector_field.is_sparse;
+        let segment_topk = Self::segment_search_topk(topk, refiner_k, use_refiner, radius);
+
+        let mut all_results: Vec<(u64, f32)> = Vec::new();
+        let search_start = std::time::Instant::now();
+        let maybe_query_pool = Self::build_thread_pool(query.query_params.concurrency)?;
+        let query_pool = maybe_query_pool
+            .as_ref()
+            .unwrap_or_else(|| crate::config::query_pool());
+
+        Self::validate_and_normalize_query_payload(
+            vector_field.schema,
+            vector_field.is_sparse,
+            vector_field.is_binary32,
+            vector_field.is_binary64,
+            &mut query.query_vector,
+            &query.query_vector_u32,
+            &query.query_vector_u64,
+            &mut query.sparse_indices,
+            &mut query.sparse_values,
+        )?;
+
+        self.append_query_results(
+            &mut all_results,
+            &query,
+            &vector_field,
+            segment_topk,
+            ef_or_nprobe,
+            is_linear,
+            bf_pks.as_deref(),
+            filter_expr.as_ref(),
+            &delete_bitmap,
+            query_pool,
+        )?;
+
+        let (candidate_count, refine_duration) = self.finalize_vector_results(
+            &mut all_results,
+            vector_field.name,
+            &query.query_vector,
+            metric,
+            use_refiner,
+            refiner_k,
+            radius,
+            topk,
+        )?;
+
+        if let Some(p) = profile.as_deref_mut() {
+            if let Some(refine_duration) = refine_duration {
+                p.refine = refine_duration;
             }
-
-            // Writing segment (in-memory docs)
-            {
-                let writing = self.writing_segment.read();
-                for &id in &candidate_ids {
-                    if refined.contains_key(&id) {
-                        continue;
-                    }
-                    if let Some(doc) = writing.get_doc(id) {
-                        if let Some(v) = doc.get_vec_f32(field) {
-                            refined.insert(id, compute_distance(v, &query.query_vector, metric));
-                        }
-                    }
-                }
-            }
-
-	            for (id, dist) in &mut all_results {
-	                if let Some(d) = refined.get(id) {
-	                    *dist = *d;
-	                }
-	            }
-	            all_results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-	            if let Some(p) = profile.as_deref_mut() {
-	                p.refine = refine_start.elapsed();
-	            }
-	        }
-
-	        if let Some(r) = radius {
-	            all_results.retain(|(_, d)| *d <= r);
-	        }
-	        let candidate_count = all_results.len();
-	        all_results.truncate(topk);
-
-	        if let Some(p) = profile.as_deref_mut() {
-	            p.search = search_start.elapsed();
-	            p.candidate_count = candidate_count;
-	        }
-
-        // Internal searchers use a "distance-like" score where smaller is better.
-        // inner-product scores are returned as positive similarity
-        // (larger is better), so convert at the final output boundary.
-        fn public_score(dist: f32, metric: MetricType) -> f32 {
-            match metric {
-                MetricType::InnerProduct => -dist,
-                _ => dist,
-            }
+            p.search = search_start.elapsed();
+            p.candidate_count = candidate_count;
         }
 
-	        let wants_pk_only = query.output_fields.as_ref().is_some_and(|v| v.is_empty())
-	            && !query.include_vector
-	            && !query.include_doc_id;
+        let materialize_start = std::time::Instant::now();
+        let output = self.materialize_vector_query_results(
+            &all_results,
+            &query,
+            metric,
+            &output_selection.system_outputs,
+            output_selection.expose_doc_id_member,
+        )?;
 
-	        let materialize_start = std::time::Instant::now();
-	        let mut output: Vec<Doc> = Vec::with_capacity(all_results.len());
-        if wants_pk_only {
-            let doc_ids: Vec<u64> = all_results.iter().map(|(id, _)| *id).collect();
-            let pks = self.fetch_pks_by_ids(&doc_ids)?;
-            for (doc_id, score) in &all_results {
-                if let Some(pk) = pks.get(doc_id) {
-                    let mut doc = Doc::new(pk.clone());
-                    doc.score = public_score(*score, metric);
-                    output.push(doc);
-                }
-            }
-        } else {
-            // Fetch field values
-            let doc_ids: Vec<u64> = all_results.iter().map(|(id, _)| *id).collect();
-            let mut fetched_docs = self.fetch_by_ids(&doc_ids)?;
-
-            for (doc_id, score) in &all_results {
-                if let Some(mut doc) = fetched_docs.remove(doc_id) {
-                    doc.score = public_score(*score, metric);
-                    output.push(doc);
-                }
-            }
+        if let Some(p) = profile.as_deref_mut() {
+            p.materialize = materialize_start.elapsed();
         }
 
-        // ── Apply query output controls ──────────────────────────────────────
-        if !query.include_doc_id {
-            for doc in &mut output { doc.doc_id = 0; }
-        }
-        if !query.include_vector {
-            for doc in &mut output {
-                doc.fields.retain(|_, v| !v.is_vector());
-            }
-        }
-        if let Some(output_fields) = query.output_fields.as_ref() {
-            for doc in &mut output {
-                // output_fields selects scalar fields; vectors are
-                // included iff `include_vector=true` and are not filtered by
-                // output_fields.
-                if output_fields.is_empty() {
-                    doc.fields.retain(|_, v| v.is_vector());
-                } else {
-                    doc.fields
-                        .retain(|k, v| v.is_vector() || output_fields.contains(k));
-                }
-            }
-        }
-
-        // ── Virtual system columns (selected via output_fields) ─────────────
-        if wants_uid || wants_row_id || wants_global_doc_id {
-            // Precompute segment ranges for `_finch_row_id_` derivation.
-            let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> = {
-                let segs = self.persisted_segments.read();
-                segs.iter()
-                    .map(|s| (s.min_doc_id, s.max_doc_id, s.clone()))
-                    .collect()
-            };
-            persisted_ranges.sort_by_key(|(min, _, _)| *min);
-            let (writing_min, writing_max) = {
-                let w = self.writing_segment.read();
-                (
-                    w.min_doc_id.load(Ordering::Relaxed),
-                    w.max_doc_id.load(Ordering::Relaxed),
-                )
-            };
-            let row_id_for_doc_id = |id: u64| -> Option<u64> {
-                let mut lo = 0usize;
-                let mut hi = persisted_ranges.len();
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    let (_min, max, _seg) = &persisted_ranges[mid];
-                    if *max < id {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                if lo < persisted_ranges.len() {
-                    let (min, max, seg) = &persisted_ranges[lo];
-                    if id >= *min && id <= *max {
-                        return seg.forward_store.read().row_index_of_doc_id(id);
-                    }
-                }
-                if writing_min != u64::MAX && id >= writing_min && id <= writing_max {
-                    return Some(id.saturating_sub(writing_min));
-                }
-                None
-            };
-
-            for doc in &mut output {
-                if wants_uid {
-                    doc.fields
-                        .insert(SYS_USER_ID.to_string(), Value::String(doc.pk.clone()));
-                }
-                if wants_global_doc_id {
-                    doc.fields
-                        .insert(SYS_GLOBAL_DOC_ID.to_string(), Value::U64(doc.doc_id));
-                }
-                if wants_row_id {
-                    let row_id = row_id_for_doc_id(doc.doc_id).ok_or_else(|| {
-                        Status::internal(format!(
-                            "failed to resolve segment for doc_id={}",
-                            doc.doc_id
-                        ))
-                    })?;
-                    doc.fields
-                        .insert(SYS_LOCAL_ROW_ID.to_string(), Value::U64(row_id));
-                }
-                if !expose_doc_id_member {
-                    doc.doc_id = 0;
-                }
-            }
-        }
-
-	        if wants_score {
-	            for doc in &mut output {
-	                doc.fields
-	                    .insert(SYS_SCORE.to_string(), Value::F32(doc.score));
-	            }
-	        }
-
-	        if let Some(p) = profile.as_deref_mut() {
-	            p.materialize = materialize_start.elapsed();
-	        }
-
-	        Ok(output.into_iter().map(Arc::new).collect())
-	    }
+        Ok(output)
+    }
 
     /// Execute multiple vector queries and fuse results using Reciprocal Rank Fusion (RRF).
     ///
@@ -3102,56 +3326,13 @@ impl Collection {
         topk: usize,
         rank_constant: u32,
     ) -> ZResult<Vec<Arc<Doc>>> {
-        if queries.is_empty() {
-            return Err(Status::invalid_argument("No query to execute"));
-        }
-
-        let base_filter = queries[0].filter.clone();
-        let mut base_output_fields = queries[0].output_fields.clone();
-        let base_include_vector = queries[0].include_vector;
-        let base_include_doc_id = queries[0].include_doc_id;
-
-        // Normalize `*` to None (select all scalars).
-        if let Some(fields) = base_output_fields.as_ref() {
-            if fields.iter().any(|f| f.as_str() == "*") {
-                base_output_fields = None;
-            }
-        }
-
-        // Enforce "shared context" fields match across subqueries.
-        for q in &queries {
-            if q.filter != base_filter {
-                return Err(Status::invalid_argument(
-                    "multi query requires identical filter across VectorQuery items",
-                ));
-            }
-            // These controls define output shape; we keep them consistent.
-            if q.include_vector != base_include_vector || q.include_doc_id != base_include_doc_id {
-                return Err(Status::invalid_argument(
-                    "multi query requires identical include_vector/include_doc_id across VectorQuery items",
-                ));
-            }
-            let mut of = q.output_fields.clone();
-            if let Some(fields) = of.as_ref() {
-                if fields.iter().any(|f| f.as_str() == "*") {
-                    of = None;
-                }
-            }
-            if of != base_output_fields {
-                return Err(Status::invalid_argument(
-                    "multi query requires identical output_fields across VectorQuery items",
-                ));
-            }
-        }
+        let setup = MultiQuerySetup::new(queries)?;
+        let output = setup.output().clone();
 
         // Stage 1: run each vector query in "pk-only" mode to avoid fetching full docs.
-        let mut lists: Vec<Vec<String>> = Vec::with_capacity(queries.len());
-        for mut q in queries {
-            q.topk = q.topk.max(topk);
-            q.include_vector = false;
-            q.include_doc_id = false;
-            q.output_fields = Some(Vec::new());
-            let docs = self.query(q)?;
+        let mut lists: Vec<Vec<String>> = Vec::with_capacity(setup.query_count());
+        for query in setup.into_pk_only_queries(topk) {
+            let docs = self.query(query)?;
             lists.push(docs.into_iter().map(|d| d.pk.clone()).collect());
         }
 
@@ -3161,9 +3342,9 @@ impl Collection {
 
         self.materialize_fused_docs(
             fused,
-            base_include_vector,
-            base_include_doc_id,
-            base_output_fields,
+            output.include_vector,
+            output.include_doc_id,
+            output.output_fields,
         )
     }
 
@@ -3175,56 +3356,16 @@ impl Collection {
         metric: MetricType,
         weights: HashMap<String, f32>,
     ) -> ZResult<Vec<Arc<Doc>>> {
-        if queries.is_empty() {
-            return Err(Status::invalid_argument("No query to execute"));
-        }
-
-        let base_filter = queries[0].filter.clone();
-        let mut base_output_fields = queries[0].output_fields.clone();
-        let base_include_vector = queries[0].include_vector;
-        let base_include_doc_id = queries[0].include_doc_id;
-
-        if let Some(fields) = base_output_fields.as_ref() {
-            if fields.iter().any(|f| f.as_str() == "*") {
-                base_output_fields = None;
-            }
-        }
-
-        for q in &queries {
-            if q.filter != base_filter {
-                return Err(Status::invalid_argument(
-                    "multi query requires identical filter across VectorQuery items",
-                ));
-            }
-            if q.include_vector != base_include_vector || q.include_doc_id != base_include_doc_id {
-                return Err(Status::invalid_argument(
-                    "multi query requires identical include_vector/include_doc_id across VectorQuery items",
-                ));
-            }
-            let mut of = q.output_fields.clone();
-            if let Some(fields) = of.as_ref() {
-                if fields.iter().any(|f| f.as_str() == "*") {
-                    of = None;
-                }
-            }
-            if of != base_output_fields {
-                return Err(Status::invalid_argument(
-                    "multi query requires identical output_fields across VectorQuery items",
-                ));
-            }
-        }
-
+        let setup = MultiQuerySetup::new(queries)?;
+        let output = setup.output().clone();
         let reducer = WeightedReducer { metric, weights };
 
         // Stage 1: run each vector query in pk-only mode, capturing per-query scores.
-        let mut scored_lists: Vec<(String, Vec<(String, f32)>)> = Vec::with_capacity(queries.len());
-        for mut q in queries {
-            let name = q.field_name.clone();
-            q.topk = q.topk.max(topk);
-            q.include_vector = false;
-            q.include_doc_id = false;
-            q.output_fields = Some(Vec::new());
-            let docs = self.query(q)?;
+        let mut scored_lists: Vec<(String, Vec<(String, f32)>)> =
+            Vec::with_capacity(setup.query_count());
+        for query in setup.into_pk_only_queries(topk) {
+            let name = query.field_name.clone();
+            let docs = self.query(query)?;
             scored_lists.push((
                 name,
                 docs.into_iter().map(|d| (d.pk.clone(), d.score)).collect(),
@@ -3236,9 +3377,9 @@ impl Collection {
 
         self.materialize_fused_docs(
             fused,
-            base_include_vector,
-            base_include_doc_id,
-            base_output_fields,
+            output.include_vector,
+            output.include_doc_id,
+            output.output_fields,
         )
     }
 
@@ -3249,26 +3390,12 @@ impl Collection {
         include_doc_id: bool,
         output_fields: Option<Vec<String>>,
     ) -> ZResult<Vec<Arc<Doc>>> {
-        let wants_pk_only = output_fields.as_ref().is_some_and(|v| v.is_empty())
-            && !include_vector
-            && !include_doc_id;
+        let wants_pk_only =
+            Self::wants_pk_only_output(include_vector, include_doc_id, output_fields.as_deref());
 
-        // For system columns, we follow the same rules as `query()`:
-        // - They can appear in `output_fields` even though they're not in schema.
-        // - Some require doc_id/row_id lookups.
-        let wants_uid = output_fields
-            .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == SYS_USER_ID));
-        let wants_row_id = output_fields
-            .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == SYS_LOCAL_ROW_ID));
-        let wants_global_doc_id = output_fields
-            .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == SYS_GLOBAL_DOC_ID));
-        let wants_score = output_fields
-            .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == SYS_SCORE));
-
+        let system_outputs = SystemColumnOutputs::from_output_fields(output_fields.as_deref());
+        let wants_row_id = system_outputs.wants_row_id();
+        let wants_global_doc_id = system_outputs.wants_global_doc_id();
         let expose_doc_id_member = include_doc_id || wants_global_doc_id;
 
         if wants_pk_only {
@@ -3284,52 +3411,12 @@ impl Collection {
         let pks: Vec<String> = fused.iter().map(|(pk, _)| pk.clone()).collect();
         let fetched = self.fetch(pks)?;
 
-        // Precompute row-id mapping as needed.
-        let (persisted_ranges, writing_min, writing_max) = if wants_row_id {
-            let mut persisted_ranges: Vec<(u64, u64, Arc<crate::segment::persisted::PersistedSegment>)> = {
-                let segs = self.persisted_segments.read();
-                segs.iter()
-                    .map(|s| (s.min_doc_id, s.max_doc_id, s.clone()))
-                    .collect()
-            };
-            persisted_ranges.sort_by_key(|(min, _, _)| *min);
-            let (writing_min, writing_max) = {
-                let w = self.writing_segment.read();
-                (
-                    w.min_doc_id.load(Ordering::Relaxed),
-                    w.max_doc_id.load(Ordering::Relaxed),
-                )
-            };
-            (Some(persisted_ranges), writing_min, writing_max)
+        let row_locator = if wants_row_id {
+            Some(self.row_locator())
         } else {
-            (None, u64::MAX, 0)
-        };
-
-        let row_id_for_doc_id = |id: u64| -> Option<u64> {
-            let Some(ranges) = persisted_ranges.as_ref() else { return None; };
-            // Binary search by max.
-            let mut lo = 0usize;
-            let mut hi = ranges.len();
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                let (_min, max, _seg) = &ranges[mid];
-                if *max < id {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            if lo < ranges.len() {
-                let (min, max, seg) = &ranges[lo];
-                if id >= *min && id <= *max {
-                    return seg.forward_store.read().row_index_of_doc_id(id);
-                }
-            }
-            if writing_min != u64::MAX && id >= writing_min && id <= writing_max {
-                return Some(id.saturating_sub(writing_min));
-            }
             None
         };
+        let field_projection = OutputFieldProjection::new(include_vector, output_fields.as_deref());
 
         let mut out: Vec<Arc<Doc>> = Vec::with_capacity(fused.len());
         for (pk, score) in fused {
@@ -3337,41 +3424,9 @@ impl Collection {
             let mut d = (**doc_arc).clone();
             d.score = score;
 
-            // Vector projection.
-            if !include_vector {
-                d.fields.retain(|_, v| !v.is_vector());
-            }
+            field_projection.apply(&mut d);
 
-            // Scalar projection.
-            if let Some(fields) = output_fields.as_ref() {
-                if fields.is_empty() {
-                    // Keep vectors iff include_vector; scalars removed.
-                    d.fields.retain(|_, v| v.is_vector());
-                } else {
-                    // Keep only requested scalar fields; vectors kept iff include_vector.
-                    let allow: std::collections::HashSet<&str> =
-                        fields.iter().map(|s| s.as_str()).collect();
-                    d.fields.retain(|k, v| v.is_vector() || allow.contains(k.as_str()));
-                }
-            }
-
-            // System columns.
-            if wants_uid {
-                d.fields
-                    .insert(SYS_USER_ID.to_string(), Value::String(d.pk.clone()));
-            }
-            if wants_global_doc_id {
-                d.fields.insert(SYS_GLOBAL_DOC_ID.to_string(), Value::U64(d.doc_id));
-            }
-            if wants_score {
-                d.fields.insert(SYS_SCORE.to_string(), Value::F32(d.score));
-            }
-            if wants_row_id {
-                let row_id = row_id_for_doc_id(d.doc_id).ok_or_else(|| {
-                    Status::internal(format!("failed to resolve segment for doc_id={}", d.doc_id))
-                })?;
-                d.fields.insert(SYS_LOCAL_ROW_ID.to_string(), Value::U64(row_id));
-            }
+            system_outputs.insert_into_doc(&mut d, row_locator.as_ref())?;
 
             if !expose_doc_id_member {
                 d.doc_id = 0;
@@ -3389,52 +3444,11 @@ impl Collection {
         filter_expr: Option<&FilterExpr>,
         delete_bitmap: &roaring::RoaringTreemap,
     ) -> ZResult<Vec<Arc<Doc>>> {
-        // validate output_fields against schema for filter-only
-        // queries too (SQL analyzer behavior).
         let mut query = query;
+        let output_selection =
+            Self::prepare_query_output_selection(schema, &mut query, MAX_OUTPUT_FIELDS)?;
 
-        let wants_uid = query
-            .output_fields
-            .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == SYS_USER_ID));
-        let wants_row_id = query
-            .output_fields
-            .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == SYS_LOCAL_ROW_ID));
-        let wants_global_doc_id = query
-            .output_fields
-            .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == SYS_GLOBAL_DOC_ID));
-        let wants_score = query
-            .output_fields
-            .as_ref()
-            .is_some_and(|v| v.iter().any(|f| f == SYS_SCORE));
-        let original_include_doc_id = query.include_doc_id;
-        let expose_doc_id_member = original_include_doc_id || wants_global_doc_id;
-        if wants_row_id || wants_global_doc_id {
-            query.include_doc_id = true;
-        }
-
-        if let Some(fields) = query.output_fields.as_ref() {
-            for f in fields.iter().filter(|f| f.as_str() != "*") {
-                if is_system_column(f.as_str()) || f.as_str() == SYS_SCORE {
-                    continue;
-                }
-                if !schema.has_field(f) {
-                    return Err(Status::invalid_argument(format!("{f} not defined in schema")));
-                }
-            }
-            if fields.iter().any(|f| f == "*") {
-                query.output_fields = None;
-            }
-        }
-
-        if !query.query_vector.is_empty()
-            || !query.query_vector_u32.is_empty()
-            || !query.query_vector_u64.is_empty()
-            || !query.sparse_indices.is_empty()
-            || !query.sparse_values.is_empty()
-        {
+        if Self::has_query_vector_payload(&query) {
             return Err(Status::invalid_argument(
                 "query validate failed: filter-only query must not include query vectors",
             ));
@@ -3444,152 +3458,14 @@ impl Collection {
             return Ok(Vec::new());
         }
 
-        let mut matched_ids: Vec<u64> = Vec::new();
+        let matched_ids = self.collect_filter_only_doc_ids(filter_expr, delete_bitmap, query.topk)?;
 
-        // Scan persisted segments first (older doc_ids), then the writing segment.
-        {
-            let segs = self.persisted_segments.read();
-            for seg in segs.iter() {
-                if matched_ids.len() >= query.topk {
-                    break;
-                }
-                let remain = query.topk - matched_ids.len();
-                let mut ids = seg.scan_filter_ids_limit(filter_expr, delete_bitmap, remain)?;
-                matched_ids.append(&mut ids);
-            }
-        }
-
-        if matched_ids.len() < query.topk {
-            let writing = self.writing_segment.read();
-            let limit = query.topk - matched_ids.len();
-            let mut ids = writing.scan_filter_ids_limit(filter_expr, delete_bitmap, limit);
-            matched_ids.append(&mut ids);
-        }
-
-        matched_ids.sort_unstable();
-        matched_ids.dedup();
-        matched_ids.truncate(query.topk);
-
-        let wants_pk_only = query.output_fields.as_ref().is_some_and(|v| v.is_empty())
-            && !query.include_vector
-            && !query.include_doc_id;
-
-        let mut output: Vec<Doc> = Vec::with_capacity(matched_ids.len());
-        if wants_pk_only {
-            let pks = self.fetch_pks_by_ids(&matched_ids)?;
-            for doc_id in &matched_ids {
-                if let Some(pk) = pks.get(doc_id) {
-                    let mut doc = Doc::new(pk.clone());
-                    doc.doc_id = *doc_id;
-                    doc.score = 0.0;
-                    output.push(doc);
-                }
-            }
-        } else {
-            let mut fetched_docs = self.fetch_by_ids(&matched_ids)?;
-            for doc_id in &matched_ids {
-                if let Some(mut doc) = fetched_docs.remove(doc_id) {
-                    doc.score = 0.0;
-                    output.push(doc);
-                }
-            }
-        }
-
-        // ── Apply output controls ──────────────────────────────────────────
-        if !query.include_doc_id {
-            for doc in &mut output {
-                doc.doc_id = 0;
-            }
-        }
-        if !query.include_vector {
-            for doc in &mut output {
-                doc.fields.retain(|_, v| !v.is_vector());
-            }
-        }
-        if let Some(output_fields) = query.output_fields.as_ref() {
-            for doc in &mut output {
-                if output_fields.is_empty() {
-                    doc.fields.retain(|_, v| v.is_vector());
-                } else {
-                    doc.fields
-                        .retain(|k, v| v.is_vector() || output_fields.contains(k));
-                }
-            }
-        }
-
-        if wants_uid || wants_row_id || wants_global_doc_id {
-            // Precompute segment ranges for `_finch_row_id_` derivation.
-            let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> = {
-                let segs = self.persisted_segments.read();
-                segs.iter()
-                    .map(|s| (s.min_doc_id, s.max_doc_id, s.clone()))
-                    .collect()
-            };
-            persisted_ranges.sort_by_key(|(min, _, _)| *min);
-            let (writing_min, writing_max) = {
-                let w = self.writing_segment.read();
-                (
-                    w.min_doc_id.load(Ordering::Relaxed),
-                    w.max_doc_id.load(Ordering::Relaxed),
-                )
-            };
-            let row_id_for_doc_id = |id: u64| -> Option<u64> {
-                let mut lo = 0usize;
-                let mut hi = persisted_ranges.len();
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    let (_min, max, _seg) = &persisted_ranges[mid];
-                    if *max < id {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                if lo < persisted_ranges.len() {
-                    let (min, max, seg) = &persisted_ranges[lo];
-                    if id >= *min && id <= *max {
-                        return seg.forward_store.read().row_index_of_doc_id(id);
-                    }
-                }
-                if writing_min != u64::MAX && id >= writing_min && id <= writing_max {
-                    return Some(id.saturating_sub(writing_min));
-                }
-                None
-            };
-
-            for doc in &mut output {
-                if wants_uid {
-                    doc.fields
-                        .insert(SYS_USER_ID.to_string(), Value::String(doc.pk.clone()));
-                }
-                if wants_global_doc_id {
-                    doc.fields
-                        .insert(SYS_GLOBAL_DOC_ID.to_string(), Value::U64(doc.doc_id));
-                }
-                if wants_row_id {
-                    let row_id = row_id_for_doc_id(doc.doc_id).ok_or_else(|| {
-                        Status::internal(format!(
-                            "failed to resolve segment for doc_id={}",
-                            doc.doc_id
-                        ))
-                    })?;
-                    doc.fields
-                        .insert(SYS_LOCAL_ROW_ID.to_string(), Value::U64(row_id));
-                }
-                if !expose_doc_id_member {
-                    doc.doc_id = 0;
-                }
-            }
-        }
-
-        if wants_score {
-            for doc in &mut output {
-                doc.fields
-                    .insert(SYS_SCORE.to_string(), Value::F32(doc.score));
-            }
-        }
-
-        Ok(output.into_iter().map(Arc::new).collect())
+        self.materialize_filter_only_results(
+            &matched_ids,
+            &query,
+            &output_selection.system_outputs,
+            output_selection.expose_doc_id_member,
+        )
     }
 
     /// Group-by vector query: returns groups of nearest neighbors, one group per distinct value
@@ -3622,12 +3498,7 @@ impl Collection {
 
         // group-by requires a vector query and the group-by field
         // must be a non-array scalar field present in the schema.
-        let has_query_vector_payload = !query.base.query_vector.is_empty()
-            || !query.base.query_vector_u32.is_empty()
-            || !query.base.query_vector_u64.is_empty()
-            || !query.base.sparse_indices.is_empty()
-            || !query.base.sparse_values.is_empty();
-        if query.base.field_name.trim().is_empty() || !has_query_vector_payload {
+        if query.base.field_name.trim().is_empty() || !Self::has_query_vector_payload(&query.base) {
             return Err(Status::invalid_argument("group by should has vector query"));
         }
         let version = self.cur_version();
@@ -3701,47 +3572,9 @@ impl Collection {
         let mut groups: HashMap<String, (Value, Vec<Doc>)> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
 
-        // Precompute segment ranges for `_finch_row_id_` derivation when needed.
-        let mut persisted_ranges: Vec<(u64, u64, Arc<PersistedSegment>)> =
-            if matches!(group_by_kind, GroupByKind::SystemRowId) {
-                let segs = self.persisted_segments.read();
-                segs.iter()
-                    .map(|s| (s.min_doc_id, s.max_doc_id, s.clone()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        persisted_ranges.sort_by_key(|(min, _, _)| *min);
-        let (writing_min, writing_max) = if matches!(group_by_kind, GroupByKind::SystemRowId) {
-            let w = self.writing_segment.read();
-            (
-                w.min_doc_id.load(Ordering::Relaxed),
-                w.max_doc_id.load(Ordering::Relaxed),
-            )
+        let row_locator = if matches!(group_by_kind, GroupByKind::SystemRowId) {
+            Some(self.row_locator())
         } else {
-            (u64::MAX, u64::MAX)
-        };
-        let row_id_for_doc_id = |id: u64| -> Option<u64> {
-            let mut lo = 0usize;
-            let mut hi = persisted_ranges.len();
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                let (_min, max, _seg) = &persisted_ranges[mid];
-                if *max < id {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            if lo < persisted_ranges.len() {
-                let (min, max, seg) = &persisted_ranges[lo];
-                if id >= *min && id <= *max {
-                    return seg.forward_store.read().row_index_of_doc_id(id);
-                }
-            }
-            if writing_min != u64::MAX && id >= writing_min && id <= writing_max {
-                return Some(id.saturating_sub(writing_min));
-            }
             None
         };
 
@@ -3761,12 +3594,15 @@ impl Collection {
                 GroupByKind::SystemUid => Value::String(d.pk.clone()),
                 GroupByKind::SystemGlobalDocId => Value::U64(d.doc_id),
                 GroupByKind::SystemRowId => {
-                    let row_id = row_id_for_doc_id(d.doc_id).ok_or_else(|| {
-                        Status::internal(format!(
-                            "failed to resolve segment for doc_id={}",
-                            d.doc_id
-                        ))
-                    })?;
+                    let row_id = row_locator
+                        .as_ref()
+                        .and_then(|locator| locator.row_id(d.doc_id))
+                        .ok_or_else(|| {
+                            Status::internal(format!(
+                                "failed to resolve segment for doc_id={}",
+                                d.doc_id
+                            ))
+                        })?;
                     Value::U64(row_id)
                 }
                 GroupByKind::SchemaScalar => d

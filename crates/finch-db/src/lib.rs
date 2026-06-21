@@ -9,6 +9,10 @@ pub mod collection;
 pub mod config;
 pub mod profile;
 mod ddl_expr;
+mod multi_query;
+mod output_projection;
+mod row_locator;
+mod system_projection;
 mod wal;
 
 pub use collection::Collection;
