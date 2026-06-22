@@ -10,10 +10,9 @@ use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 
 use finch_types::{
-    AddColumnOptions, AlterColumnOptions, CollectionOptions, CollectionSchema, CollectionStats,
-    CreateIndexOptions, DataType, Doc, FieldSchema, FlatIndexParams, GroupByVectorQuery, GroupResult,
-    IndexParams, MetricType, Operator, QuantizeType, Status, Value, VectorFieldStats, VectorQuery,
-    ZResult,
+    AddColumnOptions, AlterColumnOptions, CollectionOptions, CollectionSchema, CreateIndexOptions,
+    DataType, Doc, FieldSchema, FlatIndexParams, GroupByVectorQuery, GroupResult, IndexParams,
+    MetricType, Operator, QuantizeType, Status, Value, VectorQuery, ZResult,
 };
 
 use crate::collection_files::{
@@ -21,37 +20,38 @@ use crate::collection_files::{
     effective_forward_store_open_options, effective_index_enable_mmap, forward_path_for_segment,
     id_map_path_for_suffix, is_parquet_file, legacy_wal_path, wal_path_for_writing_segment,
 };
-use crate::id_map::IdMap;
-use crate::delete_store::DeleteStore;
-use crate::segment::writing::WritingSegment;
-use crate::segment::persisted::PersistedSegment;
-use crate::segment::writing::InvertIndexMeta;
-use crate::version::{PersistedSegmentVersion, Version, VersionManager};
-use crate::index::IndexBuilder;
-use crate::sqlengine::parser::FilterExpr;
-use crate::sqlengine::executor::DocFilterEvaluator;
 use crate::ddl_expr::{bind_expression, parse_expression, BoundExpr};
+use crate::delete_store::DeleteStore;
 use crate::doc_fetch;
 use crate::group_by::GroupByPlan;
-use crate::wal::{Wal, WalEntry, WalOp};
-use finch_storage::MmapForwardStore;
-use finch_core::mixed_reducer::{RrfReducer, WeightedReducer};
+use crate::id_map::IdMap;
+use crate::index::IndexBuilder;
 use crate::multi_query::MultiQuerySetup;
 use crate::profile::QueryProfile;
 use crate::query_filter::{prepare_filter_expr, prepare_required_filter_expr};
 use crate::query_output::QueryOutputSelection;
 use crate::row_locator::RowLocator;
+use crate::segment::persisted::PersistedSegment;
+use crate::segment::writing::InvertIndexMeta;
+use crate::segment::writing::WritingSegment;
 use crate::sql_query::SqlQueryPlan;
+use crate::sqlengine::executor::DocFilterEvaluator;
+use crate::sqlengine::parser::FilterExpr;
 use crate::vector_normalization::{
     copy_query_id_payload, has_query_vector_payload, validate_and_normalize_query_payload,
 };
 use crate::vector_search_field::{resolve_vector_search_field, VectorSearchField};
+use crate::version::{PersistedSegmentVersion, Version, VersionManager};
+use crate::wal::{Wal, WalEntry, WalOp};
 use crate::write_normalization::{
     normalize_binary_fields_for_write, normalize_vector_fields_for_write,
 };
+use finch_core::mixed_reducer::{RrfReducer, WeightedReducer};
+use finch_storage::MmapForwardStore;
 
-mod query_materialization;
+mod metadata;
 mod optimization;
+mod query_materialization;
 
 // only rebuild (drop deleted docs) during optimize when the
 // delete ratio is large enough.
@@ -226,13 +226,18 @@ impl Collection {
         crate::config::ensure_rayon_initialized();
         validate_collection_path(path)?;
         if options.read_only {
-            return Err(Status::invalid_argument("cannot create a collection in read-only mode"));
+            return Err(Status::invalid_argument(
+                "cannot create a collection in read-only mode",
+            ));
         }
         schema.validate()?;
         let schema = assign_default_index_params(schema);
 
         if path.exists() {
-            return Err(Status::already_exists(format!("collection already exists at {:?}", path)));
+            return Err(Status::already_exists(format!(
+                "collection already exists at {:?}",
+                path
+            )));
         }
         fs::create_dir_all(path).map_err(|e| Status::io_error(e.to_string()))?;
         // Best-effort durability: ensure the newly-created collection
@@ -280,7 +285,10 @@ impl Collection {
         crate::config::ensure_rayon_initialized();
         validate_collection_path(path)?;
         if !path.exists() {
-            return Err(Status::not_found(format!("collection not found at {:?}", path)));
+            return Err(Status::not_found(format!(
+                "collection not found at {:?}",
+                path
+            )));
         }
 
         // allow switching `read_only` at open time, but `enable_mmap`
@@ -370,7 +378,9 @@ impl Collection {
             } else {
                 PersistedSegment::open_with_forward_store_options(&meta, forward_opts)?
             };
-            max_doc_id = Some(max_doc_id.map_or(seg_version.max_doc_id, |cur| cur.max(seg_version.max_doc_id)));
+            max_doc_id = Some(max_doc_id.map_or(seg_version.max_doc_id, |cur| {
+                cur.max(seg_version.max_doc_id)
+            }));
 
             // Reload vector indexes
             for field_name in &seg_version.indexed_vector_fields {
@@ -383,24 +393,27 @@ impl Collection {
                                 seg_version.segment_id, field_name, index_path
                             )));
                         }
-	                        let idx = IndexBuilder::load_index(
-	                            field_name,
-	                            index_params,
-	                            &index_path,
-	                            index_enable_mmap,
-	                        )?;
-	                        seg.add_vector_index(field_name.clone(), idx);
-	                    }
-	                }
-	            }
+                        let idx = IndexBuilder::load_index(
+                            field_name,
+                            index_params,
+                            &index_path,
+                            index_enable_mmap,
+                        )?;
+                        seg.add_vector_index(field_name.clone(), idx);
+                    }
+                }
+            }
 
             persisted_segments.push(Arc::new(seg));
         }
 
         // Create writing segment. For read-only opens, keep it in-memory only
         // (no invert-index redb handles) to avoid writer locks.
-        let writing_seg_id = version.writing_segment_id.unwrap_or(version.next_segment_id);
-        let mut writing_segment = make_writing_segment(writing_seg_id, &version.schema, path, options.read_only)?;
+        let writing_seg_id = version
+            .writing_segment_id
+            .unwrap_or(version.next_segment_id);
+        let mut writing_segment =
+            make_writing_segment(writing_seg_id, &version.schema, path, options.read_only)?;
         let mut next_doc_id = max_doc_id.map(|v| v.saturating_add(1)).unwrap_or(0);
 
         if !options.read_only {
@@ -421,10 +434,7 @@ impl Collection {
 
             // Replay WAL for crash recovery in read-write mode.
             let wal_entries = Wal::replay(&wal_path)?;
-            if id_map_missing
-                && wal_entries.is_empty()
-                && !version.persisted_segments.is_empty()
-            {
+            if id_map_missing && wal_entries.is_empty() && !version.persisted_segments.is_empty() {
                 return Err(Status::io_error(format!(
                     "id_map directory missing at {:?} and WAL is empty; cannot recover",
                     id_map_path
@@ -478,9 +488,14 @@ impl Collection {
                         let mut updated = (*version_manager.current()).clone();
                         updated.delete_suffix = new_suffix;
                         if let Err(e) = version_manager.flush(&updated) {
-                            tracing::warn!("could not update manifest delete_suffix after WAL replay: {}", e);
+                            tracing::warn!(
+                                "could not update manifest delete_suffix after WAL replay: {}",
+                                e
+                            );
                         } else if old_suffix != new_suffix {
-                            let _ = std::fs::remove_file(path.join(format!("delete_{}.bitmap", old_suffix)));
+                            let _ = std::fs::remove_file(
+                                path.join(format!("delete_{}.bitmap", old_suffix)),
+                            );
                             let _ = fs::File::open(path).and_then(|d| d.sync_all());
                         }
                     }
@@ -571,7 +586,10 @@ impl Collection {
             }
             normalize_vector_fields_for_write(&version.schema, &mut doc);
             if let Ok(Some(_)) = self.id_map.get(&doc.pk) {
-                results.push(Status::already_exists(format!("pk '{}' already exists", doc.pk)));
+                results.push(Status::already_exists(format!(
+                    "pk '{}' already exists",
+                    doc.pk
+                )));
                 continue;
             }
 
@@ -817,7 +835,8 @@ impl Collection {
         {
             let segs = self.persisted_segments.read();
             for seg in segs.iter() {
-                let ids = seg.scan_filter_ids_limit(Some(&filter), delete_bitmap.as_ref(), usize::MAX)?;
+                let ids =
+                    seg.scan_filter_ids_limit(Some(&filter), delete_bitmap.as_ref(), usize::MAX)?;
                 if ids.is_empty() {
                     continue;
                 }
@@ -831,7 +850,9 @@ impl Collection {
                     if writing_doc_ids.contains(*doc_id) {
                         continue;
                     }
-                    let Some(pk) = maybe_pk else { continue; };
+                    let Some(pk) = maybe_pk else {
+                        continue;
+                    };
                     to_delete.entry(*doc_id).or_insert_with(|| pk.clone());
                 }
             }
@@ -947,7 +968,10 @@ impl Collection {
             || !query.query_vector_u64.is_empty()
             || !query.sparse_indices.is_empty()
             || !query.sparse_values.is_empty()
-            || query.filter.as_deref().is_some_and(|f| !f.trim().is_empty())
+            || query
+                .filter
+                .as_deref()
+                .is_some_and(|f| !f.trim().is_empty())
             || query.query_params.bf_pks.is_some()
             || query.query_params.effective_is_linear()
             || query.query_params.use_refiner
@@ -1058,7 +1082,9 @@ impl Collection {
         };
 
         if has_query_vector_payload(query) {
-            return Err(Status::invalid_argument("Cannot provide both id and vector"));
+            return Err(Status::invalid_argument(
+                "Cannot provide both id and vector",
+            ));
         }
 
         let field = query.field_name.trim().to_string();
@@ -1250,7 +1276,9 @@ impl Collection {
         let docs = self.fetch_by_ids(&ids)?;
         let row_locator = self.row_locator();
         for id in ids {
-            let Some(doc) = docs.get(&id) else { continue; };
+            let Some(doc) = docs.get(&id) else {
+                continue;
+            };
             if let Some(expr) = filter_expr {
                 let row_id = row_locator.row_id(id);
                 if !DocFilterEvaluator::passes(expr, doc, Some(delete_bitmap), row_id) {
@@ -1559,7 +1587,8 @@ impl Collection {
             // Radius is a post-filter; expand the candidate set to avoid
             // trivially returning < topk results when some of the top-k are
             // outside the radius.
-            segment_topk = segment_topk.max(((topk as u32).saturating_mul(10)).min(10_000) as usize);
+            segment_topk =
+                segment_topk.max(((topk as u32).saturating_mul(10)).min(10_000) as usize);
         }
 
         segment_topk
@@ -1732,12 +1761,8 @@ impl Collection {
         }
 
         let materialize_start = std::time::Instant::now();
-        let output = self.materialize_vector_query_results(
-            &all_results,
-            &query,
-            metric,
-            &output_selection,
-        )?;
+        let output =
+            self.materialize_vector_query_results(&all_results, &query, metric, &output_selection)?;
 
         if let Some(p) = profile.as_deref_mut() {
             p.materialize = materialize_start.elapsed();
@@ -1816,13 +1841,10 @@ impl Collection {
             return Ok(Vec::new());
         }
 
-        let matched_ids = self.collect_filter_only_doc_ids(filter_expr, delete_bitmap, query.topk)?;
+        let matched_ids =
+            self.collect_filter_only_doc_ids(filter_expr, delete_bitmap, query.topk)?;
 
-        self.materialize_filter_only_results(
-            &matched_ids,
-            &query,
-            &output_selection,
-        )
+        self.materialize_filter_only_results(&matched_ids, &query, &output_selection)
     }
 
     /// Group-by vector query: returns groups of nearest neighbors, one group per distinct value
@@ -1861,7 +1883,9 @@ impl Collection {
         let pk_refs: Vec<&str> = pks.iter().map(|s| s.as_str()).collect();
         let doc_ids = self.id_map.multi_get(&pk_refs)?;
 
-        let id_pk_pairs: Vec<(u64, String)> = pks.iter().zip(doc_ids.iter())
+        let id_pk_pairs: Vec<(u64, String)> = pks
+            .iter()
+            .zip(doc_ids.iter())
             .filter_map(|(pk, maybe_id)| maybe_id.map(|id| (id, pk.clone())))
             .collect();
 
@@ -1916,9 +1940,10 @@ impl Collection {
         match &params {
             IndexParams::Invert(inv_params) => {
                 let version = self.cur_version();
-                let field_schema = version.schema.get_field(field).ok_or_else(|| {
-                    Status::not_found(format!("column {} not found", field))
-                })?;
+                let field_schema = version
+                    .schema
+                    .get_field(field)
+                    .ok_or_else(|| Status::not_found(format!("column {} not found", field)))?;
 
                 let jobs: Vec<(Arc<PersistedSegment>, PathBuf)> = segs
                     .iter()
@@ -1946,7 +1971,9 @@ impl Collection {
                             let doc_ids = seg.forward_store.read().all_doc_ids();
                             let docs = seg.fetch_docs(&doc_ids)?;
                             for (doc_id, maybe_doc) in doc_ids.into_iter().zip(docs.into_iter()) {
-                                let Some(doc) = maybe_doc else { continue; };
+                                let Some(doc) = maybe_doc else {
+                                    continue;
+                                };
                                 match doc.fields.get(field) {
                                     Some(val) if !val.is_null() => {
                                         idx.insert_nonnull_marker(doc_id)?;
@@ -1971,7 +1998,9 @@ impl Collection {
                                 field_schema.data_type,
                                 inv_params.clone(),
                             )?;
-                            seg.invert_indexes.write().insert(field.to_string(), Arc::new(ro));
+                            seg.invert_indexes
+                                .write()
+                                .insert(field.to_string(), Arc::new(ro));
                             Ok(())
                         })
                         .collect()
@@ -1985,18 +2014,24 @@ impl Collection {
                     pool.install(|| {
                         segs.par_iter()
                             .map(|seg| {
-                                let index_path = self.path.join(format!("seg_{}/idx_{}", seg.id, field));
-                                IndexBuilder::build_from_persisted(seg, field, &params, &index_path)?;
-	                                Ok(IndexBuilder::load_index(
-	                                    field,
-	                                    &params,
-	                                    &index_path,
-	                                    index_enable_mmap,
-	                                )
-	                                .ok())
-	                            })
-	                            .collect()
-	                    });
+                                let index_path =
+                                    self.path.join(format!("seg_{}/idx_{}", seg.id, field));
+                                IndexBuilder::build_from_persisted(
+                                    seg,
+                                    field,
+                                    &params,
+                                    &index_path,
+                                )?;
+                                Ok(IndexBuilder::load_index(
+                                    field,
+                                    &params,
+                                    &index_path,
+                                    index_enable_mmap,
+                                )
+                                .ok())
+                            })
+                            .collect()
+                    });
                 for (seg, built) in segs.iter().zip(build_results.into_iter()) {
                     if let Some(idx) = built? {
                         seg.add_vector_index(field.to_string(), idx);
@@ -2047,7 +2082,9 @@ impl Collection {
         let _guard = self.write_lock.lock();
         let version = self.cur_version();
 
-        let existing_field = version.schema.get_field(field)
+        let existing_field = version
+            .schema
+            .get_field(field)
             .ok_or_else(|| Status::not_found(format!("column {} not found in schema", field)))?;
 
         // Skip rebuild if already indexed and caller did not request it.
@@ -2064,14 +2101,19 @@ impl Collection {
         let _guard = self.write_lock.lock();
         let version = self.cur_version();
 
-        let existing_field = version.schema.get_field(field)
+        let existing_field = version
+            .schema
+            .get_field(field)
             .ok_or_else(|| Status::not_found(format!("column {} not found in schema", field)))?;
 
         if existing_field.index_params.is_none() {
             return Ok(());
         }
 
-        let is_invert = matches!(existing_field.index_params.as_ref(), Some(IndexParams::Invert(_)));
+        let is_invert = matches!(
+            existing_field.index_params.as_ref(),
+            Some(IndexParams::Invert(_))
+        );
 
         // Flush writing segment so all data is in persisted segments.
         self.flush_writing_segment_locked()?;
@@ -2121,7 +2163,9 @@ impl Collection {
         // For invert, also remove the old redb directory after handles are closed.
         if is_invert {
             let writing_id = self.writing_segment.read().id;
-            let writing_idx_path = self.path.join(format!("seg_{}/{}_invert", writing_id, field));
+            let writing_idx_path = self
+                .path
+                .join(format!("seg_{}/{}_invert", writing_id, field));
             let _ = std::fs::remove_dir_all(&writing_idx_path);
         }
 
@@ -2153,7 +2197,10 @@ impl Collection {
 
         fn is_basic_numeric(dt: finch_types::DataType) -> bool {
             use finch_types::DataType as D;
-            matches!(dt, D::Int32 | D::Int64 | D::Uint32 | D::Uint64 | D::Float32 | D::Float64)
+            matches!(
+                dt,
+                D::Int32 | D::Int64 | D::Uint32 | D::Uint64 | D::Float32 | D::Float64
+            )
         }
 
         fn build_numeric_column(
@@ -2169,12 +2216,16 @@ impl Collection {
                         match bound.and_then(|e| e.eval(batch, row)) {
                             None => b.append_null(),
                             Some(v) if !v.is_finite() => {
-                                return Err(Status::invalid_argument("expression produced non-finite value"));
+                                return Err(Status::invalid_argument(
+                                    "expression produced non-finite value",
+                                ));
                             }
                             Some(v) => {
                                 let t = v.trunc();
                                 if t < i32::MIN as f64 || t > i32::MAX as f64 {
-                                    return Err(Status::invalid_argument("expression value out of int32 range"));
+                                    return Err(Status::invalid_argument(
+                                        "expression value out of int32 range",
+                                    ));
                                 }
                                 b.append_value(t as i32);
                             }
@@ -2188,12 +2239,16 @@ impl Collection {
                         match bound.and_then(|e| e.eval(batch, row)) {
                             None => b.append_null(),
                             Some(v) if !v.is_finite() => {
-                                return Err(Status::invalid_argument("expression produced non-finite value"));
+                                return Err(Status::invalid_argument(
+                                    "expression produced non-finite value",
+                                ));
                             }
                             Some(v) => {
                                 let t = v.trunc();
                                 if t < i64::MIN as f64 || t > i64::MAX as f64 {
-                                    return Err(Status::invalid_argument("expression value out of int64 range"));
+                                    return Err(Status::invalid_argument(
+                                        "expression value out of int64 range",
+                                    ));
                                 }
                                 b.append_value(t as i64);
                             }
@@ -2207,12 +2262,16 @@ impl Collection {
                         match bound.and_then(|e| e.eval(batch, row)) {
                             None => b.append_null(),
                             Some(v) if !v.is_finite() => {
-                                return Err(Status::invalid_argument("expression produced non-finite value"));
+                                return Err(Status::invalid_argument(
+                                    "expression produced non-finite value",
+                                ));
                             }
                             Some(v) => {
                                 let t = v.trunc();
                                 if t < u32::MIN as f64 || t > u32::MAX as f64 {
-                                    return Err(Status::invalid_argument("expression value out of uint32 range"));
+                                    return Err(Status::invalid_argument(
+                                        "expression value out of uint32 range",
+                                    ));
                                 }
                                 b.append_value(t as u32);
                             }
@@ -2226,12 +2285,16 @@ impl Collection {
                         match bound.and_then(|e| e.eval(batch, row)) {
                             None => b.append_null(),
                             Some(v) if !v.is_finite() => {
-                                return Err(Status::invalid_argument("expression produced non-finite value"));
+                                return Err(Status::invalid_argument(
+                                    "expression produced non-finite value",
+                                ));
                             }
                             Some(v) => {
                                 let t = v.trunc();
                                 if t < 0.0 || t > u64::MAX as f64 {
-                                    return Err(Status::invalid_argument("expression value out of uint64 range"));
+                                    return Err(Status::invalid_argument(
+                                        "expression value out of uint64 range",
+                                    ));
                                 }
                                 b.append_value(t as u64);
                             }
@@ -2245,12 +2308,16 @@ impl Collection {
                         match bound.and_then(|e| e.eval(batch, row)) {
                             None => b.append_null(),
                             Some(v) if !v.is_finite() => {
-                                return Err(Status::invalid_argument("expression produced non-finite value"));
+                                return Err(Status::invalid_argument(
+                                    "expression produced non-finite value",
+                                ));
                             }
                             Some(v) => {
                                 let f = v as f32;
                                 if !f.is_finite() {
-                                    return Err(Status::invalid_argument("expression value out of float32 range"));
+                                    return Err(Status::invalid_argument(
+                                        "expression value out of float32 range",
+                                    ));
                                 }
                                 b.append_value(f);
                             }
@@ -2264,14 +2331,18 @@ impl Collection {
                         match bound.and_then(|e| e.eval(batch, row)) {
                             None => b.append_null(),
                             Some(v) if !v.is_finite() => {
-                                return Err(Status::invalid_argument("expression produced non-finite value"));
+                                return Err(Status::invalid_argument(
+                                    "expression produced non-finite value",
+                                ));
                             }
                             Some(v) => b.append_value(v),
                         }
                     }
                     Ok(Arc::new(b.finish()))
                 }
-                _ => Err(Status::invalid_argument("add_column expression only supports basic numeric types")),
+                _ => Err(Status::invalid_argument(
+                    "add_column expression only supports basic numeric types",
+                )),
             }
         }
 
@@ -2310,12 +2381,15 @@ impl Collection {
                 )
                 .map_err(|e| Status::io_error(e.to_string()))?;
 
-                let in_file =
-                    std::fs::File::open(forward_path).map_err(|e| Status::io_error(e.to_string()))?;
-                let mut builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(in_file)
+                let in_file = std::fs::File::open(forward_path)
                     .map_err(|e| Status::io_error(e.to_string()))?;
+                let mut builder =
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(in_file)
+                        .map_err(|e| Status::io_error(e.to_string()))?;
                 builder = builder.with_batch_size(4096);
-                let mut reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
+                let mut reader = builder
+                    .build()
+                    .map_err(|e| Status::io_error(e.to_string()))?;
 
                 while let Some(batch) = reader.next() {
                     let batch = batch.map_err(|e| Status::io_error(e.to_string()))?;
@@ -2355,7 +2429,9 @@ impl Collection {
                         .map_err(|e| Status::io_error(e.to_string()))?;
                 }
 
-                writer.close().map_err(|e| Status::io_error(e.to_string()))?;
+                writer
+                    .close()
+                    .map_err(|e| Status::io_error(e.to_string()))?;
             } else {
                 let out_file = std::fs::File::create(&tmp_path)
                     .map_err(|e| Status::io_error(e.to_string()))?;
@@ -2369,37 +2445,45 @@ impl Collection {
 
                 for batch_result in reader {
                     let batch = batch_result.map_err(|e| Status::io_error(e.to_string()))?;
-                if bound.is_none() {
-                    if let Some(e) = &expr {
-                        bound = Some(bind_expression(e, &batch)?);
-                    }
-                }
-
-                let mut cols: Vec<Arc<dyn Array>> = Vec::with_capacity(out_schema.fields().len());
-                for f in out_schema.fields() {
-                    let name = f.name();
-                    if name == &new_field.name {
-                        if expr.is_none() {
-                            cols.push(new_null_array(f.data_type(), batch.num_rows()));
-                        } else {
-                            cols.push(build_numeric_column(new_field.data_type, &batch, bound.as_ref())?);
+                    if bound.is_none() {
+                        if let Some(e) = &expr {
+                            bound = Some(bind_expression(e, &batch)?);
                         }
-                        continue;
                     }
-                    if let Some(col) = batch.column_by_name(name) {
-                        cols.push(col.clone());
-                    } else {
-                        cols.push(new_null_array(f.data_type(), batch.num_rows()));
+
+                    let mut cols: Vec<Arc<dyn Array>> =
+                        Vec::with_capacity(out_schema.fields().len());
+                    for f in out_schema.fields() {
+                        let name = f.name();
+                        if name == &new_field.name {
+                            if expr.is_none() {
+                                cols.push(new_null_array(f.data_type(), batch.num_rows()));
+                            } else {
+                                cols.push(build_numeric_column(
+                                    new_field.data_type,
+                                    &batch,
+                                    bound.as_ref(),
+                                )?);
+                            }
+                            continue;
+                        }
+                        if let Some(col) = batch.column_by_name(name) {
+                            cols.push(col.clone());
+                        } else {
+                            cols.push(new_null_array(f.data_type(), batch.num_rows()));
+                        }
                     }
+
+                    let out_batch = RecordBatch::try_new(out_schema.clone(), cols)
+                        .map_err(|e| Status::io_error(e.to_string()))?;
+                    writer
+                        .write(&out_batch)
+                        .map_err(|e| Status::io_error(e.to_string()))?;
                 }
 
-                let out_batch = RecordBatch::try_new(out_schema.clone(), cols)
+                writer
+                    .finish()
                     .map_err(|e| Status::io_error(e.to_string()))?;
-                writer.write(&out_batch)
-                    .map_err(|e| Status::io_error(e.to_string()))?;
-                }
-
-                writer.finish().map_err(|e| Status::io_error(e.to_string()))?;
             }
 
             // Best-effort durability: sync file contents before rename, then sync dir.
@@ -2463,11 +2547,11 @@ impl Collection {
                     continue;
                 }
                 rewrite_forward_add_numeric_column(&forward_path, &new_schema, &field, expression)?;
-	                let reopened = Arc::new(MmapForwardStore::open_with_options(
-	                    &forward_path,
-	                    effective_forward_store_open_options(&self.options),
-	                )?);
-	                *seg.forward_store.write() = reopened;
+                let reopened = Arc::new(MmapForwardStore::open_with_options(
+                    &forward_path,
+                    effective_forward_store_open_options(&self.options),
+                )?);
+                *seg.forward_store.write() = reopened;
             }
         }
 
@@ -2495,7 +2579,10 @@ impl Collection {
         let version = self.cur_version();
 
         let Some(existing) = version.schema.get_field(field_name) else {
-            return Err(Status::not_found(format!("column {} not found", field_name)));
+            return Err(Status::not_found(format!(
+                "column {} not found",
+                field_name
+            )));
         };
 
         fn is_basic_numeric(dt: finch_types::DataType) -> bool {
@@ -2553,7 +2640,10 @@ impl Collection {
         let version = self.cur_version();
 
         let Some(existing) = version.schema.get_field(field_name).cloned() else {
-            return Err(Status::not_found(format!("column {} not found", field_name)));
+            return Err(Status::not_found(format!(
+                "column {} not found",
+                field_name
+            )));
         };
 
         fn is_basic_numeric(dt: finch_types::DataType) -> bool {
@@ -2604,13 +2694,15 @@ impl Collection {
 
         let old_name = existing.name.clone();
         let new_name = target_schema.name.clone();
-        let need_rewrite_forward =
-            old_name != new_name
-                || existing.data_type != target_schema.data_type
-                || existing.nullable != target_schema.nullable;
+        let need_rewrite_forward = old_name != new_name
+            || existing.data_type != target_schema.data_type
+            || existing.nullable != target_schema.nullable;
 
         if old_name != new_name && version.schema.has_field(&new_name) {
-            return Err(Status::already_exists(format!("column {} already exists", new_name)));
+            return Err(Status::already_exists(format!(
+                "column {} already exists",
+                new_name
+            )));
         }
 
         // Validate the updated schema.
@@ -2620,7 +2712,7 @@ impl Collection {
         }
         new_schema.validate()?;
 
-        use arrow::array::{Array, new_null_array};
+        use arrow::array::{new_null_array, Array};
         use arrow::ipc::reader::FileReader;
         use arrow::ipc::writer::FileWriter;
         use arrow::record_batch::RecordBatch;
@@ -2637,8 +2729,10 @@ impl Collection {
                 .column_by_name(old_name)
                 .or_else(|| batch.column_by_name(&new_field.name))
             else {
-                let arrow_dt = finch_storage::data_type_to_arrow(&new_field.data_type)
-                    .ok_or_else(|| Status::invalid_argument("alter_column unsupported data type"))?;
+                let arrow_dt =
+                    finch_storage::data_type_to_arrow(&new_field.data_type).ok_or_else(|| {
+                        Status::invalid_argument("alter_column unsupported data type")
+                    })?;
                 return Ok(new_null_array(&arrow_dt, n));
             };
 
@@ -2728,16 +2822,28 @@ impl Collection {
                 }
                 match col.data_type() {
                     arrow::datatypes::DataType::Int32 => {
-                        let v = col.as_any().downcast_ref::<Int32Array>().unwrap().value(row);
+                        let v = col
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .unwrap()
+                            .value(row);
                         if v < 0 {
-                            return Err(Status::invalid_argument("alter_column cast produced negative value for unsigned"));
+                            return Err(Status::invalid_argument(
+                                "alter_column cast produced negative value for unsigned",
+                            ));
                         }
                         Ok(Some(v as u128))
                     }
                     arrow::datatypes::DataType::Int64 => {
-                        let v = col.as_any().downcast_ref::<Int64Array>().unwrap().value(row);
+                        let v = col
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap()
+                            .value(row);
                         if v < 0 {
-                            return Err(Status::invalid_argument("alter_column cast produced negative value for unsigned"));
+                            return Err(Status::invalid_argument(
+                                "alter_column cast produced negative value for unsigned",
+                            ));
                         }
                         Ok(Some(v as u128))
                     }
@@ -2754,24 +2860,40 @@ impl Collection {
                             .value(row) as u128,
                     )),
                     arrow::datatypes::DataType::Float32 => {
-                        let v = col.as_any().downcast_ref::<Float32Array>().unwrap().value(row) as f64;
+                        let v = col
+                            .as_any()
+                            .downcast_ref::<Float32Array>()
+                            .unwrap()
+                            .value(row) as f64;
                         if !v.is_finite() {
-                            return Err(Status::invalid_argument("alter_column cast from non-finite float"));
+                            return Err(Status::invalid_argument(
+                                "alter_column cast from non-finite float",
+                            ));
                         }
                         let t = v.trunc();
                         if t < 0.0 {
-                            return Err(Status::invalid_argument("alter_column cast produced negative value for unsigned"));
+                            return Err(Status::invalid_argument(
+                                "alter_column cast produced negative value for unsigned",
+                            ));
                         }
                         Ok(Some(t as u128))
                     }
                     arrow::datatypes::DataType::Float64 => {
-                        let v = col.as_any().downcast_ref::<Float64Array>().unwrap().value(row);
+                        let v = col
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .unwrap()
+                            .value(row);
                         if !v.is_finite() {
-                            return Err(Status::invalid_argument("alter_column cast from non-finite float"));
+                            return Err(Status::invalid_argument(
+                                "alter_column cast from non-finite float",
+                            ));
                         }
                         let t = v.trunc();
                         if t < 0.0 {
-                            return Err(Status::invalid_argument("alter_column cast produced negative value for unsigned"));
+                            return Err(Status::invalid_argument(
+                                "alter_column cast produced negative value for unsigned",
+                            ));
                         }
                         Ok(Some(t as u128))
                     }
@@ -2796,21 +2918,24 @@ impl Collection {
                         .downcast_ref::<Int64Array>()
                         .unwrap()
                         .value(row) as f64,
-                    arrow::datatypes::DataType::UInt32 => col
-                        .as_any()
-                        .downcast_ref::<UInt32Array>()
-                        .unwrap()
-                        .value(row) as f64,
-                    arrow::datatypes::DataType::UInt64 => col
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()
-                        .unwrap()
-                        .value(row) as f64,
-                    arrow::datatypes::DataType::Float32 => col
-                        .as_any()
-                        .downcast_ref::<Float32Array>()
-                        .unwrap()
-                        .value(row) as f64,
+                    arrow::datatypes::DataType::UInt32 => {
+                        col.as_any()
+                            .downcast_ref::<UInt32Array>()
+                            .unwrap()
+                            .value(row) as f64
+                    }
+                    arrow::datatypes::DataType::UInt64 => {
+                        col.as_any()
+                            .downcast_ref::<UInt64Array>()
+                            .unwrap()
+                            .value(row) as f64
+                    }
+                    arrow::datatypes::DataType::Float32 => {
+                        col.as_any()
+                            .downcast_ref::<Float32Array>()
+                            .unwrap()
+                            .value(row) as f64
+                    }
                     arrow::datatypes::DataType::Float64 => col
                         .as_any()
                         .downcast_ref::<Float64Array>()
@@ -2984,12 +3109,15 @@ impl Collection {
                 )
                 .map_err(|e| Status::io_error(e.to_string()))?;
 
-                let in_file =
-                    std::fs::File::open(forward_path).map_err(|e| Status::io_error(e.to_string()))?;
-                let mut builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(in_file)
+                let in_file = std::fs::File::open(forward_path)
                     .map_err(|e| Status::io_error(e.to_string()))?;
+                let mut builder =
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(in_file)
+                        .map_err(|e| Status::io_error(e.to_string()))?;
                 builder = builder.with_batch_size(4096);
-                let mut reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
+                let mut reader = builder
+                    .build()
+                    .map_err(|e| Status::io_error(e.to_string()))?;
 
                 while let Some(batch) = reader.next() {
                     let batch = batch.map_err(|e| Status::io_error(e.to_string()))?;
@@ -3016,7 +3144,9 @@ impl Collection {
                         .map_err(|e| Status::io_error(e.to_string()))?;
                 }
 
-                writer.close().map_err(|e| Status::io_error(e.to_string()))?;
+                writer
+                    .close()
+                    .map_err(|e| Status::io_error(e.to_string()))?;
             } else {
                 let out_file = std::fs::File::create(&tmp_path)
                     .map_err(|e| Status::io_error(e.to_string()))?;
@@ -3053,7 +3183,9 @@ impl Collection {
                         .map_err(|e| Status::io_error(e.to_string()))?;
                 }
 
-                writer.finish().map_err(|e| Status::io_error(e.to_string()))?;
+                writer
+                    .finish()
+                    .map_err(|e| Status::io_error(e.to_string()))?;
             }
 
             if let Ok(f) = std::fs::File::open(&tmp_path) {
@@ -3100,11 +3232,11 @@ impl Collection {
                             &new_schema,
                             &target_schema,
                         )?;
-	                        let reopened = Arc::new(MmapForwardStore::open_with_options(
-	                            forward_path,
-	                            effective_forward_store_open_options(&self.options),
-	                        )?);
-	                        *seg.forward_store.write() = reopened;
+                        let reopened = Arc::new(MmapForwardStore::open_with_options(
+                            forward_path,
+                            effective_forward_store_open_options(&self.options),
+                        )?);
+                        *seg.forward_store.write() = reopened;
                         Ok(())
                     })
                     .collect()
@@ -3133,7 +3265,10 @@ impl Collection {
             self.writing_segment.write().drop_invert_indexes();
             let res = self.create_index_locked(&new_name, params, concurrency);
             if res.is_err() {
-                let _ = self.writing_segment.write().reopen_invert_indexes(&self.path);
+                let _ = self
+                    .writing_segment
+                    .write()
+                    .reopen_invert_indexes(&self.path);
             }
             res?;
         }
@@ -3182,7 +3317,14 @@ impl Collection {
                     }
                     let index_path = seg_dir.join(format!("idx_{}", field_name));
                     if !index_path.exists() {
-                        if IndexBuilder::build_from_writing(&*writing, field_name, params, &index_path).is_ok() {
+                        if IndexBuilder::build_from_writing(
+                            &*writing,
+                            field_name,
+                            params,
+                            &index_path,
+                        )
+                        .is_ok()
+                        {
                             built_fields.push(field_name.clone());
                         }
                     }
@@ -3192,7 +3334,7 @@ impl Collection {
             (meta, built_fields)
         };
 
-	        let seg = PersistedSegment::open_forward_only_with_mmap(&meta, self.options.enable_mmap)?;
+        let seg = PersistedSegment::open_forward_only_with_mmap(&meta, self.options.enable_mmap)?;
 
         let version = self.cur_version();
         let index_enable_mmap = effective_index_enable_mmap(&self.options)?;
@@ -3201,11 +3343,14 @@ impl Collection {
         for field_name in &indexed_fields {
             if let Some(field) = version.schema.get_field(field_name) {
                 if let Some(index_params) = &field.index_params {
-                    let index_path = self.path.join(format!(
-                        "seg_{}/idx_{}", meta.segment_id, field_name
-                    ));
+                    let index_path = self
+                        .path
+                        .join(format!("seg_{}/idx_{}", meta.segment_id, field_name));
                     if let Ok(idx) = IndexBuilder::load_index(
-                        field_name, index_params, &index_path, index_enable_mmap,
+                        field_name,
+                        index_params,
+                        &index_path,
+                        index_enable_mmap,
                     ) {
                         seg.add_vector_index(field_name.clone(), idx);
                     }
@@ -3229,13 +3374,15 @@ impl Collection {
         let mut new_version = (*version).clone();
         new_version.delete_suffix = new_delete_suffix;
 
-        new_version.persisted_segments.push(PersistedSegmentVersion {
-            segment_id: meta.segment_id,
-            min_doc_id: meta.min_doc_id,
-            max_doc_id: meta.max_doc_id,
-            doc_count: meta.doc_count,
-            indexed_vector_fields: indexed_fields,
-        });
+        new_version
+            .persisted_segments
+            .push(PersistedSegmentVersion {
+                segment_id: meta.segment_id,
+                min_doc_id: meta.min_doc_id,
+                max_doc_id: meta.max_doc_id,
+                doc_count: meta.doc_count,
+                indexed_vector_fields: indexed_fields,
+            });
         new_version.next_segment_id = new_version.next_segment_id.max(meta.segment_id + 1);
         let new_seg_id = new_version.next_segment_id;
         new_version.writing_segment_id = Some(new_seg_id);
@@ -3255,12 +3402,16 @@ impl Collection {
         // writing segment's invert handles before opening the next one.
         self.writing_segment.write().drop_invert_indexes();
 
-        let new_writing = match make_writing_segment(new_seg_id, &version.schema, &self.path, false) {
+        let new_writing = match make_writing_segment(new_seg_id, &version.schema, &self.path, false)
+        {
             Ok(w) => w,
             Err(e) => {
                 // Best-effort rollback: attempt to re-open invert handles so the
                 // collection remains usable for subsequent writes.
-                let _ = self.writing_segment.write().reopen_invert_indexes(&self.path);
+                let _ = self
+                    .writing_segment
+                    .write()
+                    .reopen_invert_indexes(&self.path);
                 return Err(e);
             }
         };
@@ -3276,7 +3427,10 @@ impl Collection {
         self.persisted_segments.write().push(seg);
         cleanup_old_id_map_checkpoints(&self.path, &active_id_map_path, new_id_map_suffix);
         if old_delete_suffix != new_delete_suffix {
-            let _ = std::fs::remove_file(self.path.join(format!("delete_{}.bitmap", old_delete_suffix)));
+            let _ = std::fs::remove_file(
+                self.path
+                    .join(format!("delete_{}.bitmap", old_delete_suffix)),
+            );
             let _ = fs::File::open(&self.path).and_then(|d| d.sync_all());
         }
 
@@ -3334,109 +3488,16 @@ impl Collection {
             Err(e) => {
                 // Best-effort rollback: attempt to re-open invert handles so the
                 // collection remains usable for subsequent writes.
-                let _ = self.writing_segment.write().reopen_invert_indexes(&self.path);
+                let _ = self
+                    .writing_segment
+                    .write()
+                    .reopen_invert_indexes(&self.path);
                 return Err(e);
             }
         };
 
         *self.writing_segment.write() = new_writing;
         Ok(())
-    }
-
-    pub fn stats(&self) -> ZResult<CollectionStats> {
-        let version = self.cur_version();
-        let delete_bitmap = self.delete_store.read().bitmap();
-
-        let seg_map: HashMap<u32, Arc<PersistedSegment>> = self
-            .persisted_segments
-            .read()
-            .iter()
-            .map(|s| (s.id, s.clone()))
-            .collect();
-
-        // Live doc counts per persisted segment (used to weight index completeness).
-        let mut persisted_live_counts: Vec<(u32, u64)> = Vec::with_capacity(version.persisted_segments.len());
-        for meta in &version.persisted_segments {
-            let del = if is_contiguous_range(meta.doc_count, meta.min_doc_id, meta.max_doc_id) {
-                bitmap_count_in_range_inclusive(delete_bitmap.as_ref(), meta.min_doc_id, meta.max_doc_id)
-            } else if let Some(seg) = seg_map.get(&meta.segment_id) {
-                count_deleted_docs_in_segment(meta, seg, delete_bitmap.as_ref())?
-            } else {
-                bitmap_count_in_range_inclusive(delete_bitmap.as_ref(), meta.min_doc_id, meta.max_doc_id)
-            };
-            let live = meta.doc_count.saturating_sub(del);
-            persisted_live_counts.push((meta.segment_id, live));
-        }
-
-        // Live docs in writing segment.
-        let writing = self.writing_segment.read();
-        let writing_doc_count = writing.doc_count();
-        let writing_min = writing.min_doc_id.load(Ordering::Relaxed);
-        let writing_max = writing.max_doc_id.load(Ordering::Relaxed);
-        let writing_del = if writing_doc_count == 0 || writing_min == u64::MAX {
-            0
-        } else {
-            bitmap_count_in_range_inclusive(delete_bitmap.as_ref(), writing_min, writing_max)
-        };
-        let writing_live = writing_doc_count.saturating_sub(writing_del);
-        drop(writing);
-
-        let live_total: u64 = persisted_live_counts.iter().map(|(_, c)| *c).sum::<u64>() + writing_live;
-
-        let mut index_completeness: HashMap<String, f32> = HashMap::new();
-        for f in version.schema.vector_fields() {
-            if live_total == 0 {
-                index_completeness.insert(f.name.clone(), 1.0);
-                continue;
-            }
-
-            // Writing segment always maintains an in-memory flat store for vector fields.
-            let mut indexed_doc_count = writing_live;
-
-            for s in &version.persisted_segments {
-                if s.indexed_vector_fields.iter().any(|name| name == &f.name) {
-                    if let Some((_, live)) = persisted_live_counts.iter().find(|(id, _)| *id == s.segment_id) {
-                        indexed_doc_count = indexed_doc_count.saturating_add(*live);
-                    }
-                }
-            }
-
-            index_completeness.insert(f.name.clone(), (indexed_doc_count as f32) / (live_total as f32));
-        }
-
-        let vector_stats = version.schema.vector_fields().map(|f| {
-            VectorFieldStats {
-                field_name: f.name.clone(),
-                doc_count: live_total,
-                indexed: f.is_indexed(),
-            }
-        }).collect();
-
-        Ok(CollectionStats {
-            doc_count: live_total,
-            segment_count: version.persisted_segments.len() + 1,
-            vector_field_stats: vector_stats,
-            index_completeness,
-        })
-    }
-
-    pub fn schema_info(&self) -> CollectionSchema {
-        self.version_manager.current().schema.clone()
-    }
-
-    pub fn options(&self) -> CollectionOptions {
-        self.options.clone()
-    }
-
-    pub fn path_string(&self) -> String {
-        self.path.display().to_string()
-    }
-
-    pub fn destroy(self) -> ZResult<()> {
-        let path = self.path.clone();
-        // Drop self first to release all file handles (redb, lock file, etc.)
-        drop(self);
-        fs::remove_dir_all(&path).map_err(|e| Status::io_error(e.to_string()))
     }
 }
 
@@ -3527,7 +3588,10 @@ fn assign_default_index_params(mut schema: CollectionSchema) -> CollectionSchema
             if field.data_type.is_sparse() {
                 field.index_params = Some(default_flat_sparse.clone());
             } else if field.data_type.is_vector() {
-                if matches!(field.data_type, DataType::VectorBinary32 | DataType::VectorBinary64) {
+                if matches!(
+                    field.data_type,
+                    DataType::VectorBinary32 | DataType::VectorBinary64
+                ) {
                     field.index_params = Some(default_flat_binary.clone());
                 } else {
                     field.index_params = Some(default_flat.clone());
@@ -3550,7 +3614,8 @@ fn make_writing_segment(
     }
 
     let has_invert = schema.fields.iter().any(|f| {
-        f.index_params.as_ref()
+        f.index_params
+            .as_ref()
             .map(|p| matches!(p, IndexParams::Invert(_)))
             .unwrap_or(false)
     });
