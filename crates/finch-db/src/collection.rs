@@ -24,7 +24,6 @@ use crate::delete_store::DeleteStore;
 use crate::group_by::GroupByPlan;
 use crate::id_map::IdMap;
 use crate::index::IndexBuilder;
-use crate::multi_query::MultiQuerySetup;
 use crate::profile::QueryProfile;
 use crate::query_filter::{prepare_filter_expr, prepare_required_filter_expr};
 use crate::query_output::QueryOutputSelection;
@@ -44,12 +43,12 @@ use crate::wal::{Wal, WalEntry, WalOp};
 use crate::write_normalization::{
     normalize_binary_fields_for_write, normalize_vector_fields_for_write,
 };
-use finch_core::mixed_reducer::{RrfReducer, WeightedReducer};
 
 mod column_ddl;
 mod fetch;
 mod index_ddl;
 mod metadata;
+mod multi_query;
 mod optimization;
 mod query_materialization;
 
@@ -1769,55 +1768,6 @@ impl Collection {
         }
 
         Ok(output)
-    }
-
-    /// Execute multiple vector queries and fuse results using Reciprocal Rank Fusion (RRF).
-    ///
-    /// This is a native alternative to the Python-side QueryExecutor+Reranker flow and is
-    /// primarily intended for Rust/Node callers.
-    pub fn query_multi_rrf(
-        &self,
-        queries: Vec<VectorQuery>,
-        topk: usize,
-        rank_constant: u32,
-    ) -> ZResult<Vec<Arc<Doc>>> {
-        let setup = MultiQuerySetup::new(queries)?;
-        let output = setup.output().clone();
-
-        let lists = setup.collect_pk_lists(topk, |query| self.query(query))?;
-        let fused = RrfReducer { rank_constant }.fuse(&lists);
-        let fused = fused.into_iter().take(topk).collect::<Vec<_>>();
-
-        self.materialize_fused_docs(
-            fused,
-            output.include_vector,
-            output.include_doc_id,
-            output.output_fields,
-        )
-    }
-
-    /// Execute multiple vector queries and fuse results using a normalized weighted sum.
-    pub fn query_multi_weighted(
-        &self,
-        queries: Vec<VectorQuery>,
-        topk: usize,
-        metric: MetricType,
-        weights: HashMap<String, f32>,
-    ) -> ZResult<Vec<Arc<Doc>>> {
-        let setup = MultiQuerySetup::new(queries)?;
-        let output = setup.output().clone();
-        let reducer = WeightedReducer { metric, weights };
-
-        let scored_lists = setup.collect_scored_pk_lists(topk, |query| self.query(query))?;
-        let fused = reducer.fuse(&scored_lists);
-        let fused = fused.into_iter().take(topk).collect::<Vec<_>>();
-
-        self.materialize_fused_docs(
-            fused,
-            output.include_vector,
-            output.include_doc_id,
-            output.output_fields,
-        )
     }
 
     fn query_filter_only(
