@@ -1,4 +1,6 @@
-use finch_types::{Status, VectorQuery, ZResult};
+use std::sync::Arc;
+
+use finch_types::{Doc, Status, VectorQuery, ZResult};
 
 #[derive(Clone)]
 pub(crate) struct MultiQueryOutput {
@@ -48,12 +50,47 @@ impl MultiQuerySetup {
         Ok(Self { queries, output })
     }
 
-    pub(crate) fn query_count(&self) -> usize {
-        self.queries.len()
-    }
-
     pub(crate) fn output(&self) -> &MultiQueryOutput {
         &self.output
+    }
+
+    pub(crate) fn collect_pk_lists<F>(
+        self,
+        topk: usize,
+        mut execute: F,
+    ) -> ZResult<Vec<Vec<String>>>
+    where
+        F: FnMut(VectorQuery) -> ZResult<Vec<Arc<Doc>>>,
+    {
+        let mut lists: Vec<Vec<String>> = Vec::with_capacity(self.queries.len());
+        for query in self.into_pk_only_queries(topk) {
+            let docs = execute(query)?;
+            lists.push(docs.into_iter().map(|d| d.pk.clone()).collect());
+        }
+
+        Ok(lists)
+    }
+
+    pub(crate) fn collect_scored_pk_lists<F>(
+        self,
+        topk: usize,
+        mut execute: F,
+    ) -> ZResult<Vec<(String, Vec<(String, f32)>)>>
+    where
+        F: FnMut(VectorQuery) -> ZResult<Vec<Arc<Doc>>>,
+    {
+        let mut lists: Vec<(String, Vec<(String, f32)>)> =
+            Vec::with_capacity(self.queries.len());
+        for query in self.into_pk_only_queries(topk) {
+            let name = query.field_name.clone();
+            let docs = execute(query)?;
+            lists.push((
+                name,
+                docs.into_iter().map(|d| (d.pk.clone(), d.score)).collect(),
+            ));
+        }
+
+        Ok(lists)
     }
 
     pub(crate) fn into_pk_only_queries(self, topk: usize) -> Vec<VectorQuery> {
