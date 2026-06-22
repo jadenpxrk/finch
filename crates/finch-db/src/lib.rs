@@ -17,6 +17,7 @@ mod output_projection;
 mod query_filter;
 mod query_output;
 mod row_locator;
+mod sql_query;
 mod system_projection;
 mod vector_literal;
 mod vector_normalization;
