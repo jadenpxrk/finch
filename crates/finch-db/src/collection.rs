@@ -894,10 +894,6 @@ impl Collection {
 
     // ── DQL ───────────────────────────────────────────────────────────────────
 
-    pub fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
-        self.query_impl(query, None)
-    }
-
     pub fn query_int_ids(&self, query: VectorQuery) -> ZResult<Vec<i64>> {
         if let Some(ids) = self.try_query_int_ids_fast(&query)? {
             return Ok(ids);
@@ -915,15 +911,6 @@ impl Collection {
                 })
             })
             .collect()
-    }
-
-    pub fn query_profiled(&self, query: VectorQuery) -> ZResult<(Vec<Arc<Doc>>, QueryProfile)> {
-        let start = std::time::Instant::now();
-        let mut profile = QueryProfile::default();
-        let docs = self.query_impl(query, Some(&mut profile))?;
-        profile.total = start.elapsed();
-        profile.result_count = docs.len();
-        Ok((docs, profile))
     }
 
     fn try_query_int_ids_fast(&self, query: &VectorQuery) -> ZResult<Option<Vec<i64>>> {

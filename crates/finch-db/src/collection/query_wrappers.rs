@@ -1,14 +1,28 @@
 use std::sync::Arc;
 
-use finch_types::{Doc, GroupByVectorQuery, GroupResult, Status, ZResult};
+use finch_types::{Doc, GroupByVectorQuery, GroupResult, Status, VectorQuery, ZResult};
 
 use crate::group_by::GroupByPlan;
+use crate::profile::QueryProfile;
 use crate::sql_query::SqlQueryPlan;
 use crate::vector_normalization::has_query_vector_payload;
 
 use super::Collection;
 
 impl Collection {
+    pub fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
+        self.query_impl(query, None)
+    }
+
+    pub fn query_profiled(&self, query: VectorQuery) -> ZResult<(Vec<Arc<Doc>>, QueryProfile)> {
+        let start = std::time::Instant::now();
+        let mut profile = QueryProfile::default();
+        let docs = self.query_impl(query, Some(&mut profile))?;
+        profile.total = start.elapsed();
+        profile.result_count = docs.len();
+        Ok((docs, profile))
+    }
+
     /// Execute a SQL SELECT statement against this collection.
     ///
     /// Supported syntax:
