@@ -31,9 +31,7 @@ use crate::segment::writing::InvertIndexMeta;
 use crate::segment::writing::WritingSegment;
 use crate::sqlengine::executor::DocFilterEvaluator;
 use crate::sqlengine::parser::FilterExpr;
-use crate::vector_normalization::{
-    copy_query_id_payload, has_query_vector_payload, validate_and_normalize_query_payload,
-};
+use crate::vector_normalization::{has_query_vector_payload, validate_and_normalize_query_payload};
 use crate::vector_search_field::{resolve_vector_search_field, VectorSearchField};
 use crate::version::{PersistedSegmentVersion, Version, VersionManager};
 use crate::wal::{Wal, WalEntry, WalOp};
@@ -47,6 +45,7 @@ mod index_ddl;
 mod metadata;
 mod multi_query;
 mod optimization;
+mod query_id;
 mod query_int_ids;
 mod query_materialization;
 mod query_wrappers;
@@ -894,48 +893,6 @@ impl Collection {
     }
 
     // ── DQL ───────────────────────────────────────────────────────────────────
-
-    fn resolve_query_id_payload(
-        &self,
-        query: &mut VectorQuery,
-        schema: &CollectionSchema,
-    ) -> ZResult<()> {
-        let Some(pk) = query.id.clone() else {
-            return Ok(());
-        };
-
-        if has_query_vector_payload(query) {
-            return Err(Status::invalid_argument(
-                "Cannot provide both id and vector",
-            ));
-        }
-
-        let field = query.field_name.trim().to_string();
-        if field.is_empty() {
-            return Err(Status::invalid_argument(
-                "query validate failed: vector_field[] not defined in the collection schema",
-            ));
-        }
-
-        let doc = self
-            .fetch(vec![pk.clone()])?
-            .remove(&pk)
-            .ok_or_else(|| Status::invalid_argument("query validate failed: id not found"))?;
-
-        let field_schema = schema.get_field(&field).ok_or_else(|| {
-            Status::invalid_argument(format!(
-                "query validate failed: vector_field[{}] not defined in the collection schema",
-                field
-            ))
-        })?;
-        if !field_schema.data_type.is_vector() {
-            return Err(Status::invalid_argument(
-                "query validate failed: field is not vector",
-            ));
-        }
-
-        copy_query_id_payload(query, field_schema, &field, &doc)
-    }
 
     fn collect_filter_only_doc_ids(
         &self,
