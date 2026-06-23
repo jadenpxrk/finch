@@ -12,20 +12,15 @@ pub const DEFAULT_LOG_BASENAME: &str = "finch.log";
 pub const DEFAULT_WAL_FLUSH_EVERY_DOCS: u32 = 1;
 pub const DEFAULT_WAL_FSYNC_EVERY_DOCS: u32 = 0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum LogLevel {
     Debug = 0,
     Info = 1,
+    #[default]
     Warn = 2,
     Error = 3,
     Fatal = 4,
-}
-
-impl Default for LogLevel {
-    fn default() -> Self {
-        LogLevel::Warn
-    }
 }
 
 fn read_to_string(path: &str) -> Option<String> {
