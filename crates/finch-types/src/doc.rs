@@ -349,7 +349,7 @@ impl Doc {
         }
 
         // Unknown fields not allowed.
-        for (name, _) in &self.fields {
+        for name in self.fields.keys() {
             if !schema.has_field(name) {
                 return Err(Status::invalid_argument(format!(
                     "doc validate failed: field[{}] does not exist in collection's schema",
@@ -413,7 +413,7 @@ impl Doc {
                     // keep the range constraint [-8, 7].
                     let ok = match value {
                         Value::VecI8(items) => items.iter().all(|&x| (-8..=7).contains(&x)),
-                        Value::VecF32(items) => items.iter().all(|&x| x.is_finite() && x >= -8.0 && x <= 7.0),
+                        Value::VecF32(items) => items.iter().all(|&x| x.is_finite() && (-8.0..=7.0).contains(&x)),
                         _ => false,
                     };
                     if !ok {

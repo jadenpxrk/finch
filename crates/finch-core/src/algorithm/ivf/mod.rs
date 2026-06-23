@@ -323,6 +323,10 @@ impl IvfSearcher {
     pub fn load(storage: &dyn StorageReader, params: &IvfIndexParams) -> ZResult<Self> {
         let meta_data = storage.read_segment(SEG_META)?;
         let mut cur = Cursor::new(meta_data.as_slice());
+        let meta_len = meta_data.as_slice().len();
+        let has_remaining = |cur: &Cursor<&[u8]>, bytes: usize| {
+            meta_len.saturating_sub(cur.position() as usize) >= bytes
+        };
         let n = cur.read_u64::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
         let dim = cur.read_u64::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
         let n_list = cur.read_u64::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
@@ -335,30 +339,30 @@ impl IvfSearcher {
         }
 
         // Optional footer (backward compatible)
-        let use_soar = if (cur.position() as usize) + 1 <= meta_data.as_slice().len() {
+        let use_soar = if has_remaining(&cur, 1) {
             cur.read_u8().map_err(|e| Status::io_error(e.to_string()))? != 0
         } else {
             false
         };
-        let quantize = if (cur.position() as usize) + 4 <= meta_data.as_slice().len() {
+        let quantize = if has_remaining(&cur, 4) {
             let raw = cur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))?;
             quantize_type_from_u32(raw)
         } else {
             QuantizeType::Undefined
         };
-        let vec_bytes = if (cur.position() as usize) + 4 <= meta_data.as_slice().len() {
+        let vec_bytes = if has_remaining(&cur, 4) {
             cur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize
         } else {
             bytes_per_vector(QuantizeType::Undefined, dim)
         };
 
-        let has_l1 = if (cur.position() as usize) + 1 <= meta_data.as_slice().len() {
+        let has_l1 = if has_remaining(&cur, 1) {
             cur.read_u8().map_err(|e| Status::io_error(e.to_string()))? != 0
         } else {
             false
         };
         let l1_n_list = if has_l1 {
-            if (cur.position() as usize) + 8 > meta_data.as_slice().len() {
+            if !has_remaining(&cur, 8) {
                 return Err(Status::io_error("IVF meta missing l1_n_list"));
             }
             cur.read_u64::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize
