@@ -59,21 +59,21 @@ pub fn ipc_schema_for_collection(schema: &CollectionSchema) -> Arc<Schema> {
         match field.data_type {
             dt if is_persisted_dense_vector(dt) => {
                 arrow_fields.push(Field::new(
-                    &format!("__vec__{}", field.name),
+                    format!("__vec__{}", field.name),
                     ArrowType::LargeBinary,
                     true,
                 ));
             }
             DataType::VectorBinary32 => {
                 arrow_fields.push(Field::new(
-                    &format!("__bvec32__{}", field.name),
+                    format!("__bvec32__{}", field.name),
                     ArrowType::LargeBinary,
                     true,
                 ));
             }
             DataType::VectorBinary64 => {
                 arrow_fields.push(Field::new(
-                    &format!("__bvec64__{}", field.name),
+                    format!("__bvec64__{}", field.name),
                     ArrowType::LargeBinary,
                     true,
                 ));
@@ -88,7 +88,7 @@ pub fn ipc_schema_for_collection(schema: &CollectionSchema) -> Arc<Schema> {
             continue;
         }
         arrow_fields.push(Field::new(
-            &format!("__svec__{}", field.name),
+            format!("__svec__{}", field.name),
             ArrowType::LargeBinary,
             true,
         ));
@@ -1224,12 +1224,12 @@ impl MmapForwardStore {
                 .with_row_groups(vec![rg_idx])
                 .with_projection(ProjectionMask::columns(parquet_schema, ["__doc_id__"]));
 
-                let mut reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
+                let reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
                 let mut min: Option<u64> = None;
                 let mut max: Option<u64> = None;
                 let mut prev: Option<u64> = None;
 
-                while let Some(batch) = reader.next() {
+                for batch in reader {
                     let batch = batch.map_err(|e| Status::io_error(e.to_string()))?;
                     let col = batch.column_by_name("__doc_id__").ok_or_else(|| {
                         Status::io_error("forward store missing __doc_id__ column".to_string())
@@ -1300,10 +1300,10 @@ impl MmapForwardStore {
         let mut builder = ParquetRecordBatchReaderBuilder::try_new(file)
             .map_err(|e| Status::io_error(e.to_string()))?;
         builder = builder.with_batch_size(4096);
-        let mut reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
+        let reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
 
         let mut batches: Vec<RecordBatch> = Vec::new();
-        while let Some(batch) = reader.next() {
+        for batch in reader {
             let batch = batch.map_err(|e| Status::io_error(e.to_string()))?;
             batches.push(batch);
         }
@@ -1536,6 +1536,10 @@ impl MmapForwardStore {
             Ok(ForwardStoreInner::ParquetBuffered(s)) => s.len(),
             Ok(ForwardStoreInner::LazyIpc(_)) | Err(_) => 0,
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn extract_doc_from_batch(batch: &RecordBatch, row: usize, doc_id: u64) -> Doc {
@@ -1928,10 +1932,10 @@ impl ParquetBufferedForwardStore {
         builder = builder
             .with_row_groups(vec![row_group_idx])
             .with_batch_size(4096);
-        let mut reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
+        let reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
 
         let mut batches: Vec<RecordBatch> = Vec::new();
-        while let Some(batch) = reader.next() {
+        for batch in reader {
             let batch = batch.map_err(|e| Status::io_error(e.to_string()))?;
             batches.push(batch);
         }
@@ -1970,9 +1974,9 @@ impl ParquetBufferedForwardStore {
         let mut builder =
             ParquetRecordBatchReaderBuilder::new_with_metadata(file, self.metadata.clone());
         builder = builder.with_batch_size(4096);
-        let mut reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
+        let reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
 
-        while let Some(batch) = reader.next() {
+        for batch in reader {
             let batch = batch.map_err(|e| Status::io_error(e.to_string()))?;
             let col = batch.column_by_name("__doc_id__").ok_or_else(|| {
                 Status::io_error("forward store missing __doc_id__ column".to_string())
@@ -2007,8 +2011,8 @@ impl ParquetBufferedForwardStore {
             .with_batch_size(4096)
             .with_projection(ProjectionMask::columns(parquet_schema, ["__doc_id__", col_name]));
 
-        let mut reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
-        while let Some(batch) = reader.next() {
+        let reader = builder.build().map_err(|e| Status::io_error(e.to_string()))?;
+        for batch in reader {
             let batch = batch.map_err(|e| Status::io_error(e.to_string()))?;
             let id_col = batch
                 .column_by_name("__doc_id__")
@@ -2185,12 +2189,12 @@ impl ParquetBufferedForwardStore {
             .with_batch_size(4096)
             .with_projection(ProjectionMask::columns(parquet_schema, ["__doc_id__"]));
 
-        let mut reader = match builder.build() {
+        let reader = match builder.build() {
             Ok(r) => r,
             Err(_) => return out,
         };
 
-        while let Some(batch) = reader.next() {
+        for batch in reader {
             let batch = match batch {
                 Ok(b) => b,
                 Err(_) => return out,
@@ -2217,7 +2221,9 @@ fn compute_distance_bytes(
     q_sq_norm: Option<f32>,
 ) -> f32 {
     // Fast path: aligned little-endian f32 slice.
-    if cfg!(target_endian = "little") && (bytes.as_ptr() as usize) % std::mem::align_of::<f32>() == 0 {
+    if cfg!(target_endian = "little")
+        && (bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>())
+    {
         let n = bytes.len() / 4;
         // SAFETY: alignment checked; length is multiple of 4; backing buffer lives with the Arrow batch.
         let v = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, n) };
