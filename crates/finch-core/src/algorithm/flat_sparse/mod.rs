@@ -253,6 +253,10 @@ impl FlatSparseBuilder {
         self.keys.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
     pub fn dump(&self, storage: &mut dyn StorageWriter) -> ZResult<()> {
         // Serialize keys
         let mut keys_buf = Vec::with_capacity(self.keys.len() * 8);

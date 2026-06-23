@@ -50,6 +50,10 @@ impl<T: Copy> SegmentArray<T> {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn as_slice(&self) -> &[T] {
         match self {
             SegmentArray::Owned(v) => v.as_slice(),
@@ -754,6 +758,10 @@ impl FlatSearcher {
 
     pub fn len(&self) -> usize {
         self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
     }
 }
 
