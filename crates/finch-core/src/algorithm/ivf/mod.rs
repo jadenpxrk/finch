@@ -563,8 +563,7 @@ impl IvfSearcher {
                     if start >= end {
                         continue;
                     }
-                    for node_idx in start..end {
-                        let key = keys[node_idx];
+                    for (node_idx, &key) in keys.iter().enumerate().take(end).skip(start) {
                         let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
                         if !allowed { continue; }
                         let d = self.distance_to_vector(query, q2, node_idx);
@@ -572,8 +571,7 @@ impl IvfSearcher {
                     }
                 }
             } else if self.use_soar {
-                for node_idx in list.start..list.end {
-                    let key = keys[node_idx];
+                for (node_idx, &key) in keys.iter().enumerate().take(list.end).skip(list.start) {
                     let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
                     if !allowed { continue; }
                     let d = self.distance_to_vector(query, q2, node_idx);
