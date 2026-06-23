@@ -214,23 +214,29 @@ mod tests {
         assert_eq!(q.effective_refiner_k(topk), 10);
 
         // Refiner enabled with explicit refiner_k
-        let mut q = QueryParams::default();
-        q.use_refiner = true;
-        q.refiner_k = Some(3);
+        let mut q = QueryParams {
+            use_refiner: true,
+            refiner_k: Some(3),
+            ..Default::default()
+        };
         assert_eq!(q.effective_refiner_k(topk), 10); // never below topk
         q.refiner_k = Some(1234);
         assert_eq!(q.effective_refiner_k(topk), 1234);
 
         // Refiner scale factor derives refiner_k when not provided
-        let mut q = QueryParams::default();
-        q.use_refiner = true;
-        q.refiner_scale_factor = Some(2.0);
+        let q = QueryParams {
+            use_refiner: true,
+            refiner_scale_factor: Some(2.0),
+            ..Default::default()
+        };
         assert_eq!(q.effective_refiner_k(topk), 20);
 
         // Bad scale factor falls back to default multiplier
-        let mut q = QueryParams::default();
-        q.use_refiner = true;
-        q.refiner_scale_factor = Some(0.0);
+        let q = QueryParams {
+            use_refiner: true,
+            refiner_scale_factor: Some(0.0),
+            ..Default::default()
+        };
         assert_eq!(q.effective_refiner_k(topk), 100);
     }
 }
