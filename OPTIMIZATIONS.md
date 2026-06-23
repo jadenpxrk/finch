@@ -105,7 +105,7 @@ Currently every vector field comes back as a Python list. Adding `include_vector
 | # | Where | What | Effort |
 |---|-------|------|--------|
 | 1 | `finch-core/Cargo.toml:17-19` | The `simd = []` feature is declared but never gated. Either implement runtime CPU-dispatch behind it or remove. Without gating, `target-cpu=native` is the only path to AVX-512/AVX2/NEON, and that's not portable in published wheels | M |
-| 2 | `.cargo/config.toml:2` | `target-cpu=native` is set for x86_64. Fine for local benchmarks; should NOT be used for published wheels (CI is already correct here, but worth documenting) | S |
+| 2 | `.cargo/config.toml` | Removed repo-global `target-cpu=native`; keep `RUSTFLAGS="-C target-cpu=native"` local-only for benchmarks, not CI or portable wheels | S |
 | 3 | `.github/workflows/ci.yml` | No clippy job. Add one with `-D warnings` for crates where appropriate | S |
 | 4 | (new) `deny.toml` | No supply-chain / license scanning. Add `cargo-deny` job | S |
 | 5 | `.github/workflows/ci.yml:21` | `cargo test` runs in debug. Adding `--release` for the perf-sensitive crates catches release-only bugs (cost: ~3-5 min CI time) | S |
