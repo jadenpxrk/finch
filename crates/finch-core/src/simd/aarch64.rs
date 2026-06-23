@@ -170,9 +170,9 @@ pub mod neon {
             }
             let mut res0 = vaddvq_f32(s0);
             let mut res1 = vaddvq_f32(s1);
-            for j in (chunks * 4)..dim {
-                let d0 = *m_ptr.add(p * 2 * dim + j) - query[j];
-                let d1 = *m_ptr.add((p * 2 + 1) * dim + j) - query[j];
+            for (j, &qv) in query.iter().enumerate().take(dim).skip(chunks * 4) {
+                let d0 = *m_ptr.add(p * 2 * dim + j) - qv;
+                let d1 = *m_ptr.add((p * 2 + 1) * dim + j) - qv;
                 res0 += d0 * d0;
                 res1 += d1 * d1;
             }
@@ -206,9 +206,9 @@ pub mod neon {
             }
             let mut res0 = vaddvq_f32(s0);
             let mut res1 = vaddvq_f32(s1);
-            for j in (chunks * 4)..dim {
-                res0 += *m_ptr.add(p * 2 * dim + j) * query[j];
-                res1 += *m_ptr.add((p * 2 + 1) * dim + j) * query[j];
+            for (j, &qv) in query.iter().enumerate().take(dim).skip(chunks * 4) {
+                res0 += *m_ptr.add(p * 2 * dim + j) * qv;
+                res1 += *m_ptr.add((p * 2 + 1) * dim + j) * qv;
             }
             out[p * 2] = res0;
             out[p * 2 + 1] = res1;
