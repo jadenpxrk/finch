@@ -30,7 +30,7 @@ pub fn bytes_per_vector(quantize: QuantizeType, dim: usize) -> usize {
         QuantizeType::Undefined => dim * 4,
         QuantizeType::Fp16 => dim * 2,
         QuantizeType::Int8 => 8 + dim,
-        QuantizeType::Int4 => 8 + (dim + 1) / 2,
+        QuantizeType::Int4 => 8 + dim.div_ceil(2),
     }
 }
 
@@ -75,13 +75,12 @@ pub fn quantize_append(quantize: QuantizeType, input: &[f32], out: &mut Vec<u8>)
             let scale = if range > 1e-10 { 14.0 / range } else { 1.0 };
             let bias = min;
 
-            let packed_len = (input.len() + 1) / 2;
+            let packed_len = input.len().div_ceil(2);
             out.reserve(8 + packed_len);
             out.extend_from_slice(&scale.to_le_bytes());
             out.extend_from_slice(&bias.to_le_bytes());
 
-            let mut chunks = input.chunks(2);
-            while let Some(chunk) = chunks.next() {
+            for chunk in input.chunks(2) {
                 let q0 = ((chunk[0] - bias) * scale).round().clamp(0.0, 15.0) as u8;
                 let q1 = if chunk.len() > 1 {
                     ((chunk[1] - bias) * scale).round().clamp(0.0, 15.0) as u8
@@ -365,13 +364,12 @@ impl Converter for Int4Quantizer {
         let scale = if range > 1e-10 { 14.0 / range } else { 1.0 };
         let bias = min;
 
-        let packed_len = (input.len() + 1) / 2;
+        let packed_len = input.len().div_ceil(2);
         let mut out = Vec::with_capacity(8 + packed_len);
         out.extend_from_slice(&scale.to_le_bytes());
         out.extend_from_slice(&bias.to_le_bytes());
 
-        let mut chunks = input.chunks(2);
-        while let Some(chunk) = chunks.next() {
+        for chunk in input.chunks(2) {
             let q0 = ((chunk[0] - bias) * scale).round().clamp(0.0, 15.0) as u8;
             let q1 = if chunk.len() > 1 {
                 ((chunk[1] - bias) * scale).round().clamp(0.0, 15.0) as u8
@@ -393,7 +391,7 @@ impl Converter for Int4Quantizer {
     }
 
     fn output_bytes_per_vector(&self, dim: usize) -> usize {
-        8 + (dim + 1) / 2
+        8 + dim.div_ceil(2)
     }
 }
 
@@ -418,7 +416,7 @@ impl Reformer for Int4Dequantizer {
     }
 
     fn reform_batch(&self, input: &[u8], dim: usize, n: usize) -> Vec<f32> {
-        let stride = 8 + (dim + 1) / 2;
+        let stride = 8 + dim.div_ceil(2);
         let mut out = Vec::with_capacity(dim * n);
         for i in 0..n {
             let chunk = &input[i * stride..(i + 1) * stride];
