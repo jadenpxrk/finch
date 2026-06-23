@@ -811,10 +811,7 @@ impl HnswBuilder {
         if level == 0 {
             let l0_m = self.params.m * 2;
             let start = (node as usize) * l0_m;
-            if self.l0_neighbors[start..start + l0_m]
-                .iter()
-                .any(|&x| x == new_node)
-            {
+            if self.l0_neighbors[start..start + l0_m].contains(&new_node) {
                 return;
             }
             if let Some(pos) = self.l0_neighbors[start..start + l0_m]
@@ -906,10 +903,7 @@ impl HnswBuilder {
         let off = off as usize;
         let slot_range = off..off + m;
 
-        if self.upper_neighbors[lv_idx].neighbors[slot_range.clone()]
-            .iter()
-            .any(|&x| x == new_node)
-        {
+        if self.upper_neighbors[lv_idx].neighbors[slot_range.clone()].contains(&new_node) {
             return;
         }
         if let Some(pos) = self.upper_neighbors[lv_idx].neighbors[slot_range.clone()]

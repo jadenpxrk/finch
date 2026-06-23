@@ -418,9 +418,9 @@ impl HnswSparseBuilder {
         // backlink insertion only triggers pruning when the
         // neighbor list is already full. Otherwise, the new backlink is simply
         // appended (first empty slot).
-        if self.get_neighbors(node, level).iter().any(|&x| x == u32::MAX) {
+        if self.get_neighbors(node, level).contains(&u32::MAX) {
             let Some(slot) = self.neighbors_mut(node, level) else { return; };
-            if slot.iter().any(|&x| x == new_node) {
+            if slot.contains(&new_node) {
                 return;
             }
             if let Some(pos) = slot.iter().position(|&x| x == u32::MAX) {
@@ -697,8 +697,8 @@ mod builder_pruning_tests {
         b.add_backlink(1, 0, 2, l0_m, &mut scratch);
 
         let slot = b.get_neighbors(1, 0);
-        assert!(slot.iter().any(|&x| x == 2), "expected backlink insertion to include C when slots are free");
-        assert!(slot.iter().any(|&x| x == 0), "expected original neighbor A to remain present");
+        assert!(slot.contains(&2), "expected backlink insertion to include C when slots are free");
+        assert!(slot.contains(&0), "expected original neighbor A to remain present");
     }
 
     #[test]
