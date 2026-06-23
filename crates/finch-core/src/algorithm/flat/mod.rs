@@ -71,7 +71,7 @@ impl<T: Copy> SegmentArray<T> {
 }
 
 fn parse_le_u64(bytes: &[u8]) -> ZResult<Vec<u64>> {
-    if bytes.len() % 8 != 0 {
+    if !bytes.len().is_multiple_of(8) {
         return Err(Status::io_error("invalid u64 segment length"));
     }
     let mut out = Vec::with_capacity(bytes.len() / 8);
@@ -82,7 +82,7 @@ fn parse_le_u64(bytes: &[u8]) -> ZResult<Vec<u64>> {
 }
 
 fn parse_le_u32(bytes: &[u8]) -> ZResult<Vec<u32>> {
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(Status::io_error("invalid u32 segment length"));
     }
     let mut out = Vec::with_capacity(bytes.len() / 4);
@@ -99,10 +99,10 @@ fn parse_le_f32(bytes: &[u8]) -> ZResult<Vec<f32>> {
 
 pub fn segment_array_u64(bytes: SegmentBytes) -> ZResult<SegmentArray<u64>> {
     let raw = bytes.as_slice();
-    if raw.len() % 8 != 0 {
+    if !raw.len().is_multiple_of(8) {
         return Err(Status::io_error("invalid u64 segment length"));
     }
-    if cfg!(target_endian = "little") && (raw.as_ptr() as usize) % std::mem::align_of::<u64>() == 0 {
+    if cfg!(target_endian = "little") && (raw.as_ptr() as usize).is_multiple_of(std::mem::align_of::<u64>()) {
         return Ok(SegmentArray::Borrowed {
             len: raw.len() / 8,
             bytes,
@@ -114,10 +114,10 @@ pub fn segment_array_u64(bytes: SegmentBytes) -> ZResult<SegmentArray<u64>> {
 
 pub fn segment_array_u32(bytes: SegmentBytes) -> ZResult<SegmentArray<u32>> {
     let raw = bytes.as_slice();
-    if raw.len() % 4 != 0 {
+    if !raw.len().is_multiple_of(4) {
         return Err(Status::io_error("invalid u32 segment length"));
     }
-    if cfg!(target_endian = "little") && (raw.as_ptr() as usize) % std::mem::align_of::<u32>() == 0 {
+    if cfg!(target_endian = "little") && (raw.as_ptr() as usize).is_multiple_of(std::mem::align_of::<u32>()) {
         return Ok(SegmentArray::Borrowed {
             len: raw.len() / 4,
             bytes,
@@ -129,10 +129,10 @@ pub fn segment_array_u32(bytes: SegmentBytes) -> ZResult<SegmentArray<u32>> {
 
 pub fn segment_array_f32(bytes: SegmentBytes) -> ZResult<SegmentArray<f32>> {
     let raw = bytes.as_slice();
-    if raw.len() % 4 != 0 {
+    if !raw.len().is_multiple_of(4) {
         return Err(Status::io_error("invalid f32 segment length"));
     }
-    if cfg!(target_endian = "little") && (raw.as_ptr() as usize) % std::mem::align_of::<f32>() == 0 {
+    if cfg!(target_endian = "little") && (raw.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
         return Ok(SegmentArray::Borrowed {
             len: raw.len() / 4,
             bytes,
