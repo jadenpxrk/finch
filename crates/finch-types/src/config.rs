@@ -130,7 +130,7 @@ fn detect_cpu_limit() -> Option<u32> {
         if parts.len() >= 2 && parts[0] != "max" {
             if let (Ok(quota), Ok(period)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>()) {
                 if quota > 0 && period > 0 {
-                    let v = (quota + period - 1) / period;
+                    let v = quota.div_ceil(period);
                     return Some((v as u32).max(1));
                 }
             }
@@ -140,7 +140,7 @@ fn detect_cpu_limit() -> Option<u32> {
     let quota = read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")?.parse::<i64>().ok()?;
     let period = read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us")?.parse::<i64>().ok()?;
     if quota > 0 && period > 0 {
-        let v = ((quota as u64) + (period as u64) - 1) / (period as u64);
+        let v = (quota as u64).div_ceil(period as u64);
         return Some((v as u32).max(1));
     }
     None
