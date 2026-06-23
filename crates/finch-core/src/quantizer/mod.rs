@@ -557,7 +557,7 @@ mod tests {
     #[test]
     fn test_distance_to_quantized_mips_l2_matches_reference_localized_spherical_injection() {
         let query = vec![1.0f32, 2.0];
-        let v = vec![3.0f32, 4.0];
+        let v = [3.0f32, 4.0];
 
         // Encode `v` as fp16 bytes (exact for these small integers).
         let mut bytes = Vec::new();
