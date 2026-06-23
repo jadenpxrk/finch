@@ -203,179 +203,235 @@ impl CollectionSchema {
         }
 
         for field in &self.fields {
-            if field.name.is_empty() {
-                return Err(Status::invalid_argument(format!(
-                    "schema validate failed: field[{}]'s name is empty",
-                    field.name
-                )));
-            }
-            if is_reserved_field_name(field.name.as_str()) {
-                return Err(Status::invalid_argument(format!(
-                    "schema validate failed: field[{}]'s name is reserved",
-                    field.name
-                )));
-            }
-            if !is_valid_field_name(&field.name) {
-                return Err(Status::invalid_argument(format!(
-                    "schema validate failed: field[{}]'s name cannot pass the regex verification",
-                    field.name
-                )));
-            }
-            if field.data_type == DataType::Undefined {
-                return Err(Status::invalid_argument(format!(
-                    "schema validate failed: field[{}]'s data_type is not defined",
-                    field.name
-                )));
-            }
-
-            if field.is_vector() {
-                let is_sparse = field.data_type.is_sparse();
-                if !is_sparse {
-                    let dim = field.dimension.ok_or_else(|| {
-                        Status::invalid_argument(format!(
-                            "schema validate failed: field[{}]'s dimension must be in (0,20000]",
-                            field.name
-                        ))
-                    })?;
-                    if dim == 0 || dim > MAX_DENSE_DIM_SIZE {
-                        return Err(Status::invalid_argument(format!(
-                            "schema validate failed: field[{}]'s dimension must be in (0,20000]",
-                            field.name
-                        )));
-                    }
-
-                    if !is_supported_dense_vector_type(field.data_type) {
-                        return Err(Status::invalid_argument(format!(
-                            "schema validate failed: dense_vector's data type only support FP32, but field[{}]'s data type is {:?}",
-                            field.name, field.data_type
-                        )));
-                    }
-                } else {
-                    if !is_supported_sparse_vector_type(field.data_type) {
-                        return Err(Status::invalid_argument(format!(
-                            "schema validate failed: sparse_vector's data type only support FP32, but field[{}]'s data type is {:?}",
-                            field.name, field.data_type
-                        )));
-                    }
-                }
-
-                if let Some(index_params) = field.index_params.as_ref() {
-                    let metric = index_params.metric().unwrap_or(MetricType::Undefined);
-                    let quantize = index_params.quantize().unwrap_or(QuantizeType::Undefined);
-
-                    match index_params {
-                        IndexParams::Hnsw(p) | IndexParams::HnswSparse(p) => {
-                            // Finch treats `scaling_factor` as a derived parameter and does not
-                            // persist it in protobuf manifests. Reject overrides
-                            // to avoid reopen-time mismatches.
-                            if p.scaling_factor != p.m {
-                                return Err(Status::invalid_argument(format!(
-                                    "schema validate failed: HNSW scaling_factor must equal m (field[{}])",
-                                    field.name
-                                )));
-                            }
-                        }
-                        IndexParams::Flat(p) | IndexParams::FlatSparse(p) => {
-                            if p.column_major {
-                                return Err(Status::invalid_argument(format!(
-                                    "schema validate failed: FLAT column_major is not supported (field[{}])",
-                                    field.name
-                                )));
-                            }
-                        }
-                        IndexParams::Ivf(p) => {
-                            if p.l1_index.is_some() {
-                                return Err(Status::invalid_argument(format!(
-                                    "schema validate failed: composite IVF is not supported (field[{}])",
-                                    field.name
-                                )));
-                            }
-                        }
-                        IndexParams::Invert(_) => {}
-                    }
-
-                    if is_sparse {
-                        let ok_index = matches!(index_params, IndexParams::FlatSparse(_) | IndexParams::HnswSparse(_));
-                        if !ok_index {
-                            return Err(Status::invalid_argument(format!(
-                                "schema validate failed: sparse_vector's index_params only support FLAT|HNSW index, but field[{}]'s index_params is {:?}",
-                                field.name, index_params
-                            )));
-                        }
-                        if metric != MetricType::InnerProduct {
-                            return Err(Status::invalid_argument(format!(
-                                "schema validate failed: sparse_vector's index_params only support IP metric, but field[{}]'s metric is {:?}",
-                                field.name, metric
-                            )));
-                        }
-                    } else {
-                        let ok_index = matches!(index_params, IndexParams::Flat(_) | IndexParams::Hnsw(_) | IndexParams::Ivf(_));
-                        if !ok_index {
-                            return Err(Status::invalid_argument(format!(
-                                "schema validate failed: dense_vector's index_params only support FLAT|HNSW|IVF index, but field[{}]'s index_params is {:?}",
-                                field.name, index_params
-                            )));
-                        }
-
-                        // Finch schema does not allow binary dense vectors at all (VECTOR_BINARY32/64),
-                        // so there are no additional binary-specific index constraints here.
-                    }
-
-                    // Quantize-type compatibility (quantize_type_map) plus finch limitations.
-                    if quantize != QuantizeType::Undefined {
-                        match field.data_type {
-                            DataType::VectorFp32 => {
-                                let ok = matches!(quantize, QuantizeType::Fp16 | QuantizeType::Int4 | QuantizeType::Int8);
-                                if !ok {
-                                    return Err(Status::invalid_argument(format!(
-                                        "schema validate failed: dense_vector's index_params of VectorFp32 support Fp16/Int4/Int8 quantize, but field[{}]'s quantize_type is {:?}",
-                                        field.name, quantize
-                                    )));
-                                }
-                            }
-                            DataType::SparseFp32 => {
-                                let ok = matches!(quantize, QuantizeType::Fp16);
-                                if !ok {
-                                    return Err(Status::invalid_argument(format!(
-                                        "schema validate failed: sparse_vector's index_params of SparseFp32 only support Fp16 quantize, but field[{}]'s quantize_type is {:?}",
-                                        field.name, quantize
-                                    )));
-                                }
-                            }
-                            _ => {
-                                return Err(Status::invalid_argument(format!(
-                                    "schema validate failed: {}'s index_params of {:?} do not support quantize, but field[{}]'s quantize_type is {:?}",
-                                    if is_sparse { "sparse_vector" } else { "dense_vector" },
-                                    field.data_type,
-                                    field.name,
-                                    quantize
-                                )));
-                            }
-                        }
-                    }
-
-                    // IVF + IP only supports FP32/FP16.
-                    if matches!(index_params, IndexParams::Ivf(_)) && metric == MetricType::InnerProduct {
-                        if !matches!(field.data_type, DataType::VectorFp16 | DataType::VectorFp32) {
-                            return Err(Status::invalid_argument(
-                                "schema validate failed: IVF index only support FP32/FP16 data types according to the IP metric",
-                            ));
-                        }
-                    }
-                }
-            } else {
-                if let Some(index_params) = field.index_params.as_ref() {
-                    if !matches!(index_params, IndexParams::Invert(_)) {
-                        return Err(Status::invalid_argument(format!(
-                            "schema validate failed: scalar_field's index_params only support INVERT index, but field[{}]'s index_params is {:?}",
-                            field.name, index_params
-                        )));
-                    }
-                }
-            }
+            validate_field_schema(field)?;
         }
         Ok(())
     }
+}
+
+fn validate_field_schema(field: &FieldSchema) -> ZResult<()> {
+    if field.name.is_empty() {
+        return Err(Status::invalid_argument(format!(
+            "schema validate failed: field[{}]'s name is empty",
+            field.name
+        )));
+    }
+    if is_reserved_field_name(field.name.as_str()) {
+        return Err(Status::invalid_argument(format!(
+            "schema validate failed: field[{}]'s name is reserved",
+            field.name
+        )));
+    }
+    if !is_valid_field_name(&field.name) {
+        return Err(Status::invalid_argument(format!(
+            "schema validate failed: field[{}]'s name cannot pass the regex verification",
+            field.name
+        )));
+    }
+    if field.data_type == DataType::Undefined {
+        return Err(Status::invalid_argument(format!(
+            "schema validate failed: field[{}]'s data_type is not defined",
+            field.name
+        )));
+    }
+
+    if field.is_vector() {
+        validate_vector_field_schema(field)
+    } else {
+        validate_scalar_field_index(field)
+    }
+}
+
+fn validate_vector_field_schema(field: &FieldSchema) -> ZResult<()> {
+    let is_sparse = field.data_type.is_sparse();
+    if is_sparse {
+        validate_sparse_vector_type(field)?;
+    } else {
+        validate_dense_vector_type_and_dimension(field)?;
+    }
+
+    if let Some(index_params) = field.index_params.as_ref() {
+        validate_vector_index_params(field, is_sparse, index_params)?;
+    }
+    Ok(())
+}
+
+fn validate_dense_vector_type_and_dimension(field: &FieldSchema) -> ZResult<()> {
+    let dim = field.dimension.ok_or_else(|| {
+        Status::invalid_argument(format!(
+            "schema validate failed: field[{}]'s dimension must be in (0,20000]",
+            field.name
+        ))
+    })?;
+    if dim == 0 || dim > MAX_DENSE_DIM_SIZE {
+        return Err(Status::invalid_argument(format!(
+            "schema validate failed: field[{}]'s dimension must be in (0,20000]",
+            field.name
+        )));
+    }
+
+    if !is_supported_dense_vector_type(field.data_type) {
+        return Err(Status::invalid_argument(format!(
+            "schema validate failed: dense_vector's data type only support FP32, but field[{}]'s data type is {:?}",
+            field.name, field.data_type
+        )));
+    }
+    Ok(())
+}
+
+fn validate_sparse_vector_type(field: &FieldSchema) -> ZResult<()> {
+    if !is_supported_sparse_vector_type(field.data_type) {
+        return Err(Status::invalid_argument(format!(
+            "schema validate failed: sparse_vector's data type only support FP32, but field[{}]'s data type is {:?}",
+            field.name, field.data_type
+        )));
+    }
+    Ok(())
+}
+
+fn validate_vector_index_params(field: &FieldSchema, is_sparse: bool, index_params: &IndexParams) -> ZResult<()> {
+    validate_index_param_shape(field, index_params)?;
+
+    let metric = index_params.metric().unwrap_or(MetricType::Undefined);
+    let quantize = index_params.quantize().unwrap_or(QuantizeType::Undefined);
+
+    validate_vector_index_kind(field, is_sparse, index_params, metric)?;
+    validate_vector_quantize(field, is_sparse, quantize)?;
+    validate_ivf_inner_product_dtype(field, index_params, metric)
+}
+
+fn validate_index_param_shape(field: &FieldSchema, index_params: &IndexParams) -> ZResult<()> {
+    match index_params {
+        IndexParams::Hnsw(p) | IndexParams::HnswSparse(p) => {
+            // Finch treats `scaling_factor` as a derived parameter and does not
+            // persist it in protobuf manifests. Reject overrides to avoid
+            // reopen-time mismatches.
+            if p.scaling_factor != p.m {
+                return Err(Status::invalid_argument(format!(
+                    "schema validate failed: HNSW scaling_factor must equal m (field[{}])",
+                    field.name
+                )));
+            }
+        }
+        IndexParams::Flat(p) | IndexParams::FlatSparse(p) => {
+            if p.column_major {
+                return Err(Status::invalid_argument(format!(
+                    "schema validate failed: FLAT column_major is not supported (field[{}])",
+                    field.name
+                )));
+            }
+        }
+        IndexParams::Ivf(p) => {
+            if p.l1_index.is_some() {
+                return Err(Status::invalid_argument(format!(
+                    "schema validate failed: composite IVF is not supported (field[{}])",
+                    field.name
+                )));
+            }
+        }
+        IndexParams::Invert(_) => {}
+    }
+    Ok(())
+}
+
+fn validate_vector_index_kind(
+    field: &FieldSchema,
+    is_sparse: bool,
+    index_params: &IndexParams,
+    metric: MetricType,
+) -> ZResult<()> {
+    if is_sparse {
+        let ok_index = matches!(index_params, IndexParams::FlatSparse(_) | IndexParams::HnswSparse(_));
+        if !ok_index {
+            return Err(Status::invalid_argument(format!(
+                "schema validate failed: sparse_vector's index_params only support FLAT|HNSW index, but field[{}]'s index_params is {:?}",
+                field.name, index_params
+            )));
+        }
+        if metric != MetricType::InnerProduct {
+            return Err(Status::invalid_argument(format!(
+                "schema validate failed: sparse_vector's index_params only support IP metric, but field[{}]'s metric is {:?}",
+                field.name, metric
+            )));
+        }
+    } else {
+        let ok_index = matches!(index_params, IndexParams::Flat(_) | IndexParams::Hnsw(_) | IndexParams::Ivf(_));
+        if !ok_index {
+            return Err(Status::invalid_argument(format!(
+                "schema validate failed: dense_vector's index_params only support FLAT|HNSW|IVF index, but field[{}]'s index_params is {:?}",
+                field.name, index_params
+            )));
+        }
+
+        // Finch schema does not allow binary dense vectors at all (VECTOR_BINARY32/64),
+        // so there are no additional binary-specific index constraints here.
+    }
+    Ok(())
+}
+
+fn validate_vector_quantize(field: &FieldSchema, is_sparse: bool, quantize: QuantizeType) -> ZResult<()> {
+    if quantize == QuantizeType::Undefined {
+        return Ok(());
+    }
+
+    match field.data_type {
+        DataType::VectorFp32 => {
+            let ok = matches!(quantize, QuantizeType::Fp16 | QuantizeType::Int4 | QuantizeType::Int8);
+            if !ok {
+                return Err(Status::invalid_argument(format!(
+                    "schema validate failed: dense_vector's index_params of VectorFp32 support Fp16/Int4/Int8 quantize, but field[{}]'s quantize_type is {:?}",
+                    field.name, quantize
+                )));
+            }
+        }
+        DataType::SparseFp32 => {
+            let ok = matches!(quantize, QuantizeType::Fp16);
+            if !ok {
+                return Err(Status::invalid_argument(format!(
+                    "schema validate failed: sparse_vector's index_params of SparseFp32 only support Fp16 quantize, but field[{}]'s quantize_type is {:?}",
+                    field.name, quantize
+                )));
+            }
+        }
+        _ => {
+            return Err(Status::invalid_argument(format!(
+                "schema validate failed: {}'s index_params of {:?} do not support quantize, but field[{}]'s quantize_type is {:?}",
+                if is_sparse { "sparse_vector" } else { "dense_vector" },
+                field.data_type,
+                field.name,
+                quantize
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_ivf_inner_product_dtype(
+    field: &FieldSchema,
+    index_params: &IndexParams,
+    metric: MetricType,
+) -> ZResult<()> {
+    if matches!(index_params, IndexParams::Ivf(_))
+        && metric == MetricType::InnerProduct
+        && !matches!(field.data_type, DataType::VectorFp16 | DataType::VectorFp32)
+    {
+        return Err(Status::invalid_argument(
+            "schema validate failed: IVF index only support FP32/FP16 data types according to the IP metric",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_scalar_field_index(field: &FieldSchema) -> ZResult<()> {
+    if let Some(index_params) = field.index_params.as_ref() {
+        if !matches!(index_params, IndexParams::Invert(_)) {
+            return Err(Status::invalid_argument(format!(
+                "schema validate failed: scalar_field's index_params only support INVERT index, but field[{}]'s index_params is {:?}",
+                field.name, index_params
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
