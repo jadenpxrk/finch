@@ -295,8 +295,8 @@ fn array_contains(array: &Value, needle: &Value) -> bool {
         Value::ArrayI64(arr) => to_i128(needle).map(|n| arr.iter().any(|v| (*v as i128) == n)).unwrap_or(false),
         Value::ArrayU32(arr) => to_i128(needle).map(|n| arr.iter().any(|v| (*v as i128) == n)).unwrap_or(false),
         Value::ArrayU64(arr) => to_i128(needle).map(|n| arr.iter().any(|v| (*v as i128) == n)).unwrap_or(false),
-        Value::ArrayF32(arr) => to_f32(needle).map(|n| arr.iter().any(|v| *v == n)).unwrap_or(false),
-        Value::ArrayF64(arr) => to_f64(needle).map(|n| arr.iter().any(|v| *v == n)).unwrap_or(false),
+        Value::ArrayF32(arr) => to_f32(needle).map(|n| arr.contains(&n)).unwrap_or(false),
+        Value::ArrayF64(arr) => to_f64(needle).map(|n| arr.contains(&n)).unwrap_or(false),
         _ => false,
     }
 }

@@ -57,7 +57,7 @@ impl IdMap {
         let db = Database::builder(path)
             .open()
             .map_err(|e| Status::io_error(e.to_string()))?;
-        let items = db.keyspace("id_map", || KeyspaceCreateOptions::default())
+        let items = db.keyspace("id_map", KeyspaceCreateOptions::default)
             .map_err(|e| Status::io_error(e.to_string()))?;
         Ok(IdMap {
             state: IdMapState::Open(OpenIdMap { db, items, _ro_cleanup: None }),
@@ -85,7 +85,7 @@ impl IdMap {
                 let _ = fs::remove_dir_all(&dst);
                 Status::io_error(e.to_string())
             })?;
-        let items = db.keyspace("id_map", || KeyspaceCreateOptions::default())
+        let items = db.keyspace("id_map", KeyspaceCreateOptions::default)
             .map_err(|e| Status::io_error(e.to_string()))?;
         Ok(OpenIdMap { db, items, _ro_cleanup: Some(CleanupDir(dst)) })
     }
@@ -116,7 +116,7 @@ impl IdMap {
     pub fn insert(&self, pk: &str, doc_id: u64) -> ZResult<()> {
         let mut val = [0u8; 8];
         val.as_mut().write_u64::<LittleEndian>(doc_id).unwrap();
-        self.items()?.insert(pk.as_bytes(), &val)
+        self.items()?.insert(pk.as_bytes(), val)
             .map_err(|e| Status::io_error(e.to_string()))
     }
 

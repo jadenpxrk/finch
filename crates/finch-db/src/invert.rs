@@ -217,7 +217,7 @@ impl InvertIndex {
         let db = Database::builder(path)
             .open()
             .map_err(|e| Status::io_error(e.to_string()))?;
-        let items = db.keyspace("invert", || KeyspaceCreateOptions::default())
+        let items = db.keyspace("invert", KeyspaceCreateOptions::default)
             .map_err(|e| Status::io_error(e.to_string()))?;
         let index_value_type = array_element_type(data_type).unwrap_or(data_type);
         let enable_range_optimization_terms = params.enable_range_optimization
@@ -257,7 +257,7 @@ impl InvertIndex {
                 let _ = std::fs::remove_dir_all(&dst);
                 Status::io_error(e.to_string())
             })?;
-        let items = db.keyspace("invert", || KeyspaceCreateOptions::default())
+        let items = db.keyspace("invert", KeyspaceCreateOptions::default)
             .map_err(|e| Status::io_error(e.to_string()))?;
         let index_value_type = array_element_type(data_type).unwrap_or(data_type);
         let enable_range_optimization_terms = params.enable_range_optimization
