@@ -128,8 +128,7 @@ impl IvfBuilder {
             // Reserve: outer_n_list * inner_n_list * dim f32
             l1_centroids_buf.reserve(n_list * l1_n_list * dim * 4);
 
-            for cell in 0..n_list {
-                let list = &lists[cell];
+            for list in lists.iter_mut().take(n_list) {
                 if list.is_empty() {
                     // Pad centroids with zeros and offsets with 0s.
                     for _ in 0..(l1_n_list * dim) {
@@ -141,7 +140,7 @@ impl IvfBuilder {
 
                 // Collect vectors for this outer cell into a flat buffer (no per-vector alloc)
                 let mut cell_vecs: Vec<f32> = Vec::with_capacity(list.len() * dim);
-                for &idx in list {
+                for &idx in list.iter() {
                     cell_vecs.extend_from_slice(self.get_vector(idx as usize));
                 }
 
@@ -184,7 +183,7 @@ impl IvfBuilder {
                     new_list.extend_from_slice(&bucket);
                     rel_off.push(running);
                 }
-                lists[cell] = new_list;
+                *list = new_list;
                 per_cell_rel_offsets.push(rel_off);
             }
         }

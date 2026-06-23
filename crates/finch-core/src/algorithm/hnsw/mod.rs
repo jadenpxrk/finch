@@ -1212,9 +1212,8 @@ impl HnswBuilder {
             for links in incoming.iter_mut() {
                 links.clear();
             }
-            for node in 0..n {
-                let base = node * l0_m;
-                for &nb in &current[base..base + l0_m] {
+            for (node, links) in current.chunks_exact(l0_m).enumerate().take(n) {
+                for &nb in links {
                     if nb == u32::MAX || nb as usize >= n {
                         continue;
                     }
@@ -1223,7 +1222,7 @@ impl HnswBuilder {
             }
 
             next.fill(u32::MAX);
-            for node in 0..n {
+            for (node, incoming_links) in incoming.iter().enumerate().take(n) {
                 mark = mark.wrapping_add(1);
                 if mark == 0 {
                     marks.fill(0);
@@ -1248,7 +1247,7 @@ impl HnswBuilder {
                     }
                 }
                 if candidates.len() < candidate_cap {
-                    for &nb in &incoming[node] {
+                    for &nb in incoming_links {
                         if push_l0_repair_candidate(
                             &mut candidates,
                             &mut marks,
@@ -1392,12 +1391,11 @@ impl HnswBuilder {
         let mut upper_idx_buf: Vec<u8> = Vec::new();
         upper_buf.write_u32::<LittleEndian>(max_level as u32).unwrap();
         upper_idx_buf.write_u32::<LittleEndian>(max_level as u32).unwrap();
-        for lv_idx in 0..upper.len() {
-            upper_buf.write_u32::<LittleEndian>(upper[lv_idx].offsets.len() as u32).unwrap();
-            upper_idx_buf.write_u32::<LittleEndian>(upper[lv_idx].offsets.len() as u32).unwrap();
+        for level in upper {
+            upper_buf.write_u32::<LittleEndian>(level.offsets.len() as u32).unwrap();
+            upper_idx_buf.write_u32::<LittleEndian>(level.offsets.len() as u32).unwrap();
             upper_idx_buf.write_u32::<LittleEndian>(self.params.m as u32).unwrap();
-            for node in 0..upper[lv_idx].offsets.len() {
-                let off = upper[lv_idx].offsets[node];
+            for &off in &level.offsets {
                 if off == u32::MAX {
                     upper_buf.write_u32::<LittleEndian>(0).unwrap();
                     upper_idx_buf.write_u32::<LittleEndian>(u32::MAX).unwrap();
@@ -1406,7 +1404,7 @@ impl HnswBuilder {
                 upper_buf.write_u32::<LittleEndian>(self.params.m as u32).unwrap();
                 upper_idx_buf.write_u32::<LittleEndian>(upper_buf.len() as u32).unwrap();
                 let off = off as usize;
-                for &nb in upper[lv_idx].neighbors[off..off + self.params.m].iter() {
+                for &nb in level.neighbors[off..off + self.params.m].iter() {
                     upper_buf.write_u32::<LittleEndian>(nb).unwrap();
                 }
             }
@@ -3100,8 +3098,8 @@ mod tests {
             );
         }
 
-        for node_id in 0..node_count {
-            let node_level = levels[node_id] as usize;
+        for (node_id, &node_level) in levels.iter().enumerate().take(node_count) {
+            let node_level = node_level as usize;
             for (lv_idx, level_nodes) in upper.iter().enumerate() {
                 if lv_idx < node_level {
                     assert_ne!(
