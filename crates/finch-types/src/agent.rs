@@ -16,7 +16,7 @@ pub struct AgentContext {
 }
 
 /// Serializable value type for agent/session variables.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum ContextValue {
     String(String),
@@ -25,13 +25,8 @@ pub enum ContextValue {
     Bool(bool),
     List(Vec<ContextValue>),
     Object(HashMap<String, ContextValue>),
+    #[default]
     Null,
-}
-
-impl Default for ContextValue {
-    fn default() -> Self {
-        Self::Null
-    }
 }
 
 /// Runtime permission envelope for local agent execution.
@@ -124,7 +119,7 @@ pub struct AuditEntry {
     pub metadata: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditOperation {
     FsRead,
@@ -136,29 +131,19 @@ pub enum AuditOperation {
     DbInsert,
     DbUpdate,
     DbDelete,
+    #[default]
     ToolCall,
     VariableGet,
     VariableSet,
 }
 
-impl Default for AuditOperation {
-    fn default() -> Self {
-        Self::ToolCall
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "detail", rename_all = "snake_case")]
 pub enum AuditResult {
+    #[default]
     Success,
     Error(String),
     Denied(String),
-}
-
-impl Default for AuditResult {
-    fn default() -> Self {
-        Self::Success
-    }
 }
 
 #[cfg(test)]
