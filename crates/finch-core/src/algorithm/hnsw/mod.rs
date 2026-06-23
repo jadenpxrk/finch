@@ -329,7 +329,7 @@ impl VisitedList {
 thread_local! {
     static VISITED_LIST: RefCell<VisitedList> = RefCell::new(VisitedList::new());
     static HNSW_SEARCH_SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new());
-    static HNSW_QUERY_BUF: RefCell<Vec<f32>> = RefCell::new(Vec::new());
+    static HNSW_QUERY_BUF: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 struct SearchScratch {
@@ -2253,7 +2253,7 @@ fn select_neighbors_precomputed_into(
     }
 
     #[inline]
-    fn vec_slice<'a>(vectors: &'a [f32], vec_stride_floats: usize, dim: usize, node_id: u32) -> &'a [f32] {
+    fn vec_slice(vectors: &[f32], vec_stride_floats: usize, dim: usize, node_id: u32) -> &[f32] {
         let start = (node_id as usize) * vec_stride_floats;
         &vectors[start..start + dim]
     }
@@ -2629,7 +2629,7 @@ impl HnswSearcher {
         let seed_count = scratch.entry_seeds.len();
         VISITED_LIST.with(|visited_cell| {
             let mut visited = visited_cell.borrow_mut();
-            visited.reset_for_len(self.count as usize);
+            visited.reset_for_len(self.count);
 
             scratch.reset(ef);
 
