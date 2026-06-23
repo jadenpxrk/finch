@@ -243,12 +243,12 @@ struct DistNode(f32, u32);
 impl Eq for DistNode {}
 impl PartialOrd for DistNode {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.0.partial_cmp(&other.0)
+        Some(self.cmp(other))
     }
 }
 impl Ord for DistNode {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.partial_cmp(other).unwrap_or(std::cmp::Ordering::Equal)
+        self.0.partial_cmp(&other.0).unwrap_or(std::cmp::Ordering::Equal)
     }
 }
 
@@ -258,12 +258,12 @@ struct MinDistNode(f32, u32);
 impl Eq for MinDistNode {}
 impl PartialOrd for MinDistNode {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        other.0.partial_cmp(&self.0)
+        Some(self.cmp(other))
     }
 }
 impl Ord for MinDistNode {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.partial_cmp(other).unwrap_or(std::cmp::Ordering::Equal)
+        other.0.partial_cmp(&self.0).unwrap_or(std::cmp::Ordering::Equal)
     }
 }
 
