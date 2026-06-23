@@ -283,14 +283,9 @@ impl Reformer for HalfFloatReformer {
 // ── INT8 ─────────────────────────────────────────────────────────────────────
 
 /// INT8 linear quantizer: stores scale + bias per block, then quantized bytes
+#[derive(Default)]
 pub struct Int8Quantizer {
     pub symmetric: bool,
-}
-
-impl Default for Int8Quantizer {
-    fn default() -> Self {
-        Int8Quantizer { symmetric: false }
-    }
 }
 
 impl Converter for Int8Quantizer {
