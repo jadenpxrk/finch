@@ -111,7 +111,7 @@ pub fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        return unsafe { aarch64::neon::l2_f32(a, b) };
+        unsafe { aarch64::neon::l2_f32(a, b) }
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     scalar::l2_f32_scalar(a, b)
@@ -128,7 +128,7 @@ pub fn ip_f32(a: &[f32], b: &[f32]) -> f32 {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        return unsafe { aarch64::neon::ip_f32(a, b) };
+        unsafe { aarch64::neon::ip_f32(a, b) }
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     scalar::ip_f32_scalar(a, b)
@@ -151,7 +151,7 @@ pub fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        return unsafe { aarch64::neon::cosine_f32(a, b) };
+        unsafe { aarch64::neon::cosine_f32(a, b) }
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     scalar::cosine_f32_scalar(a, b)
@@ -181,8 +181,7 @@ pub fn l2_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &m
     }
     #[cfg(target_arch = "aarch64")]
     {
-        unsafe { aarch64::neon::l2_batch_f32(matrix, query, m, dim, out) };
-        return;
+        unsafe { aarch64::neon::l2_batch_f32(matrix, query, m, dim, out) }
     }
     #[cfg(not(target_arch = "aarch64"))]
     scalar::l2_batch_f32_scalar(matrix, query, m, dim, out);
@@ -202,8 +201,7 @@ pub fn ip_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &m
     }
     #[cfg(target_arch = "aarch64")]
     {
-        unsafe { aarch64::neon::ip_batch_f32(matrix, query, m, dim, out) };
-        return;
+        unsafe { aarch64::neon::ip_batch_f32(matrix, query, m, dim, out) }
     }
     #[cfg(not(target_arch = "aarch64"))]
     scalar::ip_batch_f32_scalar(matrix, query, m, dim, out);
@@ -248,8 +246,7 @@ pub unsafe fn l2_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out
     }
     #[cfg(target_arch = "aarch64")]
     {
-        aarch64::neon::l2_scatter_f32(ptrs, query, dim, out);
-        return;
+        aarch64::neon::l2_scatter_f32(ptrs, query, dim, out)
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     scalar::l2_scatter_f32_scalar(ptrs, query, dim, out);
@@ -272,8 +269,7 @@ pub unsafe fn ip_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out
     }
     #[cfg(target_arch = "aarch64")]
     {
-        aarch64::neon::ip_scatter_f32(ptrs, query, dim, out);
-        return;
+        aarch64::neon::ip_scatter_f32(ptrs, query, dim, out)
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     scalar::ip_scatter_f32_scalar(ptrs, query, dim, out);
