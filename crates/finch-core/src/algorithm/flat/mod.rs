@@ -90,7 +90,7 @@ fn parse_le_u32(bytes: &[u8]) -> ZResult<Vec<u32>> {
 
 fn parse_le_f32(bytes: &[u8]) -> ZResult<Vec<f32>> {
     let u32s = parse_le_u32(bytes)?;
-    Ok(u32s.into_iter().map(|b| f32::from_bits(b)).collect())
+    Ok(u32s.into_iter().map(f32::from_bits).collect())
 }
 
 pub fn segment_array_u64(bytes: SegmentBytes) -> ZResult<SegmentArray<u64>> {

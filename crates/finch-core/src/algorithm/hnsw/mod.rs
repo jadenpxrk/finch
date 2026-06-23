@@ -1532,7 +1532,7 @@ impl HnswBuilder {
             vectors: graph_vectors,
             keys: keys.to_vec(),
             levels,
-            l0_neighbors: l0_neighbors.into_iter().map(|v| AtomicU32::new(v)).collect(),
+            l0_neighbors: l0_neighbors.into_iter().map(AtomicU32::new).collect(),
             l0_locks: (0..n).map(|_| Mutex::new(())).collect(),
             upper_neighbors,
             ready: (0..n).map(|_| AtomicBool::new(false)).collect(),
