@@ -422,8 +422,7 @@ impl FlatSparseSearcher {
     ) -> ZResult<Vec<(u64, f32)>> {
         let mut heap = TopkHeap::new(topk);
         let keys = self.keys.as_slice();
-        for i in 0..keys.len() {
-            let key = keys[i];
+        for (i, &key) in keys.iter().enumerate() {
             let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
             if !allowed { continue; }
             let score = query.dot_encoded(self.vector_slice(i), self.quantize);

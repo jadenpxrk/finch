@@ -719,8 +719,7 @@ impl FlatSearcher {
                 };
                 let raw = bytes.as_slice();
                 let mut heap = TopkHeap::new(topk);
-                for i in 0..self.count {
-                    let key = keys[i];
+                for (i, &key) in keys.iter().enumerate().take(self.count) {
                     let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
                     if !allowed {
                         continue;
