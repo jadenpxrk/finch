@@ -222,6 +222,7 @@ const SEGMENT_VECTORS: &str = "SPARSE_VECTORS";
 const SEGMENT_OFFSETS: &str = "SPARSE_OFFSETS";
 const SEGMENT_META: &str = "SPARSE_META";
 
+#[derive(Default)]
 pub struct FlatSparseBuilder {
     keys: Vec<u64>,
     vectors: Vec<SparseVector>,

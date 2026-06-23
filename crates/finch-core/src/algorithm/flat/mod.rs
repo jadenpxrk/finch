@@ -202,6 +202,7 @@ pub trait StorageWriter: Send + Sync {
 }
 
 /// In-memory storage for testing
+#[derive(Default)]
 pub struct MemoryStorage {
     data: std::collections::HashMap<String, Vec<u8>>,
 }
