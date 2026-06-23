@@ -2214,7 +2214,7 @@ fn align32(bytes: usize) -> usize {
 #[inline]
 fn aligned_vector_stride_bytes(raw_bytes: usize) -> usize {
     let mut stride = align32(raw_bytes);
-    if stride % 1024 == 0 {
+    if stride.is_multiple_of(1024) {
         stride = align32(stride + 1);
     }
     stride
@@ -2600,7 +2600,7 @@ impl HnswSearcher {
             return &[];
         }
         let ptr = unsafe { bytes.as_ptr().add(off) };
-        if (ptr as usize) % std::mem::align_of::<u32>() != 0 {
+        if !(ptr as usize).is_multiple_of(std::mem::align_of::<u32>()) {
             return &[];
         }
         unsafe { std::slice::from_raw_parts(ptr as *const u32, len) }

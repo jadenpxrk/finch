@@ -179,7 +179,7 @@ pub mod neon {
             out[p * 2] = res0;
             out[p * 2 + 1] = res1;
         }
-        if m % 2 != 0 {
+        if !m.is_multiple_of(2) {
             let i = m - 1;
             out[i] = l2_f32(&matrix[i * dim..(i + 1) * dim], query);
         }
@@ -213,7 +213,7 @@ pub mod neon {
             out[p * 2] = res0;
             out[p * 2 + 1] = res1;
         }
-        if m % 2 != 0 {
+        if !m.is_multiple_of(2) {
             let i = m - 1;
             out[i] = ip_f32(&matrix[i * dim..(i + 1) * dim], query);
         }

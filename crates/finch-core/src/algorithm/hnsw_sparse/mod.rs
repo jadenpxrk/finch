@@ -1075,7 +1075,7 @@ impl HnswSparseSearcher {
             return &[];
         }
         let ptr = unsafe { raw.as_ptr().add(off) };
-        if (ptr as usize) % std::mem::align_of::<u32>() != 0 {
+        if !(ptr as usize).is_multiple_of(std::mem::align_of::<u32>()) {
             return &[];
         }
         unsafe { std::slice::from_raw_parts(ptr as *const u32, len) }
