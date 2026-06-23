@@ -125,21 +125,12 @@ impl FlatIndexParams {
 }
 
 /// Parameters for inverted (keyword) index
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InvertIndexParams {
     /// Enable range query optimization (sorted storage)
     pub enable_range_optimization: bool,
     /// Enable extended wildcard matching
     pub enable_extended_wildcard: bool,
-}
-
-impl Default for InvertIndexParams {
-    fn default() -> Self {
-        InvertIndexParams {
-            enable_range_optimization: false,
-            enable_extended_wildcard: false,
-        }
-    }
 }
 
 /// Index parameters (enum variant per algorithm)
