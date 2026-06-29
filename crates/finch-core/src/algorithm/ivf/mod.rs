@@ -10,7 +10,7 @@ use crate::quantizer::{
     quantize_type_from_u32,
 };
 use super::cluster::KmeansCluster;
-use super::{DocFilter, TopkHeap};
+use super::{doc_filter_allows, DocFilter, TopkHeap};
 use super::flat::{segment_array_f32, segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes, StorageReader, StorageWriter};
 use std::io::Cursor;
 
@@ -563,7 +563,7 @@ impl IvfSearcher {
                         continue;
                     }
                     for (node_idx, &key) in keys.iter().enumerate().take(end).skip(start) {
-                        let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
+                        let allowed = doc_filter_allows(filter, key)?;
                         if !allowed { continue; }
                         let d = self.distance_to_vector(query, q2, node_idx);
                         heap.push(d, key);
@@ -571,7 +571,7 @@ impl IvfSearcher {
                 }
             } else if self.use_soar {
                 for (node_idx, &key) in keys.iter().enumerate().take(list.end).skip(list.start) {
-                    let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
+                    let allowed = doc_filter_allows(filter, key)?;
                     if !allowed { continue; }
                     let d = self.distance_to_vector(query, q2, node_idx);
                     heap.push(d, key);
@@ -583,7 +583,7 @@ impl IvfSearcher {
                 let ld = list_data.as_slice();
                 for &node_idx in &ld[list.start..list.end] {
                     let key = keys[node_idx as usize];
-                    let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
+                    let allowed = doc_filter_allows(filter, key)?;
                     if !allowed { continue; }
                     let d = self.distance_to_vector(query, q2, node_idx as usize);
                     heap.push(d, key);

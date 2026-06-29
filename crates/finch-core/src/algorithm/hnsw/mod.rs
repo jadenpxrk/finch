@@ -19,8 +19,11 @@ use crate::quantizer::{
     quantize_type_from_u32,
 };
 use crate::simd;
-use super::{DocFilter, TopkHeap};
-use super::flat::{segment_array_f32, segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes, StorageReader, StorageWriter};
+use super::flat::{
+    segment_array_f32, segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes,
+    StorageReader, StorageWriter,
+};
+use super::{doc_filter_allows, DocFilter, TopkHeap};
 use std::io::Cursor;
 
 // Segment names
@@ -2885,9 +2888,9 @@ impl HnswSearcher {
 
         let ef = ef.max(topk);
         let mut result = Vec::new();
-        HNSW_SEARCH_SCRATCH.with(|scratch_cell| {
+        HNSW_SEARCH_SCRATCH.with(|scratch_cell| -> ZResult<()> {
             let mut scratch = scratch_cell.borrow_mut();
-            let mut run = |q: &[f32], scratch: &mut SearchScratch| {
+            let mut run = |q: &[f32], scratch: &mut SearchScratch| -> ZResult<()> {
                 let q2 = if matches!(&self.vectors, HnswVectorStorage::Quantized { .. })
                     && matches!(self.metric_type, MetricType::Cosine | MetricType::MipsL2)
                 {
@@ -2960,7 +2963,7 @@ impl HnswSearcher {
                 if let Some(filter) = filter {
                     for (dist, node) in scratch.out.iter().copied() {
                         let key = self.keys.as_slice()[node as usize];
-                        if filter.is_valid(key) {
+                        if doc_filter_allows(Some(filter), key)? {
                             scratch.topk_heap.push(dist, key);
                         }
                     }
@@ -2972,6 +2975,7 @@ impl HnswSearcher {
                         result.push((key, dist));
                     }
                 }
+                Ok(())
             };
 
             if filter.is_some() {
@@ -2984,15 +2988,16 @@ impl HnswSearcher {
                     buf.clear();
                     buf.extend_from_slice(&query[..self.dim]);
                     normalize_l2(&mut buf);
-                    run(&buf, &mut scratch);
-                });
+                    run(&buf, &mut scratch)
+                })?;
             } else {
-                run(query, &mut scratch);
+                run(query, &mut scratch)?;
             }
             if filter.is_some() {
                 result = scratch.topk_heap.drain_sorted();
             }
-        });
+            Ok(())
+        })?;
 
         Ok(result)
     }

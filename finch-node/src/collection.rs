@@ -10,9 +10,71 @@ fn to_napi_err(e: finch_types::Status) -> napi::Error {
     napi::Error::from_reason(e.to_string())
 }
 
+fn parse_file_format(s: &str) -> Result<finch_types::FileFormat> {
+    let v = s.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "arrow" | "arrow_ipc" | "ipc" => Ok(finch_types::FileFormat::ArrowIpc),
+        "parquet" => Ok(finch_types::FileFormat::Parquet),
+        "raw" => Ok(finch_types::FileFormat::Raw),
+        "protobuf" | "proto" => Ok(finch_types::FileFormat::Protobuf),
+        _ => Err(napi::Error::from_reason(format!(
+            "invalid forward_file_format '{s}' (expected arrow_ipc|parquet|raw|protobuf)"
+        ))),
+    }
+}
+
+fn parse_storage_type(s: &str) -> Result<finch_types::StorageType> {
+    let v = s.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "none" => Ok(finch_types::StorageType::None),
+        "mmap" => Ok(finch_types::StorageType::Mmap),
+        "memory" => Ok(finch_types::StorageType::Memory),
+        "buffer_pool" | "bufferpool" => Ok(finch_types::StorageType::BufferPool),
+        _ => Err(napi::Error::from_reason(format!(
+            "invalid storage type '{s}' (expected none|mmap|memory|buffer_pool)"
+        ))),
+    }
+}
+
+fn collection_options_from_node_args(
+    read_only: Option<bool>,
+    enable_mmap: Option<bool>,
+    max_buffer_size: Option<u32>,
+    forward_file_format: Option<String>,
+    index_storage: Option<String>,
+    forward_storage: Option<String>,
+) -> Result<finch_types::CollectionOptions> {
+    Ok(finch_types::CollectionOptions {
+        read_only: read_only.unwrap_or(false),
+        enable_mmap: enable_mmap.unwrap_or(true),
+        index_storage: index_storage.as_deref().map(parse_storage_type).transpose()?,
+        forward_storage: forward_storage.as_deref().map(parse_storage_type).transpose()?,
+        max_buffer_size: max_buffer_size
+            .unwrap_or(finch_types::CollectionOptions::DEFAULT_MAX_BUFFER_SIZE),
+        forward_file_format: forward_file_format.as_deref().map(parse_file_format).transpose()?,
+    })
+}
+
 #[napi]
 pub struct Collection {
     inner: Option<Arc<RustCollection>>,
+}
+
+#[napi(object)]
+pub struct StatusObject {
+    pub ok: bool,
+    pub code: u32,
+    pub message: String,
+}
+
+impl From<finch_types::Status> for StatusObject {
+    fn from(status: finch_types::Status) -> Self {
+        Self {
+            ok: status.is_ok(),
+            code: status.code as u32,
+            message: status.message,
+        }
+    }
 }
 
 impl Collection {
@@ -28,7 +90,7 @@ impl Collection {
     // ── DML ───────────────────────────────────────────────────────────────────
 
     #[napi]
-    pub fn insert(&self, docs: Vec<DocObject>) -> Result<Vec<bool>> {
+    pub fn insert(&self, docs: Vec<DocObject>) -> Result<Vec<StatusObject>> {
         let schema = self.inner_arc()?.schema_info();
         let rust_docs: std::result::Result<Vec<_>, _> = docs
             .into_iter()
@@ -36,11 +98,11 @@ impl Collection {
             .collect();
         let rust_docs = rust_docs?;
         let results = self.inner_arc()?.insert(rust_docs).map_err(to_napi_err)?;
-        Ok(results.into_iter().map(|s| s.is_ok()).collect())
+        Ok(results.into_iter().map(StatusObject::from).collect())
     }
 
     #[napi]
-    pub fn upsert(&self, docs: Vec<DocObject>) -> Result<Vec<bool>> {
+    pub fn upsert(&self, docs: Vec<DocObject>) -> Result<Vec<StatusObject>> {
         let schema = self.inner_arc()?.schema_info();
         let rust_docs: std::result::Result<Vec<_>, _> = docs
             .into_iter()
@@ -48,11 +110,11 @@ impl Collection {
             .collect();
         let rust_docs = rust_docs?;
         let results = self.inner_arc()?.upsert(rust_docs).map_err(to_napi_err)?;
-        Ok(results.into_iter().map(|s| s.is_ok()).collect())
+        Ok(results.into_iter().map(StatusObject::from).collect())
     }
 
     #[napi]
-    pub fn update(&self, docs: Vec<DocObject>) -> Result<Vec<bool>> {
+    pub fn update(&self, docs: Vec<DocObject>) -> Result<Vec<StatusObject>> {
         let schema = self.inner_arc()?.schema_info();
         let rust_docs: std::result::Result<Vec<_>, _> = docs
             .into_iter()
@@ -60,19 +122,19 @@ impl Collection {
             .collect();
         let rust_docs = rust_docs?;
         let results = self.inner_arc()?.update(rust_docs).map_err(to_napi_err)?;
-        Ok(results.into_iter().map(|s| s.is_ok()).collect())
+        Ok(results.into_iter().map(StatusObject::from).collect())
     }
 
     #[napi]
-    pub fn delete(&self, pks: Vec<String>) -> Result<Vec<bool>> {
+    pub fn delete(&self, pks: Vec<String>) -> Result<Vec<StatusObject>> {
         let results = self.inner_arc()?.delete(pks).map_err(to_napi_err)?;
-        Ok(results.into_iter().map(|s| s.is_ok()).collect())
+        Ok(results.into_iter().map(StatusObject::from).collect())
     }
 
     #[napi]
-    pub fn delete_by_filter(&self, filter: String) -> Result<bool> {
+    pub fn delete_by_filter(&self, filter: String) -> Result<StatusObject> {
         self.inner_arc()?.delete_by_filter(&filter)
-            .map(|s| s.is_ok())
+            .map(StatusObject::from)
             .map_err(to_napi_err)
     }
 
@@ -271,44 +333,14 @@ pub fn create_and_open(
     index_storage: Option<String>,
     forward_storage: Option<String>,
 ) -> Result<Collection> {
-    fn parse_file_format(s: &str) -> Result<finch_types::FileFormat> {
-        let v = s.trim().to_ascii_lowercase();
-        match v.as_str() {
-            "arrow" | "arrow_ipc" | "ipc" => Ok(finch_types::FileFormat::ArrowIpc),
-            "parquet" => Ok(finch_types::FileFormat::Parquet),
-            "raw" => Ok(finch_types::FileFormat::Raw),
-            "protobuf" | "proto" => Ok(finch_types::FileFormat::Protobuf),
-            _ => Err(napi::Error::from_reason(format!(
-                "invalid forward_file_format '{s}' (expected arrow_ipc|parquet|raw|protobuf)"
-            ))),
-        }
-    }
-
-    fn parse_storage_type(s: &str) -> Result<finch_types::StorageType> {
-        let v = s.trim().to_ascii_lowercase();
-        match v.as_str() {
-            "none" => Ok(finch_types::StorageType::None),
-            "mmap" => Ok(finch_types::StorageType::Mmap),
-            "memory" => Ok(finch_types::StorageType::Memory),
-            "buffer_pool" | "bufferpool" => Ok(finch_types::StorageType::BufferPool),
-            _ => Err(napi::Error::from_reason(format!(
-                "invalid storage type '{s}' (expected none|mmap|memory|buffer_pool)"
-            ))),
-        }
-    }
-
-    let options = finch_types::CollectionOptions {
-        read_only: read_only.unwrap_or(false),
-        enable_mmap: enable_mmap.unwrap_or(true),
-        index_storage: None,
-        forward_storage: None,
-        max_buffer_size: max_buffer_size
-            .unwrap_or(finch_types::CollectionOptions::DEFAULT_MAX_BUFFER_SIZE),
-        forward_file_format: forward_file_format.as_deref().map(parse_file_format).transpose()?,
-    };
-    let mut options = options;
-    options.index_storage = index_storage.as_deref().map(parse_storage_type).transpose()?;
-    options.forward_storage = forward_storage.as_deref().map(parse_storage_type).transpose()?;
+    let options = collection_options_from_node_args(
+        read_only,
+        enable_mmap,
+        max_buffer_size,
+        forward_file_format,
+        index_storage,
+        forward_storage,
+    )?;
     let rust_schema = finch_types::CollectionSchema::try_from(schema)?;
     let col = RustCollection::create_and_open(Path::new(&path), rust_schema, options)
         .map_err(to_napi_err)?;
@@ -326,44 +358,14 @@ pub fn open(
     index_storage: Option<String>,
     forward_storage: Option<String>,
 ) -> Result<Collection> {
-    fn parse_file_format(s: &str) -> Result<finch_types::FileFormat> {
-        let v = s.trim().to_ascii_lowercase();
-        match v.as_str() {
-            "arrow" | "arrow_ipc" | "ipc" => Ok(finch_types::FileFormat::ArrowIpc),
-            "parquet" => Ok(finch_types::FileFormat::Parquet),
-            "raw" => Ok(finch_types::FileFormat::Raw),
-            "protobuf" | "proto" => Ok(finch_types::FileFormat::Protobuf),
-            _ => Err(napi::Error::from_reason(format!(
-                "invalid forward_file_format '{s}' (expected arrow_ipc|parquet|raw|protobuf)"
-            ))),
-        }
-    }
-
-    fn parse_storage_type(s: &str) -> Result<finch_types::StorageType> {
-        let v = s.trim().to_ascii_lowercase();
-        match v.as_str() {
-            "none" => Ok(finch_types::StorageType::None),
-            "mmap" => Ok(finch_types::StorageType::Mmap),
-            "memory" => Ok(finch_types::StorageType::Memory),
-            "buffer_pool" | "bufferpool" => Ok(finch_types::StorageType::BufferPool),
-            _ => Err(napi::Error::from_reason(format!(
-                "invalid storage type '{s}' (expected none|mmap|memory|buffer_pool)"
-            ))),
-        }
-    }
-
-    let options = finch_types::CollectionOptions {
-        read_only: read_only.unwrap_or(false),
-        enable_mmap: enable_mmap.unwrap_or(true),
-        index_storage: None,
-        forward_storage: None,
-        max_buffer_size: max_buffer_size
-            .unwrap_or(finch_types::CollectionOptions::DEFAULT_MAX_BUFFER_SIZE),
-        forward_file_format: forward_file_format.as_deref().map(parse_file_format).transpose()?,
-    };
-    let mut options = options;
-    options.index_storage = index_storage.as_deref().map(parse_storage_type).transpose()?;
-    options.forward_storage = forward_storage.as_deref().map(parse_storage_type).transpose()?;
+    let options = collection_options_from_node_args(
+        read_only,
+        enable_mmap,
+        max_buffer_size,
+        forward_file_format,
+        index_storage,
+        forward_storage,
+    )?;
     let col = RustCollection::open(Path::new(&path), options)
         .map_err(to_napi_err)?;
     Ok(Collection { inner: Some(col) })
@@ -388,15 +390,18 @@ pub struct GlobalConfigOptions {
     pub optimize_thread_count: Option<u32>,
 }
 
-#[napi(js_name = "initGlobalConfig")]
-#[allow(dead_code)]
-pub fn init_global_config(opts: Option<GlobalConfigOptions>) -> Result<()> {
+fn global_config_from_node_options(
+    opts: Option<GlobalConfigOptions>,
+) -> Result<finch_types::GlobalConfigData> {
     let mut cfg = finch_types::GlobalConfigData::default();
     if let Some(opts) = opts {
         if let Some(v) = opts.memory_limit_bytes {
-            if v >= 0 {
-                cfg.memory_limit_bytes = v as u64;
+            if v < 0 {
+                return Err(napi::Error::from_reason(
+                    "memory_limit_bytes must be non-negative",
+                ));
             }
+            cfg.memory_limit_bytes = v as u64;
         }
         if let Some(v) = opts.log_level {
             cfg.log_level = match v {
@@ -419,6 +424,77 @@ pub fn init_global_config(opts: Option<GlobalConfigOptions>) -> Result<()> {
         if let Some(v) = opts.brute_force_by_keys_ratio { cfg.brute_force_by_keys_ratio = v as f32; }
         if let Some(v) = opts.optimize_thread_count { cfg.optimize_thread_count = v; }
     }
+    Ok(cfg)
+}
+
+#[napi(js_name = "initGlobalConfig")]
+#[allow(dead_code)]
+pub fn init_global_config(opts: Option<GlobalConfigOptions>) -> Result<()> {
+    let cfg = global_config_from_node_options(opts)?;
     finch_db::initialize_global_config(cfg).map_err(to_napi_err)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_status_object_preserves_status_shape() {
+        let status = StatusObject::from(finch_types::Status::not_found("missing"));
+        assert!(!status.ok);
+        assert_eq!(status.code, finch_types::StatusCode::NotFound as u32);
+        assert_eq!(status.message, "missing");
+    }
+
+    #[test]
+    fn test_collection_options_from_node_args_parses_shared_options() {
+        let options = collection_options_from_node_args(
+            Some(true),
+            Some(false),
+            Some(123),
+            Some("parquet".to_string()),
+            Some("buffer_pool".to_string()),
+            Some("memory".to_string()),
+        )
+        .unwrap();
+
+        assert!(options.read_only);
+        assert!(!options.enable_mmap);
+        assert_eq!(options.max_buffer_size, 123);
+        assert_eq!(
+            options.forward_file_format,
+            Some(finch_types::FileFormat::Parquet)
+        );
+        assert_eq!(
+            options.index_storage,
+            Some(finch_types::StorageType::BufferPool)
+        );
+        assert_eq!(
+            options.forward_storage,
+            Some(finch_types::StorageType::Memory)
+        );
+    }
+
+    #[test]
+    fn test_global_config_rejects_negative_memory_limit() {
+        let err = global_config_from_node_options(Some(GlobalConfigOptions {
+            memory_limit_bytes: Some(-1),
+            log_level: None,
+            log_to_file: None,
+            log_dir: None,
+            log_basename: None,
+            log_file_size_mb: None,
+            log_overdue_days: None,
+            query_thread_count: None,
+            wal_flush_every_docs: None,
+            wal_fsync_every_docs: None,
+            invert_to_forward_scan_ratio: None,
+            brute_force_by_keys_ratio: None,
+            optimize_thread_count: None,
+        }))
+        .unwrap_err();
+
+        assert!(err.reason.contains("memory_limit_bytes"));
+    }
 }

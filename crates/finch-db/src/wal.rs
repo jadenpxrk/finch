@@ -199,14 +199,16 @@ impl Wal {
             }
         }
 
-        let old = std::mem::replace(&mut self.path, new_path.clone());
         if new_path.exists() {
             let _ = fs::remove_file(&new_path);
         }
-        self.writer = WalWriter::Binary(WalRecordFileWriter::open(
-            new_path,
+        let new_writer = WalWriter::Binary(WalRecordFileWriter::open(
+            new_path.clone(),
             WalFileOptions { create_new: true, max_docs_wal_flush: self.fsync_every_docs },
         )?);
+
+        let old = std::mem::replace(&mut self.path, new_path);
+        self.writer = new_writer;
         self.docs_since_flush = 0;
         self.docs_since_fsync = 0;
         Ok(old)

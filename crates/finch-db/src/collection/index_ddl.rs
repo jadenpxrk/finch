@@ -101,7 +101,7 @@ impl Collection {
                 }
             }
             _ => {
-                let build_results: Vec<ZResult<Option<crate::segment::persisted::VectorIndex>>> =
+                let build_results: Vec<ZResult<crate::segment::persisted::VectorIndex>> =
                     pool.install(|| {
                         segs.par_iter()
                             .map(|seg| {
@@ -113,20 +113,17 @@ impl Collection {
                                     &params,
                                     &index_path,
                                 )?;
-                                Ok(IndexBuilder::load_index(
+                                IndexBuilder::load_index(
                                     field,
                                     &params,
                                     &index_path,
                                     index_enable_mmap,
                                 )
-                                .ok())
                             })
                             .collect()
                     });
                 for (seg, built) in segs.iter().zip(build_results.into_iter()) {
-                    if let Some(idx) = built? {
-                        seg.add_vector_index(field.to_string(), idx);
-                    }
+                    seg.add_vector_index(field.to_string(), built?);
                 }
             }
         }

@@ -5,15 +5,24 @@ pub mod hnsw_sparse;
 pub mod ivf;
 pub mod cluster;
 
+use finch_types::ZResult;
+
 /// Document filter trait for vector search
 pub trait DocFilter: Send + Sync {
-    fn is_valid(&self, doc_id: u64) -> bool;
+    fn is_valid(&self, doc_id: u64) -> ZResult<bool>;
 }
 
 /// Allow-all filter (no filtering)
 pub struct AllowAllFilter;
 impl DocFilter for AllowAllFilter {
-    fn is_valid(&self, _doc_id: u64) -> bool { true }
+    fn is_valid(&self, _doc_id: u64) -> ZResult<bool> { Ok(true) }
+}
+
+pub(crate) fn doc_filter_allows(filter: Option<&dyn DocFilter>, doc_id: u64) -> ZResult<bool> {
+    match filter {
+        Some(filter) => filter.is_valid(doc_id),
+        None => Ok(true),
+    }
 }
 
 /// Top-K result accumulator using a bounded max-heap

@@ -77,20 +77,22 @@ impl Collection {
         let index_enable_mmap = effective_index_enable_mmap(&self.options)?;
 
         // Load vector indexes that were built above so query paths can use them.
+        // Segment metadata is marked indexed only after load succeeds.
+        let mut loaded_indexed_fields = Vec::new();
         for field_name in &indexed_fields {
             if let Some(field) = version.schema.get_field(field_name) {
                 if let Some(index_params) = &field.index_params {
                     let index_path = self
                         .path
                         .join(format!("seg_{}/idx_{}", meta.segment_id, field_name));
-                    if let Ok(idx) = IndexBuilder::load_index(
+                    let idx = IndexBuilder::load_index(
                         field_name,
                         index_params,
                         &index_path,
                         index_enable_mmap,
-                    ) {
-                        seg.add_vector_index(field_name.clone(), idx);
-                    }
+                    )?;
+                    seg.add_vector_index(field_name.clone(), idx);
+                    loaded_indexed_fields.push(field_name.clone());
                 }
             }
         }
@@ -118,7 +120,7 @@ impl Collection {
                 min_doc_id: meta.min_doc_id,
                 max_doc_id: meta.max_doc_id,
                 doc_count: meta.doc_count,
-                indexed_vector_fields: indexed_fields,
+                indexed_vector_fields: loaded_indexed_fields,
             });
         new_version.next_segment_id = new_version.next_segment_id.max(meta.segment_id + 1);
         let new_seg_id = new_version.next_segment_id;
@@ -131,8 +133,6 @@ impl Collection {
         let new_id_map_path = id_map_path_for_suffix(&self.path, new_id_map_suffix);
         self.id_map.create_snapshot(&new_id_map_path)?;
         new_version.id_map_suffix = new_id_map_suffix;
-
-        self.version_manager.flush(&new_version)?;
 
         // Avoid having multiple writable invert indexes open on the same file
         // at once (old writing segment + new writing segment). Drop the current
@@ -152,6 +152,15 @@ impl Collection {
                 return Err(e);
             }
         };
+
+        if let Err(e) = self.version_manager.flush(&new_version) {
+            drop(new_writing);
+            let _ = self
+                .writing_segment
+                .write()
+                .reopen_invert_indexes(&self.path);
+            return Err(e);
+        }
 
         // Switch to the next writing segment before opening any persisted invert
         // indexes for the flushed segment.

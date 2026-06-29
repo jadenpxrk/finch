@@ -135,12 +135,10 @@ impl Collection {
                 }
                 let index_path = self.path.join(format!("seg_{}/idx_{}", seg_id, field_name));
                 IndexBuilder::build_from_persisted(seg, field_name, params, &index_path)?;
-                if let Ok(idx) =
-                    IndexBuilder::load_index(field_name, params, &index_path, index_enable_mmap)
-                {
-                    seg.add_vector_index(field_name.clone(), idx);
-                    built_fields.push(field_name.clone());
-                }
+                let idx =
+                    IndexBuilder::load_index(field_name, params, &index_path, index_enable_mmap)?;
+                seg.add_vector_index(field_name.clone(), idx);
+                built_fields.push(field_name.clone());
             }
             built_fields.sort();
             built_fields.dedup();
@@ -409,33 +407,29 @@ impl Collection {
                         // Prefer loading an index if it already exists (e.g. built from the
                         // in-memory writing segment during compaction). Fall back to building from
                         // persisted forward-store data for backward compatibility.
-                        let idx =
-                            IndexBuilder::load_index(field_name, params, &index_path, index_enable_mmap)
-                                .ok()
-                                .or_else(|| {
-                                    if IndexBuilder::build_from_persisted(
-                                        &seg,
-                                        field_name,
-                                        params,
-                                        &index_path,
-                                    )
-                                    .is_ok()
-                                    {
-                                        IndexBuilder::load_index(
-                                            field_name,
-                                            params,
-                                            &index_path,
-                                            index_enable_mmap,
-                                        )
-                                        .ok()
-                                    } else {
-                                        None
-                                    }
-                                });
-                        if let Some(idx) = idx {
-                            seg.add_vector_index(field_name.clone(), idx);
-                            built_fields.push(field_name.clone());
-                        }
+                        let idx = if index_path.exists() {
+                            IndexBuilder::load_index(
+                                field_name,
+                                params,
+                                &index_path,
+                                index_enable_mmap,
+                            )?
+                        } else {
+                            IndexBuilder::build_from_persisted(
+                                &seg,
+                                field_name,
+                                params,
+                                &index_path,
+                            )?;
+                            IndexBuilder::load_index(
+                                field_name,
+                                params,
+                                &index_path,
+                                index_enable_mmap,
+                            )?
+                        };
+                        seg.add_vector_index(field_name.clone(), idx);
+                        built_fields.push(field_name.clone());
                     }
                     built_fields.sort();
                     built_fields.dedup();
@@ -504,15 +498,14 @@ impl Collection {
                         let index_path =
                             self.path.join(format!("seg_{}/idx_{}", seg_id, field_name));
                         IndexBuilder::build_from_persisted(&seg, field_name, params, &index_path)?;
-                        if let Ok(idx) = IndexBuilder::load_index(
+                        let idx = IndexBuilder::load_index(
                             field_name,
                             params,
                             &index_path,
                             index_enable_mmap,
-                        ) {
-                            seg.add_vector_index(field_name.clone(), idx);
-                            built_fields.push(field_name.clone());
-                        }
+                        )?;
+                        seg.add_vector_index(field_name.clone(), idx);
+                        built_fields.push(field_name.clone());
                     }
                     built_fields.sort();
                     built_fields.dedup();

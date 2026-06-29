@@ -167,12 +167,14 @@ impl DeletedDocFilter {
 }
 
 impl DocFilter for DeletedDocFilter {
-    fn is_valid(&self, doc_id: u64) -> bool {
-        if self.bitmap.contains(doc_id) { return false; }
+    fn is_valid(&self, doc_id: u64) -> ZResult<bool> {
+        if self.bitmap.contains(doc_id) {
+            return Ok(false);
+        }
         if let Some(inner) = &self.inner {
             inner.is_valid(doc_id)
         } else {
-            true
+            Ok(true)
         }
     }
 }
@@ -180,7 +182,7 @@ impl DocFilter for DeletedDocFilter {
 /// Filter that uses a forward-scan predicate expression
 pub struct ExprDocFilter {
     expr: FilterExpr,
-    doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
+    doc_fetch: Arc<dyn Fn(u64) -> ZResult<Option<Doc>> + Send + Sync>,
     delete_bitmap: Arc<roaring::RoaringTreemap>,
     row_id_for_doc_id: Option<RowIdFn>,
 }
@@ -188,7 +190,7 @@ pub struct ExprDocFilter {
 impl ExprDocFilter {
     pub fn new(
         expr: FilterExpr,
-        doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
+        doc_fetch: Arc<dyn Fn(u64) -> ZResult<Option<Doc>> + Send + Sync>,
         delete_bitmap: Arc<roaring::RoaringTreemap>,
         row_id_for_doc_id: Option<RowIdFn>,
     ) -> Self {
@@ -197,13 +199,15 @@ impl ExprDocFilter {
 }
 
 impl DocFilter for ExprDocFilter {
-    fn is_valid(&self, doc_id: u64) -> bool {
-        if self.delete_bitmap.contains(doc_id) { return false; }
-        if let Some(doc) = (self.doc_fetch)(doc_id) {
+    fn is_valid(&self, doc_id: u64) -> ZResult<bool> {
+        if self.delete_bitmap.contains(doc_id) {
+            return Ok(false);
+        }
+        if let Some(doc) = (self.doc_fetch)(doc_id)? {
             let row_id = self.row_id_for_doc_id.as_ref().and_then(|f| f(doc_id));
-            DocFilterEvaluator::passes(&self.expr, &doc, None, row_id)
+            Ok(DocFilterEvaluator::passes(&self.expr, &doc, None, row_id))
         } else {
-            false
+            Ok(false)
         }
     }
 }
@@ -224,9 +228,11 @@ impl BitmapDocFilter {
 }
 
 impl DocFilter for BitmapDocFilter {
-    fn is_valid(&self, doc_id: u64) -> bool {
-        if self.delete_bitmap.contains(doc_id) { return false; }
-        self.allowlist.contains(doc_id)
+    fn is_valid(&self, doc_id: u64) -> ZResult<bool> {
+        if self.delete_bitmap.contains(doc_id) {
+            return Ok(false);
+        }
+        Ok(self.allowlist.contains(doc_id))
     }
 }
 
@@ -235,7 +241,7 @@ impl DocFilter for BitmapDocFilter {
 pub struct BitmapExprDocFilter {
     allowlist: Arc<roaring::RoaringTreemap>,
     expr: FilterExpr,
-    doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
+    doc_fetch: Arc<dyn Fn(u64) -> ZResult<Option<Doc>> + Send + Sync>,
     delete_bitmap: Arc<roaring::RoaringTreemap>,
     row_id_for_doc_id: Option<RowIdFn>,
 }
@@ -244,7 +250,7 @@ impl BitmapExprDocFilter {
     pub fn new(
         allowlist: Arc<roaring::RoaringTreemap>,
         expr: FilterExpr,
-        doc_fetch: Arc<dyn Fn(u64) -> Option<Doc> + Send + Sync>,
+        doc_fetch: Arc<dyn Fn(u64) -> ZResult<Option<Doc>> + Send + Sync>,
         delete_bitmap: Arc<roaring::RoaringTreemap>,
         row_id_for_doc_id: Option<RowIdFn>,
     ) -> Self {
@@ -253,14 +259,18 @@ impl BitmapExprDocFilter {
 }
 
 impl DocFilter for BitmapExprDocFilter {
-    fn is_valid(&self, doc_id: u64) -> bool {
-        if self.delete_bitmap.contains(doc_id) { return false; }
-        if !self.allowlist.contains(doc_id) { return false; }
-        if let Some(doc) = (self.doc_fetch)(doc_id) {
+    fn is_valid(&self, doc_id: u64) -> ZResult<bool> {
+        if self.delete_bitmap.contains(doc_id) {
+            return Ok(false);
+        }
+        if !self.allowlist.contains(doc_id) {
+            return Ok(false);
+        }
+        if let Some(doc) = (self.doc_fetch)(doc_id)? {
             let row_id = self.row_id_for_doc_id.as_ref().and_then(|f| f(doc_id));
-            DocFilterEvaluator::passes(&self.expr, &doc, None, row_id)
+            Ok(DocFilterEvaluator::passes(&self.expr, &doc, None, row_id))
         } else {
-            false
+            Ok(false)
         }
     }
 }
@@ -983,7 +993,11 @@ impl PersistedSegment {
                         None
                     };
                     let doc_fetch = Arc::new(move |id: u64| {
-                        forward.get_by_doc_ids(&[id]).ok()?.into_iter().next().flatten()
+                        Ok(forward
+                            .get_by_doc_ids(&[id])?
+                            .into_iter()
+                            .next()
+                            .flatten())
                     });
                     if let Some(bm) = plan.allowlist {
                         let bm = Arc::new(bm);
@@ -1080,7 +1094,11 @@ impl PersistedSegment {
                         None
                     };
                     let doc_fetch = Arc::new(move |id: u64| {
-                        forward.get_by_doc_ids(&[id]).ok()?.into_iter().next().flatten()
+                        Ok(forward
+                            .get_by_doc_ids(&[id])?
+                            .into_iter()
+                            .next()
+                            .flatten())
                     });
                     if let Some(bm) = plan.allowlist {
                         let bm = Arc::new(bm);
@@ -1172,7 +1190,11 @@ impl PersistedSegment {
                         None
                     };
                     let doc_fetch = Arc::new(move |id: u64| {
-                        forward.get_by_doc_ids(&[id]).ok()?.into_iter().next().flatten()
+                        Ok(forward
+                            .get_by_doc_ids(&[id])?
+                            .into_iter()
+                            .next()
+                            .flatten())
                     });
                     if let Some(bm) = plan.allowlist {
                         let bm = Arc::new(bm);
@@ -1385,7 +1407,11 @@ impl PersistedSegment {
                         None
                     };
                     let doc_fetch = Arc::new(move |id: u64| {
-                        forward.get_by_doc_ids(&[id]).ok()?.into_iter().next().flatten()
+                        Ok(forward
+                            .get_by_doc_ids(&[id])?
+                            .into_iter()
+                            .next()
+                            .flatten())
                     });
                     if let Some(bm) = plan.allowlist {
                         let bm = Arc::new(bm);
@@ -1647,6 +1673,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).expect("create temp dir");
         p
+    }
+
+    #[test]
+    fn test_expr_doc_filter_propagates_doc_fetch_errors() {
+        let filter = ExprDocFilter::new(
+            FilterExpr::AlwaysTrue,
+            Arc::new(|_| Err(Status::io_error("forward fetch failed"))),
+            Arc::new(roaring::RoaringTreemap::new()),
+            None,
+        );
+
+        let err = filter.is_valid(1).unwrap_err();
+        assert!(
+            err.message.contains("forward fetch failed"),
+            "expected fetch error to propagate, got {err:?}"
+        );
     }
 
     #[test]

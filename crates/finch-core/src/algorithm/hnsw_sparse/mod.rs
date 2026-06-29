@@ -17,7 +17,7 @@ use finch_types::{HnswIndexParams, QuantizeType, Status, ZResult};
 
 use super::flat::{segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes, StorageReader, StorageWriter};
 use super::flat_sparse::SparseVector;
-use super::{DocFilter, TopkHeap};
+use super::{doc_filter_allows, DocFilter, TopkHeap};
 
 const SEG_KEYS: &str = "HNSW_SPARSE_KEYS";
 const SEG_VECTORS: &str = "HNSW_SPARSE_VECTORS";
@@ -1143,7 +1143,7 @@ impl HnswSparseSearcher {
         let ef = ef.max(topk);
 
         let mut heap = TopkHeap::new(topk);
-        HNSW_SPARSE_SEARCH_SCRATCH.with(|scratch_cell| {
+        HNSW_SPARSE_SEARCH_SCRATCH.with(|scratch_cell| -> ZResult<()> {
             let mut scratch = scratch_cell.borrow_mut();
 
             // Greedy descent to level 1.
@@ -1172,12 +1172,13 @@ impl HnswSparseSearcher {
 
             for (dist, node) in scratch.out.iter().copied() {
                 let key = self.keys.as_slice()[node as usize];
-                if filter.map(|f| f.is_valid(key)).unwrap_or(true) {
+                if doc_filter_allows(filter, key)? {
                     // return distance-like scores (negative inner product).
                     heap.push(dist, key);
                 }
             }
-        });
+            Ok(())
+        })?;
 
         Ok(heap.into_sorted())
     }

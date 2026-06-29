@@ -10,7 +10,7 @@ use crate::quantizer::{
     quantize_append,
     quantize_type_from_u32,
 };
-use super::{DocFilter, TopkHeap};
+use super::{doc_filter_allows, DocFilter, TopkHeap};
 use std::io::Cursor;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -493,7 +493,7 @@ impl FlatBinary32Searcher {
         let keys = self.keys.as_slice();
         for i in 0..self.count {
             let key = keys[i];
-            let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
+            let allowed = doc_filter_allows(filter, key)?;
             if !allowed {
                 continue;
             }
@@ -572,7 +572,7 @@ impl FlatBinary64Searcher {
         let keys = self.keys.as_slice();
         for i in 0..self.count {
             let key = keys[i];
-            let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
+            let allowed = doc_filter_allows(filter, key)?;
             if !allowed {
                 continue;
             }
@@ -703,7 +703,7 @@ impl FlatSearcher {
                 let mut heap = TopkHeap::new(topk);
                 for (i, &d) in dists.iter().enumerate() {
                     let key = keys[i];
-                    let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
+                    let allowed = doc_filter_allows(filter, key)?;
                     if allowed {
                         heap.push(d, key);
                     }
@@ -720,7 +720,7 @@ impl FlatSearcher {
                 let raw = bytes.as_slice();
                 let mut heap = TopkHeap::new(topk);
                 for (i, &key) in keys.iter().enumerate().take(self.count) {
-                    let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
+                    let allowed = doc_filter_allows(filter, key)?;
                     if !allowed {
                         continue;
                     }
@@ -766,15 +766,23 @@ impl FlatSearcher {
 
 struct KeySetFilter(std::collections::HashSet<u64>);
 impl DocFilter for KeySetFilter {
-    fn is_valid(&self, doc_id: u64) -> bool {
-        self.0.contains(&doc_id)
+    fn is_valid(&self, doc_id: u64) -> ZResult<bool> {
+        Ok(self.0.contains(&doc_id))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use finch_types::{MetricType, QuantizeType};
+    use finch_types::{MetricType, QuantizeType, Status};
+
+    struct FailingFilter;
+
+    impl DocFilter for FailingFilter {
+        fn is_valid(&self, _doc_id: u64) -> ZResult<bool> {
+            Err(Status::io_error("filter failed"))
+        }
+    }
 
     #[test]
     fn test_flat_build_search() {
@@ -794,6 +802,25 @@ mod tests {
 
         assert_eq!(results[0].0, 1);
         assert!(results[0].1 < 1e-6);
+    }
+
+    #[test]
+    fn test_flat_search_propagates_filter_errors() {
+        let params = FlatIndexParams::new(MetricType::L2);
+        let mut builder = FlatBuilder::new(2, params.clone());
+        builder.add(1, &[1.0, 0.0]).unwrap();
+
+        let mut storage = MemoryStorage::new();
+        builder.dump(&mut storage).unwrap();
+
+        let searcher = FlatSearcher::load(&storage, &params).unwrap();
+        let err = searcher
+            .search(&[1.0, 0.0], 1, Some(&FailingFilter))
+            .unwrap_err();
+        assert!(
+            err.message.contains("filter failed"),
+            "expected filter error to propagate, got {err:?}"
+        );
     }
 
     #[test]

@@ -6,7 +6,6 @@ pub struct HnswIndexParams {
     pub metric: i32,
     pub m: u32,
     pub ef_construction: u32,
-    pub scaling_factor: Option<u32>,
     pub quantize: i32,
 }
 
@@ -57,7 +56,7 @@ impl TryFrom<FieldSchemaOptions> for finch_types::FieldSchema {
             schema.index_params = Some(finch_types::IndexParams::Hnsw(finch_types::HnswIndexParams {
                 m: hnsw.m as usize,
                 ef_construction: hnsw.ef_construction as usize,
-                scaling_factor: hnsw.scaling_factor.unwrap_or(50) as usize,
+                scaling_factor: hnsw.m as usize,
                 metric: decode_metric(hnsw.metric)?,
                 quantize: decode_quantize(hnsw.quantize)?,
                 build_concurrency: None,
@@ -177,6 +176,31 @@ mod tests {
         for id in ids {
             decode_data_type(id).unwrap();
         }
+    }
+
+    #[test]
+    fn test_hnsw_scaling_factor_is_derived_from_m() {
+        let field = FieldSchemaOptions {
+            name: "emb".to_string(),
+            data_type: 28,
+            nullable: None,
+            dimension: Some(4),
+            hnsw_index: Some(HnswIndexParams {
+                metric: 1,
+                m: 16,
+                ef_construction: 64,
+                quantize: 0,
+            }),
+            ivf_index: None,
+            flat_index: None,
+            invert_index: None,
+        };
+
+        let field = finch_types::FieldSchema::try_from(field).unwrap();
+        let Some(finch_types::IndexParams::Hnsw(params)) = field.index_params else {
+            panic!("expected HNSW index params");
+        };
+        assert_eq!(params.scaling_factor, params.m);
     }
 }
 

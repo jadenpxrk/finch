@@ -148,7 +148,7 @@ fn detect_cpu_limit() -> Option<u32> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlobalConfigData {
-    /// Soft memory budget in bytes (currently advisory; 0 means "unlimited").
+    /// Soft memory budget in bytes (currently advisory; must be at least 100 MiB).
     pub memory_limit_bytes: u64,
 
     /// Log level (used only when `RUST_LOG` is not set).

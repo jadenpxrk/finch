@@ -216,6 +216,7 @@ Two subtle but important ordering constraints in the flush path:
 
 - delete bitmap and id_map checkpoints are updated **before** the manifest is committed, so after a crash the manifest’s suffix pointers can be reopened without divergence.
 - invert indexes are writable only in the writing segment; Finch explicitly drops those writable handles before opening the same on-disk paths read-only for the newly persisted segment (fjall database locks).
+- read-only opens inspect the active WAL and fail with a recovery-required error if entries are pending; callers must open read-write once to replay WAL state.
 
 ### Write path diagram
 

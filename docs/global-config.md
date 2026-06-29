@@ -48,3 +48,7 @@ initGlobalConfig({
 
 - `wal_flush_every_docs`: Flushes buffered WAL records to the OS every N docs (`0` disables).
 - `wal_fsync_every_docs`: Calls `sync_data` every N docs (`0` disables). Enabling this improves crash-durability but can reduce throughput.
+
+## Memory limit
+
+- `memory_limit_bytes` is an advisory soft budget and must be at least 100 MiB; `0` is invalid.

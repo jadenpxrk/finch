@@ -283,6 +283,26 @@ impl Collection {
         let writing_seg_id = version
             .writing_segment_id
             .unwrap_or(version.next_segment_id);
+        if options.read_only {
+            let wal_path = wal_path_for_writing_segment(path, writing_seg_id);
+            let legacy = legacy_wal_path(path);
+            let recovery_wal_path = if wal_path.exists() {
+                Some(wal_path)
+            } else if legacy.exists() {
+                Some(legacy)
+            } else {
+                None
+            };
+            if let Some(recovery_wal_path) = recovery_wal_path {
+                let wal_entries = Wal::replay(&recovery_wal_path)?;
+                if !wal_entries.is_empty() {
+                    return Err(Status::io_error(format!(
+                        "read-only open has pending WAL recovery from {:?}; open read-write once to recover",
+                        recovery_wal_path
+                    )));
+                }
+            }
+        }
         let mut writing_segment =
             make_writing_segment(writing_seg_id, &version.schema, path, options.read_only)?;
         let mut next_doc_id = max_doc_id.map(|v| v.saturating_add(1)).unwrap_or(0);

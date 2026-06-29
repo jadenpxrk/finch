@@ -2,7 +2,6 @@ export interface HnswIndexParams {
   metric: number
   m: number
   efConstruction: number
-  scalingFactor?: number
   quantize: number
 }
 
@@ -84,12 +83,18 @@ export interface GroupResultObject {
   docs: DocObject[]
 }
 
+export interface StatusObject {
+  ok: boolean
+  code: number
+  message: string
+}
+
 export declare class Collection {
-  insert(docs: DocObject[]): boolean[]
-  upsert(docs: DocObject[]): boolean[]
-  update(docs: DocObject[]): boolean[]
-  delete(pks: string[]): boolean[]
-  deleteByFilter(filter: string): boolean
+  insert(docs: DocObject[]): StatusObject[]
+  upsert(docs: DocObject[]): StatusObject[]
+  update(docs: DocObject[]): StatusObject[]
+  delete(pks: string[]): StatusObject[]
+  deleteByFilter(filter: string): StatusObject
 	  query(opts: VectorQueryOptions): DocObject[]
 	  /**
 	   * Execute a SQL SELECT query (Finch extension).

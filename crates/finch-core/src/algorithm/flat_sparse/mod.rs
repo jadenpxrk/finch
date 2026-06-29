@@ -4,7 +4,7 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use finch_types::{FlatIndexParams, QuantizeType, Status, ZResult};
 use half::f16;
 use std::io::Cursor;
-use super::{DocFilter, TopkHeap};
+use super::{doc_filter_allows, DocFilter, TopkHeap};
 
 /// A sparse vector with sorted indices
 #[derive(Debug, Clone)]
@@ -423,7 +423,7 @@ impl FlatSparseSearcher {
         let mut heap = TopkHeap::new(topk);
         let keys = self.keys.as_slice();
         for (i, &key) in keys.iter().enumerate() {
-            let allowed = filter.map(|f| f.is_valid(key)).unwrap_or(true);
+            let allowed = doc_filter_allows(filter, key)?;
             if !allowed { continue; }
             let score = query.dot_encoded(self.vector_slice(i), self.quantize);
             // internal ranking uses a "distance-like" score where smaller is better.
