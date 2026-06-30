@@ -155,6 +155,25 @@ Implementation detail: manifests are encoded with protobuf via `finch-proto` and
 
 Finch uses the same “write temp → fsync → rename → sync dir” pattern in other persistence layers as well (e.g. vector index segment writes via `finch-storage`’s `FileStorage` and forward-store dumps to Arrow/Parquet).
 
+### Manifest commit protocol
+
+Storage-changing paths follow the same small commit shape:
+
+1. **Prepare disk artifacts first.**
+   Build the next writing segment, rewritten segment directories, forward stores, id-map/delete snapshots, and index files before the manifest points at them.
+2. **Commit the manifest.**
+   `VersionManager::flush` writes and atomically publishes the new manifest.
+3. **Publish in-memory state.**
+   After the manifest commit succeeds, Finch swaps in the new writing segment, persisted segment list, and loaded index handles.
+4. **Clean up old files best-effort.**
+   Old segment/index/WAL/snapshot files are removed only after the manifest no longer needs them.
+
+This protocol is implemented by `Collection::commit_manifest_with_prepared`
+(`crates/finch-db/src/collection/commit.rs`) and used by flush, column DDL,
+index DDL, and optimize. It is deliberately not a general transaction layer:
+crashes before manifest commit leave ignored prepared files; crashes after
+manifest commit leave ignored old files. Reopen trusts the manifest.
+
 ---
 
 ## On-disk layout (collection directory)
@@ -395,6 +414,40 @@ Index building is not implicit for every flush: persisted segments can exist “
 - the collection schema has vector fields with index params, and
 - `create_index(...)` or `optimize(...)` builds the index directories for those fields.
 
+Flush uses the manifest commit protocol above: the next writing segment and
+required checkpoints are prepared before the manifest advances; only after the
+manifest commit succeeds does Finch swap the active writing segment, publish the
+new persisted segment, and rotate the WAL.
+
+### Index DDL (create/drop index)
+
+Index DDL is schema metadata plus segment artifacts:
+
+- `create_index(...)` flushes the writing segment, builds index files for all
+  persisted segments, opens the resulting handles, then commits schema/segment
+  metadata. Loaded index handles are published only after the manifest commit.
+- Vector indexes record per-segment `indexed_vector_fields` metadata only after
+  the built index was loaded successfully.
+- Inverted indexes are per-scalar-field fjall directories. The active writing
+  segment is recreated with the updated schema after the manifest commit so new
+  writes use the right writable invert indexes.
+- `drop_index(...)` commits the schema metadata first, then removes in-memory
+  handles and old index directories as best-effort cleanup. If the manifest
+  commit fails, the old index remains valid.
+
+### Column DDL (add/alter/drop column)
+
+Column DDL has narrower semantics than a full SQL engine:
+
+- `add_column_with_expression` and `alter_column` support basic numeric-scalar
+  backfills over persisted segments.
+- Persisted segment rewrites are copy-on-write: Finch writes new `seg_<id>`
+  directories and required index artifacts before committing the manifest.
+- After commit, Finch swaps the persisted segment list and removes old segment
+  directories best-effort.
+- `drop_column` is metadata-first and then cleans field index directories
+  best-effort, because old forward stores can be safely ignored by schema.
+
 ### Optimize (compaction + index completion)
 
 `Collection::optimize(OptimizeOptions)` is Finch’s compaction and “make persisted state match schema” operation:
@@ -403,6 +456,11 @@ Index building is not implicit for every flush: persisted segments can exist “
 - can build missing vector indexes for existing persisted segments (fast path when no deletes/merges are needed),
 - can compact/merge segments, dropping deleted docs and rebuilding forward stores and indexes in a streaming fashion,
 - can optionally aim for a target output segment size and/or a maximum segment budget.
+
+Optimize also uses the same manifest commit protocol. Missing-index fast paths
+build and load vector indexes before commit, but publish in-memory handles after
+the manifest records that the segment is indexed. Compaction writes replacement
+segments before commit and removes old segment directories after commit.
 
 The optimize path is also where Finch enforces that **delete tombstones do not endlessly force rebuild**: it computes delete ratios against docs that are actually present in segments (not against all tombstones ever recorded).
 
@@ -439,8 +497,8 @@ Common extension points:
 
 If you want to “trace the system” in code:
 
-1) `crates/finch-db/src/collection.rs` (top-level API, write + query + optimize).
-2) `crates/finch-db/src/version.rs` and `crates/finch-db/src/wal.rs` (durability).
+1) `crates/finch-db/src/collection.rs` and `crates/finch-db/src/collection/*.rs` (top-level API split by lifecycle/write/query/DDL/optimize).
+2) `crates/finch-db/src/collection/commit.rs`, `crates/finch-db/src/version.rs`, and `crates/finch-db/src/wal.rs` (commit ordering and durability).
 3) `crates/finch-db/src/segment/{writing,persisted}.rs` (segment responsibilities).
 4) `crates/finch-db/src/sqlengine/{parser,executor}.rs` (filter semantics).
 5) `crates/finch-db/src/index/builder.rs` + `crates/finch-core/src/algorithm/*` (index algorithms and persistence).

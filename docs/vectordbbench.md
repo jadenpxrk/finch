@@ -21,6 +21,18 @@ cd finch-py
 python -m maturin develop --release
 ```
 
+After Rust source changes, rebuild the extension before benchmarking. The local
+VectorDBBench runner imports the already-installed `finch` package; it does not
+detect Rust source edits automatically.
+
+In this workspace, the default benchmark helper uses Finch's repo venv:
+
+```bash
+cd finch-py
+VIRTUAL_ENV="$(pwd)/../.venv" \
+  ../.venv/bin/python -m maturin develop -q --release
+```
+
 For local machine-vs-machine comparisons on x86_64, you can also build with
 `RUSTFLAGS="-C target-cpu=native"` so Rust emits code tuned for the host CPU.
 That is appropriate for local benchmarks, but not for portable artifacts.
@@ -79,6 +91,20 @@ python -m unittest tests.test_finch_parity -q
 
 ```bash
 python run_finch_bench.py --index hnsw --case 50k_1536
+```
+
+From the Finch repo, the checked-in helper runs the same default case against
+the sibling `VectorDBBench/` checkout:
+
+```bash
+./autoresearch.sh
+```
+
+Useful overrides:
+
+```bash
+FINCH_VDB_CASE=1m_768 FINCH_VDB_PATH=.finch_bench/1m_768_hnsw ./autoresearch.sh
+FINCH_VDB_INDEX=flat ./autoresearch.sh
 ```
 
 ## Run via the VectorDBBench CLI
