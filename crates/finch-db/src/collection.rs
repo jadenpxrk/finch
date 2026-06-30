@@ -18,6 +18,7 @@ use crate::version::{PersistedSegmentVersion, Version, VersionManager};
 use crate::wal::{Wal, WalEntry};
 
 mod column_ddl;
+mod commit;
 mod fetch;
 mod index_ddl;
 mod metadata;

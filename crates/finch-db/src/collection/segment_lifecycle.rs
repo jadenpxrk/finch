@@ -153,42 +153,47 @@ impl Collection {
             }
         };
 
-        if let Err(e) = self.version_manager.flush(&new_version) {
-            drop(new_writing);
-            let _ = self
-                .writing_segment
-                .write()
-                .reopen_invert_indexes(&self.path);
-            return Err(e);
-        }
+        self.commit_manifest_with_prepared(
+            &new_version,
+            new_writing,
+            |new_writing| {
+                // Switch to the next writing segment before opening any persisted invert
+                // indexes for the flushed segment.
+                *self.writing_segment.write() = new_writing;
 
-        // Switch to the next writing segment before opening any persisted invert
-        // indexes for the flushed segment.
-        *self.writing_segment.write() = new_writing;
+                // Now that the old writing segment is dropped, open persisted invert
+                // indexes read-only and publish the segment to query paths.
+                let _ = seg.load_invert_indexes(&meta);
+                let seg = Arc::new(seg);
+                self.persisted_segments.write().push(seg);
+                cleanup_old_id_map_checkpoints(&self.path, &active_id_map_path, new_id_map_suffix);
+                if old_delete_suffix != new_delete_suffix {
+                    let _ = std::fs::remove_file(
+                        self.path
+                            .join(format!("delete_{}.bitmap", old_delete_suffix)),
+                    );
+                    let _ = fs::File::open(&self.path).and_then(|d| d.sync_all());
+                }
 
-        // Now that the old writing segment is dropped, open persisted invert
-        // indexes read-only and publish the segment to query paths.
-        let _ = seg.load_invert_indexes(&meta);
-        let seg = Arc::new(seg);
-        self.persisted_segments.write().push(seg);
-        cleanup_old_id_map_checkpoints(&self.path, &active_id_map_path, new_id_map_suffix);
-        if old_delete_suffix != new_delete_suffix {
-            let _ = std::fs::remove_file(
-                self.path
-                    .join(format!("delete_{}.bitmap", old_delete_suffix)),
-            );
-            let _ = fs::File::open(&self.path).and_then(|d| d.sync_all());
-        }
+                // Switch to a fresh WAL for the new writing segment id. Old WAL files
+                // are never replayed again once the manifest advances.
+                if let Some(wal) = self.wal.lock().as_mut() {
+                    let old_path =
+                        wal.switch_to(wal_path_for_writing_segment(&self.path, new_seg_id))?;
+                    let _ = fs::remove_file(old_path);
+                    let _ = fs::File::open(&self.path).and_then(|d| d.sync_all());
+                }
 
-        // Switch to a fresh WAL for the new writing segment id. Old WAL files
-        // are never replayed again once the manifest advances.
-        if let Some(wal) = self.wal.lock().as_mut() {
-            let old_path = wal.switch_to(wal_path_for_writing_segment(&self.path, new_seg_id))?;
-            let _ = fs::remove_file(old_path);
-            let _ = fs::File::open(&self.path).and_then(|d| d.sync_all());
-        }
-
-        Ok(())
+                Ok(())
+            },
+            |new_writing| {
+                drop(new_writing);
+                let _ = self
+                    .writing_segment
+                    .write()
+                    .reopen_invert_indexes(&self.path);
+            },
+        )
     }
 
     pub(super) fn rotate_segment(&self) -> ZResult<()> {
@@ -219,16 +224,10 @@ impl Collection {
         }
     }
 
-    /// Recreate the active writing segment with an updated schema.
-    ///
-    /// DDL operations in finch flush the current writing segment first, then
-    /// update the manifest/schema. The newly-created (empty) writing segment
-    /// must be reinitialized with the updated schema so subsequent inserts
-    /// correctly populate forward/invert stores.
-    pub(super) fn refresh_writing_segment_schema_locked(
+    pub(super) fn prepare_writing_segment_schema_swap_locked(
         &self,
         schema: &CollectionSchema,
-    ) -> ZResult<()> {
+    ) -> ZResult<WritingSegment> {
         let writing_id = {
             let mut writing = self.writing_segment.write();
             let id = writing.id;
@@ -238,8 +237,8 @@ impl Collection {
             id
         };
 
-        let new_writing = match make_writing_segment(writing_id, schema, &self.path, false) {
-            Ok(w) => w,
+        match make_writing_segment(writing_id, schema, &self.path, false) {
+            Ok(w) => Ok(w),
             Err(e) => {
                 // Best-effort rollback: attempt to re-open invert handles so the
                 // collection remains usable for subsequent writes.
@@ -249,9 +248,6 @@ impl Collection {
                     .reopen_invert_indexes(&self.path);
                 return Err(e);
             }
-        };
-
-        *self.writing_segment.write() = new_writing;
-        Ok(())
+        }
     }
 }

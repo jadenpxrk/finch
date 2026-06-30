@@ -17,7 +17,7 @@ use finch_types::{
     ZResult,
 };
 
-use super::{ensure_orphan_segment_dir_removed, make_writing_segment, Collection};
+use super::{ensure_orphan_segment_dir_removed, Collection};
 
 mod rewrite;
 
@@ -94,27 +94,6 @@ impl Collection {
             }
         }
         sync_dir_best_effort(&self.path);
-    }
-
-    fn prepare_writing_segment_schema_swap(
-        &self,
-        version: &Version,
-        schema: &CollectionSchema,
-    ) -> ZResult<WritingSegment> {
-        let writing_id = version
-            .writing_segment_id
-            .unwrap_or(version.next_segment_id);
-        self.writing_segment.write().drop_invert_indexes();
-        match make_writing_segment(writing_id, schema, &self.path, false) {
-            Ok(w) => Ok(w),
-            Err(e) => {
-                let _ = self
-                    .writing_segment
-                    .write()
-                    .reopen_invert_indexes(&self.path);
-                Err(e)
-            }
-        }
     }
 
     fn build_invert_indexes_for_rewritten_segment(
@@ -295,38 +274,42 @@ impl Collection {
     fn commit_schema_and_swap_segments(
         &self,
         new_version: &Version,
-        mut rewritten: Option<RewrittenSegments>,
+        rewritten: Option<RewrittenSegments>,
         new_writing: WritingSegment,
     ) -> ZResult<()> {
-        if let Err(e) = self.version_manager.flush(new_version) {
-            let failed_writing_id = new_writing.id;
-            drop(new_writing);
-            let failed_writing_path = self.path.join(format!("seg_{}", failed_writing_id));
-            let failed_writing_empty = fs::read_dir(&failed_writing_path)
-                .map(|mut rd| rd.next().is_none())
-                .unwrap_or(false);
-            if failed_writing_empty {
-                let _ = fs::remove_dir_all(&failed_writing_path);
-            }
-            if let Some(rewritten) = rewritten.take() {
-                drop(rewritten.segments);
-                self.cleanup_segment_dirs_best_effort(&rewritten.new_ids);
-            }
-            let committed = self.cur_version();
-            self.cleanup_empty_uncommitted_segment_dirs_best_effort(&committed);
-            let _ = self
-                .writing_segment
-                .write()
-                .reopen_invert_indexes(&self.path);
-            return Err(e);
-        }
-
-        *self.writing_segment.write() = new_writing;
-        if let Some(rewritten) = rewritten {
-            *self.persisted_segments.write() = rewritten.segments;
-            self.cleanup_segment_dirs_best_effort(&rewritten.old_ids);
-        }
-        Ok(())
+        self.commit_manifest_with_prepared(
+            new_version,
+            (new_writing, rewritten),
+            |(new_writing, rewritten)| {
+                *self.writing_segment.write() = new_writing;
+                if let Some(rewritten) = rewritten {
+                    *self.persisted_segments.write() = rewritten.segments;
+                    self.cleanup_segment_dirs_best_effort(&rewritten.old_ids);
+                }
+                Ok(())
+            },
+            |(new_writing, rewritten)| {
+                let failed_writing_id = new_writing.id;
+                drop(new_writing);
+                let failed_writing_path = self.path.join(format!("seg_{}", failed_writing_id));
+                let failed_writing_empty = fs::read_dir(&failed_writing_path)
+                    .map(|mut rd| rd.next().is_none())
+                    .unwrap_or(false);
+                if failed_writing_empty {
+                    let _ = fs::remove_dir_all(&failed_writing_path);
+                }
+                if let Some(rewritten) = rewritten {
+                    drop(rewritten.segments);
+                    self.cleanup_segment_dirs_best_effort(&rewritten.new_ids);
+                }
+                let committed = self.cur_version();
+                self.cleanup_empty_uncommitted_segment_dirs_best_effort(&committed);
+                let _ = self
+                    .writing_segment
+                    .write()
+                    .reopen_invert_indexes(&self.path);
+            },
+        )
     }
 
     /// Add a new field to the schema (does not backfill existing segments)
@@ -391,7 +374,7 @@ impl Collection {
                 .unwrap_or(0)
                 .max(self.writing_segment.read().id.saturating_add(1)),
         );
-        let new_writing = self.prepare_writing_segment_schema_swap(&version, &new_schema)?;
+        let new_writing = self.prepare_writing_segment_schema_swap_locked(&new_schema)?;
         if let Err(e) =
             self.commit_schema_and_swap_segments(&new_version, Some(rewritten), new_writing)
         {
@@ -436,8 +419,7 @@ impl Collection {
         for seg in &mut new_version.persisted_segments {
             seg.indexed_vector_fields.retain(|f| f != field_name);
         }
-        let new_writing =
-            self.prepare_writing_segment_schema_swap(&version, &new_version.schema)?;
+        let new_writing = self.prepare_writing_segment_schema_swap_locked(&new_version.schema)?;
         self.commit_schema_and_swap_segments(&new_version, None, new_writing)?;
 
         for seg in self.persisted_segments.read().iter() {
@@ -553,7 +535,7 @@ impl Collection {
                 .unwrap_or(0)
                 .max(self.writing_segment.read().id.saturating_add(1)),
         );
-        let new_writing = self.prepare_writing_segment_schema_swap(&version, &new_schema)?;
+        let new_writing = self.prepare_writing_segment_schema_swap_locked(&new_schema)?;
         if let Err(e) =
             self.commit_schema_and_swap_segments(&new_version, Some(rewritten), new_writing)
         {

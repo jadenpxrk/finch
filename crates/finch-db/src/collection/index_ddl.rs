@@ -6,11 +6,68 @@ use rayon::prelude::*;
 
 use crate::collection_files::effective_index_enable_mmap;
 use crate::index::IndexBuilder;
-use crate::segment::persisted::PersistedSegment;
+use crate::invert::InvertIndex;
+use crate::segment::persisted::{PersistedSegment, VectorIndex};
+use crate::version::Version;
 
 use super::Collection;
 
+enum PreparedIndexHandles {
+    Invert(Vec<(Arc<PersistedSegment>, PathBuf, Arc<InvertIndex>)>),
+    Vector(Vec<(Arc<PersistedSegment>, PathBuf, VectorIndex)>),
+}
+
+impl PreparedIndexHandles {
+    fn publish(self, field: &str) {
+        match self {
+            PreparedIndexHandles::Invert(entries) => {
+                for (seg, _, idx) in entries {
+                    seg.invert_indexes.write().insert(field.to_string(), idx);
+                }
+            }
+            PreparedIndexHandles::Vector(entries) => {
+                for (seg, _, idx) in entries {
+                    seg.add_vector_index(field.to_string(), idx);
+                }
+            }
+        }
+    }
+}
+
 impl Collection {
+    fn commit_index_schema_update(&self, new_version: &Version, is_invert: bool) -> ZResult<()> {
+        if is_invert {
+            let new_writing =
+                self.prepare_writing_segment_schema_swap_locked(&new_version.schema)?;
+            return self.commit_manifest_with_prepared(
+                new_version,
+                new_writing,
+                |new_writing| {
+                    *self.writing_segment.write() = new_writing;
+                    Ok(())
+                },
+                |new_writing| {
+                    drop(new_writing);
+                    let _ = self
+                        .writing_segment
+                        .write()
+                        .reopen_invert_indexes(&self.path);
+                },
+            );
+        }
+
+        self.commit_manifest_with_prepared(
+            new_version,
+            (),
+            |()| {
+                self.writing_segment
+                    .write()
+                    .apply_schema_update(new_version.schema.clone())
+            },
+            |()| {},
+        )
+    }
+
     /// Internal index-build helper; caller must already hold `write_lock`.
     pub(super) fn create_index_locked(
         &self,
@@ -28,7 +85,7 @@ impl Collection {
             .as_ref()
             .unwrap_or_else(|| crate::config::optimize_pool());
 
-        match &params {
+        let prepared_indexes = match &params {
             IndexParams::Invert(inv_params) => {
                 let version = self.cur_version();
                 let field_schema = version
@@ -45,63 +102,63 @@ impl Collection {
                     })
                     .collect();
 
-                let built: Vec<ZResult<()>> = pool.install(|| {
-                    jobs.par_iter()
-                        .map(|(seg, idx_path)| {
-                            // Rebuild from scratch (create_index is only called when needed
-                            // or when rebuild=true).
-                            seg.invert_indexes.write().remove(field);
-                            let _ = std::fs::remove_dir_all(idx_path);
-                            let idx = crate::invert::InvertIndex::open(
-                                idx_path,
-                                field.to_string(),
-                                field_schema.data_type,
-                                inv_params.clone(),
-                            )?;
+                let built: Vec<ZResult<(Arc<PersistedSegment>, PathBuf, Arc<InvertIndex>)>> = pool
+                    .install(|| {
+                        jobs.par_iter()
+                            .map(|(seg, idx_path)| {
+                                // Rebuild from scratch (create_index is only called when needed
+                                // or when rebuild=true).
+                                let _ = std::fs::remove_dir_all(idx_path);
+                                let idx = crate::invert::InvertIndex::open(
+                                    idx_path,
+                                    field.to_string(),
+                                    field_schema.data_type,
+                                    inv_params.clone(),
+                                )?;
 
-                            let doc_ids = seg.forward_store.read().all_doc_ids();
-                            let docs = seg.fetch_docs(&doc_ids)?;
-                            for (doc_id, maybe_doc) in doc_ids.into_iter().zip(docs.into_iter()) {
-                                let Some(doc) = maybe_doc else {
-                                    continue;
-                                };
-                                match doc.fields.get(field) {
-                                    Some(val) if !val.is_null() => {
-                                        idx.insert_nonnull_marker(doc_id)?;
-                                        idx.insert(doc_id, val)?;
-                                    }
-                                    _ => {
-                                        idx.insert_null_marker(doc_id)?;
+                                let doc_ids = seg.forward_store.read().all_doc_ids();
+                                let docs = seg.fetch_docs(&doc_ids)?;
+                                for (doc_id, maybe_doc) in doc_ids.into_iter().zip(docs.into_iter())
+                                {
+                                    let Some(doc) = maybe_doc else {
+                                        continue;
+                                    };
+                                    match doc.fields.get(field) {
+                                        Some(val) if !val.is_null() => {
+                                            idx.insert_nonnull_marker(doc_id)?;
+                                            idx.insert(doc_id, val)?;
+                                        }
+                                        _ => {
+                                            idx.insert_null_marker(doc_id)?;
+                                        }
                                     }
                                 }
-                            }
 
-                            // Flush Durability::None writes before reopening read-only.
-                            idx.sync()?;
-                            // Ensure the writer handle is dropped before reopening
-                            // (redb file lock is per-Database instance).
-                            drop(idx);
+                                // Flush Durability::None writes before reopening read-only.
+                                idx.sync()?;
+                                // Ensure the writer handle is dropped before reopening
+                                // (redb file lock is per-Database instance).
+                                drop(idx);
 
-                            // Swap a read-only handle into the segment.
-                            let ro = crate::invert::InvertIndex::open_read_only(
-                                idx_path,
-                                field.to_string(),
-                                field_schema.data_type,
-                                inv_params.clone(),
-                            )?;
-                            seg.invert_indexes
-                                .write()
-                                .insert(field.to_string(), Arc::new(ro));
-                            Ok(())
-                        })
-                        .collect()
-                });
+                                // Swap a read-only handle into the segment.
+                                let ro = crate::invert::InvertIndex::open_read_only(
+                                    idx_path,
+                                    field.to_string(),
+                                    field_schema.data_type,
+                                    inv_params.clone(),
+                                )?;
+                                Ok((seg.clone(), idx_path.clone(), Arc::new(ro)))
+                            })
+                            .collect()
+                    });
+                let mut prepared = Vec::with_capacity(built.len());
                 for r in built {
-                    r?;
+                    prepared.push(r?);
                 }
+                PreparedIndexHandles::Invert(prepared)
             }
             _ => {
-                let build_results: Vec<ZResult<crate::segment::persisted::VectorIndex>> =
+                let build_results: Vec<ZResult<(Arc<PersistedSegment>, PathBuf, VectorIndex)>> =
                     pool.install(|| {
                         segs.par_iter()
                             .map(|seg| {
@@ -113,20 +170,23 @@ impl Collection {
                                     &params,
                                     &index_path,
                                 )?;
-                                IndexBuilder::load_index(
+                                let idx = IndexBuilder::load_index(
                                     field,
                                     &params,
                                     &index_path,
                                     index_enable_mmap,
-                                )
+                                )?;
+                                Ok((seg.clone(), index_path, idx))
                             })
                             .collect()
                     });
-                for (seg, built) in segs.iter().zip(build_results.into_iter()) {
-                    seg.add_vector_index(field.to_string(), built?);
+                let mut prepared = Vec::with_capacity(build_results.len());
+                for built in build_results {
+                    prepared.push(built?);
                 }
+                PreparedIndexHandles::Vector(prepared)
             }
-        }
+        };
         drop(segs);
 
         let version = self.cur_version();
@@ -143,19 +203,12 @@ impl Collection {
                 }
             }
         }
-        self.version_manager.flush(&new_version)?;
-
         // Ensure the active writing segment uses the updated schema.
         // For vector index-param changes, avoid re-opening redb-backed invert
         // indexes (can conflict with existing handles) and only refresh the
         // in-memory vector stores.
-        if is_invert {
-            self.refresh_writing_segment_schema_locked(&new_version.schema)?;
-        } else {
-            self.writing_segment
-                .write()
-                .apply_schema_update(new_version.schema.clone())?;
-        }
+        self.commit_index_schema_update(&new_version, is_invert)?;
+        prepared_indexes.publish(field);
         Ok(())
     }
 
@@ -209,22 +262,6 @@ impl Collection {
         // manifest with stale persisted-segment metadata.
         let version = self.cur_version();
 
-        // Remove index files from each segment directory and from in-memory state.
-        {
-            let segs = self.persisted_segments.read();
-            for seg in segs.iter() {
-                if is_invert {
-                    let idx_path = self.path.join(format!("seg_{}/{}_invert", seg.id, field));
-                    seg.invert_indexes.write().remove(field);
-                    let _ = std::fs::remove_dir_all(&idx_path);
-                } else {
-                    let idx_path = self.path.join(format!("seg_{}/idx_{}", seg.id, field));
-                    let _ = std::fs::remove_dir_all(&idx_path);
-                    seg.vector_indexes.write().remove(field);
-                }
-            }
-        }
-
         // Clear index_params from schema and remove field from indexed lists.
         let mut new_schema = version.schema.clone();
         if let Some(f) = new_schema.get_field_mut(field) {
@@ -237,18 +274,26 @@ impl Collection {
                 seg.indexed_vector_fields.retain(|f| f != field);
             }
         }
-        self.version_manager.flush(&new_version)?;
-
         // Ensure the active writing segment uses the updated schema.
-        if is_invert {
-            self.refresh_writing_segment_schema_locked(&new_version.schema)?;
-        } else {
-            self.writing_segment
-                .write()
-                .apply_schema_update(new_version.schema.clone())?;
+        self.commit_index_schema_update(&new_version, is_invert)?;
+
+        // Remove index files from each segment directory and from in-memory state
+        // only after the manifest no longer references them.
+        {
+            let segs = self.persisted_segments.read();
+            for seg in segs.iter() {
+                if is_invert {
+                    let idx_path = self.path.join(format!("seg_{}/{}_invert", seg.id, field));
+                    seg.invert_indexes.write().remove(field);
+                    let _ = std::fs::remove_dir_all(&idx_path);
+                } else {
+                    let idx_path = self.path.join(format!("seg_{}/idx_{}", seg.id, field));
+                    seg.vector_indexes.write().remove(field);
+                    let _ = std::fs::remove_dir_all(&idx_path);
+                }
+            }
         }
 
-        // For invert, also remove the old redb directory after handles are closed.
         if is_invert {
             let writing_id = self.writing_segment.read().id;
             let writing_idx_path = self

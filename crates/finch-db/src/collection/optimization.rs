@@ -16,7 +16,7 @@ use crate::collection_files::{
     effective_index_enable_mmap,
 };
 use crate::index::IndexBuilder;
-use crate::segment::persisted::PersistedSegment;
+use crate::segment::persisted::{PersistedSegment, VectorIndex};
 use crate::segment::writing::WritingSegment;
 use crate::segment::WrittenSegmentMeta;
 use crate::version::PersistedSegmentVersion;
@@ -129,6 +129,7 @@ impl Collection {
             };
 
             let mut built_fields: Vec<String> = seg_meta.indexed_vector_fields.clone();
+            let mut prepared_indexes: Vec<(String, VectorIndex)> = Vec::new();
             for (field_name, params) in &indexed_field_params {
                 if built_fields.iter().any(|x| x == field_name) {
                     continue;
@@ -137,7 +138,7 @@ impl Collection {
                 IndexBuilder::build_from_persisted(seg, field_name, params, &index_path)?;
                 let idx =
                     IndexBuilder::load_index(field_name, params, &index_path, index_enable_mmap)?;
-                seg.add_vector_index(field_name.clone(), idx);
+                prepared_indexes.push((field_name.clone(), idx));
                 built_fields.push(field_name.clone());
             }
             built_fields.sort();
@@ -151,8 +152,17 @@ impl Collection {
             {
                 meta.indexed_vector_fields = built_fields;
             }
-            self.version_manager.flush(&new_version)?;
-            return Ok(());
+            return self.commit_manifest_with_prepared(
+                &new_version,
+                prepared_indexes,
+                |prepared_indexes| {
+                    for (field_name, idx) in prepared_indexes {
+                        seg.add_vector_index(field_name, idx);
+                    }
+                    Ok(())
+                },
+                |_| {},
+            );
         }
 
         // If there's nothing to do, return.
@@ -560,23 +570,28 @@ impl Collection {
             .persisted_segments
             .sort_unstable_by_key(|s| s.segment_id);
 
-        self.version_manager.flush(&new_version)?;
+        self.commit_manifest_with_prepared(
+            &new_version,
+            (seg_map, did_compact, removed_seg_ids),
+            |(seg_map, did_compact, mut removed_seg_ids)| {
+                // Publish updated segment set to query paths.
+                let mut new_segs: Vec<Arc<PersistedSegment>> = seg_map.into_values().collect();
+                new_segs.sort_unstable_by_key(|s| s.id);
+                *self.persisted_segments.write() = new_segs;
 
-        // Publish updated segment set to query paths.
-        let mut new_segs: Vec<Arc<PersistedSegment>> = seg_map.into_values().collect();
-        new_segs.sort_unstable_by_key(|s| s.id);
-        *self.persisted_segments.write() = new_segs;
+                // Remove old segment directories (best-effort) only after the manifest is committed.
+                if did_compact {
+                    removed_seg_ids.sort_unstable();
+                    removed_seg_ids.dedup();
+                    for seg_id in removed_seg_ids {
+                        let _ = fs::remove_dir_all(self.path.join(format!("seg_{}", seg_id)));
+                    }
+                    let _ = fs::File::open(&self.path).and_then(|dir| dir.sync_all());
+                }
 
-        // Remove old segment directories (best-effort) only after the manifest is committed.
-        if did_compact {
-            removed_seg_ids.sort_unstable();
-            removed_seg_ids.dedup();
-            for seg_id in removed_seg_ids {
-                let _ = fs::remove_dir_all(self.path.join(format!("seg_{}", seg_id)));
-            }
-            let _ = fs::File::open(&self.path).and_then(|dir| dir.sync_all());
-        }
-
-        Ok(())
+                Ok(())
+            },
+            |_| {},
+        )
     }
 }
