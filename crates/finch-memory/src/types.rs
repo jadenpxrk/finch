@@ -1,0 +1,554 @@
+use serde::{Deserialize, Serialize};
+
+/// Caller-owned ID. Use UUIDv7/ULID or another sortable unique string.
+pub type MemoryId = String;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryScope {
+    pub space_id: String,
+    pub tenant_id: Option<String>,
+    pub user_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub project_id: Option<String>,
+    pub thread_id: Option<String>,
+}
+
+impl MemoryScope {
+    pub fn new(space_id: impl Into<String>) -> Self {
+        Self {
+            space_id: space_id.into(),
+            tenant_id: None,
+            user_id: None,
+            agent_id: None,
+            project_id: None,
+            thread_id: None,
+        }
+    }
+
+    pub fn matches_filter(&self, filter: &MemoryScope) -> bool {
+        self.space_id == filter.space_id
+            && optional_scope_matches(&self.tenant_id, &filter.tenant_id)
+            && optional_scope_matches(&self.user_id, &filter.user_id)
+            && optional_scope_matches(&self.agent_id, &filter.agent_id)
+            && optional_scope_matches(&self.project_id, &filter.project_id)
+            && optional_scope_matches(&self.thread_id, &filter.thread_id)
+    }
+}
+
+fn optional_scope_matches(value: &Option<String>, filter: &Option<String>) -> bool {
+    filter
+        .as_ref()
+        .map_or(true, |expected| value.as_ref() == Some(expected))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryStatus {
+    Active,
+    Superseded,
+    Retracted,
+    Tombstoned,
+    Expired,
+    Redacted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CanonicalSlot {
+    pub subject_key: String,
+    pub predicate_key: String,
+}
+
+impl CanonicalSlot {
+    pub fn new(subject: &str, predicate: &str) -> Self {
+        Self {
+            subject_key: canonical_slot_part(subject),
+            predicate_key: canonical_slot_part(predicate),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    DeriveValue,
+    MarkUnsupported,
+}
+
+impl RuleAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DeriveValue => "derive_value",
+            Self::MarkUnsupported => "mark_unsupported",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleTargetMatch {
+    ExactSlot,
+    AnyActiveSlotForSubject,
+}
+
+impl RuleTargetMatch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ExactSlot => "exact_slot",
+            Self::AnyActiveSlotForSubject => "any_active_slot_for_subject",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleInput {
+    pub id: Option<MemoryId>,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub trigger_subject_key: String,
+    pub trigger_predicate_key: String,
+    pub target_subject_key: String,
+    pub target_predicate_key: String,
+    pub trigger_subject: Option<String>,
+    pub trigger_predicate: Option<String>,
+    pub target_subject: Option<String>,
+    pub target_predicate: Option<String>,
+    pub target_match: RuleTargetMatch,
+    pub action: RuleAction,
+    pub value_template: Option<String>,
+    pub value: Option<String>,
+    pub source_span_ids: Vec<MemoryId>,
+    pub source_episode_ids: Vec<MemoryId>,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+    pub confidence: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleRecord {
+    pub id: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub trigger_subject_key: String,
+    pub trigger_predicate_key: String,
+    pub target_subject_key: String,
+    pub target_predicate_key: String,
+    pub trigger_subject: Option<String>,
+    pub trigger_predicate: Option<String>,
+    pub target_subject: Option<String>,
+    pub target_predicate: Option<String>,
+    pub target_match: RuleTargetMatch,
+    pub action: RuleAction,
+    pub value_template: Option<String>,
+    pub value: Option<String>,
+    pub source_span_ids: Vec<MemoryId>,
+    pub source_episode_ids: Vec<MemoryId>,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+    pub confidence: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedRuleApplication {
+    pub rule_id: MemoryId,
+    pub claim: ClaimRecord,
+    pub hop: usize,
+}
+
+impl MemoryStatus {
+    pub fn is_active_for_default_retrieval(self) -> bool {
+        matches!(self, MemoryStatus::Active)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryStatus::Active => "active",
+            MemoryStatus::Superseded => "superseded",
+            MemoryStatus::Retracted => "retracted",
+            MemoryStatus::Tombstoned => "tombstoned",
+            MemoryStatus::Expired => "expired",
+            MemoryStatus::Redacted => "redacted",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    Private,
+    Shared,
+    System,
+    Tool,
+}
+
+impl Visibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Visibility::Private => "private",
+            Visibility::Shared => "shared",
+            Visibility::System => "system",
+            Visibility::Tool => "tool",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    UserMessage,
+    AssistantMessage,
+    ToolCall,
+    ToolResult,
+    Import,
+    SystemEvent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorKind {
+    User,
+    Assistant,
+    Tool,
+    System,
+    External,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    File,
+    Url,
+    ToolOutput,
+    Document,
+    Image,
+    Code,
+    Email,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrectionOperation {
+    Assert,
+    Retract,
+    Replace,
+    Tombstone,
+    Restore,
+    Forget,
+    Merge,
+    Split,
+    MarkStale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrectionAuthority {
+    User,
+    Admin,
+    System,
+    Policy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceType {
+    Episode,
+    Artifact,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemporalFields {
+    pub created_at_ms: i64,
+    pub ingested_at_ms: i64,
+    pub event_time_ms: Option<i64>,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+}
+
+impl TemporalFields {
+    pub fn valid_at(&self, at_ms: i64) -> bool {
+        self.valid_from_ms.map_or(true, |from| from <= at_ms)
+            && self.valid_to_ms.map_or(true, |to| at_ms < to)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenanceRef {
+    pub source_type: SourceType,
+    pub source_id: MemoryId,
+    pub span_id: Option<MemoryId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EpisodeRecord {
+    pub id: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub source_kind: SourceKind,
+    pub actor: ActorKind,
+    pub sequence_no: i64,
+    pub temporal: TemporalFields,
+    pub raw_text: String,
+    pub blob_ref: Option<String>,
+    pub mime_type: Option<String>,
+    pub content_hash: String,
+    pub causal_parent_ids: Vec<MemoryId>,
+    pub metadata_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArtifactRecord {
+    pub id: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub artifact_kind: ArtifactKind,
+    pub title: String,
+    pub uri: Option<String>,
+    pub blob_ref: Option<String>,
+    pub mime_type: Option<String>,
+    pub content_hash: String,
+    pub source_created_at_ms: Option<i64>,
+    pub source_modified_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub ingested_at_ms: i64,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+    pub extracted_text_ref: Option<String>,
+    pub metadata_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpanRecord {
+    pub id: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub source_type: SourceType,
+    pub source_id: MemoryId,
+    pub byte_start: i64,
+    pub byte_end: i64,
+    pub char_start: i64,
+    pub char_end: i64,
+    pub token_start: Option<i64>,
+    pub token_end: Option<i64>,
+    pub span_index: i64,
+    pub text: String,
+    pub text_hash: String,
+    pub chunker_version: String,
+    pub embedding_model: Option<String>,
+    pub embedding_version: Option<String>,
+    pub lexical_text: String,
+    pub created_at_ms: i64,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+    pub provenance: Vec<ProvenanceRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CorrectionRecord {
+    pub id: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub operation: CorrectionOperation,
+    pub target_type: String,
+    pub target_ids: Vec<MemoryId>,
+    pub target_selector: Option<String>,
+    pub new_value: Option<String>,
+    pub reason: Option<String>,
+    pub actor: ActorKind,
+    pub authority: CorrectionAuthority,
+    pub created_at_ms: i64,
+    pub effective_at_ms: i64,
+    pub applies_valid_from_ms: Option<i64>,
+    pub applies_valid_to_ms: Option<i64>,
+    pub cascade_policy: Option<String>,
+    pub metadata_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimKind {
+    Preference,
+    Fact,
+    Event,
+    Relationship,
+    Constraint,
+    TaskState,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimPolarity {
+    Affirmative,
+    Negative,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaimRecord {
+    pub id: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub claim_text: String,
+    pub subject: Option<String>,
+    pub predicate: Option<String>,
+    pub object_value: Option<String>,
+    pub claim_kind: ClaimKind,
+    pub polarity: ClaimPolarity,
+    pub source_span_ids: Vec<MemoryId>,
+    pub source_episode_ids: Vec<MemoryId>,
+    pub asserted_by: String,
+    pub extractor_version: Option<String>,
+    pub confidence: Option<f32>,
+    pub observed_at_ms: i64,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+    pub correction_ids: Vec<MemoryId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileRecord {
+    pub id: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub subject_id: Option<String>,
+    pub profile_key: String,
+    pub profile_text: String,
+    pub value_json: Option<String>,
+    pub evidence_claim_ids: Vec<MemoryId>,
+    pub source_span_ids: Vec<MemoryId>,
+    pub generated_at_ms: i64,
+    pub generator_version: String,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+    pub correction_watermark: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityRecord {
+    pub id: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub entity_type: String,
+    pub canonical_name: String,
+    pub aliases: Vec<String>,
+    pub source_claim_ids: Vec<MemoryId>,
+    pub merge_parent_ids: Vec<MemoryId>,
+    pub split_from_id: Option<MemoryId>,
+    pub confidence: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EdgeRecord {
+    pub id: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub src_entity_id: MemoryId,
+    pub dst_entity_id: MemoryId,
+    pub relation_type: String,
+    pub claim_id: Option<MemoryId>,
+    pub source_span_ids: Vec<MemoryId>,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+    pub confidence: Option<f32>,
+}
+
+pub fn active_at(status: MemoryStatus, temporal: &TemporalFields, at_ms: i64) -> bool {
+    status.is_active_for_default_retrieval() && temporal.valid_at(at_ms)
+}
+
+pub fn canonical_slot_part(value: &str) -> String {
+    let mut out = String::new();
+    let mut needs_space = false;
+    for ch in value.trim().chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            if needs_space && !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(ch);
+            needs_space = false;
+        } else {
+            needs_space = !out.is_empty();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_retrieval_only_accepts_active_status() {
+        assert!(MemoryStatus::Active.is_active_for_default_retrieval());
+        assert!(!MemoryStatus::Superseded.is_active_for_default_retrieval());
+        assert!(!MemoryStatus::Tombstoned.is_active_for_default_retrieval());
+        assert!(!MemoryStatus::Redacted.is_active_for_default_retrieval());
+    }
+
+    #[test]
+    fn temporal_validity_is_inclusive_exclusive() {
+        let temporal = TemporalFields {
+            created_at_ms: 0,
+            ingested_at_ms: 0,
+            event_time_ms: None,
+            valid_from_ms: Some(10),
+            valid_to_ms: Some(20),
+        };
+        assert!(!temporal.valid_at(9));
+        assert!(temporal.valid_at(10));
+        assert!(temporal.valid_at(19));
+        assert!(!temporal.valid_at(20));
+    }
+
+    #[test]
+    fn active_filter_combines_status_and_time() {
+        let temporal = TemporalFields {
+            created_at_ms: 0,
+            ingested_at_ms: 0,
+            event_time_ms: None,
+            valid_from_ms: Some(10),
+            valid_to_ms: None,
+        };
+        assert!(active_at(MemoryStatus::Active, &temporal, 10));
+        assert!(!active_at(MemoryStatus::Superseded, &temporal, 10));
+        assert!(!active_at(MemoryStatus::Active, &temporal, 9));
+    }
+
+    #[test]
+    fn scope_filter_matches_only_specified_dimensions() {
+        let mut scope = MemoryScope::new("space");
+        scope.user_id = Some("user_1".to_string());
+        scope.project_id = Some("project_1".to_string());
+
+        assert!(scope.matches_filter(&MemoryScope::new("space")));
+
+        let mut matching = MemoryScope::new("space");
+        matching.user_id = Some("user_1".to_string());
+        assert!(scope.matches_filter(&matching));
+
+        let mut other_user = MemoryScope::new("space");
+        other_user.user_id = Some("user_2".to_string());
+        assert!(!scope.matches_filter(&other_user));
+        assert!(!scope.matches_filter(&MemoryScope::new("other")));
+    }
+}

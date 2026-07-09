@@ -5,6 +5,7 @@ members = [
     "crates/finch-proto",
     "crates/finch-core",
     "crates/finch-memory",
+    "crates/finch-memory-bench",
     "crates/finch-storage",
     "crates/finch-db",
     "finch-py",

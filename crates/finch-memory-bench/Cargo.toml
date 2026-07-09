@@ -1,0 +1,10 @@
+[package]
+name = "finch-memory-bench"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+finch-memory.workspace = true
+finch-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true

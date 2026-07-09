@@ -1,0 +1,312 @@
+use finch_memory::{
+    build_context, build_query_state_context_with_entities, evaluate_retrieval_baseline,
+    evaluate_span_hits_with_admission, ingest_episode, ActorKind, BaselineDelta, ChunkOptions,
+    ClaimKind, ClaimPolarity, CompiledMemoryContext, ContextOptions, CorrectionAuthority,
+    CorrectionInput, CorrectionOperation, EpisodeInput, ManualClaimInput, MemoryScope,
+    MemoryStatus, MemoryStore, RetrievalMetrics, RuleAction, SourceKind, SpanSearchHit, Visibility,
+};
+use finch_types::{CollectionOptions, Status, ZResult};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const READER_PROMPT_VERSION: &str = "reader-v2-evidence-notes";
+const JUDGE_PROMPT_VERSION: &str = "judge-v1";
+const RERANK_PROMPT_VERSION: &str = "rerank-v1";
+const EXTRACTOR_PROMPT_VERSION: &str = "extractor-v1";
+const MAX_RULE_MATERIALIZATION_HOPS: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchmarkKind {
+    LongMemEval,
+    Memora,
+    Meme,
+}
+
+impl BenchmarkKind {
+    pub fn parse(value: &str) -> ZResult<Self> {
+        match value {
+            "longmemeval" | "long_mem_eval" => Ok(Self::LongMemEval),
+            "memora" => Ok(Self::Memora),
+            "meme" => Ok(Self::Meme),
+            other => Err(Status::invalid_argument(format!(
+                "unknown benchmark: {other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LongMemEval => "longmemeval",
+            Self::Memora => "memora",
+            Self::Meme => "meme",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BenchmarkRunConfig {
+    pub benchmark: BenchmarkKind,
+    pub input_path: PathBuf,
+    pub work_dir: PathBuf,
+    pub output_path: PathBuf,
+    pub budgets: Vec<usize>,
+    pub k: usize,
+    pub scan_limit: usize,
+    pub embedding_dim: usize,
+    pub embedding_cache_path: Option<PathBuf>,
+    pub write_policy: String,
+    pub rerank_command: Option<String>,
+    pub rerank_cache_dir: Option<PathBuf>,
+    pub extractor_command: Option<String>,
+    pub extractor_cache_dir: Option<PathBuf>,
+    pub limit: Option<usize>,
+}
+
+struct IngestCaseOutput {
+    span_ids_by_event_id: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ExtractorResponse {
+    #[serde(default)]
+    claims: Vec<ExtractorClaim>,
+    #[serde(default)]
+    rules: Vec<ExtractorRule>,
+    #[serde(default)]
+    corrections: Vec<ExtractorCorrection>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ExtractorClaim {
+    id: Option<String>,
+    text: String,
+    subject: Option<String>,
+    predicate: Option<String>,
+    object_value: Option<String>,
+    claim_kind: Option<String>,
+    polarity: Option<String>,
+    derived: Option<bool>,
+    #[serde(default)]
+    source_event_ids: Vec<String>,
+    valid_from_ms: Option<i64>,
+    valid_to_ms: Option<i64>,
+    confidence: Option<f32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ExtractorCorrection {
+    id: Option<String>,
+    operation: String,
+    #[serde(default = "default_correction_target_type")]
+    target_type: String,
+    #[serde(default)]
+    target_ids: Vec<String>,
+    target_selector: Option<String>,
+    effective_at_ms: Option<i64>,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ExtractorRule {
+    id: Option<String>,
+    trigger_subject: String,
+    trigger_predicate: String,
+    target_subject: String,
+    target_predicate: String,
+    target_match: Option<String>,
+    action: Option<String>,
+    value_template: Option<String>,
+    value: Option<String>,
+    #[serde(default)]
+    source_event_ids: Vec<String>,
+    valid_from_ms: Option<i64>,
+    confidence: Option<f32>,
+}
+
+struct EmbeddingLookup {
+    dim: usize,
+    vectors: Option<BTreeMap<String, Vec<f32>>>,
+}
+
+impl EmbeddingLookup {
+    fn load(config: &BenchmarkRunConfig) -> ZResult<Self> {
+        if let Some(path) = &config.embedding_cache_path {
+            let (dim, vectors) = read_embedding_cache(path)?;
+            Ok(Self {
+                dim,
+                vectors: Some(vectors),
+            })
+        } else {
+            Ok(Self {
+                dim: config.embedding_dim,
+                vectors: None,
+            })
+        }
+    }
+
+    fn embed(&self, text: &str) -> ZResult<Vec<f32>> {
+        match &self.vectors {
+            Some(vectors) => vectors.get(&text_hash(text)).cloned().ok_or_else(|| {
+                Status::invalid_argument(format!(
+                    "missing embedding for text hash {}",
+                    text_hash(text)
+                ))
+            }),
+            None => Ok(hash_embedding(text, self.dim)),
+        }
+    }
+}
+
+fn default_correction_target_type() -> String {
+    "claim".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchCase {
+    pub benchmark: String,
+    pub case_id: String,
+    pub task_type: String,
+    pub question: String,
+    pub answer: Option<String>,
+    pub question_time_ms: Option<i64>,
+    pub events: Vec<BenchEvent>,
+    pub gold_event_ids: Vec<String>,
+    pub required_exact_tokens: Vec<String>,
+    pub positive_evidence_terms: Vec<String>,
+    pub negative_evidence_terms: Vec<String>,
+    pub eval_questions: Vec<BenchEvalQuestion>,
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchEvalQuestion {
+    pub id: String,
+    pub question: String,
+    pub expected_answer: String,
+    pub evaluation_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchEvent {
+    pub event_id: String,
+    pub session_id: String,
+    pub actor: String,
+    pub text: String,
+    pub event_time_ms: Option<i64>,
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchJsonlRow {
+    pub benchmark: String,
+    pub case_id: String,
+    pub task_type: String,
+    pub mode: String,
+    pub budget_tokens: usize,
+    pub span_count: usize,
+    pub gold_span_count: usize,
+    pub retrieval: RetrievalMetrics,
+    pub hybrid_vs_vector: Option<BaselineDelta>,
+    pub hybrid_vs_keyword: Option<BaselineDelta>,
+    pub context: ContextBenchMetrics,
+    pub latency: LatencyMetrics,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchPackedContextRow {
+    pub benchmark: String,
+    pub case_id: String,
+    pub mode: String,
+    pub budget_tokens: usize,
+    pub question: String,
+    pub question_time_ms: Option<i64>,
+    pub context: CompiledMemoryContext,
+}
+
+#[derive(Debug, Clone)]
+struct BenchCaseOutput {
+    rows: Vec<BenchJsonlRow>,
+    contexts: Vec<BenchPackedContextRow>,
+    extraction_rows: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchReaderOutputRow {
+    pub benchmark: String,
+    pub case_id: String,
+    pub mode: String,
+    pub budget_tokens: usize,
+    pub reader_profile: String,
+    pub prompt_version: String,
+    pub cache_key: String,
+    pub cache_hit: bool,
+    pub latency_ms: u128,
+    pub answer: String,
+    pub citations: Vec<String>,
+    pub invalid_citations: Vec<String>,
+    pub citation_id_valid_rate: f32,
+    pub confidence: Option<String>,
+    pub raw_response: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchJudgeOutputRow {
+    pub benchmark: String,
+    pub case_id: String,
+    pub task_type: String,
+    pub mode: String,
+    pub budget_tokens: usize,
+    pub eval_question_id: Option<String>,
+    pub evaluation_type: Option<String>,
+    pub expected_answer: Option<String>,
+    pub judge_profile: String,
+    pub prompt_version: String,
+    pub cache_key: String,
+    pub cache_hit: bool,
+    pub latency_ms: u128,
+    pub judge_answer: Option<String>,
+    pub correct: bool,
+    pub raw_response: Value,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ContextBenchMetrics {
+    pub packed_tokens: usize,
+    pub included_items: usize,
+    pub truncated: bool,
+    pub positive_context_recall: f32,
+    pub negative_context_pass_rate: f32,
+    pub stale_context_hit_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct LatencyMetrics {
+    pub ingest_ms: u128,
+    pub query_ms: u128,
+    pub pack_ms: u128,
+}
+
+mod adapters;
+mod artifacts;
+mod runner;
+mod util;
+
+pub use runner::{
+    answer_benchmark_artifact_dir, diff_benchmark_artifact_dirs, judge_benchmark_artifact_dir,
+    load_benchmark_cases, prepare_benchmark_artifact_dir, retrieve_benchmark_artifact_dir,
+    run_bench_case, run_benchmark_artifact_dir, run_benchmark_jsonl, score_benchmark_artifact_dir,
+};
+
+pub(crate) use adapters::*;
+pub(crate) use artifacts::*;
+pub(crate) use util::*;
+
+#[cfg(test)]
+mod tests;

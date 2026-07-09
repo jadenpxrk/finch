@@ -596,8 +596,20 @@ dependencies = [
 name = "finch-memory"
 version = "0.1.0"
 dependencies = [
+ "finch-db",
  "finch-types",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "finch-memory-bench"
+version = "0.1.0"
+dependencies = [
+ "finch-memory",
+ "finch-types",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
