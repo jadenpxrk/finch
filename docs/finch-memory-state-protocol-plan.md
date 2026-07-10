@@ -2,6 +2,37 @@
 
 Date: 2026-07-08
 
+## Implementation Status - 2026-07-10
+
+The end-to-end architecture is now implemented in the real memory path:
+
+- MEME cases from one episode share one persistent store and are replayed once
+  through before/after checkpoints.
+- `StateMutationBatch` performs provenance validation, entity/alias indexing,
+  claim/rule/correction writes, bounded dependency propagation, and one
+  affected-slot projection update.
+- state, slot, and dependency trace records carry independent valid-time and
+  transaction-time boundaries and retain superseded revisions.
+- `memory_entity_aliases` is a dedicated indexed, provenance-backed registry;
+  ambiguous Unicode aliases fail closed and lookups are not capped by the old
+  1,024-entity scan.
+- rules are queryable by canonical trigger and target slots; write-time and
+  read-time propagation no longer scan every rule.
+- structured corrections target canonical slots, start tombstone/unsupported
+  validity at correction effective time, and propagate upstream deletion into
+  explicit dependent invalidation.
+- answer-ready projection and public JSON/Node/Python APIs expose structured
+  support state and source claim/span IDs. Reader responses must return a
+  matching support contract; Finch does not inspect or rewrite answer text.
+- extraction uses two `gpt-4.1-mini` passes over the same visible events: a
+  primary extraction and a provenance-safe missing-record audit. Structural
+  Unicode-safe deduplication merges the results without benchmark metadata.
+
+Fixed-output multilingual A/B coverage proves that persistent replay retains an
+earlier dependency rule and derives a later state while the former isolated
+question path does not. Full official performance is recorded only in
+`docs/finch-memory-benchmark-results.md` after the one final official run.
+
 This is the active implementation plan for Finch Memory. The goal is a full
 N71-style state-memory substrate, not another small benchmark tweak.
 

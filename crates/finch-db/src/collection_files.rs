@@ -61,9 +61,13 @@ pub(crate) fn effective_forward_store_open_options(
 }
 
 pub(crate) fn is_parquet_file(path: &Path) -> bool {
-    let Ok(mut f) = fs::File::open(path) else { return false; };
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
     let mut hdr = [0u8; 4];
-    let Ok(n) = f.read(&mut hdr) else { return false; };
+    let Ok(n) = f.read(&mut hdr) else {
+        return false;
+    };
     n == 4 && &hdr == b"PAR1"
 }
 
@@ -106,14 +110,20 @@ pub(crate) fn id_map_path_for_suffix(base: &Path, suffix: u32) -> PathBuf {
 pub(crate) fn cleanup_old_id_map_checkpoints(base: &Path, active_path: &Path, keep_suffix: u32) {
     if let Ok(entries) = fs::read_dir(base) {
         for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue; };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
             if !ft.is_dir() {
                 continue;
             }
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let Some(suf) = name.strip_prefix("id_map_") else { continue; };
-            let Ok(suf) = suf.parse::<u32>() else { continue; };
+            let Some(suf) = name.strip_prefix("id_map_") else {
+                continue;
+            };
+            let Ok(suf) = suf.parse::<u32>() else {
+                continue;
+            };
             if suf >= keep_suffix {
                 continue;
             }

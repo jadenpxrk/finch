@@ -24,7 +24,9 @@ pub enum LogLevel {
 }
 
 fn read_to_string(path: &str) -> Option<String> {
-    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 fn normalize_cgroup_memory_limit(v: u64) -> Option<u64> {
@@ -132,8 +134,12 @@ fn detect_cpu_limit() -> Option<u32> {
         }
     }
     // cgroup v1
-    let quota = read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")?.parse::<i64>().ok()?;
-    let period = read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us")?.parse::<i64>().ok()?;
+    let quota = read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")?
+        .parse::<i64>()
+        .ok()?;
+    let period = read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us")?
+        .parse::<i64>()
+        .ok()?;
     if quota > 0 && period > 0 {
         let v = (quota as u64).div_ceil(period as u64);
         return Some((v as u32).max(1));

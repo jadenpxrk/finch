@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use crate::types::{MetricType, QuantizeType};
+use serde::{Deserialize, Serialize};
 
 /// Parameters for HNSW index construction
 #[derive(Debug, Clone, Serialize, Deserialize)]

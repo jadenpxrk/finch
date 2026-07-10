@@ -570,6 +570,10 @@ mod tests {
             target_type: "span".to_string(),
             target_ids: vec![target_id.to_string()],
             target_selector: None,
+            target_subject_key: None,
+            target_predicate_key: None,
+            target_subject_entity_id: None,
+            target_slot_id: None,
             new_value: None,
             reason: None,
             actor: ActorKind::User,
@@ -579,6 +583,8 @@ mod tests {
             applies_valid_from_ms: None,
             applies_valid_to_ms: None,
             cascade_policy: None,
+            source_span_ids: Vec::new(),
+            source_episode_ids: Vec::new(),
             metadata_json: None,
         }
     }

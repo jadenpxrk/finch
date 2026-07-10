@@ -617,6 +617,7 @@ name = "finch-node"
 version = "0.1.0"
 dependencies = [
  "finch-db",
+ "finch-memory",
  "finch-types",
  "half",
  "napi",
@@ -642,6 +643,7 @@ name = "finch-py"
 version = "0.1.0"
 dependencies = [
  "finch-db",
+ "finch-memory",
  "finch-types",
  "half",
  "mimalloc",

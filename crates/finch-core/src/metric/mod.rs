@@ -1,7 +1,7 @@
 //! Distance metric abstraction and implementations
 
-use finch_types::MetricType;
 use crate::simd;
+use finch_types::MetricType;
 
 /// Trait for computing distances between vectors
 pub trait Metric: Send + Sync {
@@ -31,8 +31,12 @@ impl Metric for L2Metric {
     fn batch_distance(&self, matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
         simd::l2_batch_f32(matrix, query, m, dim, out);
     }
-    fn metric_type(&self) -> MetricType { MetricType::L2 }
-    fn lower_is_better(&self) -> bool { true }
+    fn metric_type(&self) -> MetricType {
+        MetricType::L2
+    }
+    fn lower_is_better(&self) -> bool {
+        true
+    }
 }
 
 impl Metric for IpMetric {
@@ -42,10 +46,16 @@ impl Metric for IpMetric {
     }
     fn batch_distance(&self, matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
         simd::ip_batch_f32(matrix, query, m, dim, out);
-        for v in out.iter_mut() { *v = -*v; }
+        for v in out.iter_mut() {
+            *v = -*v;
+        }
     }
-    fn metric_type(&self) -> MetricType { MetricType::InnerProduct }
-    fn lower_is_better(&self) -> bool { true }
+    fn metric_type(&self) -> MetricType {
+        MetricType::InnerProduct
+    }
+    fn lower_is_better(&self) -> bool {
+        true
+    }
 }
 
 impl Metric for CosineMetric {
@@ -55,8 +65,12 @@ impl Metric for CosineMetric {
     fn batch_distance(&self, matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
         simd::cosine_batch_f32(matrix, query, m, dim, out);
     }
-    fn metric_type(&self) -> MetricType { MetricType::Cosine }
-    fn lower_is_better(&self) -> bool { true }
+    fn metric_type(&self) -> MetricType {
+        MetricType::Cosine
+    }
+    fn lower_is_better(&self) -> bool {
+        true
+    }
 }
 
 impl Metric for HammingMetric {
@@ -74,8 +88,12 @@ impl Metric for HammingMetric {
             out[i] = simd::hamming_u8(r_bytes, q_bytes) as f32;
         }
     }
-    fn metric_type(&self) -> MetricType { MetricType::Hamming }
-    fn lower_is_better(&self) -> bool { true }
+    fn metric_type(&self) -> MetricType {
+        MetricType::Hamming
+    }
+    fn lower_is_better(&self) -> bool {
+        true
+    }
 }
 
 impl Metric for MipsL2Metric {
@@ -89,14 +107,16 @@ impl Metric for MipsL2Metric {
     fn batch_distance(&self, matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
         simd::mips_l2_batch_f32(matrix, query, m, dim, out);
     }
-    fn metric_type(&self) -> MetricType { MetricType::MipsL2 }
-    fn lower_is_better(&self) -> bool { true }
+    fn metric_type(&self) -> MetricType {
+        MetricType::MipsL2
+    }
+    fn lower_is_better(&self) -> bool {
+        true
+    }
 }
 
 fn bytemuck_cast_slice_f32_to_u8(s: &[f32]) -> &[u8] {
-    unsafe {
-        std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4)
-    }
+    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
 }
 
 /// Factory function
@@ -142,6 +162,9 @@ mod tests {
 
         let metric = MipsL2Metric;
         let got = metric.distance(&a, &b);
-        assert!((got - expected).abs() < 1e-6, "got={got} expected={expected}");
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "got={got} expected={expected}"
+        );
     }
 }

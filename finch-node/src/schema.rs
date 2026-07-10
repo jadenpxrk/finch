@@ -53,35 +53,42 @@ impl TryFrom<FieldSchemaOptions> for finch_types::FieldSchema {
         schema.dimension = opts.dimension.map(|d| d as usize);
 
         if let Some(hnsw) = opts.hnsw_index {
-            schema.index_params = Some(finch_types::IndexParams::Hnsw(finch_types::HnswIndexParams {
-                m: hnsw.m as usize,
-                ef_construction: hnsw.ef_construction as usize,
-                scaling_factor: hnsw.m as usize,
-                metric: decode_metric(hnsw.metric)?,
-                quantize: decode_quantize(hnsw.quantize)?,
-                build_concurrency: None,
-            }));
+            schema.index_params = Some(finch_types::IndexParams::Hnsw(
+                finch_types::HnswIndexParams {
+                    m: hnsw.m as usize,
+                    ef_construction: hnsw.ef_construction as usize,
+                    scaling_factor: hnsw.m as usize,
+                    metric: decode_metric(hnsw.metric)?,
+                    quantize: decode_quantize(hnsw.quantize)?,
+                    build_concurrency: None,
+                },
+            ));
         } else if let Some(ivf) = opts.ivf_index {
-            schema.index_params = Some(finch_types::IndexParams::Ivf(finch_types::IvfIndexParams {
-                n_list: ivf.n_list as usize,
-                n_iters: ivf.n_iters as usize,
-                use_soar: ivf.use_soar.unwrap_or(false),
-                l1_index: None,
-                metric: decode_metric(ivf.metric)?,
-                quantize: decode_quantize(ivf.quantize)?,
-            }));
+            schema.index_params =
+                Some(finch_types::IndexParams::Ivf(finch_types::IvfIndexParams {
+                    n_list: ivf.n_list as usize,
+                    n_iters: ivf.n_iters as usize,
+                    use_soar: ivf.use_soar.unwrap_or(false),
+                    l1_index: None,
+                    metric: decode_metric(ivf.metric)?,
+                    quantize: decode_quantize(ivf.quantize)?,
+                }));
         } else if let Some(flat) = opts.flat_index {
-            schema.index_params = Some(finch_types::IndexParams::Flat(finch_types::FlatIndexParams {
-                metric: decode_metric(flat.metric)?,
-                quantize: decode_quantize(flat.quantize)?,
-                column_major: false,
-            }));
+            schema.index_params = Some(finch_types::IndexParams::Flat(
+                finch_types::FlatIndexParams {
+                    metric: decode_metric(flat.metric)?,
+                    quantize: decode_quantize(flat.quantize)?,
+                    column_major: false,
+                },
+            ));
         } else if let Some(invert) = opts.invert_index {
-            schema.index_params = Some(finch_types::IndexParams::Invert(finch_types::InvertIndexParams {
-                // reference parity: default enable_range_optimization is false.
-                enable_range_optimization: invert.enable_range_optimization.unwrap_or(false),
-                enable_extended_wildcard: invert.enable_extended_wildcard.unwrap_or(false),
-            }));
+            schema.index_params = Some(finch_types::IndexParams::Invert(
+                finch_types::InvertIndexParams {
+                    // reference parity: default enable_range_optimization is false.
+                    enable_range_optimization: invert.enable_range_optimization.unwrap_or(false),
+                    enable_extended_wildcard: invert.enable_extended_wildcard.unwrap_or(false),
+                },
+            ));
         }
 
         Ok(schema)
@@ -99,7 +106,9 @@ impl TryFrom<CollectionSchemaOptions> for finch_types::CollectionSchema {
     type Error = napi::Error;
 
     fn try_from(opts: CollectionSchemaOptions) -> Result<Self> {
-        let fields = opts.fields.into_iter()
+        let fields = opts
+            .fields
+            .into_iter()
             .map(|f| finch_types::FieldSchema::try_from(f))
             .collect::<Result<Vec<_>>>()?;
         Ok(finch_types::CollectionSchema {
@@ -107,7 +116,8 @@ impl TryFrom<CollectionSchemaOptions> for finch_types::CollectionSchema {
             fields,
             max_doc_count_per_segment: opts
                 .max_doc_count_per_segment
-                .unwrap_or(finch_types::MAX_DOC_COUNT_PER_SEGMENT as i64) as u64,
+                .unwrap_or(finch_types::MAX_DOC_COUNT_PER_SEGMENT as i64)
+                as u64,
         })
     }
 }
@@ -170,8 +180,8 @@ mod tests {
     #[test]
     fn test_decode_data_type_accepts_all_public_ids() {
         let ids = [
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 100, 101, 102, 103, 104, 105, 20, 21, 22, 23, 24,
-            25, 26, 27, 120, 121, 122, 123, 124, 30, 31, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 100, 101, 102, 103, 104, 105, 20, 21, 22, 23, 24, 25, 26,
+            27, 120, 121, 122, 123, 124, 30, 31, 40, 41, 42, 43, 44, 45, 46, 47, 48,
         ];
         for id in ids {
             decode_data_type(id).unwrap();
@@ -212,7 +222,12 @@ fn decode_metric(v: i32) -> Result<finch_types::MetricType> {
         3 => finch_types::MetricType::Cosine,
         4 => finch_types::MetricType::MipsL2,
         5 => finch_types::MetricType::Hamming,
-        _ => return Err(napi::Error::from_reason(format!("unknown MetricType: {}", v))),
+        _ => {
+            return Err(napi::Error::from_reason(format!(
+                "unknown MetricType: {}",
+                v
+            )))
+        }
     })
 }
 
@@ -222,6 +237,11 @@ fn decode_quantize(v: i32) -> Result<finch_types::QuantizeType> {
         1 => finch_types::QuantizeType::Fp16,
         2 => finch_types::QuantizeType::Int8,
         3 => finch_types::QuantizeType::Int4,
-        _ => return Err(napi::Error::from_reason(format!("unknown QuantizeType: {}", v))),
+        _ => {
+            return Err(napi::Error::from_reason(format!(
+                "unknown QuantizeType: {}",
+                v
+            )))
+        }
     })
 }

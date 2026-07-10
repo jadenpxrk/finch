@@ -197,7 +197,9 @@ pub(crate) fn longmemeval_case_from_item(item: &Value, index: usize) -> ZResult<
     }
     Ok(BenchCase {
         benchmark: BenchmarkKind::LongMemEval.as_str().to_string(),
-        case_id: id,
+        case_id: id.clone(),
+        memory_stream_id: id,
+        checkpoint_sequence: 0,
         task_type: string_field(item, "question_type").unwrap_or_default(),
         question,
         answer,
@@ -259,6 +261,8 @@ pub(crate) fn load_memora_cases(input: &Path) -> ZResult<Vec<BenchCase>> {
                 cases.push(BenchCase {
                     benchmark: BenchmarkKind::Memora.as_str().to_string(),
                     case_id: format!("{persona}:{question_id}"),
+                    memory_stream_id: format!("{persona}:{question_id}"),
+                    checkpoint_sequence: 0,
                     task_type: task_type.clone(),
                     question: string_field(&question, "question").unwrap_or_default(),
                     answer: None,
@@ -465,6 +469,11 @@ fn append_meme_episode_cases(
             cases.push(BenchCase {
                 benchmark: BenchmarkKind::Meme.as_str().to_string(),
                 case_id: format!("{split}:episode_{episode_id}:{block_name}:{question_idx}"),
+                memory_stream_id: format!("{split}:episode_{episode_id}"),
+                checkpoint_sequence: match block_name {
+                    "before_questions" => 0,
+                    _ => 1,
+                },
                 task_type: task_type.clone(),
                 question: question_text.clone(),
                 answer: answer.clone(),

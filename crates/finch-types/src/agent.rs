@@ -169,7 +169,10 @@ mod tests {
     #[test]
     fn context_value_object_round_trip_shape() {
         let mut inner = HashMap::new();
-        inner.insert("mode".to_string(), ContextValue::String("local".to_string()));
+        inner.insert(
+            "mode".to_string(),
+            ContextValue::String("local".to_string()),
+        );
 
         let value = ContextValue::Object(inner);
         let encoded = serde_json::to_string(&value).unwrap();

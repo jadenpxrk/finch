@@ -40,7 +40,11 @@ fn crc32c_table() -> &'static [u32; 256] {
         for (i, slot) in table.iter_mut().enumerate() {
             let mut crc = i as u32;
             for _ in 0..8 {
-                crc = if (crc & 1) != 0 { poly ^ (crc >> 1) } else { crc >> 1 };
+                crc = if (crc & 1) != 0 {
+                    poly ^ (crc >> 1)
+                } else {
+                    crc >> 1
+                };
             }
             *slot = crc;
         }
@@ -429,7 +433,11 @@ mod tests {
         for t in 0..threads {
             let wal = wal.clone();
             let start = t * chunk;
-            let end = if t + 1 == threads { total } else { (t + 1) * chunk };
+            let end = if t + 1 == threads {
+                total
+            } else {
+                (t + 1) * chunk
+            };
             handles.push(std::thread::spawn(move || {
                 for i in start..end {
                     let rec = format!("hello{}", i);
@@ -656,8 +664,13 @@ mod tests {
 
         // destroy first record payload bytes
         {
-            let mut f = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
-            f.seek(SeekFrom::Start((WAL_HEADER_SIZE + 8) as u64)).unwrap();
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            f.seek(SeekFrom::Start((WAL_HEADER_SIZE + 8) as u64))
+                .unwrap();
             f.write_all(b"nihao").unwrap();
             f.flush().unwrap();
             let _ = f.sync_all();
@@ -692,7 +705,11 @@ mod tests {
 
         // destroy middle record (6th record payload)
         {
-            let mut f = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
             let offset = WAL_HEADER_SIZE + (13 * 5) + 8;
             f.seek(SeekFrom::Start(offset as u64)).unwrap();
             f.write_all(b"nihao").unwrap();
@@ -767,7 +784,11 @@ mod tests {
 
         // length too small
         {
-            let mut f = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
             f.seek(SeekFrom::Start(WAL_HEADER_SIZE as u64)).unwrap();
             f.write_all(&(2u32).to_le_bytes()).unwrap();
             f.flush().unwrap();
@@ -803,7 +824,11 @@ mod tests {
 
         // length too big for file size (but still <= max record size)
         {
-            let mut f = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
             f.seek(SeekFrom::Start(WAL_HEADER_SIZE as u64)).unwrap();
             f.write_all(&(200u32).to_le_bytes()).unwrap();
             f.flush().unwrap();
@@ -839,7 +864,11 @@ mod tests {
 
         // CRC error in second record
         {
-            let mut f = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
             let crc_offset = WAL_HEADER_SIZE + 17;
             f.seek(SeekFrom::Start(crc_offset as u64)).unwrap();
             f.write_all(&(123u32).to_le_bytes()).unwrap();

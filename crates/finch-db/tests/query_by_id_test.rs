@@ -5,12 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 fn temp_dir(name: &str) -> std::path::PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "finch_test_{}_{}_{}",
-        name,
-        std::process::id(),
-        n
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("finch_test_{}_{}_{}", name, std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -54,4 +50,3 @@ fn test_query_by_id_uses_existing_doc_vector() {
     q.id = Some("d0".to_string());
     assert!(col.query(q).is_err());
 }
-

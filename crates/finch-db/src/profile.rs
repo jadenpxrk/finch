@@ -14,4 +14,3 @@ pub struct QueryProfile {
     pub candidate_count: usize,
     pub result_count: usize,
 }
-

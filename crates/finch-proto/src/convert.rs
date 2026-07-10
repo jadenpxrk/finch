@@ -1,15 +1,14 @@
 //! Conversions between finch-types and manifest types
 
-use finch_types::{
-    CollectionSchema as TypesSchema, FieldSchema as TypesField,
-    IndexParams, HnswIndexParams as TypesHnsw, IvfIndexParams as TypesIvf,
-    FlatIndexParams as TypesFlat, InvertIndexParams as TypesInvert,
-    DataType, MetricType, QuantizeType, Status, ZResult,
-};
 use crate::manifest::{
-    CollectionSchema as MSchema, FieldSchema as MField,
-    FieldIndexParams, HnswIndexParams as MHnsw, IvfIndexParams as MIvf,
-    FlatIndexParams as MFlat, InvertIndexParams as MInvert,
+    CollectionSchema as MSchema, FieldIndexParams, FieldSchema as MField, FlatIndexParams as MFlat,
+    HnswIndexParams as MHnsw, InvertIndexParams as MInvert, IvfIndexParams as MIvf,
+};
+use finch_types::{
+    CollectionSchema as TypesSchema, DataType, FieldSchema as TypesField,
+    FlatIndexParams as TypesFlat, HnswIndexParams as TypesHnsw, IndexParams,
+    InvertIndexParams as TypesInvert, IvfIndexParams as TypesIvf, MetricType, QuantizeType, Status,
+    ZResult,
 };
 
 // ── CollectionSchema ──────────────────────────────────────────────────────────
@@ -29,7 +28,9 @@ impl TryFrom<MSchema> for TypesSchema {
     fn try_from(m: MSchema) -> ZResult<Self> {
         Ok(TypesSchema {
             name: m.name,
-            fields: m.fields.into_iter()
+            fields: m
+                .fields
+                .into_iter()
                 .map(TypesField::try_from)
                 .collect::<ZResult<_>>()?,
             max_doc_count_per_segment: m.max_doc_count_per_segment,
@@ -75,7 +76,11 @@ impl TryFrom<MField> for TypesField {
             name: m.name,
             data_type,
             nullable: m.nullable,
-            dimension: if m.dimension == 0 { None } else { Some(m.dimension as usize) },
+            dimension: if m.dimension == 0 {
+                None
+            } else {
+                Some(m.dimension as usize)
+            },
             index_params,
         })
     }
@@ -85,56 +90,85 @@ impl TryFrom<MField> for TypesField {
 
 impl From<TypesHnsw> for MHnsw {
     fn from(p: TypesHnsw) -> Self {
-        MHnsw { m: p.m as u32, ef_construction: p.ef_construction as u32,
-                 scaling_factor: p.scaling_factor as u32, metric: p.metric as u32,
-                 quantize: p.quantize as u32 }
+        MHnsw {
+            m: p.m as u32,
+            ef_construction: p.ef_construction as u32,
+            scaling_factor: p.scaling_factor as u32,
+            metric: p.metric as u32,
+            quantize: p.quantize as u32,
+        }
     }
 }
 impl From<MHnsw> for TypesHnsw {
     fn from(p: MHnsw) -> Self {
-        TypesHnsw { m: p.m as usize, ef_construction: p.ef_construction as usize,
-                    scaling_factor: p.scaling_factor as usize,
-                    metric: decode_metric(p.metric), quantize: decode_quantize(p.quantize),
-                    build_concurrency: None }
+        TypesHnsw {
+            m: p.m as usize,
+            ef_construction: p.ef_construction as usize,
+            scaling_factor: p.scaling_factor as usize,
+            metric: decode_metric(p.metric),
+            quantize: decode_quantize(p.quantize),
+            build_concurrency: None,
+        }
     }
 }
 
 impl From<TypesIvf> for MIvf {
     fn from(p: TypesIvf) -> Self {
-        MIvf { n_list: p.n_list as u32, n_iters: p.n_iters as u32,
-                use_soar: p.use_soar, metric: p.metric as u32, quantize: p.quantize as u32 }
+        MIvf {
+            n_list: p.n_list as u32,
+            n_iters: p.n_iters as u32,
+            use_soar: p.use_soar,
+            metric: p.metric as u32,
+            quantize: p.quantize as u32,
+        }
     }
 }
 impl From<MIvf> for TypesIvf {
     fn from(p: MIvf) -> Self {
-        TypesIvf { n_list: p.n_list as usize, n_iters: p.n_iters as usize,
-                   use_soar: p.use_soar, l1_index: None, metric: decode_metric(p.metric),
-                   quantize: decode_quantize(p.quantize) }
+        TypesIvf {
+            n_list: p.n_list as usize,
+            n_iters: p.n_iters as usize,
+            use_soar: p.use_soar,
+            l1_index: None,
+            metric: decode_metric(p.metric),
+            quantize: decode_quantize(p.quantize),
+        }
     }
 }
 
 impl From<TypesFlat> for MFlat {
     fn from(p: TypesFlat) -> Self {
-        MFlat { metric: p.metric as u32, quantize: p.quantize as u32, column_major: p.column_major }
+        MFlat {
+            metric: p.metric as u32,
+            quantize: p.quantize as u32,
+            column_major: p.column_major,
+        }
     }
 }
 impl From<MFlat> for TypesFlat {
     fn from(p: MFlat) -> Self {
-        TypesFlat { metric: decode_metric(p.metric), quantize: decode_quantize(p.quantize),
-                    column_major: p.column_major }
+        TypesFlat {
+            metric: decode_metric(p.metric),
+            quantize: decode_quantize(p.quantize),
+            column_major: p.column_major,
+        }
     }
 }
 
 impl From<TypesInvert> for MInvert {
     fn from(p: TypesInvert) -> Self {
-        MInvert { enable_range_optimization: p.enable_range_optimization,
-                  enable_extended_wildcard: p.enable_extended_wildcard }
+        MInvert {
+            enable_range_optimization: p.enable_range_optimization,
+            enable_extended_wildcard: p.enable_extended_wildcard,
+        }
     }
 }
 impl From<MInvert> for TypesInvert {
     fn from(p: MInvert) -> Self {
-        TypesInvert { enable_range_optimization: p.enable_range_optimization,
-                      enable_extended_wildcard: p.enable_extended_wildcard }
+        TypesInvert {
+            enable_range_optimization: p.enable_range_optimization,
+            enable_extended_wildcard: p.enable_extended_wildcard,
+        }
     }
 }
 
@@ -161,7 +195,8 @@ fn decode_data_type(v: u32) -> ZResult<DataType> {
         25 => Ok(DataType::VectorInt4),
         26 => Ok(DataType::VectorInt8),
         27 => Ok(DataType::VectorInt16),
-        30 => Ok(DataType::SparseFp16), 31 => Ok(DataType::SparseFp32),
+        30 => Ok(DataType::SparseFp16),
+        31 => Ok(DataType::SparseFp32),
         40 => Ok(DataType::ArrayBinary),
         41 => Ok(DataType::ArrayString),
         42 => Ok(DataType::ArrayBool),
@@ -185,15 +220,20 @@ fn decode_data_type(v: u32) -> ZResult<DataType> {
 
 fn decode_metric(v: u32) -> MetricType {
     match v {
-        1 => MetricType::L2, 2 => MetricType::InnerProduct,
-        3 => MetricType::Cosine, 4 => MetricType::MipsL2, 5 => MetricType::Hamming,
+        1 => MetricType::L2,
+        2 => MetricType::InnerProduct,
+        3 => MetricType::Cosine,
+        4 => MetricType::MipsL2,
+        5 => MetricType::Hamming,
         _ => MetricType::Undefined,
     }
 }
 
 fn decode_quantize(v: u32) -> QuantizeType {
     match v {
-        1 => QuantizeType::Fp16, 2 => QuantizeType::Int8, 3 => QuantizeType::Int4,
+        1 => QuantizeType::Fp16,
+        2 => QuantizeType::Int8,
+        3 => QuantizeType::Int4,
         _ => QuantizeType::Undefined,
     }
 }

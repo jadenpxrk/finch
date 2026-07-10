@@ -47,11 +47,15 @@ enum WalWriter {
 }
 
 fn looks_like_binary_wal(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else { return false; };
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
     if (meta.len() as usize) < WAL_HEADER_SIZE {
         return false;
     }
-    let Ok(mut f) = fs::File::open(path) else { return false; };
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
     let mut first8 = [0u8; 8];
     if f.read_exact(&mut first8).is_err() {
         return false;
@@ -60,7 +64,11 @@ fn looks_like_binary_wal(path: &Path) -> bool {
 }
 
 impl Wal {
-    pub(crate) fn open(path: PathBuf, flush_every_docs: u32, fsync_every_docs: u32) -> ZResult<Self> {
+    pub(crate) fn open(
+        path: PathBuf,
+        flush_every_docs: u32,
+        fsync_every_docs: u32,
+    ) -> ZResult<Self> {
         let writer = if path.exists() {
             let meta = fs::metadata(&path).map_err(|e| Status::io_error(e.to_string()))?;
             if (meta.len() as usize) < WAL_HEADER_SIZE {
@@ -69,12 +77,18 @@ impl Wal {
                 let _ = fs::remove_file(&path);
                 WalWriter::Binary(WalRecordFileWriter::open(
                     path.clone(),
-                    WalFileOptions { create_new: true, max_docs_wal_flush: fsync_every_docs },
+                    WalFileOptions {
+                        create_new: true,
+                        max_docs_wal_flush: fsync_every_docs,
+                    },
                 )?)
             } else if looks_like_binary_wal(&path) {
                 WalWriter::Binary(WalRecordFileWriter::open(
                     path.clone(),
-                    WalFileOptions { create_new: false, max_docs_wal_flush: fsync_every_docs },
+                    WalFileOptions {
+                        create_new: false,
+                        max_docs_wal_flush: fsync_every_docs,
+                    },
                 )?)
             } else {
                 let file = fs::OpenOptions::new()
@@ -87,7 +101,10 @@ impl Wal {
         } else {
             WalWriter::Binary(WalRecordFileWriter::open(
                 path.clone(),
-                WalFileOptions { create_new: true, max_docs_wal_flush: fsync_every_docs },
+                WalFileOptions {
+                    create_new: true,
+                    max_docs_wal_flush: fsync_every_docs,
+                },
             )?)
         };
         Ok(Wal {
@@ -107,8 +124,10 @@ impl Wal {
                 w.append(&json)?;
             }
             WalWriter::LegacyJsonl(w) => {
-                w.write_all(&json).map_err(|e| Status::io_error(e.to_string()))?;
-                w.write_all(b"\n").map_err(|e| Status::io_error(e.to_string()))?;
+                w.write_all(&json)
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+                w.write_all(b"\n")
+                    .map_err(|e| Status::io_error(e.to_string()))?;
                 self.docs_since_fsync = self.docs_since_fsync.saturating_add(1);
             }
         }
@@ -117,7 +136,9 @@ impl Wal {
         if self.flush_every_docs > 0 && self.docs_since_flush >= self.flush_every_docs {
             match &mut self.writer {
                 WalWriter::Binary(w) => w.flush_buffer()?,
-                WalWriter::LegacyJsonl(w) => w.flush().map_err(|e| Status::io_error(e.to_string()))?,
+                WalWriter::LegacyJsonl(w) => {
+                    w.flush().map_err(|e| Status::io_error(e.to_string()))?
+                }
             }
             self.docs_since_flush = 0;
         }
@@ -204,7 +225,10 @@ impl Wal {
         }
         let new_writer = WalWriter::Binary(WalRecordFileWriter::open(
             new_path.clone(),
-            WalFileOptions { create_new: true, max_docs_wal_flush: self.fsync_every_docs },
+            WalFileOptions {
+                create_new: true,
+                max_docs_wal_flush: self.fsync_every_docs,
+            },
         )?);
 
         let old = std::mem::replace(&mut self.path, new_path);

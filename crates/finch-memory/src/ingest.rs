@@ -292,6 +292,10 @@ pub fn add_correction(input: CorrectionInput, created_at_ms: i64) -> CorrectionR
         target_type: input.target_type,
         target_ids: input.target_ids,
         target_selector: input.target_selector,
+        target_subject_key: None,
+        target_predicate_key: None,
+        target_subject_entity_id: None,
+        target_slot_id: None,
         new_value: input.new_value,
         reason: input.reason,
         actor: input.actor,
@@ -301,6 +305,8 @@ pub fn add_correction(input: CorrectionInput, created_at_ms: i64) -> CorrectionR
         applies_valid_from_ms: input.applies_valid_from_ms,
         applies_valid_to_ms: input.applies_valid_to_ms,
         cascade_policy: input.cascade_policy,
+        source_span_ids: Vec::new(),
+        source_episode_ids: Vec::new(),
         metadata_json: input.metadata_json,
     }
 }
@@ -335,6 +341,8 @@ pub fn create_manual_claim(input: ManualClaimInput) -> ClaimRecord {
         subject: input.subject,
         predicate: input.predicate,
         object_value: input.object_value,
+        subject_entity_id: None,
+        slot_id: None,
         claim_kind: input.claim_kind,
         polarity: input.polarity,
         source_span_ids: input.source_span_ids,
@@ -390,7 +398,6 @@ pub fn create_profile(input: ProfileInput) -> ProfileRecord {
 }
 
 pub fn create_entity(input: EntityInput) -> EntityRecord {
-    let alias_hash = stable_hash_hex(&input.aliases.iter().map(String::as_str).collect::<Vec<_>>());
     let id = input.id.unwrap_or_else(|| {
         stable_memory_id(
             "entity",
@@ -398,7 +405,6 @@ pub fn create_entity(input: EntityInput) -> EntityRecord {
                 input.scope.space_id.as_str(),
                 input.entity_type.as_str(),
                 input.canonical_name.as_str(),
-                &alias_hash,
             ],
         )
     });

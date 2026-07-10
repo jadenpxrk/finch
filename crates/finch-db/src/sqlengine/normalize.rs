@@ -15,7 +15,10 @@ use half::f16;
 
 use super::parser::FilterExpr;
 
-pub fn normalize_filter_expr_literals(expr: FilterExpr, schema: &CollectionSchema) -> ZResult<FilterExpr> {
+pub fn normalize_filter_expr_literals(
+    expr: FilterExpr,
+    schema: &CollectionSchema,
+) -> ZResult<FilterExpr> {
     match expr {
         FilterExpr::AlwaysTrue | FilterExpr::AlwaysFalse => Ok(expr),
         FilterExpr::And(a, b) => Ok(FilterExpr::And(
@@ -26,22 +29,36 @@ pub fn normalize_filter_expr_literals(expr: FilterExpr, schema: &CollectionSchem
             Box::new(normalize_filter_expr_literals(*a, schema)?),
             Box::new(normalize_filter_expr_literals(*b, schema)?),
         )),
-        FilterExpr::Not(inner) => Ok(FilterExpr::Not(Box::new(normalize_filter_expr_literals(*inner, schema)?))),
-        FilterExpr::IsNull(_) | FilterExpr::IsNotNull(_) | FilterExpr::ArrayLengthCompare { .. } => Ok(expr),
-        FilterExpr::HasPrefix { .. } | FilterExpr::HasSuffix { .. } | FilterExpr::LikePattern { .. } => Ok(expr),
+        FilterExpr::Not(inner) => Ok(FilterExpr::Not(Box::new(normalize_filter_expr_literals(
+            *inner, schema,
+        )?))),
+        FilterExpr::IsNull(_)
+        | FilterExpr::IsNotNull(_)
+        | FilterExpr::ArrayLengthCompare { .. } => Ok(expr),
+        FilterExpr::HasPrefix { .. }
+        | FilterExpr::HasSuffix { .. }
+        | FilterExpr::LikePattern { .. } => Ok(expr),
 
         FilterExpr::Compare { field, op, value } => {
             let dtype = system_column_dtype(field.as_str())
                 .or_else(|| schema.get_field(&field).map(|fs| fs.data_type))
-                .ok_or_else(|| Status::invalid_argument(format!("invalid filter: unknown field '{}'", field)))?;
+                .ok_or_else(|| {
+                    Status::invalid_argument(format!("invalid filter: unknown field '{}'", field))
+                })?;
             let value = coerce_value_for_dtype(dtype, value)?;
             Ok(FilterExpr::Compare { field, op, value })
         }
 
-        FilterExpr::InList { field, values, negated } => {
+        FilterExpr::InList {
+            field,
+            values,
+            negated,
+        } => {
             let dtype = system_column_dtype(field.as_str())
                 .or_else(|| schema.get_field(&field).map(|fs| fs.data_type))
-                .ok_or_else(|| Status::invalid_argument(format!("invalid filter: unknown field '{}'", field)))?;
+                .ok_or_else(|| {
+                    Status::invalid_argument(format!("invalid filter: unknown field '{}'", field))
+                })?;
             let mut out = Vec::with_capacity(values.len());
             for v in values {
                 out.push(coerce_value_for_dtype(dtype, v)?);
@@ -54,9 +71,9 @@ pub fn normalize_filter_expr_literals(expr: FilterExpr, schema: &CollectionSchem
         }
 
         FilterExpr::ContainAll { field, values } => {
-            let fs = schema
-                .get_field(&field)
-                .ok_or_else(|| Status::invalid_argument(format!("invalid filter: unknown field '{}'", field)))?;
+            let fs = schema.get_field(&field).ok_or_else(|| {
+                Status::invalid_argument(format!("invalid filter: unknown field '{}'", field))
+            })?;
             let el = array_element_type(fs.data_type).ok_or_else(|| {
                 Status::invalid_argument(format!(
                     "invalid filter: contain requires an array field, got '{}' ({:?})",
@@ -71,9 +88,9 @@ pub fn normalize_filter_expr_literals(expr: FilterExpr, schema: &CollectionSchem
         }
 
         FilterExpr::ContainAny { field, values } => {
-            let fs = schema
-                .get_field(&field)
-                .ok_or_else(|| Status::invalid_argument(format!("invalid filter: unknown field '{}'", field)))?;
+            let fs = schema.get_field(&field).ok_or_else(|| {
+                Status::invalid_argument(format!("invalid filter: unknown field '{}'", field))
+            })?;
             let el = array_element_type(fs.data_type).ok_or_else(|| {
                 Status::invalid_argument(format!(
                     "invalid filter: contain requires an array field, got '{}' ({:?})",
@@ -127,17 +144,23 @@ fn coerce_value_for_dtype(dtype: DataType, value: Value) -> ZResult<Value> {
     match dtype {
         D::Bool => match value {
             Value::Bool(v) => Ok(Value::Bool(v)),
-            _ => Err(Status::invalid_argument("invalid filter: type mismatch for bool field")),
+            _ => Err(Status::invalid_argument(
+                "invalid filter: type mismatch for bool field",
+            )),
         },
         D::String => match value {
             Value::String(v) => Ok(Value::String(v)),
-            _ => Err(Status::invalid_argument("invalid filter: type mismatch for string field")),
+            _ => Err(Status::invalid_argument(
+                "invalid filter: type mismatch for string field",
+            )),
         },
         D::Bytes | D::Binary => match value {
             Value::Bytes(v) => Ok(Value::Bytes(v)),
             // BINARY uses SQL string literals in filters.
             Value::String(v) => Ok(Value::Bytes(v.into_bytes())),
-            _ => Err(Status::invalid_argument("invalid filter: type mismatch for bytes field")),
+            _ => Err(Status::invalid_argument(
+                "invalid filter: type mismatch for bytes field",
+            )),
         },
 
         D::Int8 => normalize_i64(&value)
@@ -181,7 +204,9 @@ fn coerce_value_for_dtype(dtype: DataType, value: Value) -> ZResult<Value> {
                 }
             })
             .map(Value::F16)
-            .ok_or_else(|| Status::invalid_argument("invalid filter: float16 literal out of range")),
+            .ok_or_else(|| {
+                Status::invalid_argument("invalid filter: float16 literal out of range")
+            }),
         D::Float32 => normalize_f64(&value)
             .and_then(|v| {
                 if v.is_finite() && v >= f32::MIN as f64 && v <= f32::MAX as f64 {
@@ -191,13 +216,19 @@ fn coerce_value_for_dtype(dtype: DataType, value: Value) -> ZResult<Value> {
                 }
             })
             .map(Value::F32)
-            .ok_or_else(|| Status::invalid_argument("invalid filter: float32 literal out of range")),
+            .ok_or_else(|| {
+                Status::invalid_argument("invalid filter: float32 literal out of range")
+            }),
         D::Float64 => normalize_f64(&value)
             .and_then(|v| if v.is_finite() { Some(v) } else { None })
             .map(Value::F64)
-            .ok_or_else(|| Status::invalid_argument("invalid filter: float64 literal out of range")),
+            .ok_or_else(|| {
+                Status::invalid_argument("invalid filter: float64 literal out of range")
+            }),
 
-        _ => Err(Status::invalid_argument("invalid filter: unsupported field type")),
+        _ => Err(Status::invalid_argument(
+            "invalid filter: unsupported field type",
+        )),
     }
 }
 

@@ -24,6 +24,9 @@ venv/
 node_modules/
 
 # Project-local artifacts
+.env
+.env.*
+!.env.example
 /logs/
 /tmp/
 .serena/

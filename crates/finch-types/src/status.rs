@@ -28,43 +28,73 @@ pub struct Status {
 
 impl Status {
     pub fn new(code: StatusCode, msg: impl Into<String>) -> Self {
-        Status { code, message: msg.into() }
+        Status {
+            code,
+            message: msg.into(),
+        }
     }
 
     pub fn not_found(msg: impl Into<String>) -> Self {
-        Status { code: StatusCode::NotFound, message: msg.into() }
+        Status {
+            code: StatusCode::NotFound,
+            message: msg.into(),
+        }
     }
 
     pub fn already_exists(msg: impl Into<String>) -> Self {
-        Status { code: StatusCode::AlreadyExists, message: msg.into() }
+        Status {
+            code: StatusCode::AlreadyExists,
+            message: msg.into(),
+        }
     }
 
     pub fn invalid_argument(msg: impl Into<String>) -> Self {
-        Status { code: StatusCode::InvalidArgument, message: msg.into() }
+        Status {
+            code: StatusCode::InvalidArgument,
+            message: msg.into(),
+        }
     }
 
     pub fn io_error(msg: impl Into<String>) -> Self {
-        Status { code: StatusCode::IoError, message: msg.into() }
+        Status {
+            code: StatusCode::IoError,
+            message: msg.into(),
+        }
     }
 
     pub fn internal(msg: impl Into<String>) -> Self {
-        Status { code: StatusCode::Internal, message: msg.into() }
+        Status {
+            code: StatusCode::Internal,
+            message: msg.into(),
+        }
     }
 
     pub fn unimplemented(msg: impl Into<String>) -> Self {
-        Status { code: StatusCode::Unimplemented, message: msg.into() }
+        Status {
+            code: StatusCode::Unimplemented,
+            message: msg.into(),
+        }
     }
 
     pub fn out_of_range(msg: impl Into<String>) -> Self {
-        Status { code: StatusCode::OutOfRange, message: msg.into() }
+        Status {
+            code: StatusCode::OutOfRange,
+            message: msg.into(),
+        }
     }
 
     pub fn resource_exhausted(msg: impl Into<String>) -> Self {
-        Status { code: StatusCode::ResourceExhausted, message: msg.into() }
+        Status {
+            code: StatusCode::ResourceExhausted,
+            message: msg.into(),
+        }
     }
 
     pub fn permission_denied(msg: impl Into<String>) -> Self {
-        Status { code: StatusCode::PermissionDenied, message: msg.into() }
+        Status {
+            code: StatusCode::PermissionDenied,
+            message: msg.into(),
+        }
     }
 
     /// `ok()` method name (C++ Status::ok()).
@@ -126,7 +156,10 @@ impl Status {
 
     #[allow(non_snake_case)]
     pub fn OK() -> Self {
-        Status { code: StatusCode::Ok, message: String::new() }
+        Status {
+            code: StatusCode::Ok,
+            message: String::new(),
+        }
     }
 
     #[allow(non_snake_case)]

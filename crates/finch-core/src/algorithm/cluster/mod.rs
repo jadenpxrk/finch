@@ -1,9 +1,9 @@
 //! K-means clustering for IVF index training
 
+use crate::metric::{make_metric, Metric};
+use finch_types::{IvfIndexParams, Status, ZResult};
 use rand::Rng;
 use rayon::prelude::*;
-use finch_types::{IvfIndexParams, Status, ZResult};
-use crate::metric::{make_metric, Metric};
 
 /// K-means clustering result
 pub struct KmeansCluster {
@@ -22,12 +22,7 @@ impl KmeansCluster {
     /// Train k-means with k-means++ initialization and parallel assignment.
     ///
     /// `vectors` is a flat row-major buffer: `n` vectors of `dim` f32s.
-    pub fn train(
-        vectors: &[f32],
-        n: usize,
-        dim: usize,
-        config: &IvfIndexParams,
-    ) -> ZResult<Self> {
+    pub fn train(vectors: &[f32], n: usize, dim: usize, config: &IvfIndexParams) -> ZResult<Self> {
         if n == 0 {
             return Err(Status::invalid_argument("no vectors to cluster"));
         }
@@ -95,18 +90,21 @@ impl KmeansCluster {
         for _iter in 0..config.n_iters {
             // Assignment step (parallel)
             let centroids_ref = &centroids;
-            assignments.par_iter_mut().enumerate().for_each(|(i, asgn)| {
-                let v = &vectors[i * dim..(i + 1) * dim];
-                let mut best = (0, f32::INFINITY);
-                for c_idx in 0..n_list {
-                    let c = &centroids_ref[c_idx * dim..(c_idx + 1) * dim];
-                    let d = metric.distance(v, c);
-                    if d < best.1 {
-                        best = (c_idx, d);
+            assignments
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, asgn)| {
+                    let v = &vectors[i * dim..(i + 1) * dim];
+                    let mut best = (0, f32::INFINITY);
+                    for c_idx in 0..n_list {
+                        let c = &centroids_ref[c_idx * dim..(c_idx + 1) * dim];
+                        let d = metric.distance(v, c);
+                        if d < best.1 {
+                            best = (c_idx, d);
+                        }
                     }
-                }
-                *asgn = best.0;
-            });
+                    *asgn = best.0;
+                });
 
             // Update step: flat accumulator (cache-friendly)
             let mut sums = vec![0.0f64; n_list * dim];
@@ -136,7 +134,11 @@ impl KmeansCluster {
             }
         }
 
-        Ok(KmeansCluster { centroids, dim, n_list })
+        Ok(KmeansCluster {
+            centroids,
+            dim,
+            n_list,
+        })
     }
 
     /// Find nearest centroid to a query vector
@@ -169,7 +171,9 @@ impl KmeansCluster {
 
         // Partial sort: O(n) to find top-k, then O(k log k) to sort those
         let nth = k - 1;
-        dists.select_nth_unstable_by(nth, |a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        dists.select_nth_unstable_by(nth, |a, b| {
+            a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+        });
         dists.truncate(k);
         dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         dists.iter().map(|&(i, _)| i).collect()

@@ -95,7 +95,10 @@ fn tokenize(s: &str) -> ZResult<Vec<Token>> {
                 }
                 let text: String = chars[start..i].iter().collect();
                 let v = text.parse::<f64>().map_err(|_| {
-                    Status::invalid_argument(format!("invalid numeric literal in expression: '{}'", text))
+                    Status::invalid_argument(format!(
+                        "invalid numeric literal in expression: '{}'",
+                        text
+                    ))
                 })?;
                 out.push(Token::Number(v));
             }
@@ -149,7 +152,10 @@ impl Parser {
     }
 
     fn parse_expr(&mut self, min_bp: u8) -> ZResult<Expr> {
-        let mut lhs = match self.next().ok_or_else(|| Status::invalid_argument("empty expression"))? {
+        let mut lhs = match self
+            .next()
+            .ok_or_else(|| Status::invalid_argument("empty expression"))?
+        {
             Token::Number(v) => Expr::Number(v),
             Token::Ident(s) => Expr::Column(s),
             Token::Plus => {
@@ -178,7 +184,12 @@ impl Parser {
 
         loop {
             #[derive(Clone, Copy)]
-            enum OpKind { Add, Sub, Mul, Div }
+            enum OpKind {
+                Add,
+                Sub,
+                Mul,
+                Div,
+            }
 
             let op = match self.peek() {
                 Some(Token::Plus) => (1u8, 2u8, OpKind::Add),
@@ -210,7 +221,9 @@ pub fn parse_expression(s: &str) -> ZResult<Expr> {
     let mut p = Parser::new(toks);
     let e = p.parse_expr(0)?;
     if p.peek().is_some() {
-        return Err(Status::invalid_argument("unexpected trailing tokens in expression"));
+        return Err(Status::invalid_argument(
+            "unexpected trailing tokens in expression",
+        ));
     }
     Ok(e)
 }
@@ -228,12 +241,19 @@ pub enum BoundExpr {
 
 pub fn bind_expression(expr: &Expr, batch: &RecordBatch) -> ZResult<BoundExpr> {
     let schema = batch.schema();
-    fn bind_inner(expr: &Expr, schema: &arrow::datatypes::Schema, batch: &RecordBatch) -> ZResult<BoundExpr> {
+    fn bind_inner(
+        expr: &Expr,
+        schema: &arrow::datatypes::Schema,
+        batch: &RecordBatch,
+    ) -> ZResult<BoundExpr> {
         Ok(match expr {
             Expr::Number(v) => BoundExpr::Number(*v),
             Expr::Column(name) => {
                 let idx = schema.index_of(name).map_err(|_| {
-                    Status::invalid_argument(format!("expression references unknown column '{}'", name))
+                    Status::invalid_argument(format!(
+                        "expression references unknown column '{}'",
+                        name
+                    ))
                 })?;
                 let col = batch.column(idx);
                 let dtype = col.data_type().clone();
@@ -254,10 +274,22 @@ pub fn bind_expression(expr: &Expr, batch: &RecordBatch) -> ZResult<BoundExpr> {
                 BoundExpr::Column { index: idx, dtype }
             }
             Expr::Neg(a) => BoundExpr::Neg(Box::new(bind_inner(a, schema, batch)?)),
-            Expr::Add(a, b) => BoundExpr::Add(Box::new(bind_inner(a, schema, batch)?), Box::new(bind_inner(b, schema, batch)?)),
-            Expr::Sub(a, b) => BoundExpr::Sub(Box::new(bind_inner(a, schema, batch)?), Box::new(bind_inner(b, schema, batch)?)),
-            Expr::Mul(a, b) => BoundExpr::Mul(Box::new(bind_inner(a, schema, batch)?), Box::new(bind_inner(b, schema, batch)?)),
-            Expr::Div(a, b) => BoundExpr::Div(Box::new(bind_inner(a, schema, batch)?), Box::new(bind_inner(b, schema, batch)?)),
+            Expr::Add(a, b) => BoundExpr::Add(
+                Box::new(bind_inner(a, schema, batch)?),
+                Box::new(bind_inner(b, schema, batch)?),
+            ),
+            Expr::Sub(a, b) => BoundExpr::Sub(
+                Box::new(bind_inner(a, schema, batch)?),
+                Box::new(bind_inner(b, schema, batch)?),
+            ),
+            Expr::Mul(a, b) => BoundExpr::Mul(
+                Box::new(bind_inner(a, schema, batch)?),
+                Box::new(bind_inner(b, schema, batch)?),
+            ),
+            Expr::Div(a, b) => BoundExpr::Div(
+                Box::new(bind_inner(a, schema, batch)?),
+                Box::new(bind_inner(b, schema, batch)?),
+            ),
         })
     }
     bind_inner(expr, schema.as_ref(), batch)
@@ -268,12 +300,30 @@ fn numeric_value(col: &dyn Array, row: usize, dtype: &ArrowType) -> Option<f64> 
         return None;
     }
     match dtype {
-        ArrowType::Int32 => col.as_any().downcast_ref::<Int32Array>().map(|a| a.value(row) as f64),
-        ArrowType::Int64 => col.as_any().downcast_ref::<Int64Array>().map(|a| a.value(row) as f64),
-        ArrowType::UInt32 => col.as_any().downcast_ref::<UInt32Array>().map(|a| a.value(row) as f64),
-        ArrowType::UInt64 => col.as_any().downcast_ref::<UInt64Array>().map(|a| a.value(row) as f64),
-        ArrowType::Float32 => col.as_any().downcast_ref::<Float32Array>().map(|a| a.value(row) as f64),
-        ArrowType::Float64 => col.as_any().downcast_ref::<Float64Array>().map(|a| a.value(row)),
+        ArrowType::Int32 => col
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .map(|a| a.value(row) as f64),
+        ArrowType::Int64 => col
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .map(|a| a.value(row) as f64),
+        ArrowType::UInt32 => col
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .map(|a| a.value(row) as f64),
+        ArrowType::UInt64 => col
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .map(|a| a.value(row) as f64),
+        ArrowType::Float32 => col
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .map(|a| a.value(row) as f64),
+        ArrowType::Float64 => col
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .map(|a| a.value(row)),
         _ => None,
     }
 }
@@ -328,7 +378,10 @@ mod tests {
     #[test]
     fn test_parse_expression_rejects_leading_dot_number_like_reference() {
         let err = parse_expression(".5").unwrap_err();
-        assert!(err.message.contains("invalid character") || err.message.contains("invalid numeric literal"));
+        assert!(
+            err.message.contains("invalid character")
+                || err.message.contains("invalid numeric literal")
+        );
     }
 
     #[test]

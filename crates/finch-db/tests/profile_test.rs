@@ -5,12 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 fn temp_dir(name: &str) -> std::path::PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "finch_test_{}_{}_{}",
-        name,
-        std::process::id(),
-        n
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("finch_test_{}_{}_{}", name, std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -35,11 +31,7 @@ fn test_query_profiled_returns_timings_and_docs() {
     col.flush().unwrap();
 
     let (docs, prof) = col
-        .query_profiled(VectorQuery::new(
-            "emb",
-            vec![1.0f32, 0.0, 0.0, 0.0],
-            2,
-        ))
+        .query_profiled(VectorQuery::new("emb", vec![1.0f32, 0.0, 0.0, 0.0], 2))
         .unwrap();
     assert_eq!(docs.len(), 2);
     assert_eq!(docs[0].pk, "d0");
@@ -52,4 +44,3 @@ fn test_query_profiled_returns_timings_and_docs() {
     let (_docs, prof) = col.query_profiled(q).unwrap();
     assert!(prof.filter_only >= std::time::Duration::from_secs(0));
 }
-

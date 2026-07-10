@@ -25,10 +25,19 @@ pub mod neon {
         let chunks4 = n / 16;
         for i in 0..chunks4 {
             let base = i * 16;
-            let d0 = vsubq_f32(vld1q_f32(a_ptr.add(base)),      vld1q_f32(b_ptr.add(base)));
-            let d1 = vsubq_f32(vld1q_f32(a_ptr.add(base + 4)),  vld1q_f32(b_ptr.add(base + 4)));
-            let d2 = vsubq_f32(vld1q_f32(a_ptr.add(base + 8)),  vld1q_f32(b_ptr.add(base + 8)));
-            let d3 = vsubq_f32(vld1q_f32(a_ptr.add(base + 12)), vld1q_f32(b_ptr.add(base + 12)));
+            let d0 = vsubq_f32(vld1q_f32(a_ptr.add(base)), vld1q_f32(b_ptr.add(base)));
+            let d1 = vsubq_f32(
+                vld1q_f32(a_ptr.add(base + 4)),
+                vld1q_f32(b_ptr.add(base + 4)),
+            );
+            let d2 = vsubq_f32(
+                vld1q_f32(a_ptr.add(base + 8)),
+                vld1q_f32(b_ptr.add(base + 8)),
+            );
+            let d3 = vsubq_f32(
+                vld1q_f32(a_ptr.add(base + 12)),
+                vld1q_f32(b_ptr.add(base + 12)),
+            );
             sum0 = vfmaq_f32(sum0, d0, d0);
             sum1 = vfmaq_f32(sum1, d1, d1);
             sum2 = vfmaq_f32(sum2, d2, d2);
@@ -67,16 +76,32 @@ pub mod neon {
         let chunks4 = n / 16;
         for i in 0..chunks4 {
             let base = i * 16;
-            sum0 = vfmaq_f32(sum0, vld1q_f32(a_ptr.add(base)),      vld1q_f32(b_ptr.add(base)));
-            sum1 = vfmaq_f32(sum1, vld1q_f32(a_ptr.add(base + 4)),  vld1q_f32(b_ptr.add(base + 4)));
-            sum2 = vfmaq_f32(sum2, vld1q_f32(a_ptr.add(base + 8)),  vld1q_f32(b_ptr.add(base + 8)));
-            sum3 = vfmaq_f32(sum3, vld1q_f32(a_ptr.add(base + 12)), vld1q_f32(b_ptr.add(base + 12)));
+            sum0 = vfmaq_f32(sum0, vld1q_f32(a_ptr.add(base)), vld1q_f32(b_ptr.add(base)));
+            sum1 = vfmaq_f32(
+                sum1,
+                vld1q_f32(a_ptr.add(base + 4)),
+                vld1q_f32(b_ptr.add(base + 4)),
+            );
+            sum2 = vfmaq_f32(
+                sum2,
+                vld1q_f32(a_ptr.add(base + 8)),
+                vld1q_f32(b_ptr.add(base + 8)),
+            );
+            sum3 = vfmaq_f32(
+                sum3,
+                vld1q_f32(a_ptr.add(base + 12)),
+                vld1q_f32(b_ptr.add(base + 12)),
+            );
         }
 
         let mut acc = vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3));
         let chunks = n / 4;
         for i in (chunks4 * 4)..chunks {
-            acc = vfmaq_f32(acc, vld1q_f32(a_ptr.add(i * 4)), vld1q_f32(b_ptr.add(i * 4)));
+            acc = vfmaq_f32(
+                acc,
+                vld1q_f32(a_ptr.add(i * 4)),
+                vld1q_f32(b_ptr.add(i * 4)),
+            );
         }
 
         let mut result = vaddvq_f32(acc);
@@ -97,8 +122,8 @@ pub mod neon {
         let a_ptr = a.as_ptr();
         let b_ptr = b.as_ptr();
 
-        let mut vdot0   = vdupq_n_f32(0.0);
-        let mut vdot1   = vdupq_n_f32(0.0);
+        let mut vdot0 = vdupq_n_f32(0.0);
+        let mut vdot1 = vdupq_n_f32(0.0);
         let mut vnorm_a0 = vdupq_n_f32(0.0);
         let mut vnorm_a1 = vdupq_n_f32(0.0);
         let mut vnorm_b0 = vdupq_n_f32(0.0);
@@ -111,37 +136,41 @@ pub mod neon {
             let vb0 = vld1q_f32(b_ptr.add(base));
             let va1 = vld1q_f32(a_ptr.add(base + 4));
             let vb1 = vld1q_f32(b_ptr.add(base + 4));
-            vdot0    = vfmaq_f32(vdot0,    va0, vb0);
-            vdot1    = vfmaq_f32(vdot1,    va1, vb1);
+            vdot0 = vfmaq_f32(vdot0, va0, vb0);
+            vdot1 = vfmaq_f32(vdot1, va1, vb1);
             vnorm_a0 = vfmaq_f32(vnorm_a0, va0, va0);
             vnorm_a1 = vfmaq_f32(vnorm_a1, va1, va1);
             vnorm_b0 = vfmaq_f32(vnorm_b0, vb0, vb0);
             vnorm_b1 = vfmaq_f32(vnorm_b1, vb1, vb1);
         }
 
-        let mut vdot   = vaddq_f32(vdot0, vdot1);
+        let mut vdot = vaddq_f32(vdot0, vdot1);
         let mut vnorm_a = vaddq_f32(vnorm_a0, vnorm_a1);
         let mut vnorm_b = vaddq_f32(vnorm_b0, vnorm_b1);
         let chunks = n / 4;
         for i in (chunks2 * 2)..chunks {
             let va = vld1q_f32(a_ptr.add(i * 4));
             let vb = vld1q_f32(b_ptr.add(i * 4));
-            vdot    = vfmaq_f32(vdot,    va, vb);
+            vdot = vfmaq_f32(vdot, va, vb);
             vnorm_a = vfmaq_f32(vnorm_a, va, va);
             vnorm_b = vfmaq_f32(vnorm_b, vb, vb);
         }
 
-        let mut dot    = vaddvq_f32(vdot);
+        let mut dot = vaddvq_f32(vdot);
         let mut norm_a = vaddvq_f32(vnorm_a);
         let mut norm_b = vaddvq_f32(vnorm_b);
         for i in (chunks * 4)..n {
-            dot    += a[i] * b[i];
+            dot += a[i] * b[i];
             norm_a += a[i] * a[i];
             norm_b += b[i] * b[i];
         }
 
         let denom = (norm_a * norm_b).sqrt();
-        if denom < 1e-10 { 0.0 } else { 1.0 - (dot / denom) }
+        if denom < 1e-10 {
+            0.0
+        } else {
+            1.0 - (dot / denom)
+        }
     }
 
     /// Batch L2 distances with query vector hoisting.
@@ -150,7 +179,13 @@ pub mod neon {
     /// query memory traffic and interleaving two rows to hide load latency.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
-    pub unsafe fn l2_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+    pub unsafe fn l2_batch_f32(
+        matrix: &[f32],
+        query: &[f32],
+        m: usize,
+        dim: usize,
+        out: &mut [f32],
+    ) {
         let chunks = dim / 4;
         let q_ptr = query.as_ptr();
         let m_ptr = matrix.as_ptr();
@@ -188,7 +223,13 @@ pub mod neon {
     /// Batch inner product distances with query vector hoisting.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
-    pub unsafe fn ip_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+    pub unsafe fn ip_batch_f32(
+        matrix: &[f32],
+        query: &[f32],
+        m: usize,
+        dim: usize,
+        out: &mut [f32],
+    ) {
         let chunks = dim / 4;
         let q_ptr = query.as_ptr();
         let m_ptr = matrix.as_ptr();
@@ -294,7 +335,7 @@ pub mod neon {
                 r2 += d2 * d2;
                 r3 += d3 * d3;
             }
-            out[g * 4]     = r0;
+            out[g * 4] = r0;
             out[g * 4 + 1] = r1;
             out[g * 4 + 2] = r2;
             out[g * 4 + 3] = r3;
@@ -361,7 +402,7 @@ pub mod neon {
                 r2 += *p2.add(j) * qv;
                 r3 += *p3.add(j) * qv;
             }
-            out[g * 4]     = r0;
+            out[g * 4] = r0;
             out[g * 4 + 1] = r1;
             out[g * 4 + 2] = r2;
             out[g * 4 + 3] = r3;

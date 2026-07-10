@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 pub enum ManifestCodecError {
     #[error("protobuf encode error: {0}")]
     ProtobufEncode(String),
-    #[error("protobuf decode failed ({protobuf_error}) and legacy JSON decode failed ({json_error})")]
+    #[error(
+        "protobuf decode failed ({protobuf_error}) and legacy JSON decode failed ({json_error})"
+    )]
     DecodeBoth {
         protobuf_error: String,
         json_error: String,
@@ -157,7 +159,10 @@ fn to_pb_base(metric: u32, quantize: u32) -> pb::BaseIndexParams {
 
 fn from_pb_base(base: Option<pb::BaseIndexParams>) -> (u32, u32) {
     match base {
-        Some(b) => (i32_to_u32_nonneg(b.metric_type), i32_to_u32_nonneg(b.quantize_type)),
+        Some(b) => (
+            i32_to_u32_nonneg(b.metric_type),
+            i32_to_u32_nonneg(b.quantize_type),
+        ),
         None => (0, 0),
     }
 }
@@ -706,8 +711,8 @@ mod tests {
     }
 
     #[test]
-    fn protobuf_encode_injects_scalar_block_when_persisted_stats_present_even_if_min_doc_id_is_zero()
-    {
+    fn protobuf_encode_injects_scalar_block_when_persisted_stats_present_even_if_min_doc_id_is_zero(
+    ) {
         let manifest = Manifest {
             version: 1,
             schema: None,
@@ -771,7 +776,11 @@ mod tests {
         let data = manifest.encode().expect("protobuf encode should work");
         let decoded = Manifest::decode(&data).expect("protobuf decode should work");
         let schema = decoded.schema.expect("schema should exist");
-        let field = schema.fields.into_iter().next().expect("field should exist");
+        let field = schema
+            .fields
+            .into_iter()
+            .next()
+            .expect("field should exist");
         let Some(FieldIndexParams::Hnsw(p)) = field.index_params else {
             panic!("expected HNSW index params");
         };

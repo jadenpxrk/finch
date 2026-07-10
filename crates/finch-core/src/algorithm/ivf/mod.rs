@@ -1,17 +1,18 @@
 //! IVF (Inverted File) dense vector index
 
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
-use finch_types::{IndexParams, IvfIndexParams, QuantizeType, Status, ZResult};
+use super::cluster::KmeansCluster;
+use super::flat::{
+    segment_array_f32, segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes,
+    StorageReader, StorageWriter,
+};
+use super::{doc_filter_allows, DocFilter, TopkHeap};
 use crate::metric::{make_metric, Metric};
 use crate::quantizer::{
-    bytes_per_vector,
-    distance_to_quantized_with_query_sq_norm,
-    quantize_append,
+    bytes_per_vector, distance_to_quantized_with_query_sq_norm, quantize_append,
     quantize_type_from_u32,
 };
-use super::cluster::KmeansCluster;
-use super::{doc_filter_allows, DocFilter, TopkHeap};
-use super::flat::{segment_array_f32, segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes, StorageReader, StorageWriter};
+use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use finch_types::{IndexParams, IvfIndexParams, QuantizeType, Status, ZResult};
 use std::io::Cursor;
 
 const SEG_CENTROIDS: &str = "IVF_CENTROIDS";
@@ -48,12 +49,16 @@ impl IvfBuilder {
 
     pub fn add_batch(&mut self, keys: &[u64], vectors: &[&[f32]]) -> ZResult<()> {
         if keys.len() != vectors.len() {
-            return Err(Status::invalid_argument("keys and vectors must have same length"));
+            return Err(Status::invalid_argument(
+                "keys and vectors must have same length",
+            ));
         }
         for (&key, &vec) in keys.iter().zip(vectors.iter()) {
             if vec.len() != self.dim {
                 return Err(Status::invalid_argument(format!(
-                    "dim mismatch: expected {}, got {}", self.dim, vec.len()
+                    "dim mismatch: expected {}, got {}",
+                    self.dim,
+                    vec.len()
                 )));
             }
             self.keys.push(key);
@@ -73,7 +78,9 @@ impl IvfBuilder {
     }
 
     pub fn dump(&self, storage: &mut dyn StorageWriter) -> ZResult<()> {
-        let cluster = self.cluster.as_ref()
+        let cluster = self
+            .cluster
+            .as_ref()
             .ok_or_else(|| Status::internal("IVF index not trained; call train() first"))?;
 
         let n_list = cluster.n_list;
@@ -155,9 +162,8 @@ impl IvfBuilder {
                 for j in 0..l1_n_list {
                     if j < inner_cluster.n_list {
                         let c = inner_cluster.centroid(j);
-                        let bytes: &[u8] = unsafe {
-                            std::slice::from_raw_parts(c.as_ptr() as *const u8, dim * 4)
-                        };
+                        let bytes: &[u8] =
+                            unsafe { std::slice::from_raw_parts(c.as_ptr() as *const u8, dim * 4) };
                         l1_centroids_buf.extend_from_slice(bytes);
                     } else {
                         for _ in 0..dim {
@@ -267,10 +273,12 @@ impl IvfBuilder {
         meta.write_u64::<LittleEndian>(n as u64).unwrap();
         meta.write_u64::<LittleEndian>(dim as u64).unwrap();
         meta.write_u64::<LittleEndian>(n_list as u64).unwrap();
-        meta.write_u32::<LittleEndian>(self.params.metric as u32).unwrap();
+        meta.write_u32::<LittleEndian>(self.params.metric as u32)
+            .unwrap();
         meta.extend_from_slice(&off_buf);
         meta.write_u8(self.params.use_soar as u8).unwrap();
-        meta.write_u32::<LittleEndian>(self.params.quantize as u32).unwrap();
+        meta.write_u32::<LittleEndian>(self.params.quantize as u32)
+            .unwrap();
         meta.write_u32::<LittleEndian>(vec_bytes as u32).unwrap();
         meta.write_u8(has_l1 as u8).unwrap();
         if has_l1 {
@@ -298,7 +306,7 @@ struct IvfList {
 }
 
 pub struct IvfSearcher {
-    centroids: SegmentArray<f32>,  // flat: n_list × dim
+    centroids: SegmentArray<f32>, // flat: n_list × dim
     n_list: usize,
     dim: usize,
     keys: SegmentArray<u64>,
@@ -315,7 +323,11 @@ pub struct IvfSearcher {
 
 enum IvfVectorStorage {
     F32(SegmentArray<f32>),
-    Quantized { bytes: SegmentBytes, quantize: QuantizeType, stride: usize },
+    Quantized {
+        bytes: SegmentBytes,
+        quantize: QuantizeType,
+        stride: usize,
+    },
 }
 
 impl IvfSearcher {
@@ -326,15 +338,26 @@ impl IvfSearcher {
         let has_remaining = |cur: &Cursor<&[u8]>, bytes: usize| {
             meta_len.saturating_sub(cur.position() as usize) >= bytes
         };
-        let n = cur.read_u64::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
-        let dim = cur.read_u64::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
-        let n_list = cur.read_u64::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
-        let _metric_raw = cur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))?;
+        let n = cur
+            .read_u64::<LittleEndian>()
+            .map_err(|e| Status::io_error(e.to_string()))? as usize;
+        let dim = cur
+            .read_u64::<LittleEndian>()
+            .map_err(|e| Status::io_error(e.to_string()))? as usize;
+        let n_list = cur
+            .read_u64::<LittleEndian>()
+            .map_err(|e| Status::io_error(e.to_string()))? as usize;
+        let _metric_raw = cur
+            .read_u32::<LittleEndian>()
+            .map_err(|e| Status::io_error(e.to_string()))?;
 
         // Read list offsets (n_list + 1 entries)
         let mut offsets: Vec<u64> = Vec::with_capacity(n_list + 1);
         for _ in 0..=(n_list) {
-            offsets.push(cur.read_u64::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))?);
+            offsets.push(
+                cur.read_u64::<LittleEndian>()
+                    .map_err(|e| Status::io_error(e.to_string()))?,
+            );
         }
 
         // Optional footer (backward compatible)
@@ -344,13 +367,16 @@ impl IvfSearcher {
             false
         };
         let quantize = if has_remaining(&cur, 4) {
-            let raw = cur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))?;
+            let raw = cur
+                .read_u32::<LittleEndian>()
+                .map_err(|e| Status::io_error(e.to_string()))?;
             quantize_type_from_u32(raw)
         } else {
             QuantizeType::Undefined
         };
         let vec_bytes = if has_remaining(&cur, 4) {
-            cur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize
+            cur.read_u32::<LittleEndian>()
+                .map_err(|e| Status::io_error(e.to_string()))? as usize
         } else {
             bytes_per_vector(QuantizeType::Undefined, dim)
         };
@@ -364,28 +390,39 @@ impl IvfSearcher {
             if !has_remaining(&cur, 8) {
                 return Err(Status::io_error("IVF meta missing l1_n_list"));
             }
-            cur.read_u64::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize
+            cur.read_u64::<LittleEndian>()
+                .map_err(|e| Status::io_error(e.to_string()))? as usize
         } else {
             0
         };
 
         if use_soar != params.use_soar {
-            return Err(Status::invalid_argument("IVF use_soar mismatch between index and params"));
+            return Err(Status::invalid_argument(
+                "IVF use_soar mismatch between index and params",
+            ));
         }
         if quantize != params.quantize {
-            return Err(Status::invalid_argument("IVF quantize mismatch between index and params"));
+            return Err(Status::invalid_argument(
+                "IVF quantize mismatch between index and params",
+            ));
         }
 
         let expected_l1 = matches!(params.l1_index.as_deref(), Some(IndexParams::Ivf(_)));
         if has_l1 != expected_l1 {
-            return Err(Status::invalid_argument("IVF l1_index mismatch between index and params"));
+            return Err(Status::invalid_argument(
+                "IVF l1_index mismatch between index and params",
+            ));
         }
         if has_l1 {
             let Some(IndexParams::Ivf(inner)) = params.l1_index.as_deref() else {
-                return Err(Status::invalid_argument("IVF l1_index must be IVF when present"));
+                return Err(Status::invalid_argument(
+                    "IVF l1_index must be IVF when present",
+                ));
             };
             if inner.n_list.max(1) != l1_n_list {
-                return Err(Status::invalid_argument("IVF l1_n_list mismatch between index and params"));
+                return Err(Status::invalid_argument(
+                    "IVF l1_n_list mismatch between index and params",
+                ));
             }
         }
 
@@ -429,7 +466,11 @@ impl IvfSearcher {
             if vec_data.as_slice().len() != expected {
                 return Err(Status::io_error("IVF quantized vector length mismatch"));
             }
-            IvfVectorStorage::Quantized { bytes: vec_data, quantize, stride: vec_bytes }
+            IvfVectorStorage::Quantized {
+                bytes: vec_data,
+                quantize,
+                stride: vec_bytes,
+            }
         };
 
         Ok(IvfSearcher {
@@ -465,9 +506,14 @@ impl IvfSearcher {
         match &self.vectors {
             IvfVectorStorage::F32(vectors) => {
                 let start = i * self.dim;
-                self.metric.distance(query, &vectors.as_slice()[start..start + self.dim])
+                self.metric
+                    .distance(query, &vectors.as_slice()[start..start + self.dim])
             }
-            IvfVectorStorage::Quantized { bytes, quantize, stride } => {
+            IvfVectorStorage::Quantized {
+                bytes,
+                quantize,
+                stride,
+            } => {
                 let mt = self.metric.metric_type();
                 let off = i * (*stride);
                 distance_to_quantized_with_query_sq_norm(
@@ -495,7 +541,9 @@ impl IvfSearcher {
         // Partition so the smallest k elements are in the first k positions (unordered),
         // then sort that prefix for stable probe ordering.
         let nth = k - 1;
-        dists.select_nth_unstable_by(nth, |a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        dists.select_nth_unstable_by(nth, |a, b| {
+            a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+        });
         dists.truncate(k);
         dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         dists.into_iter().map(|(i, _)| i).collect()
@@ -518,12 +566,17 @@ impl IvfSearcher {
     ) -> ZResult<Vec<(u64, f32)>> {
         if query.len() != self.dim {
             return Err(Status::invalid_argument(format!(
-                "query dim {} != index dim {}", query.len(), self.dim
+                "query dim {} != index dim {}",
+                query.len(),
+                self.dim
             )));
         }
 
         let mt = self.metric.metric_type();
-        let q2 = if matches!(mt, finch_types::MetricType::Cosine | finch_types::MetricType::MipsL2) {
+        let q2 = if matches!(
+            mt,
+            finch_types::MetricType::Cosine | finch_types::MetricType::MipsL2
+        ) {
             query.iter().take(self.dim).map(|v| v * v).sum::<f32>()
         } else {
             0.0
@@ -564,7 +617,9 @@ impl IvfSearcher {
                     }
                     for (node_idx, &key) in keys.iter().enumerate().take(end).skip(start) {
                         let allowed = doc_filter_allows(filter, key)?;
-                        if !allowed { continue; }
+                        if !allowed {
+                            continue;
+                        }
                         let d = self.distance_to_vector(query, q2, node_idx);
                         heap.push(d, key);
                     }
@@ -572,7 +627,9 @@ impl IvfSearcher {
             } else if self.use_soar {
                 for (node_idx, &key) in keys.iter().enumerate().take(list.end).skip(list.start) {
                     let allowed = doc_filter_allows(filter, key)?;
-                    if !allowed { continue; }
+                    if !allowed {
+                        continue;
+                    }
                     let d = self.distance_to_vector(query, q2, node_idx);
                     heap.push(d, key);
                 }
@@ -584,7 +641,9 @@ impl IvfSearcher {
                 for &node_idx in &ld[list.start..list.end] {
                     let key = keys[node_idx as usize];
                     let allowed = doc_filter_allows(filter, key)?;
-                    if !allowed { continue; }
+                    if !allowed {
+                        continue;
+                    }
                     let d = self.distance_to_vector(query, q2, node_idx as usize);
                     heap.push(d, key);
                 }
@@ -605,9 +664,9 @@ impl IvfSearcher {
 
 #[cfg(test)]
 mod tests {
+    use super::super::flat::MemoryStorage;
     use super::*;
     use finch_types::{MetricType, QuantizeType};
-    use super::super::flat::MemoryStorage;
 
     #[test]
     fn test_topk_by_distance_matches_full_sort() {
@@ -628,7 +687,14 @@ mod tests {
 
     #[test]
     fn test_ivf_build_search() {
-        let params = IvfIndexParams { n_list: 2, n_iters: 5, use_soar: false, l1_index: None, metric: MetricType::L2, quantize: finch_types::QuantizeType::Undefined };
+        let params = IvfIndexParams {
+            n_list: 2,
+            n_iters: 5,
+            use_soar: false,
+            l1_index: None,
+            metric: MetricType::L2,
+            quantize: finch_types::QuantizeType::Undefined,
+        };
         let dim = 4;
         let mut builder = IvfBuilder::new(dim, params.clone());
 

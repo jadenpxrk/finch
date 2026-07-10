@@ -1,14 +1,16 @@
 use finch_memory::{
-    build_context, build_query_state_context_with_entities, evaluate_retrieval_baseline,
-    evaluate_span_hits_with_admission, ingest_episode, ActorKind, BaselineDelta, ChunkOptions,
-    ClaimKind, ClaimPolarity, CompiledMemoryContext, ContextOptions, CorrectionAuthority,
-    CorrectionInput, CorrectionOperation, EpisodeInput, ManualClaimInput, MemoryScope,
-    MemoryStatus, MemoryStore, RetrievalMetrics, RuleAction, SourceKind, SpanSearchHit, Visibility,
+    build_answer_ready_state_context, build_context, evaluate_retrieval_baseline,
+    evaluate_span_hits_with_admission, ingest_episode, ActorKind, AnswerSupportContract,
+    AnswerSupportState, BaselineDelta, CanonicalSlotRecord, ChunkOptions, ClaimKind, ClaimPolarity,
+    CompiledMemoryContext, ContextOptions, CorrectionAuthority, CorrectionInput,
+    CorrectionOperation, EntityInput, EntityRecord, EpisodeInput, ManualClaimInput, MemoryScope,
+    MemoryStatus, MemoryStore, RetrievalMetrics, RuleAction, RuleRecord, SourceKind, SpanSearchHit,
+    StateMutationBatch, StateRecord, Visibility,
 };
 use finch_types::{CollectionOptions, Status, ZResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +20,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const READER_PROMPT_VERSION: &str = "reader-v2-evidence-notes";
 const JUDGE_PROMPT_VERSION: &str = "judge-v1";
 const RERANK_PROMPT_VERSION: &str = "rerank-v1";
-const EXTRACTOR_PROMPT_VERSION: &str = "extractor-v1";
+const EXTRACTOR_PROMPT_VERSION: &str = "extractor-v13-canonical-rule-binding";
+const STATE_SELECTOR_PROMPT_VERSION: &str = "state-selector-v2-semantic-graph";
 const MAX_RULE_MATERIALIZATION_HOPS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,17 +67,21 @@ pub struct BenchmarkRunConfig {
     pub write_policy: String,
     pub rerank_command: Option<String>,
     pub rerank_cache_dir: Option<PathBuf>,
+    pub state_selector_command: Option<String>,
     pub extractor_command: Option<String>,
     pub extractor_cache_dir: Option<PathBuf>,
     pub limit: Option<usize>,
 }
 
+#[derive(Default)]
 struct IngestCaseOutput {
     span_ids_by_event_id: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct ExtractorResponse {
+    #[serde(default)]
+    entities: Vec<ExtractorEntity>,
     #[serde(default)]
     claims: Vec<ExtractorClaim>,
     #[serde(default)]
@@ -83,18 +90,40 @@ struct ExtractorResponse {
     corrections: Vec<ExtractorCorrection>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct StateSelectorResponse {
+    #[serde(default)]
+    selected_slot_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ExtractorEntity {
+    id: Option<String>,
+    entity_type: String,
+    canonical_name: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
+    source_event_ids: Vec<String>,
+    confidence: Option<f32>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ExtractorClaim {
     id: Option<String>,
     text: String,
+    activation: Option<String>,
     subject: Option<String>,
     predicate: Option<String>,
+    slot_id: Option<String>,
     object_value: Option<String>,
     claim_kind: Option<String>,
     polarity: Option<String>,
     derived: Option<bool>,
     #[serde(default)]
     source_event_ids: Vec<String>,
+    #[serde(default)]
+    source_rule_ids: Vec<String>,
     valid_from_ms: Option<i64>,
     valid_to_ms: Option<i64>,
     confidence: Option<f32>,
@@ -109,6 +138,12 @@ struct ExtractorCorrection {
     #[serde(default)]
     target_ids: Vec<String>,
     target_selector: Option<String>,
+    target_subject: Option<String>,
+    target_predicate: Option<String>,
+    target_slot_id: Option<String>,
+    new_value: Option<String>,
+    #[serde(default)]
+    source_event_ids: Vec<String>,
     effective_at_ms: Option<i64>,
     reason: Option<String>,
 }
@@ -116,10 +151,14 @@ struct ExtractorCorrection {
 #[derive(Debug, Clone, Deserialize)]
 struct ExtractorRule {
     id: Option<String>,
+    trigger_claim_id: Option<String>,
     trigger_subject: String,
     trigger_predicate: String,
+    trigger_slot_id: Option<String>,
     target_subject: String,
     target_predicate: String,
+    target_slot_id: Option<String>,
+    target_claim_id: Option<String>,
     target_match: Option<String>,
     action: Option<String>,
     value_template: Option<String>,
@@ -172,6 +211,8 @@ fn default_correction_target_type() -> String {
 pub struct BenchCase {
     pub benchmark: String,
     pub case_id: String,
+    pub memory_stream_id: String,
+    pub checkpoint_sequence: usize,
     pub task_type: String,
     pub question: String,
     pub answer: Option<String>,
@@ -228,6 +269,8 @@ pub struct BenchPackedContextRow {
     pub question: String,
     pub question_time_ms: Option<i64>,
     pub context: CompiledMemoryContext,
+    #[serde(default)]
+    pub support: AnswerSupportContract,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +296,8 @@ pub struct BenchReaderOutputRow {
     pub invalid_citations: Vec<String>,
     pub citation_id_valid_rate: f32,
     pub confidence: Option<String>,
+    #[serde(default)]
+    pub support: AnswerSupportContract,
     pub raw_response: Value,
 }
 

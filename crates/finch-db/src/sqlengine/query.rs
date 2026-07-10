@@ -71,10 +71,9 @@ mod tests {
 
     #[test]
     fn test_split_vector_condition_produces_scalar_filter_string_parseable_by_filter_parser() {
-        let s = SqlSelect::parse(
-            "SELECT id FROM tbl WHERE label = 'x' AND emb = [1,2] AND age >= 18",
-        )
-        .unwrap();
+        let s =
+            SqlSelect::parse("SELECT id FROM tbl WHERE label = 'x' AND emb = [1,2] AND age >= 18")
+                .unwrap();
         let (_vector, scalar) = s
             .where_expr
             .expect("where expr")

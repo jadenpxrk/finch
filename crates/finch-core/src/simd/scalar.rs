@@ -49,7 +49,10 @@ pub fn cosine_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
 
 /// Scalar Hamming distance (popcount of XOR)
 pub fn hamming_u8_scalar(a: &[u8], b: &[u8]) -> u32 {
-    a.iter().zip(b.iter()).map(|(x, y)| (x ^ y).count_ones()).sum()
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x ^ y).count_ones())
+        .sum()
 }
 
 /// Scalar batch L2 (row-major matrix)
@@ -71,7 +74,13 @@ pub fn ip_batch_f32_scalar(matrix: &[f32], query: &[f32], m: usize, dim: usize, 
 /// Scalar batch cosine distance (row-major matrix).
 ///
 /// Precomputes `||query||²` once and reuses across all rows.
-pub fn cosine_batch_f32_scalar(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+pub fn cosine_batch_f32_scalar(
+    matrix: &[f32],
+    query: &[f32],
+    m: usize,
+    dim: usize,
+    out: &mut [f32],
+) {
     let mut norm_b = 0.0f32;
     for &q in query.iter().take(dim) {
         norm_b += q * q;
@@ -85,12 +94,22 @@ pub fn cosine_batch_f32_scalar(matrix: &[f32], query: &[f32], m: usize, dim: usi
             norm_a += x * x;
         }
         let denom = (norm_a * norm_b).sqrt();
-        out[i] = if denom < 1e-10 { 0.0 } else { 1.0 - (dot / denom) };
+        out[i] = if denom < 1e-10 {
+            0.0
+        } else {
+            1.0 - (dot / denom)
+        };
     }
 }
 
 /// Scalar batch MIPS-L2 (row-major matrix).
-pub fn mips_l2_batch_f32_scalar(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+pub fn mips_l2_batch_f32_scalar(
+    matrix: &[f32],
+    query: &[f32],
+    m: usize,
+    dim: usize,
+    out: &mut [f32],
+) {
     let mut v2 = 0.0f32;
     for &q in query.iter().take(dim) {
         v2 += q * q;
@@ -116,7 +135,12 @@ pub fn mips_l2_batch_f32_scalar(matrix: &[f32], query: &[f32], m: usize, dim: us
 ///
 /// # Safety
 /// Each `ptrs[i]` must point to at least `dim` readable f32s.
-pub unsafe fn l2_scatter_f32_scalar(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
+pub unsafe fn l2_scatter_f32_scalar(
+    ptrs: &[*const f32],
+    query: &[f32],
+    dim: usize,
+    out: &mut [f32],
+) {
     for (i, &p) in ptrs.iter().enumerate() {
         let vec = std::slice::from_raw_parts(p, dim);
         out[i] = l2_f32_scalar(vec, query);
@@ -127,7 +151,12 @@ pub unsafe fn l2_scatter_f32_scalar(ptrs: &[*const f32], query: &[f32], dim: usi
 ///
 /// # Safety
 /// Each `ptrs[i]` must point to at least `dim` readable f32s.
-pub unsafe fn ip_scatter_f32_scalar(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
+pub unsafe fn ip_scatter_f32_scalar(
+    ptrs: &[*const f32],
+    query: &[f32],
+    dim: usize,
+    out: &mut [f32],
+) {
     for (i, &p) in ptrs.iter().enumerate() {
         let vec = std::slice::from_raw_parts(p, dim);
         out[i] = ip_f32_scalar(vec, query);

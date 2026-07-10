@@ -43,8 +43,7 @@ pub(crate) fn normalize_vector_fields_for_write(schema: &CollectionSchema, doc: 
                     doc.fields.insert(field.name.clone(), Value::VecF32(out));
                 }
                 Value::VecF32(items) => {
-                    let out: Vec<f32> =
-                        items.into_iter().map(truncate_saturating_i8_f32).collect();
+                    let out: Vec<f32> = items.into_iter().map(truncate_saturating_i8_f32).collect();
                     doc.fields.insert(field.name.clone(), Value::VecF32(out));
                 }
                 other => {
@@ -71,8 +70,7 @@ pub(crate) fn normalize_vector_fields_for_write(schema: &CollectionSchema, doc: 
                     doc.fields.insert(field.name.clone(), Value::VecF32(out));
                 }
                 Value::VecF32(items) => {
-                    let out: Vec<f32> =
-                        items.into_iter().map(truncate_saturating_i8_f32).collect();
+                    let out: Vec<f32> = items.into_iter().map(truncate_saturating_i8_f32).collect();
                     doc.fields.insert(field.name.clone(), Value::VecF32(out));
                 }
                 other => {
@@ -136,9 +134,9 @@ pub(crate) fn normalize_binary_fields_for_write(schema: &CollectionSchema, doc: 
                     continue;
                 };
                 if let Value::ArrayString(items) = v {
-                    let out: Vec<Vec<u8>> =
-                        items.into_iter().map(|s| s.into_bytes()).collect();
-                    doc.fields.insert(field.name.clone(), Value::ArrayBinary(out));
+                    let out: Vec<Vec<u8>> = items.into_iter().map(|s| s.into_bytes()).collect();
+                    doc.fields
+                        .insert(field.name.clone(), Value::ArrayBinary(out));
                 }
             }
             _ => {}

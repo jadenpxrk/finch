@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use crate::schema::CollectionSchema;
+use crate::status::{Status, ZResult};
+use crate::types::DataType;
+use crate::types::Operator;
 use half::f16;
 use serde::{Deserialize, Serialize};
-use crate::types::Operator;
-use crate::status::{Status, ZResult};
-use crate::schema::CollectionSchema;
-use crate::types::DataType;
+use std::collections::HashMap;
 
 /// A polymorphic value for document fields
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -208,7 +208,10 @@ fn is_valid_doc_pk(pk: &str) -> bool {
     }
     b.iter().all(|&c| {
         c.is_ascii_alphanumeric()
-            || matches!(c, b'_' | b'!' | b'@' | b'#' | b'$' | b'%' | b'+' | b'=' | b'.' | b'-')
+            || matches!(
+                c,
+                b'_' | b'!' | b'@' | b'#' | b'$' | b'%' | b'+' | b'=' | b'.' | b'-'
+            )
     })
 }
 
@@ -235,22 +238,20 @@ fn value_matches_data_type(v: &Value, dt: DataType) -> bool {
         D::VectorBinary32 => matches!(v, Value::VecU32(_)),
         D::VectorBinary64 => matches!(v, Value::VecU64(_)),
         // Other vector dtypes are currently treated as f32 at the API boundary.
-        D::VectorBool
-        | D::VectorInt32
-        | D::VectorInt64
-        | D::VectorUint32
-        | D::VectorUint64 => matches!(v, Value::VecF32(_)),
+        D::VectorBool | D::VectorInt32 | D::VectorInt64 | D::VectorUint32 | D::VectorUint64 => {
+            matches!(v, Value::VecF32(_))
+        }
         // Sparse vectors: accept either fp32 or fp16 payloads.
-        D::SparseFp32 | D::SparseFp16 => matches!(v, Value::SparseF32 { .. } | Value::SparseF16 { .. }),
+        D::SparseFp32 | D::SparseFp16 => {
+            matches!(v, Value::SparseF32 { .. } | Value::SparseF16 { .. })
+        }
         // Arrays (best-effort)
         D::ArrayInt32 => matches!(v, Value::ArrayI32(_)),
         D::ArrayInt64 => matches!(v, Value::ArrayI64(_)),
         D::ArrayUint32 => match v {
             Value::ArrayU32(_) => true,
             Value::ArrayI32(items) => items.iter().all(|&x| x >= 0),
-            Value::ArrayI64(items) => items
-                .iter()
-                .all(|&x| x >= 0 && x <= u32::MAX as i64),
+            Value::ArrayI64(items) => items.iter().all(|&x| x >= 0 && x <= u32::MAX as i64),
             _ => false,
         },
         D::ArrayUint64 => match v {
@@ -311,7 +312,8 @@ impl Doc {
             Some(v) => v.as_f32().map(Some).ok_or_else(|| {
                 Status::invalid_argument(format!(
                     "field '{}' is not numeric (got {})",
-                    field, v.type_name()
+                    field,
+                    v.type_name()
                 ))
             }),
         }
@@ -339,7 +341,9 @@ impl Doc {
 
     pub fn validate(&self, schema: &CollectionSchema, is_update: bool) -> ZResult<()> {
         if self.pk.is_empty() {
-            return Err(Status::invalid_argument("doc validate failed: doc_id is not set"));
+            return Err(Status::invalid_argument(
+                "doc validate failed: doc_id is not set",
+            ));
         }
         if !is_valid_doc_pk(&self.pk) {
             return Err(Status::invalid_argument(format!(
@@ -401,11 +405,15 @@ impl Doc {
                     Value::VecU32(v) => v.len(),
                     Value::VecU64(v) => v.len(),
                     _ => {
-                        return Err(Status::invalid_argument("doc validate failed: dimension is invalid"));
+                        return Err(Status::invalid_argument(
+                            "doc validate failed: dimension is invalid",
+                        ));
                     }
                 };
                 if dim == 0 || value_dim != dim {
-                    return Err(Status::invalid_argument("doc validate failed: dimension is invalid"));
+                    return Err(Status::invalid_argument(
+                        "doc validate failed: dimension is invalid",
+                    ));
                 }
 
                 if field_schema.data_type == DataType::VectorInt4 {
@@ -413,11 +421,15 @@ impl Doc {
                     // keep the range constraint [-8, 7].
                     let ok = match value {
                         Value::VecI8(items) => items.iter().all(|&x| (-8..=7).contains(&x)),
-                        Value::VecF32(items) => items.iter().all(|&x| x.is_finite() && (-8.0..=7.0).contains(&x)),
+                        Value::VecF32(items) => items
+                            .iter()
+                            .all(|&x| x.is_finite() && (-8.0..=7.0).contains(&x)),
                         _ => false,
                     };
                     if !ok {
-                        return Err(Status::invalid_argument("doc validate failed: int4 vector contains out-of-range values"));
+                        return Err(Status::invalid_argument(
+                            "doc validate failed: int4 vector contains out-of-range values",
+                        ));
                     }
                 }
             }
@@ -425,16 +437,22 @@ impl Doc {
                 match value {
                     Value::SparseF32 { indices, values } => {
                         if indices.len() != values.len() {
-                            return Err(Status::invalid_argument("doc validate failed: invalid sparse vector encoding"));
+                            return Err(Status::invalid_argument(
+                                "doc validate failed: invalid sparse vector encoding",
+                            ));
                         }
                     }
                     Value::SparseF16 { indices, values } => {
                         if indices.len() != values.len() {
-                            return Err(Status::invalid_argument("doc validate failed: invalid sparse vector encoding"));
+                            return Err(Status::invalid_argument(
+                                "doc validate failed: invalid sparse vector encoding",
+                            ));
                         }
                     }
                     _ => {
-                        return Err(Status::invalid_argument("doc validate failed: invalid sparse vector encoding"));
+                        return Err(Status::invalid_argument(
+                            "doc validate failed: invalid sparse vector encoding",
+                        ));
                     }
                 }
             }
@@ -445,29 +463,133 @@ impl Doc {
 }
 
 /// Conversion helpers for common Rust types → Value
-impl From<bool> for Value { fn from(v: bool) -> Self { Value::Bool(v) } }
-impl From<i8> for Value { fn from(v: i8) -> Self { Value::I8(v) } }
-impl From<i16> for Value { fn from(v: i16) -> Self { Value::I16(v) } }
-impl From<i32> for Value { fn from(v: i32) -> Self { Value::I32(v) } }
-impl From<i64> for Value { fn from(v: i64) -> Self { Value::I64(v) } }
-impl From<u8> for Value { fn from(v: u8) -> Self { Value::U8(v) } }
-impl From<u16> for Value { fn from(v: u16) -> Self { Value::U16(v) } }
-impl From<u32> for Value { fn from(v: u32) -> Self { Value::U32(v) } }
-impl From<u64> for Value { fn from(v: u64) -> Self { Value::U64(v) } }
-impl From<f16> for Value { fn from(v: f16) -> Self { Value::F16(v) } }
-impl From<f32> for Value { fn from(v: f32) -> Self { Value::F32(v) } }
-impl From<f64> for Value { fn from(v: f64) -> Self { Value::F64(v) } }
-impl From<String> for Value { fn from(v: String) -> Self { Value::String(v) } }
-impl From<&str> for Value { fn from(v: &str) -> Self { Value::String(v.to_string()) } }
-impl From<Vec<u8>> for Value { fn from(v: Vec<u8>) -> Self { Value::Bytes(v) } }
-impl From<Vec<bool>> for Value { fn from(v: Vec<bool>) -> Self { Value::VecBool(v) } }
-impl From<Vec<i8>> for Value { fn from(v: Vec<i8>) -> Self { Value::VecI8(v) } }
-impl From<Vec<i16>> for Value { fn from(v: Vec<i16>) -> Self { Value::VecI16(v) } }
-impl From<Vec<f32>> for Value { fn from(v: Vec<f32>) -> Self { Value::VecF32(v) } }
-impl From<Vec<f64>> for Value { fn from(v: Vec<f64>) -> Self { Value::VecF64(v) } }
-impl From<Vec<i32>> for Value { fn from(v: Vec<i32>) -> Self { Value::VecI32(v) } }
-impl From<Vec<i64>> for Value { fn from(v: Vec<i64>) -> Self { Value::VecI64(v) } }
-impl From<Vec<u32>> for Value { fn from(v: Vec<u32>) -> Self { Value::VecU32(v) } }
-impl From<Vec<u64>> for Value { fn from(v: Vec<u64>) -> Self { Value::VecU64(v) } }
-impl From<Vec<String>> for Value { fn from(v: Vec<String>) -> Self { Value::VecString(v) } }
-impl From<Vec<f16>> for Value { fn from(v: Vec<f16>) -> Self { Value::VecF16(v) } }
+impl From<bool> for Value {
+    fn from(v: bool) -> Self {
+        Value::Bool(v)
+    }
+}
+impl From<i8> for Value {
+    fn from(v: i8) -> Self {
+        Value::I8(v)
+    }
+}
+impl From<i16> for Value {
+    fn from(v: i16) -> Self {
+        Value::I16(v)
+    }
+}
+impl From<i32> for Value {
+    fn from(v: i32) -> Self {
+        Value::I32(v)
+    }
+}
+impl From<i64> for Value {
+    fn from(v: i64) -> Self {
+        Value::I64(v)
+    }
+}
+impl From<u8> for Value {
+    fn from(v: u8) -> Self {
+        Value::U8(v)
+    }
+}
+impl From<u16> for Value {
+    fn from(v: u16) -> Self {
+        Value::U16(v)
+    }
+}
+impl From<u32> for Value {
+    fn from(v: u32) -> Self {
+        Value::U32(v)
+    }
+}
+impl From<u64> for Value {
+    fn from(v: u64) -> Self {
+        Value::U64(v)
+    }
+}
+impl From<f16> for Value {
+    fn from(v: f16) -> Self {
+        Value::F16(v)
+    }
+}
+impl From<f32> for Value {
+    fn from(v: f32) -> Self {
+        Value::F32(v)
+    }
+}
+impl From<f64> for Value {
+    fn from(v: f64) -> Self {
+        Value::F64(v)
+    }
+}
+impl From<String> for Value {
+    fn from(v: String) -> Self {
+        Value::String(v)
+    }
+}
+impl From<&str> for Value {
+    fn from(v: &str) -> Self {
+        Value::String(v.to_string())
+    }
+}
+impl From<Vec<u8>> for Value {
+    fn from(v: Vec<u8>) -> Self {
+        Value::Bytes(v)
+    }
+}
+impl From<Vec<bool>> for Value {
+    fn from(v: Vec<bool>) -> Self {
+        Value::VecBool(v)
+    }
+}
+impl From<Vec<i8>> for Value {
+    fn from(v: Vec<i8>) -> Self {
+        Value::VecI8(v)
+    }
+}
+impl From<Vec<i16>> for Value {
+    fn from(v: Vec<i16>) -> Self {
+        Value::VecI16(v)
+    }
+}
+impl From<Vec<f32>> for Value {
+    fn from(v: Vec<f32>) -> Self {
+        Value::VecF32(v)
+    }
+}
+impl From<Vec<f64>> for Value {
+    fn from(v: Vec<f64>) -> Self {
+        Value::VecF64(v)
+    }
+}
+impl From<Vec<i32>> for Value {
+    fn from(v: Vec<i32>) -> Self {
+        Value::VecI32(v)
+    }
+}
+impl From<Vec<i64>> for Value {
+    fn from(v: Vec<i64>) -> Self {
+        Value::VecI64(v)
+    }
+}
+impl From<Vec<u32>> for Value {
+    fn from(v: Vec<u32>) -> Self {
+        Value::VecU32(v)
+    }
+}
+impl From<Vec<u64>> for Value {
+    fn from(v: Vec<u64>) -> Self {
+        Value::VecU64(v)
+    }
+}
+impl From<Vec<String>> for Value {
+    fn from(v: Vec<String>) -> Self {
+        Value::VecString(v)
+    }
+}
+impl From<Vec<f16>> for Value {
+    fn from(v: Vec<f16>) -> Self {
+        Value::VecF16(v)
+    }
+}

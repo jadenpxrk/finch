@@ -1,9 +1,9 @@
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use crate::types::{DataType, MetricType, QuantizeType};
 use crate::index_params::IndexParams;
 use crate::status::{Status, ZResult};
 use crate::system_columns::is_reserved_field_name;
+use crate::types::{DataType, MetricType, QuantizeType};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Default/validation bounds for segment sizing.
 pub const MAX_DOC_COUNT_PER_SEGMENT: u64 = 10_000_000;
@@ -39,7 +39,10 @@ fn is_valid_field_name(name: &str) -> bool {
 }
 
 fn is_supported_dense_vector_type(dt: DataType) -> bool {
-    matches!(dt, DataType::VectorFp32 | DataType::VectorFp16 | DataType::VectorInt8)
+    matches!(
+        dt,
+        DataType::VectorFp32 | DataType::VectorFp16 | DataType::VectorInt8
+    )
 }
 
 fn is_supported_sparse_vector_type(dt: DataType) -> bool {
@@ -146,7 +149,9 @@ impl CollectionSchema {
     }
 
     pub fn indexed_vector_fields(&self) -> impl Iterator<Item = &FieldSchema> {
-        self.fields.iter().filter(|f| f.is_vector() && f.is_indexed())
+        self.fields
+            .iter()
+            .filter(|f| f.is_vector() && f.is_indexed())
     }
 
     pub fn inverted_index_fields(&self) -> impl Iterator<Item = &FieldSchema> {
@@ -160,7 +165,9 @@ impl CollectionSchema {
 
     pub fn validate(&self) -> ZResult<()> {
         if self.name.is_empty() {
-            return Err(Status::invalid_argument("schema validate failed: name is empty"));
+            return Err(Status::invalid_argument(
+                "schema validate failed: name is empty",
+            ));
         }
         if !is_valid_collection_name(&self.name) {
             return Err(Status::invalid_argument(format!(
@@ -289,7 +296,11 @@ fn validate_sparse_vector_type(field: &FieldSchema) -> ZResult<()> {
     Ok(())
 }
 
-fn validate_vector_index_params(field: &FieldSchema, is_sparse: bool, index_params: &IndexParams) -> ZResult<()> {
+fn validate_vector_index_params(
+    field: &FieldSchema,
+    is_sparse: bool,
+    index_params: &IndexParams,
+) -> ZResult<()> {
     validate_index_param_shape(field, index_params)?;
 
     let metric = index_params.metric().unwrap_or(MetricType::Undefined);
@@ -341,7 +352,10 @@ fn validate_vector_index_kind(
     metric: MetricType,
 ) -> ZResult<()> {
     if is_sparse {
-        let ok_index = matches!(index_params, IndexParams::FlatSparse(_) | IndexParams::HnswSparse(_));
+        let ok_index = matches!(
+            index_params,
+            IndexParams::FlatSparse(_) | IndexParams::HnswSparse(_)
+        );
         if !ok_index {
             return Err(Status::invalid_argument(format!(
                 "schema validate failed: sparse_vector's index_params only support FLAT|HNSW index, but field[{}]'s index_params is {:?}",
@@ -355,7 +369,10 @@ fn validate_vector_index_kind(
             )));
         }
     } else {
-        let ok_index = matches!(index_params, IndexParams::Flat(_) | IndexParams::Hnsw(_) | IndexParams::Ivf(_));
+        let ok_index = matches!(
+            index_params,
+            IndexParams::Flat(_) | IndexParams::Hnsw(_) | IndexParams::Ivf(_)
+        );
         if !ok_index {
             return Err(Status::invalid_argument(format!(
                 "schema validate failed: dense_vector's index_params only support FLAT|HNSW|IVF index, but field[{}]'s index_params is {:?}",
@@ -369,14 +386,21 @@ fn validate_vector_index_kind(
     Ok(())
 }
 
-fn validate_vector_quantize(field: &FieldSchema, is_sparse: bool, quantize: QuantizeType) -> ZResult<()> {
+fn validate_vector_quantize(
+    field: &FieldSchema,
+    is_sparse: bool,
+    quantize: QuantizeType,
+) -> ZResult<()> {
     if quantize == QuantizeType::Undefined {
         return Ok(());
     }
 
     match field.data_type {
         DataType::VectorFp32 => {
-            let ok = matches!(quantize, QuantizeType::Fp16 | QuantizeType::Int4 | QuantizeType::Int8);
+            let ok = matches!(
+                quantize,
+                QuantizeType::Fp16 | QuantizeType::Int4 | QuantizeType::Int8
+            );
             if !ok {
                 return Err(Status::invalid_argument(format!(
                     "schema validate failed: dense_vector's index_params of VectorFp32 support Fp16/Int4/Int8 quantize, but field[{}]'s quantize_type is {:?}",
@@ -441,9 +465,8 @@ mod tests {
 
     #[test]
     fn validate_rejects_bad_collection_name() {
-        let schema = CollectionSchema::new("x").with_field(
-            FieldSchema::new("vec", DataType::VectorFp32).with_dimension(3),
-        );
+        let schema = CollectionSchema::new("x")
+            .with_field(FieldSchema::new("vec", DataType::VectorFp32).with_dimension(3));
         let err = schema.validate().unwrap_err();
         assert!(err.message.contains("schema validate failed"));
     }
@@ -458,9 +481,8 @@ mod tests {
 
     #[test]
     fn validate_dense_vector_dim_bounds() {
-        let schema = CollectionSchema::new("abc").with_field(
-            FieldSchema::new("vec", DataType::VectorFp32).with_dimension(0),
-        );
+        let schema = CollectionSchema::new("abc")
+            .with_field(FieldSchema::new("vec", DataType::VectorFp32).with_dimension(0));
         let err = schema.validate().unwrap_err();
         assert!(err.message.contains("dimension must be in (0,20000]"));
     }
@@ -507,7 +529,9 @@ mod tests {
     #[test]
     fn validate_rejects_composite_ivf() {
         let mut ivf = IvfIndexParams::new(MetricType::L2).with_n_list(16);
-        ivf.l1_index = Some(Box::new(IndexParams::Flat(FlatIndexParams::new(MetricType::L2))));
+        ivf.l1_index = Some(Box::new(IndexParams::Flat(FlatIndexParams::new(
+            MetricType::L2,
+        ))));
         let schema = CollectionSchema::new("abc").with_field(
             FieldSchema::new("vec", DataType::VectorFp32)
                 .with_dimension(8)

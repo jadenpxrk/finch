@@ -1,13 +1,13 @@
 //! Primary key → doc_id mapping backed by fjall (LSM-tree)
 
-use std::path::Path;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::fs;
-use std::path::PathBuf;
-use fjall::{Database, KeyspaceCreateOptions, PersistMode};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use finch_types::{Status, ZResult};
+use fjall::{Database, KeyspaceCreateOptions, PersistMode};
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 static RO_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -57,17 +57,24 @@ impl IdMap {
         let db = Database::builder(path)
             .open()
             .map_err(|e| Status::io_error(e.to_string()))?;
-        let items = db.keyspace("id_map", KeyspaceCreateOptions::default)
+        let items = db
+            .keyspace("id_map", KeyspaceCreateOptions::default)
             .map_err(|e| Status::io_error(e.to_string()))?;
         Ok(IdMap {
-            state: IdMapState::Open(OpenIdMap { db, items, _ro_cleanup: None }),
+            state: IdMapState::Open(OpenIdMap {
+                db,
+                items,
+                _ro_cleanup: None,
+            }),
             path: path.to_path_buf(),
         })
     }
 
     pub fn open_read_only(path: &Path) -> ZResult<Self> {
         Ok(IdMap {
-            state: IdMapState::LazyReadOnly { opened: OnceLock::new() },
+            state: IdMapState::LazyReadOnly {
+                opened: OnceLock::new(),
+            },
             path: path.to_path_buf(),
         })
     }
@@ -79,15 +86,18 @@ impl IdMap {
         let ro_name = format!("id_map_ro_{}_{}", std::process::id(), seq);
         let dst = path.parent().unwrap_or(path).join(&ro_name);
         copy_dir_recursive(path, &dst)?;
-        let db = Database::builder(&dst)
-            .open()
-            .map_err(|e| {
-                let _ = fs::remove_dir_all(&dst);
-                Status::io_error(e.to_string())
-            })?;
-        let items = db.keyspace("id_map", KeyspaceCreateOptions::default)
+        let db = Database::builder(&dst).open().map_err(|e| {
+            let _ = fs::remove_dir_all(&dst);
+            Status::io_error(e.to_string())
+        })?;
+        let items = db
+            .keyspace("id_map", KeyspaceCreateOptions::default)
             .map_err(|e| Status::io_error(e.to_string()))?;
-        Ok(OpenIdMap { db, items, _ro_cleanup: Some(CleanupDir(dst)) })
+        Ok(OpenIdMap {
+            db,
+            items,
+            _ro_cleanup: Some(CleanupDir(dst)),
+        })
     }
 
     fn open_state(&self) -> ZResult<&OpenIdMap> {
@@ -116,25 +126,34 @@ impl IdMap {
     pub fn insert(&self, pk: &str, doc_id: u64) -> ZResult<()> {
         let mut val = [0u8; 8];
         val.as_mut().write_u64::<LittleEndian>(doc_id).unwrap();
-        self.items()?.insert(pk.as_bytes(), val)
+        self.items()?
+            .insert(pk.as_bytes(), val)
             .map_err(|e| Status::io_error(e.to_string()))
     }
 
     pub fn get(&self, pk: &str) -> ZResult<Option<u64>> {
-        match self.items()?.get(pk.as_bytes()).map_err(|e| Status::io_error(e.to_string()))? {
+        match self
+            .items()?
+            .get(pk.as_bytes())
+            .map_err(|e| Status::io_error(e.to_string()))?
+        {
             None => Ok(None),
             Some(bytes) => {
                 if bytes.len() < 8 {
                     return Err(Status::internal("corrupted id map entry"));
                 }
                 let mut cur = std::io::Cursor::new(bytes.as_ref());
-                Ok(Some(cur.read_u64::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))?))
+                Ok(Some(
+                    cur.read_u64::<LittleEndian>()
+                        .map_err(|e| Status::io_error(e.to_string()))?,
+                ))
             }
         }
     }
 
     pub fn delete(&self, pk: &str) -> ZResult<()> {
-        self.items()?.remove(pk.as_bytes())
+        self.items()?
+            .remove(pk.as_bytes())
             .map_err(|e| Status::io_error(e.to_string()))
     }
 
@@ -144,7 +163,9 @@ impl IdMap {
 
     /// Flush all writes to disk so they survive reopen.
     pub fn sync(&self) -> ZResult<()> {
-        self.open_state()?.db.persist(PersistMode::SyncAll)
+        self.open_state()?
+            .db
+            .persist(PersistMode::SyncAll)
             .map_err(|e| Status::io_error(e.to_string()))
     }
 
@@ -163,14 +184,20 @@ impl IdMap {
     /// Iterate all (pk, doc_id) pairs
     pub fn iter_all(&self) -> Vec<(String, u64)> {
         let mut results = Vec::new();
-        let Ok(items) = self.items() else { return results; };
+        let Ok(items) = self.items() else {
+            return results;
+        };
         for guard in items.iter() {
-            let Ok((k, v)) = guard.into_inner() else { continue; };
+            let Ok((k, v)) = guard.into_inner() else {
+                continue;
+            };
             let pk = match String::from_utf8(k.to_vec()) {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            if v.len() < 8 { continue; }
+            if v.len() < 8 {
+                continue;
+            }
             let mut cur = std::io::Cursor::new(v.as_ref());
             let doc_id = match cur.read_u64::<LittleEndian>() {
                 Ok(id) => id,

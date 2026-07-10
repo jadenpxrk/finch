@@ -136,6 +136,10 @@ pub struct RuleRecord {
     pub trigger_predicate_key: String,
     pub target_subject_key: String,
     pub target_predicate_key: String,
+    pub trigger_subject_entity_id: Option<MemoryId>,
+    pub target_subject_entity_id: Option<MemoryId>,
+    pub trigger_slot_id: Option<MemoryId>,
+    pub target_slot_id: Option<MemoryId>,
     pub trigger_subject: Option<String>,
     pub trigger_predicate: Option<String>,
     pub target_subject: Option<String>,
@@ -154,8 +158,13 @@ pub struct RuleRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedRuleApplication {
     pub rule_id: MemoryId,
+    pub trace_id: MemoryId,
+    pub trigger_claim_id: MemoryId,
     pub claim: ClaimRecord,
+    pub target_subject_key: String,
+    pub target_predicate_key: String,
     pub hop: usize,
+    pub parent_trace_ids: Vec<MemoryId>,
 }
 
 impl MemoryStatus {
@@ -363,6 +372,10 @@ pub struct CorrectionRecord {
     pub target_type: String,
     pub target_ids: Vec<MemoryId>,
     pub target_selector: Option<String>,
+    pub target_subject_key: Option<String>,
+    pub target_predicate_key: Option<String>,
+    pub target_subject_entity_id: Option<MemoryId>,
+    pub target_slot_id: Option<MemoryId>,
     pub new_value: Option<String>,
     pub reason: Option<String>,
     pub actor: ActorKind,
@@ -372,6 +385,8 @@ pub struct CorrectionRecord {
     pub applies_valid_from_ms: Option<i64>,
     pub applies_valid_to_ms: Option<i64>,
     pub cascade_policy: Option<String>,
+    pub source_span_ids: Vec<MemoryId>,
+    pub source_episode_ids: Vec<MemoryId>,
     pub metadata_json: Option<String>,
 }
 
@@ -406,6 +421,8 @@ pub struct ClaimRecord {
     pub subject: Option<String>,
     pub predicate: Option<String>,
     pub object_value: Option<String>,
+    pub subject_entity_id: Option<MemoryId>,
+    pub slot_id: Option<MemoryId>,
     pub claim_kind: ClaimKind,
     pub polarity: ClaimPolarity,
     pub source_span_ids: Vec<MemoryId>,
@@ -417,6 +434,133 @@ pub struct ClaimRecord {
     pub valid_from_ms: Option<i64>,
     pub valid_to_ms: Option<i64>,
     pub correction_ids: Vec<MemoryId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetStateRecord {
+    pub id: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub claim_kind: ClaimKind,
+    pub subject: Option<String>,
+    pub predicate: Option<String>,
+    pub subject_entity_id: Option<MemoryId>,
+    pub slot_id: Option<MemoryId>,
+    pub members: Vec<String>,
+    pub claim_ids: Vec<MemoryId>,
+    pub source_span_ids: Vec<MemoryId>,
+    pub source_episode_ids: Vec<MemoryId>,
+    pub observed_at_ms: i64,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateRecordKind {
+    Current,
+    Set,
+    Tombstone,
+    Unsupported,
+    Derived,
+    Rule,
+}
+
+impl StateRecordKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Set => "set",
+            Self::Tombstone => "tombstone",
+            Self::Unsupported => "unsupported",
+            Self::Derived => "derived",
+            Self::Rule => "rule",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StateRecord {
+    pub id: MemoryId,
+    pub state_key: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub state_kind: StateRecordKind,
+    pub claim_kind: ClaimKind,
+    pub subject: Option<String>,
+    pub predicate: Option<String>,
+    pub object_value: Option<String>,
+    pub subject_entity_id: Option<MemoryId>,
+    pub slot_id: Option<MemoryId>,
+    pub state_text: String,
+    pub members: Vec<String>,
+    pub claim_ids: Vec<MemoryId>,
+    pub correction_ids: Vec<MemoryId>,
+    pub rule_ids: Vec<MemoryId>,
+    pub source_span_ids: Vec<MemoryId>,
+    pub source_episode_ids: Vec<MemoryId>,
+    pub observed_at_ms: i64,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+    pub projected_at_ms: i64,
+    pub recorded_at_ms: i64,
+    pub superseded_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DependencyTraceRecord {
+    pub id: MemoryId,
+    pub trace_key: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub rule_id: MemoryId,
+    pub trigger_claim_id: MemoryId,
+    pub derived_claim_id: MemoryId,
+    pub target_subject_key: String,
+    pub target_predicate_key: String,
+    pub target_subject_entity_id: Option<MemoryId>,
+    pub target_slot_id: Option<MemoryId>,
+    pub target_subject: Option<String>,
+    pub target_predicate: Option<String>,
+    pub state_kind: StateRecordKind,
+    pub hop: usize,
+    pub parent_trace_ids: Vec<MemoryId>,
+    pub source_span_ids: Vec<MemoryId>,
+    pub source_episode_ids: Vec<MemoryId>,
+    pub observed_at_ms: i64,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+    pub projected_at_ms: i64,
+    pub recorded_at_ms: i64,
+    pub superseded_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalSlotRecord {
+    pub id: MemoryId,
+    pub slot_key: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub subject_key: String,
+    pub predicate_key: String,
+    pub subject_entity_id: Option<MemoryId>,
+    pub subject: Option<String>,
+    pub predicate: Option<String>,
+    pub source_claim_ids: Vec<MemoryId>,
+    pub source_rule_ids: Vec<MemoryId>,
+    pub source_entity_ids: Vec<MemoryId>,
+    pub observed_at_ms: i64,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+    pub projected_at_ms: i64,
+    pub recorded_at_ms: i64,
+    pub superseded_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -453,6 +597,21 @@ pub struct EntityRecord {
     pub merge_parent_ids: Vec<MemoryId>,
     pub split_from_id: Option<MemoryId>,
     pub confidence: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityAliasRecord {
+    pub id: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub alias_key: String,
+    pub entity_id: MemoryId,
+    pub entity_type: String,
+    pub source_claim_ids: Vec<MemoryId>,
+    pub recorded_at_ms: i64,
+    pub superseded_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

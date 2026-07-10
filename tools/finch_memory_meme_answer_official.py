@@ -46,11 +46,13 @@ def main() -> int:
     )
     raw = chat_completion(key, args.model, prompt)
     answer = raw["choices"][0]["message"]["content"].strip()
+    support = request["support"]
     print(json.dumps({
         "evidence_notes": [],
         "answer": answer,
         "citations": [],
         "confidence": "medium",
+        "support": support,
         "_openai_model": raw.get("model", args.model),
         "_openai_usage": raw.get("usage"),
         "_meme_answer_protocol": MEME_ANSWER_PROTOCOL,

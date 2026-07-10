@@ -1,5 +1,5 @@
-pub mod writing;
 pub mod persisted;
+pub mod writing;
 
+pub use persisted::{FileStorageReader, PersistedSegment, VectorIndex};
 pub use writing::{WritingSegment, WrittenSegmentMeta};
-pub use persisted::{PersistedSegment, VectorIndex, FileStorageReader};

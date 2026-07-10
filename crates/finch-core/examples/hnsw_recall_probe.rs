@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use finch_core::{HnswBuilder, HnswSearcher, MemoryStorage};
 use finch_types::{HnswIndexParams, MetricType};
-use rand::{Rng, SeedableRng};
 use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 fn distance(metric: MetricType, a: &[f32], b: &[f32]) -> f32 {
     match metric {
@@ -78,13 +78,19 @@ fn build_searcher(
     let mut storage = MemoryStorage::new();
     builder.dump(&mut storage).unwrap();
     let searcher = HnswSearcher::load(&storage, params).unwrap();
-    eprintln!("build concurrency={concurrency} took {:.3}s", build.as_secs_f64());
+    eprintln!(
+        "build concurrency={concurrency} took {:.3}s",
+        build.as_secs_f64()
+    );
     searcher
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let n = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(20_000usize);
+    let n = args
+        .get(1)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20_000usize);
     let dim = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(64usize);
     let query_count = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(200usize);
     let topk = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(100usize);

@@ -155,17 +155,35 @@ fn run_array_numbers_case(
     // Array length queries.
     let len5_nonnull = 1000 - (1000 / 100);
     let len6_nonnull = nonnull - len5_nonnull;
-    assert_eq!(idx.lookup_array_len_eq(5).unwrap().len(), len5_nonnull as u64);
-    assert_eq!(idx.lookup_array_len_ne(5).unwrap().len(), len6_nonnull as u64);
-    assert_eq!(idx.lookup_array_len_lt(6, false).unwrap().len(), len5_nonnull as u64);
-    assert_eq!(idx.lookup_array_len_lt(6, true).unwrap().len(), nonnull as u64);
+    assert_eq!(
+        idx.lookup_array_len_eq(5).unwrap().len(),
+        len5_nonnull as u64
+    );
+    assert_eq!(
+        idx.lookup_array_len_ne(5).unwrap().len(),
+        len6_nonnull as u64
+    );
+    assert_eq!(
+        idx.lookup_array_len_lt(6, false).unwrap().len(),
+        len5_nonnull as u64
+    );
+    assert_eq!(
+        idx.lookup_array_len_lt(6, true).unwrap().len(),
+        nonnull as u64
+    );
     assert!(idx.lookup_array_len_gt(6, false).unwrap().is_empty());
-    assert_eq!(idx.lookup_array_len_gt(6, true).unwrap().len(), len6_nonnull as u64);
+    assert_eq!(
+        idx.lookup_array_len_gt(6, true).unwrap().len(),
+        len6_nonnull as u64
+    );
 
     // Reopen and re-check a couple invariants (seal/snapshot style durability).
     drop(idx);
     let idx = InvertIndex::open_read_only(&path, "xs".to_string(), data_type, params).unwrap();
-    assert_eq!(idx.lookup_array_len_eq(5).unwrap().len(), len5_nonnull as u64);
+    assert_eq!(
+        idx.lookup_array_len_eq(5).unwrap().len(),
+        len5_nonnull as u64
+    );
     assert_eq!(idx.lookup_contain_any(&[scalar_value(2)]).unwrap().len(), 2);
 
     let _ = fs::remove_dir_all(&path);
@@ -234,7 +252,8 @@ fn test_invert_sequential_int32_eq_range_and_null_markers_like_reference() {
         if doc_id % 100 == 0 {
             idx.insert_null_marker(doc_id as u64).unwrap();
         } else {
-            idx.insert(doc_id as u64, &Value::I32(doc_id as i32)).unwrap();
+            idx.insert(doc_id as u64, &Value::I32(doc_id as i32))
+                .unwrap();
             idx.insert_nonnull_marker(doc_id as u64).unwrap();
         }
     }
@@ -335,7 +354,9 @@ fn test_invert_strings_prefix_suffix_and_range_like_reference() {
     assert!(s21.is_empty());
 
     // Range: "Two" is greater than the other prefixes in lexicographic order.
-    let lt_two = idx.lookup_lt(&Value::String("Two".to_string()), false).unwrap();
+    let lt_two = idx
+        .lookup_lt(&Value::String("Two".to_string()), false)
+        .unwrap();
     assert_eq!(lt_two.len(), (n / 4 * 3) as u64);
     for doc_id in 0..n {
         assert_eq!(lt_two.contains(doc_id as u64), doc_id % 4 != 1);
@@ -396,8 +417,12 @@ fn test_invert_bools_and_bool_arrays_like_reference() {
     }
 
     drop(idx);
-    let idx = InvertIndex::open_read_only(&path, "b".to_string(), DataType::Bool, params.clone()).unwrap();
-    assert_eq!(idx.lookup_eq(&Value::Bool(true)).unwrap().len(), (n / 2) as u64);
+    let idx = InvertIndex::open_read_only(&path, "b".to_string(), DataType::Bool, params.clone())
+        .unwrap();
+    assert_eq!(
+        idx.lookup_eq(&Value::Bool(true)).unwrap().len(),
+        (n / 2) as u64
+    );
     drop(idx);
     let _ = fs::remove_dir_all(&path);
 
@@ -405,10 +430,14 @@ fn test_invert_bools_and_bool_arrays_like_reference() {
     let path = temp_db_dir("bool_arrays");
     fs::create_dir_all(&path).unwrap();
 
-    let idx = InvertIndex::open(&path, "ba".to_string(), DataType::ArrayBool, params.clone()).unwrap();
+    let idx =
+        InvertIndex::open(&path, "ba".to_string(), DataType::ArrayBool, params.clone()).unwrap();
     for doc_id in 0..n {
-        idx.insert(doc_id as u64, &Value::ArrayBool(generate_bool_array(doc_id)))
-            .unwrap();
+        idx.insert(
+            doc_id as u64,
+            &Value::ArrayBool(generate_bool_array(doc_id)),
+        )
+        .unwrap();
         idx.insert_nonnull_marker(doc_id as u64).unwrap();
     }
 
@@ -445,27 +474,54 @@ fn test_invert_bools_and_bool_arrays_like_reference() {
     assert_eq!(contain_any.len(), n as u64);
 
     assert_eq!(idx.lookup_array_len_eq(1).unwrap().len(), (n / 10) as u64);
-    assert_eq!(idx.lookup_array_len_eq(2).unwrap().len(), (n / 10 * 2) as u64);
-    assert_eq!(idx.lookup_array_len_eq(3).unwrap().len(), (n / 10 * 3) as u64);
-    assert_eq!(idx.lookup_array_len_eq(4).unwrap().len(), (n / 10 * 4) as u64);
+    assert_eq!(
+        idx.lookup_array_len_eq(2).unwrap().len(),
+        (n / 10 * 2) as u64
+    );
+    assert_eq!(
+        idx.lookup_array_len_eq(3).unwrap().len(),
+        (n / 10 * 3) as u64
+    );
+    assert_eq!(
+        idx.lookup_array_len_eq(4).unwrap().len(),
+        (n / 10 * 4) as u64
+    );
 
     assert_eq!(idx.lookup_array_len_ne(5).unwrap().len(), n as u64);
-    assert_eq!(idx.lookup_array_len_ne(3).unwrap().len(), (n / 10 * 7) as u64);
+    assert_eq!(
+        idx.lookup_array_len_ne(3).unwrap().len(),
+        (n / 10 * 7) as u64
+    );
 
     assert!(idx.lookup_array_len_lt(1, false).unwrap().is_empty());
-    assert_eq!(idx.lookup_array_len_lt(1, true).unwrap().len(), (n / 10) as u64);
-    assert_eq!(idx.lookup_array_len_lt(4, false).unwrap().len(), (n / 10 * 6) as u64);
+    assert_eq!(
+        idx.lookup_array_len_lt(1, true).unwrap().len(),
+        (n / 10) as u64
+    );
+    assert_eq!(
+        idx.lookup_array_len_lt(4, false).unwrap().len(),
+        (n / 10 * 6) as u64
+    );
     assert_eq!(idx.lookup_array_len_lt(4, true).unwrap().len(), n as u64);
 
-    assert_eq!(idx.lookup_array_len_gt(1, false).unwrap().len(), (n / 10 * 9) as u64);
+    assert_eq!(
+        idx.lookup_array_len_gt(1, false).unwrap().len(),
+        (n / 10 * 9) as u64
+    );
     assert_eq!(idx.lookup_array_len_gt(1, true).unwrap().len(), n as u64);
     assert!(idx.lookup_array_len_gt(4, false).unwrap().is_empty());
-    assert_eq!(idx.lookup_array_len_gt(4, true).unwrap().len(), (n / 10 * 4) as u64);
+    assert_eq!(
+        idx.lookup_array_len_gt(4, true).unwrap().len(),
+        (n / 10 * 4) as u64
+    );
 
     drop(idx);
     let idx =
         InvertIndex::open_read_only(&path, "ba".to_string(), DataType::ArrayBool, params).unwrap();
-    assert_eq!(idx.lookup_array_len_eq(4).unwrap().len(), (n / 10 * 4) as u64);
+    assert_eq!(
+        idx.lookup_array_len_eq(4).unwrap().len(),
+        (n / 10 * 4) as u64
+    );
 
     let _ = fs::remove_dir_all(&path);
 }
@@ -546,7 +602,10 @@ fn run_cyclic_case(
     let bm = idx.lookup_ne(&existing_value(n)).unwrap();
     assert_eq!(bm.len(), nonnull as u64);
     for doc_id in 0..n {
-        assert_eq!(bm.contains(doc_id as u64), !(include_nulls && doc_id % 100 == 0));
+        assert_eq!(
+            bm.contains(doc_id as u64),
+            !(include_nulls && doc_id % 100 == 0)
+        );
     }
 
     // NE with a value existing in a random-ish cycle.
@@ -569,8 +628,14 @@ fn run_cyclic_case(
     // Range semantics for min.
     let min_v = existing_value(0);
     assert!(idx.lookup_lt(&min_v, false).unwrap().is_empty());
-    assert_eq!(idx.lookup_lt(&min_v, true).unwrap().len(), (if include_nulls { 9 } else { 10 }) as u64);
-    assert_eq!(idx.lookup_gt(&min_v, false).unwrap().len(), (nonnull - (if include_nulls { 9 } else { 10 })) as u64);
+    assert_eq!(
+        idx.lookup_lt(&min_v, true).unwrap().len(),
+        (if include_nulls { 9 } else { 10 }) as u64
+    );
+    assert_eq!(
+        idx.lookup_gt(&min_v, false).unwrap().len(),
+        (nonnull - (if include_nulls { 9 } else { 10 })) as u64
+    );
     assert_eq!(idx.lookup_gt(&min_v, true).unwrap().len(), nonnull as u64);
 
     // Range semantics for a mid-cycle threshold (cycle_base + 1).
@@ -585,7 +650,13 @@ fn run_cyclic_case(
         }
         let cycle = doc_id / 100;
         let rem = doc_id % 10;
-        let expected = if cycle < mid { true } else if cycle == mid { rem < 1 } else { false };
+        let expected = if cycle < mid {
+            true
+        } else if cycle == mid {
+            rem < 1
+        } else {
+            false
+        };
         assert_eq!(lt.contains(doc_id as u64), expected);
     }
 
@@ -598,7 +669,13 @@ fn run_cyclic_case(
         }
         let cycle = doc_id / 100;
         let rem = doc_id % 10;
-        let expected = if cycle < mid { true } else if cycle == mid { rem <= 1 } else { false };
+        let expected = if cycle < mid {
+            true
+        } else if cycle == mid {
+            rem <= 1
+        } else {
+            false
+        };
         assert_eq!(le.contains(doc_id as u64), expected);
     }
 
@@ -611,7 +688,13 @@ fn run_cyclic_case(
         }
         let cycle = doc_id / 100;
         let rem = doc_id % 10;
-        let expected = if cycle < mid { false } else if cycle == mid { rem > 1 } else { true };
+        let expected = if cycle < mid {
+            false
+        } else if cycle == mid {
+            rem > 1
+        } else {
+            true
+        };
         assert_eq!(gt.contains(doc_id as u64), expected);
     }
 
@@ -624,7 +707,13 @@ fn run_cyclic_case(
         }
         let cycle = doc_id / 100;
         let rem = doc_id % 10;
-        let expected = if cycle < mid { false } else if cycle == mid { rem >= 1 } else { true };
+        let expected = if cycle < mid {
+            false
+        } else if cycle == mid {
+            rem >= 1
+        } else {
+            true
+        };
         assert_eq!(ge.contains(doc_id as u64), expected);
     }
 

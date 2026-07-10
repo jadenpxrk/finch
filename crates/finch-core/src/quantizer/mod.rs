@@ -1,7 +1,7 @@
 //! Vector quantizers for compressed storage
 
-use half::f16;
 use finch_types::{MetricType, QuantizeType};
+use half::f16;
 
 /// Convert f32 vectors to quantized bytes
 pub trait Converter: Send + Sync {
@@ -41,9 +41,8 @@ pub fn bytes_per_vector(quantize: QuantizeType, dim: usize) -> usize {
 pub fn quantize_append(quantize: QuantizeType, input: &[f32], out: &mut Vec<u8>) {
     match quantize {
         QuantizeType::Undefined => {
-            let bytes: &[u8] = unsafe {
-                std::slice::from_raw_parts(input.as_ptr() as *const u8, input.len() * 4)
-            };
+            let bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(input.as_ptr() as *const u8, input.len() * 4) };
             out.extend_from_slice(bytes);
         }
         QuantizeType::Fp16 => {
@@ -231,7 +230,11 @@ fn accumulate_quantized<F: FnMut(usize, f32)>(
                     break;
                 }
                 let byte = data[off];
-                let nib = if (i & 1) == 0 { byte & 0x0F } else { (byte >> 4) & 0x0F };
+                let nib = if (i & 1) == 0 {
+                    byte & 0x0F
+                } else {
+                    (byte >> 4) & 0x0F
+                };
                 let x = (nib as f32) / scale + bias;
                 f(i, x);
             }
@@ -266,16 +269,14 @@ impl Converter for HalfFloatConverter {
 impl Reformer for HalfFloatReformer {
     fn reform(&self, input: &[u8], dim: usize) -> Vec<f32> {
         assert_eq!(input.len(), dim * 2);
-        let halfs: &[f16] = unsafe {
-            std::slice::from_raw_parts(input.as_ptr() as *const f16, dim)
-        };
+        let halfs: &[f16] =
+            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const f16, dim) };
         halfs.iter().map(|x| x.to_f32()).collect()
     }
 
     fn reform_batch(&self, input: &[u8], dim: usize, n: usize) -> Vec<f32> {
-        let halfs: &[f16] = unsafe {
-            std::slice::from_raw_parts(input.as_ptr() as *const f16, dim * n)
-        };
+        let halfs: &[f16] =
+            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const f16, dim * n) };
         halfs.iter().map(|x| x.to_f32()).collect()
     }
 }
@@ -318,7 +319,7 @@ impl Converter for Int8Quantizer {
     }
 
     fn output_bytes_per_vector(&self, dim: usize) -> usize {
-        8 + dim  // scale + bias + quantized bytes
+        8 + dim // scale + bias + quantized bytes
     }
 }
 
@@ -506,16 +507,14 @@ pub struct NullConverter;
 
 impl Converter for NullConverter {
     fn convert(&self, input: &[f32]) -> Vec<u8> {
-        let bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(input.as_ptr() as *const u8, input.len() * 4)
-        };
+        let bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const u8, input.len() * 4) };
         bytes.to_vec()
     }
 
     fn convert_batch(&self, input: &[f32], _dim: usize, _n: usize) -> Vec<u8> {
-        let bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(input.as_ptr() as *const u8, input.len() * 4)
-        };
+        let bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const u8, input.len() * 4) };
         bytes.to_vec()
     }
 
@@ -530,16 +529,14 @@ pub struct NullReformer;
 impl Reformer for NullReformer {
     fn reform(&self, input: &[u8], dim: usize) -> Vec<f32> {
         assert_eq!(input.len(), dim * 4);
-        let floats: &[f32] = unsafe {
-            std::slice::from_raw_parts(input.as_ptr() as *const f32, dim)
-        };
+        let floats: &[f32] =
+            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const f32, dim) };
         floats.to_vec()
     }
 
     fn reform_batch(&self, input: &[u8], dim: usize, n: usize) -> Vec<f32> {
-        let floats: &[f32] = unsafe {
-            std::slice::from_raw_parts(input.as_ptr() as *const f32, dim * n)
-        };
+        let floats: &[f32] =
+            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const f32, dim * n) };
         floats.to_vec()
     }
 }
@@ -574,6 +571,9 @@ mod tests {
             2,
             QuantizeType::Fp16,
         );
-        assert!((got - expected).abs() < 1e-6, "got={got} expected={expected}");
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "got={got} expected={expected}"
+        );
     }
 }

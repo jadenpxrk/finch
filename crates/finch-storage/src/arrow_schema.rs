@@ -39,15 +39,51 @@ pub fn data_type_to_arrow(dt: &DataType) -> Option<ArrowDataType> {
         DataType::Float64 => Some(ArrowDataType::Float64),
         DataType::String => Some(ArrowDataType::Utf8),
         DataType::Bytes | DataType::Binary => Some(ArrowDataType::Binary),
-        DataType::ArrayBinary => Some(ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Binary, true)))),
-        DataType::ArrayString => Some(ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Utf8, true)))),
-        DataType::ArrayBool => Some(ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Boolean, true)))),
-        DataType::ArrayInt32 => Some(ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Int32, true)))),
-        DataType::ArrayInt64 => Some(ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Int64, true)))),
-        DataType::ArrayUint32 => Some(ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::UInt32, true)))),
-        DataType::ArrayUint64 => Some(ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::UInt64, true)))),
-        DataType::ArrayFp32 => Some(ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Float32, true)))),
-        DataType::ArrayFp64 => Some(ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Float64, true)))),
+        DataType::ArrayBinary => Some(ArrowDataType::List(Arc::new(Field::new(
+            "item",
+            ArrowDataType::Binary,
+            true,
+        )))),
+        DataType::ArrayString => Some(ArrowDataType::List(Arc::new(Field::new(
+            "item",
+            ArrowDataType::Utf8,
+            true,
+        )))),
+        DataType::ArrayBool => Some(ArrowDataType::List(Arc::new(Field::new(
+            "item",
+            ArrowDataType::Boolean,
+            true,
+        )))),
+        DataType::ArrayInt32 => Some(ArrowDataType::List(Arc::new(Field::new(
+            "item",
+            ArrowDataType::Int32,
+            true,
+        )))),
+        DataType::ArrayInt64 => Some(ArrowDataType::List(Arc::new(Field::new(
+            "item",
+            ArrowDataType::Int64,
+            true,
+        )))),
+        DataType::ArrayUint32 => Some(ArrowDataType::List(Arc::new(Field::new(
+            "item",
+            ArrowDataType::UInt32,
+            true,
+        )))),
+        DataType::ArrayUint64 => Some(ArrowDataType::List(Arc::new(Field::new(
+            "item",
+            ArrowDataType::UInt64,
+            true,
+        )))),
+        DataType::ArrayFp32 => Some(ArrowDataType::List(Arc::new(Field::new(
+            "item",
+            ArrowDataType::Float32,
+            true,
+        )))),
+        DataType::ArrayFp64 => Some(ArrowDataType::List(Arc::new(Field::new(
+            "item",
+            ArrowDataType::Float64,
+            true,
+        )))),
         // Vector fields → not stored in Arrow forward store
         _ => None,
     }

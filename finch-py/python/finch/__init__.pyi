@@ -8,6 +8,17 @@ from .model.collection import Collection
 from .model.doc import Doc
 from .model.group_result import GroupResult
 from .model.schema import CollectionSchema, FieldSchema, VectorSchema, CollectionStats
+from .memory import (
+    ArtifactInput,
+    ClaimInput,
+    CorrectionInput,
+    EpisodeInput,
+    FinchMemory,
+    MemoryScope,
+    PackContextRequest,
+    SearchRequest,
+    TargetRef,
+)
 from .model.param import (
     AddColumnOption,
     AlterColumnOption,

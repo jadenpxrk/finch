@@ -10,12 +10,8 @@ use finch_types::{
 fn temp_dir(name: &str) -> std::path::PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "finch_test_{}_{}_{}",
-        name,
-        std::process::id(),
-        n
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("finch_test_{}_{}_{}", name, std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -165,11 +161,7 @@ fn test_query_multi_requires_shared_output_context() {
     let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
 
     let st = col
-        .insert(vec![make_doc(
-            "a",
-            vec![0.0, 0.0],
-            vec![0.0, 0.0],
-        )])
+        .insert(vec![make_doc("a", vec![0.0, 0.0], vec![0.0, 0.0])])
         .unwrap();
     assert!(st.iter().all(|s| s.is_ok()));
     col.flush().unwrap();
@@ -181,4 +173,3 @@ fn test_query_multi_requires_shared_output_context() {
 
     assert!(col.query_multi_rrf(vec![q1, q2], 3, 60).is_err());
 }
-

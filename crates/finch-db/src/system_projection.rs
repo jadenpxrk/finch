@@ -44,10 +44,7 @@ impl SystemColumnOutputs {
     }
 
     pub(crate) fn wants_any(&self) -> bool {
-        self.wants_uid()
-            || self.wants_row_id()
-            || self.wants_global_doc_id()
-            || self.wants_score()
+        self.wants_uid() || self.wants_row_id() || self.wants_global_doc_id() || self.wants_score()
     }
 
     pub(crate) fn wants_uid(&self) -> bool {

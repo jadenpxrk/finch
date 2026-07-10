@@ -1,14 +1,47 @@
 use crate::{
-    add_correction, build_context, build_query_state_context,
-    build_query_state_context_with_entities, evaluate_retrieval_baseline,
-    evaluate_span_hits_with_admission, lexical_terms, ArtifactRecord, ChunkOptions, ClaimRecord,
-    ContextOptions, CorrectionInput, EdgeInput, EntityInput, EpisodeInput, ManualClaimInput,
-    MemoryScope, MemoryStore, ProfileInput, SpanSearchHit,
+    add_correction, build_answer_ready_state_context, build_context, build_query_state_context,
+    evaluate_retrieval_baseline, evaluate_span_hits_with_admission, lexical_terms, ArtifactRecord,
+    BiTemporalQuery, ChunkOptions, ClaimRecord, ContextOptions, CorrectionInput, EdgeInput,
+    EntityInput, EpisodeInput, ManualClaimInput, MemoryScope, MemoryStore, ProfileInput,
+    SpanSearchHit, StateMutationBatch,
 };
 use finch_types::{Status, ZResult};
 use std::collections::HashSet;
 
 impl MemoryStore {
+    pub fn apply_state_mutation_batch_json(&self, batch_json: &str) -> ZResult<String> {
+        let batch = serde_json::from_str::<StateMutationBatch>(batch_json).map_err(json_status)?;
+        let result = self.apply_state_mutation_batch(batch)?;
+        serde_json::to_string(&result).map_err(json_status)
+    }
+
+    pub fn project_answer_ready_state_bitemporal_json(
+        &self,
+        projection_seed: &str,
+        scope_json: &str,
+        query_text: &str,
+        evidence_hits_json: &str,
+        claim_limit: usize,
+        entity_limit: usize,
+        temporal_json: &str,
+    ) -> ZResult<String> {
+        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
+        let evidence_hits =
+            serde_json::from_str::<Vec<SpanSearchHit>>(evidence_hits_json).map_err(json_status)?;
+        let temporal =
+            serde_json::from_str::<BiTemporalQuery>(temporal_json).map_err(json_status)?;
+        let projection = self.project_answer_ready_state_bitemporal(
+            projection_seed,
+            &scope,
+            query_text,
+            &evidence_hits,
+            claim_limit,
+            entity_limit,
+            temporal,
+        )?;
+        serde_json::to_string(&projection).map_err(json_status)
+    }
+
     pub fn ingest_episode_json(
         &self,
         input_json: &str,
@@ -333,6 +366,49 @@ impl MemoryStore {
         serde_json::to_string(&context).map_err(json_status)
     }
 
+    pub fn build_answer_ready_context_json(
+        &self,
+        scope_json: &str,
+        query_text: &str,
+        hits_json: &str,
+        profile_limit: usize,
+        claim_limit: usize,
+        artifact_limit: usize,
+        at_ms: Option<i64>,
+        token_budget: usize,
+        include_provenance: bool,
+    ) -> ZResult<String> {
+        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
+        let hits = serde_json::from_str::<Vec<SpanSearchHit>>(hits_json).map_err(json_status)?;
+        let state_projection = self.project_answer_ready_state(
+            "json_api",
+            &scope,
+            query_text,
+            &hits,
+            claim_limit,
+            claim_limit,
+            at_ms,
+        )?;
+        let profiles = self.scan_profiles(&scope, profile_limit, at_ms)?;
+        let terms = unique_terms(lexical_terms(query_text));
+        let artifacts = filter_artifacts_by_query(
+            self.scan_artifacts(&scope, expanded_limit(artifact_limit), at_ms)?,
+            &terms,
+            artifact_limit,
+        );
+        let context = build_answer_ready_state_context(
+            &profiles,
+            &state_projection,
+            &artifacts,
+            &hits,
+            ContextOptions {
+                token_budget,
+                include_provenance,
+            },
+        );
+        serde_json::to_string(&context).map_err(json_status)
+    }
+
     pub fn search_memory_context_json(
         &self,
         scope_json: &str,
@@ -350,27 +426,28 @@ impl MemoryStore {
         let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
         let hits =
             self.hybrid_search_spans(&scope, query_embedding, query_text, k, scan_limit, at_ms)?;
-        let terms = unique_terms(lexical_terms(query_text));
-        let profiles = self.scan_profiles(&scope, profile_limit, at_ms)?;
-        let claims = filter_claims_by_query(
-            self.scan_current_claims(&scope, expanded_limit(claim_limit), at_ms)?,
-            &terms,
+        let completed = self.complete_span_evidence(&scope, &hits, 1, 1, scan_limit, at_ms)?;
+        let state_projection = self.project_answer_ready_state(
+            "json_api",
+            &scope,
+            query_text,
+            &completed,
             claim_limit,
-        );
-        let entities = self.scan_entities(&scope, claim_limit)?;
-        let corrections = self.scan_context_corrections(&scope, &claims, &hits, at_ms)?;
+            claim_limit,
+            at_ms,
+        )?;
+        let profiles = self.scan_profiles(&scope, profile_limit, at_ms)?;
+        let terms = unique_terms(lexical_terms(query_text));
         let artifacts = filter_artifacts_by_query(
             self.scan_artifacts(&scope, expanded_limit(artifact_limit), at_ms)?,
             &terms,
             artifact_limit,
         );
-        let context = build_query_state_context_with_entities(
+        let context = build_answer_ready_state_context(
             &profiles,
-            &claims,
-            &entities,
-            &corrections,
+            &state_projection,
             &artifacts,
-            &hits,
+            &completed,
             ContextOptions {
                 token_budget,
                 include_provenance,

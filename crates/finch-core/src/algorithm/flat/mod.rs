@@ -1,20 +1,18 @@
 //! FLAT (brute-force) dense vector index
 
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
-use finch_types::{FlatIndexParams, QuantizeType, Status, ZResult};
-use rayon::prelude::*;
+use super::{doc_filter_allows, DocFilter, TopkHeap};
 use crate::metric::{make_metric, Metric};
 use crate::quantizer::{
-    bytes_per_vector,
-    distance_to_quantized_with_query_sq_norm,
-    quantize_append,
+    bytes_per_vector, distance_to_quantized_with_query_sq_norm, quantize_append,
     quantize_type_from_u32,
 };
-use super::{doc_filter_allows, DocFilter, TopkHeap};
+use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use finch_types::{FlatIndexParams, QuantizeType, Status, ZResult};
+use memmap2::Mmap;
+use rayon::prelude::*;
 use std::io::Cursor;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use memmap2::Mmap;
 
 const SEGMENT_KEYS: &str = "KEYS";
 const SEGMENT_VECTORS: &str = "FEATURES";
@@ -38,7 +36,11 @@ impl SegmentBytes {
 }
 
 pub enum SegmentArray<T> {
-    Borrowed { bytes: SegmentBytes, len: usize, _p: PhantomData<T> },
+    Borrowed {
+        bytes: SegmentBytes,
+        len: usize,
+        _p: PhantomData<T>,
+    },
     Owned(Vec<T>),
 }
 
@@ -102,7 +104,9 @@ pub fn segment_array_u64(bytes: SegmentBytes) -> ZResult<SegmentArray<u64>> {
     if !raw.len().is_multiple_of(8) {
         return Err(Status::io_error("invalid u64 segment length"));
     }
-    if cfg!(target_endian = "little") && (raw.as_ptr() as usize).is_multiple_of(std::mem::align_of::<u64>()) {
+    if cfg!(target_endian = "little")
+        && (raw.as_ptr() as usize).is_multiple_of(std::mem::align_of::<u64>())
+    {
         return Ok(SegmentArray::Borrowed {
             len: raw.len() / 8,
             bytes,
@@ -117,7 +121,9 @@ pub fn segment_array_u32(bytes: SegmentBytes) -> ZResult<SegmentArray<u32>> {
     if !raw.len().is_multiple_of(4) {
         return Err(Status::io_error("invalid u32 segment length"));
     }
-    if cfg!(target_endian = "little") && (raw.as_ptr() as usize).is_multiple_of(std::mem::align_of::<u32>()) {
+    if cfg!(target_endian = "little")
+        && (raw.as_ptr() as usize).is_multiple_of(std::mem::align_of::<u32>())
+    {
         return Ok(SegmentArray::Borrowed {
             len: raw.len() / 4,
             bytes,
@@ -132,7 +138,9 @@ pub fn segment_array_f32(bytes: SegmentBytes) -> ZResult<SegmentArray<f32>> {
     if !raw.len().is_multiple_of(4) {
         return Err(Status::io_error("invalid f32 segment length"));
     }
-    if cfg!(target_endian = "little") && (raw.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+    if cfg!(target_endian = "little")
+        && (raw.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>())
+    {
         return Ok(SegmentArray::Borrowed {
             len: raw.len() / 4,
             bytes,
@@ -163,34 +171,50 @@ impl IndexMeta {
         buf.write_u64::<LittleEndian>(self.count as u64).unwrap();
         buf.write_u8(self.column_major as u8).unwrap();
         buf.write_u32::<LittleEndian>(self.quantize as u32).unwrap();
-        buf.write_u32::<LittleEndian>(self.vec_bytes as u32).unwrap();
+        buf.write_u32::<LittleEndian>(self.vec_bytes as u32)
+            .unwrap();
         buf.write_u32::<LittleEndian>(self.storage_kind).unwrap();
         buf
     }
 
     pub fn deserialize(data: &[u8]) -> ZResult<Self> {
         let mut cur = Cursor::new(data);
-        let dim = cur.read_u64::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
-        let count = cur.read_u64::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize;
+        let dim = cur
+            .read_u64::<LittleEndian>()
+            .map_err(|e| Status::io_error(e.to_string()))? as usize;
+        let count = cur
+            .read_u64::<LittleEndian>()
+            .map_err(|e| Status::io_error(e.to_string()))? as usize;
         let column_major = cur.read_u8().map_err(|e| Status::io_error(e.to_string()))? != 0;
         // Backward compatible: older metas end here.
         let quantize = if (cur.position() as usize) + 4 <= data.len() {
-            let raw = cur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))?;
+            let raw = cur
+                .read_u32::<LittleEndian>()
+                .map_err(|e| Status::io_error(e.to_string()))?;
             quantize_type_from_u32(raw)
         } else {
             QuantizeType::Undefined
         };
         let vec_bytes = if (cur.position() as usize) + 4 <= data.len() {
-            cur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))? as usize
+            cur.read_u32::<LittleEndian>()
+                .map_err(|e| Status::io_error(e.to_string()))? as usize
         } else {
             bytes_per_vector(QuantizeType::Undefined, dim)
         };
         let storage_kind = if (cur.position() as usize) + 4 <= data.len() {
-            cur.read_u32::<LittleEndian>().map_err(|e| Status::io_error(e.to_string()))?
+            cur.read_u32::<LittleEndian>()
+                .map_err(|e| Status::io_error(e.to_string()))?
         } else {
             0
         };
-        Ok(IndexMeta { dim, count, column_major, quantize, vec_bytes, storage_kind })
+        Ok(IndexMeta {
+            dim,
+            count,
+            column_major,
+            quantize,
+            vec_bytes,
+            storage_kind,
+        })
     }
 }
 
@@ -213,13 +237,16 @@ pub struct MemoryStorage {
 
 impl MemoryStorage {
     pub fn new() -> Self {
-        MemoryStorage { data: std::collections::HashMap::new() }
+        MemoryStorage {
+            data: std::collections::HashMap::new(),
+        }
     }
 }
 
 impl StorageReader for MemoryStorage {
     fn read_segment(&self, name: &str) -> ZResult<SegmentBytes> {
-        self.data.get(name)
+        self.data
+            .get(name)
             .cloned()
             .map(SegmentBytes::Owned)
             .ok_or_else(|| Status::not_found(format!("segment '{}' not found", name)))
@@ -242,7 +269,7 @@ pub struct FlatBuilder {
     params: FlatIndexParams,
     dim: usize,
     keys: Vec<u64>,
-    vectors: Vec<f32>,  // row-major
+    vectors: Vec<f32>, // row-major
 }
 
 impl FlatBuilder {
@@ -258,7 +285,9 @@ impl FlatBuilder {
     pub fn add(&mut self, key: u64, vector: &[f32]) -> ZResult<()> {
         if vector.len() != self.dim {
             return Err(Status::invalid_argument(format!(
-                "expected dim {}, got {}", self.dim, vector.len()
+                "expected dim {}, got {}",
+                self.dim,
+                vector.len()
             )));
         }
         self.keys.push(key);
@@ -283,7 +312,8 @@ impl FlatBuilder {
         storage.write_segment(SEGMENT_KEYS, &keys_buf)?;
 
         // Write vectors (either raw f32 or quantized bytes)
-        let mut vec_buf: Vec<u8> = Vec::with_capacity(self.keys.len() * bytes_per_vector(self.params.quantize, self.dim));
+        let mut vec_buf: Vec<u8> =
+            Vec::with_capacity(self.keys.len() * bytes_per_vector(self.params.quantize, self.dim));
         for v in self.vectors.chunks_exact(self.dim) {
             quantize_append(self.params.quantize, v, &mut vec_buf);
         }
@@ -324,14 +354,20 @@ impl FlatBinary32Builder {
 
     pub fn add(&mut self, key: u64, vector: &[u32]) -> ZResult<()> {
         if self.params.quantize != QuantizeType::Undefined {
-            return Err(Status::invalid_argument("binary flat index does not support quantize"));
+            return Err(Status::invalid_argument(
+                "binary flat index does not support quantize",
+            ));
         }
         if self.params.metric != finch_types::MetricType::Hamming {
-            return Err(Status::invalid_argument("binary flat index requires Hamming metric"));
+            return Err(Status::invalid_argument(
+                "binary flat index requires Hamming metric",
+            ));
         }
         if vector.len() != self.dim {
             return Err(Status::invalid_argument(format!(
-                "expected dim {}, got {}", self.dim, vector.len()
+                "expected dim {}, got {}",
+                self.dim,
+                vector.len()
             )));
         }
         self.keys.push(key);
@@ -387,14 +423,20 @@ impl FlatBinary64Builder {
 
     pub fn add(&mut self, key: u64, vector: &[u64]) -> ZResult<()> {
         if self.params.quantize != QuantizeType::Undefined {
-            return Err(Status::invalid_argument("binary flat index does not support quantize"));
+            return Err(Status::invalid_argument(
+                "binary flat index does not support quantize",
+            ));
         }
         if self.params.metric != finch_types::MetricType::Hamming {
-            return Err(Status::invalid_argument("binary flat index requires Hamming metric"));
+            return Err(Status::invalid_argument(
+                "binary flat index requires Hamming metric",
+            ));
         }
         if vector.len() != self.dim {
             return Err(Status::invalid_argument(format!(
-                "expected dim {}, got {}", self.dim, vector.len()
+                "expected dim {}, got {}",
+                self.dim,
+                vector.len()
             )));
         }
         self.keys.push(key);
@@ -441,10 +483,14 @@ pub struct FlatBinary32Searcher {
 impl FlatBinary32Searcher {
     pub fn load(storage: &dyn StorageReader, params: &FlatIndexParams) -> ZResult<Self> {
         if params.quantize != QuantizeType::Undefined {
-            return Err(Status::invalid_argument("binary flat index does not support quantize"));
+            return Err(Status::invalid_argument(
+                "binary flat index does not support quantize",
+            ));
         }
         if params.metric != finch_types::MetricType::Hamming {
-            return Err(Status::invalid_argument("binary flat index requires Hamming metric"));
+            return Err(Status::invalid_argument(
+                "binary flat index requires Hamming metric",
+            ));
         }
 
         let meta_data = storage.read_segment(SEGMENT_META)?;
@@ -484,7 +530,9 @@ impl FlatBinary32Searcher {
     ) -> ZResult<Vec<(u64, f32)>> {
         if query.len() != self.dim {
             return Err(Status::invalid_argument(format!(
-                "query dim {} != index dim {}", query.len(), self.dim
+                "query dim {} != index dim {}",
+                query.len(),
+                self.dim
             )));
         }
 
@@ -520,10 +568,14 @@ pub struct FlatBinary64Searcher {
 impl FlatBinary64Searcher {
     pub fn load(storage: &dyn StorageReader, params: &FlatIndexParams) -> ZResult<Self> {
         if params.quantize != QuantizeType::Undefined {
-            return Err(Status::invalid_argument("binary flat index does not support quantize"));
+            return Err(Status::invalid_argument(
+                "binary flat index does not support quantize",
+            ));
         }
         if params.metric != finch_types::MetricType::Hamming {
-            return Err(Status::invalid_argument("binary flat index requires Hamming metric"));
+            return Err(Status::invalid_argument(
+                "binary flat index requires Hamming metric",
+            ));
         }
 
         let meta_data = storage.read_segment(SEGMENT_META)?;
@@ -563,7 +615,9 @@ impl FlatBinary64Searcher {
     ) -> ZResult<Vec<(u64, f32)>> {
         if query.len() != self.dim {
             return Err(Status::invalid_argument(format!(
-                "query dim {} != index dim {}", query.len(), self.dim
+                "query dim {} != index dim {}",
+                query.len(),
+                self.dim
             )));
         }
 
@@ -590,7 +644,11 @@ impl FlatBinary64Searcher {
 
 enum FlatVectorStorage {
     F32(SegmentArray<f32>),
-    Quantized { bytes: SegmentBytes, quantize: QuantizeType, stride: usize },
+    Quantized {
+        bytes: SegmentBytes,
+        quantize: QuantizeType,
+        stride: usize,
+    },
 }
 
 /// FLAT index searcher (loaded from storage, read-only)
@@ -624,7 +682,8 @@ impl FlatSearcher {
             }
             FlatVectorStorage::F32(vectors)
         } else {
-            let expected = meta.count
+            let expected = meta
+                .count
                 .checked_mul(meta.vec_bytes)
                 .ok_or_else(|| Status::io_error("flat vector segment overflow"))?;
             if vec_data.as_slice().len() != expected {
@@ -654,7 +713,9 @@ impl FlatSearcher {
     ) -> ZResult<Vec<(u64, f32)>> {
         if query.len() != self.dim {
             return Err(Status::invalid_argument(format!(
-                "query dim {} != index dim {}", query.len(), self.dim
+                "query dim {} != index dim {}",
+                query.len(),
+                self.dim
             )));
         }
 
@@ -699,7 +760,8 @@ impl FlatSearcher {
 
                 // Sequential path (small index or filter present)
                 let mut dists = vec![0.0f32; count];
-                self.metric.batch_distance(vecs, query, count, dim, &mut dists);
+                self.metric
+                    .batch_distance(vecs, query, count, dim, &mut dists);
                 let mut heap = TopkHeap::new(topk);
                 for (i, &d) in dists.iter().enumerate() {
                     let key = keys[i];
@@ -710,9 +772,16 @@ impl FlatSearcher {
                 }
                 Ok(heap.into_sorted())
             }
-            FlatVectorStorage::Quantized { bytes, quantize, stride } => {
+            FlatVectorStorage::Quantized {
+                bytes,
+                quantize,
+                stride,
+            } => {
                 let mt = self.metric.metric_type();
-                let q2 = if matches!(mt, finch_types::MetricType::Cosine | finch_types::MetricType::MipsL2) {
+                let q2 = if matches!(
+                    mt,
+                    finch_types::MetricType::Cosine | finch_types::MetricType::MipsL2
+                ) {
                     query.iter().take(self.dim).map(|v| v * v).sum::<f32>()
                 } else {
                     0.0

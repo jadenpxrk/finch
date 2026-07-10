@@ -33,51 +33,95 @@ type ScatterFn = unsafe fn(&[*const f32], &[f32], usize, &mut [f32]);
 #[cfg(target_arch = "x86_64")]
 fn resolve_l2() -> DistFn {
     // Wrappers that are plain `fn` (not `unsafe fn`) so they match `DistFn`.
-    fn avx512(a: &[f32], b: &[f32]) -> f32 { unsafe { x86::avx512::l2_f32(a, b) } }
-    fn avx2(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::avx2::l2_f32(a, b) } }
-    fn sse4(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::sse4::l2_f32(a, b) } }
+    fn avx512(a: &[f32], b: &[f32]) -> f32 {
+        unsafe { x86::avx512::l2_f32(a, b) }
+    }
+    fn avx2(a: &[f32], b: &[f32]) -> f32 {
+        unsafe { x86::avx2::l2_f32(a, b) }
+    }
+    fn sse4(a: &[f32], b: &[f32]) -> f32 {
+        unsafe { x86::sse4::l2_f32(a, b) }
+    }
 
-    if is_x86_feature_detected!("avx512f") { return avx512; }
-    if is_x86_feature_detected!("avx2")    { return avx2; }
-    if is_x86_feature_detected!("sse4.1")  { return sse4; }
+    if is_x86_feature_detected!("avx512f") {
+        return avx512;
+    }
+    if is_x86_feature_detected!("avx2") {
+        return avx2;
+    }
+    if is_x86_feature_detected!("sse4.1") {
+        return sse4;
+    }
     scalar::l2_f32_scalar
 }
 
 #[cfg(target_arch = "x86_64")]
 fn resolve_ip() -> DistFn {
-    fn avx512(a: &[f32], b: &[f32]) -> f32 { unsafe { x86::avx512::ip_f32(a, b) } }
-    fn avx2(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::avx2::ip_f32(a, b) } }
-    fn sse4(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::sse4::ip_f32(a, b) } }
+    fn avx512(a: &[f32], b: &[f32]) -> f32 {
+        unsafe { x86::avx512::ip_f32(a, b) }
+    }
+    fn avx2(a: &[f32], b: &[f32]) -> f32 {
+        unsafe { x86::avx2::ip_f32(a, b) }
+    }
+    fn sse4(a: &[f32], b: &[f32]) -> f32 {
+        unsafe { x86::sse4::ip_f32(a, b) }
+    }
 
-    if is_x86_feature_detected!("avx2")    { return avx2; }
-    if is_x86_feature_detected!("avx512f") { return avx512; }
-    if is_x86_feature_detected!("sse4.1")  { return sse4; }
+    if is_x86_feature_detected!("avx2") {
+        return avx2;
+    }
+    if is_x86_feature_detected!("avx512f") {
+        return avx512;
+    }
+    if is_x86_feature_detected!("sse4.1") {
+        return sse4;
+    }
     scalar::ip_f32_scalar
 }
 
 #[cfg(target_arch = "x86_64")]
 fn resolve_cosine() -> DistFn {
-    fn avx512(a: &[f32], b: &[f32]) -> f32 { unsafe { x86::avx512::cosine_f32(a, b) } }
-    fn avx2(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::avx2::cosine_f32(a, b) } }
-    fn sse4(a: &[f32], b: &[f32]) -> f32   { unsafe { x86::sse4::cosine_f32(a, b) } }
+    fn avx512(a: &[f32], b: &[f32]) -> f32 {
+        unsafe { x86::avx512::cosine_f32(a, b) }
+    }
+    fn avx2(a: &[f32], b: &[f32]) -> f32 {
+        unsafe { x86::avx2::cosine_f32(a, b) }
+    }
+    fn sse4(a: &[f32], b: &[f32]) -> f32 {
+        unsafe { x86::sse4::cosine_f32(a, b) }
+    }
 
-    if is_x86_feature_detected!("avx512f") { return avx512; }
-    if is_x86_feature_detected!("avx2")    { return avx2; }
-    if is_x86_feature_detected!("sse4.1")  { return sse4; }
+    if is_x86_feature_detected!("avx512f") {
+        return avx512;
+    }
+    if is_x86_feature_detected!("avx2") {
+        return avx2;
+    }
+    if is_x86_feature_detected!("sse4.1") {
+        return sse4;
+    }
     scalar::cosine_f32_scalar
 }
 
 #[cfg(target_arch = "x86_64")]
 fn resolve_l2_scatter() -> ScatterFn {
-    if is_x86_feature_detected!("avx512f") { return x86::avx512::l2_scatter_f32; }
-    if is_x86_feature_detected!("avx2")    { return x86::avx2::l2_scatter_f32; }
+    if is_x86_feature_detected!("avx512f") {
+        return x86::avx512::l2_scatter_f32;
+    }
+    if is_x86_feature_detected!("avx2") {
+        return x86::avx2::l2_scatter_f32;
+    }
     scalar::l2_scatter_f32_scalar
 }
 
 #[cfg(target_arch = "x86_64")]
 fn resolve_ip_scatter() -> ScatterFn {
-    if is_x86_feature_detected!("avx2")    { return x86::avx2::ip_scatter_f32; }
-    if is_x86_feature_detected!("avx512f") { return x86::avx512::ip_scatter_f32; }
+    if is_x86_feature_detected!("avx2") {
+        return x86::avx2::ip_scatter_f32;
+    }
+    if is_x86_feature_detected!("avx512f") {
+        return x86::avx512::ip_scatter_f32;
+    }
     scalar::ip_scatter_f32_scalar
 }
 

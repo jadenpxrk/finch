@@ -14,7 +14,10 @@ impl PyStatus {
     #[new]
     #[pyo3(signature = (code=PyStatusCode::Ok, message=""))]
     fn new(code: PyStatusCode, message: &str) -> Self {
-        Self { code, message: message.to_string() }
+        Self {
+            code,
+            message: message.to_string(),
+        }
     }
 
     #[getter]
@@ -46,7 +49,10 @@ impl PyStatus {
 
 impl From<finch_types::Status> for PyStatus {
     fn from(s: finch_types::Status) -> Self {
-        Self { code: s.code.into(), message: s.message }
+        Self {
+            code: s.code.into(),
+            message: s.message,
+        }
     }
 }
 

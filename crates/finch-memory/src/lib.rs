@@ -12,6 +12,7 @@ pub mod json_api;
 pub mod retrieval;
 pub mod row;
 pub mod schema;
+pub mod state;
 pub mod store;
 pub mod types;
 
@@ -21,6 +22,7 @@ pub use ingest::*;
 pub use retrieval::*;
 pub use row::*;
 pub use schema::*;
+pub use state::*;
 pub use store::*;
 pub use types::*;
 

@@ -15,7 +15,9 @@ use rand::Rng;
 
 use finch_types::{HnswIndexParams, QuantizeType, Status, ZResult};
 
-use super::flat::{segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes, StorageReader, StorageWriter};
+use super::flat::{
+    segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes, StorageReader, StorageWriter,
+};
 use super::flat_sparse::SparseVector;
 use super::{doc_filter_allows, DocFilter, TopkHeap};
 
@@ -52,9 +54,7 @@ fn sparse_neg_ip_encoded(query: &SparseVector, encoded: &[u8], quantize: Quantiz
         QuantizeType::Fp16 => n.saturating_mul(2),
         _ => n.saturating_mul(4),
     };
-    let total = 4usize
-        .saturating_add(idx_bytes)
-        .saturating_add(val_bytes);
+    let total = 4usize.saturating_add(idx_bytes).saturating_add(val_bytes);
     if total != encoded.len() {
         return 0.0;
     }
@@ -120,7 +120,10 @@ impl PartialOrd for MinDistNode {
 }
 impl Ord for MinDistNode {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other.0.partial_cmp(&self.0).unwrap_or(std::cmp::Ordering::Equal)
+        other
+            .0
+            .partial_cmp(&self.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
     }
 }
 
@@ -134,7 +137,9 @@ impl PartialOrd for DistNode {
 }
 impl Ord for DistNode {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.partial_cmp(&other.0).unwrap_or(std::cmp::Ordering::Equal)
+        self.0
+            .partial_cmp(&other.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
     }
 }
 
@@ -145,7 +150,10 @@ struct VisitedList {
 
 impl VisitedList {
     fn new() -> Self {
-        Self { marks: Vec::new(), tag: 1 }
+        Self {
+            marks: Vec::new(),
+            tag: 1,
+        }
     }
 
     fn reset_for_len(&mut self, len: usize) {
@@ -210,7 +218,7 @@ impl SearchScratch {
 
 #[derive(Clone)]
 struct UpperLevelNeighbors {
-    offsets: Vec<u32>, // aligned by node_id; u32::MAX means absent at this level
+    offsets: Vec<u32>,   // aligned by node_id; u32::MAX means absent at this level
     neighbors: Vec<u32>, // packed (slot_count × m)
 }
 
@@ -230,7 +238,7 @@ pub struct HnswSparseBuilder {
     keys: Vec<u64>,
     vectors: Vec<SparseVector>,
     levels: Vec<u32>,
-    l0_neighbors: Vec<u32>, // flat: count × (2*m)
+    l0_neighbors: Vec<u32>,                    // flat: count × (2*m)
     upper_neighbors: Vec<UpperLevelNeighbors>, // levels 1..=max_level (index = level-1)
     entry_point: u32,
     max_level: usize,
@@ -313,7 +321,14 @@ impl HnswSparseBuilder {
         Some(&mut self.upper_neighbors[lv_idx].neighbors[off..end])
     }
 
-    fn beam_search_into(&self, query: &SparseVector, entry: u32, ef: usize, level: usize, scratch: &mut BuilderScratch) {
+    fn beam_search_into(
+        &self,
+        query: &SparseVector,
+        entry: u32,
+        ef: usize,
+        level: usize,
+        scratch: &mut BuilderScratch,
+    ) {
         let entry_dist = sparse_neg_ip(query, &self.vectors[entry as usize]);
         let count = self.vectors.len();
 
@@ -358,12 +373,18 @@ impl HnswSparseBuilder {
         while let Some(DistNode(d, n)) = scratch.results.pop() {
             scratch.out.push((d, n));
         }
-        scratch.out.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-        });
+        scratch
+            .out
+            .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     }
 
-    fn select_neighbors_heuristic(&self, candidates: &[(f32, u32)], max_neighbor_cnt: usize, prune_cnt: usize, out: &mut Vec<u32>) {
+    fn select_neighbors_heuristic(
+        &self,
+        candidates: &[(f32, u32)],
+        max_neighbor_cnt: usize,
+        prune_cnt: usize,
+        out: &mut Vec<u32>,
+    ) {
         out.clear();
         out.reserve(max_neighbor_cnt);
 
@@ -407,19 +428,30 @@ impl HnswSparseBuilder {
     }
 
     fn set_neighbors(&mut self, node: u32, level: usize, neighbors: &[u32]) {
-        let Some(slot) = self.neighbors_mut(node, level) else { return; };
+        let Some(slot) = self.neighbors_mut(node, level) else {
+            return;
+        };
         slot.fill(u32::MAX);
         for (i, &nb) in neighbors.iter().enumerate().take(slot.len()) {
             slot[i] = nb;
         }
     }
 
-    fn add_backlink(&mut self, node: u32, level: usize, new_node: u32, max_m: usize, scratch: &mut BuilderScratch) {
+    fn add_backlink(
+        &mut self,
+        node: u32,
+        level: usize,
+        new_node: u32,
+        max_m: usize,
+        scratch: &mut BuilderScratch,
+    ) {
         // backlink insertion only triggers pruning when the
         // neighbor list is already full. Otherwise, the new backlink is simply
         // appended (first empty slot).
         if self.get_neighbors(node, level).contains(&u32::MAX) {
-            let Some(slot) = self.neighbors_mut(node, level) else { return; };
+            let Some(slot) = self.neighbors_mut(node, level) else {
+                return;
+            };
             if slot.contains(&new_node) {
                 return;
             }
@@ -439,17 +471,23 @@ impl HnswSparseBuilder {
             let d = sparse_neg_ip(node_vec, &self.vectors[nb as usize]);
             scratch.backlink_scored.push((d, nb));
         }
+        scratch.backlink_scored.push((
+            sparse_neg_ip(node_vec, &self.vectors[new_node as usize]),
+            new_node,
+        ));
         scratch
             .backlink_scored
-            .push((sparse_neg_ip(node_vec, &self.vectors[new_node as usize]), new_node));
-        scratch.backlink_scored.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-        });
+            .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
         scratch.backlink_selected.clear();
         // reverse_update_neighbors always uses the diversity prune
         // step when the list is full (no prune_cnt bypass here).
-        self.select_neighbors_heuristic(&scratch.backlink_scored, max_m, 0, &mut scratch.backlink_selected);
+        self.select_neighbors_heuristic(
+            &scratch.backlink_scored,
+            max_m,
+            0,
+            &mut scratch.backlink_selected,
+        );
         self.set_neighbors(node, level, &scratch.backlink_selected);
     }
 
@@ -457,7 +495,11 @@ impl HnswSparseBuilder {
         let vec = match self.params.quantize {
             QuantizeType::Undefined => vec,
             QuantizeType::Fp16 => vec.quantize_to_f16(),
-            _ => return Err(Status::invalid_argument("sparse quantize only supports Fp16")),
+            _ => {
+                return Err(Status::invalid_argument(
+                    "sparse quantize only supports Fp16",
+                ))
+            }
         };
 
         let level = self.random_level();
@@ -632,11 +674,16 @@ impl HnswSparseBuilder {
         let mut meta = Vec::new();
         meta.write_u64::<LittleEndian>(n as u64).unwrap();
         meta.write_u32::<LittleEndian>(self.entry_point).unwrap();
-        meta.write_u32::<LittleEndian>(self.max_level as u32).unwrap();
-        meta.write_u32::<LittleEndian>(self.params.m as u32).unwrap();
-        meta.write_u32::<LittleEndian>(self.params.quantize as u32).unwrap();
-        meta.write_u32::<LittleEndian>(self.params.ef_construction as u32).unwrap();
-        meta.write_u32::<LittleEndian>(self.params.scaling_factor as u32).unwrap();
+        meta.write_u32::<LittleEndian>(self.max_level as u32)
+            .unwrap();
+        meta.write_u32::<LittleEndian>(self.params.m as u32)
+            .unwrap();
+        meta.write_u32::<LittleEndian>(self.params.quantize as u32)
+            .unwrap();
+        meta.write_u32::<LittleEndian>(self.params.ef_construction as u32)
+            .unwrap();
+        meta.write_u32::<LittleEndian>(self.params.scaling_factor as u32)
+            .unwrap();
         storage.write_segment(SEG_META, &meta)?;
 
         Ok(())
@@ -647,591 +694,9 @@ struct UpperLevelIndex {
     node_offsets: Vec<(u32, u32)>, // (byte_offset, nb_count)
 }
 
-#[cfg(test)]
-mod builder_pruning_tests {
-    use super::*;
-    use finch_types::{HnswIndexParams, MetricType, QuantizeType};
+mod searcher;
 
-    fn sv(indices: &[u32], values: &[f32]) -> SparseVector {
-        SparseVector::new(indices.to_vec(), values.to_vec())
-    }
-
-    #[test]
-    fn backlink_inserts_when_slot_available_even_if_prune_would_reject() {
-        // Build a tiny, deterministic state:
-        // - backlink insertion does NOT prune unless the neighbor list is full.
-        //
-        // We construct a case where the diversity heuristic would reject `C`
-        // (because C is closer to A than to B), but B still has empty slots.
-        let params = HnswIndexParams {
-            m: 2,
-            ef_construction: 8,
-            scaling_factor: 50,
-            metric: MetricType::InnerProduct,
-            quantize: QuantizeType::Undefined,
-            build_concurrency: None,
-        };
-        let mut b = HnswSparseBuilder::new(params);
-
-        // Nodes:
-        // A: idx0 val1.0
-        // B: idx0 val0.5
-        // C: idx0 val0.8
-        //
-        // Distances (neg IP):
-        // dist(B,A) = -0.5 (A is close to B)
-        // dist(B,C) = -0.4
-        // dist(C,A) = -0.8  => C would be pruned if we ran the heuristic.
-        b.keys = vec![1, 2, 3];
-        b.vectors = vec![sv(&[0], &[1.0]), sv(&[0], &[0.5]), sv(&[0], &[0.8])];
-        b.levels = vec![0, 0, 0];
-        b.entry_point = 0;
-        b.max_level = 0;
-        let l0_m = b.params.m * 2;
-        b.l0_neighbors = vec![u32::MAX; b.keys.len() * l0_m];
-
-        // Set B's neighbors to include A, leaving free slots.
-        b.set_neighbors(1, 0, &[0]);
-
-        let mut scratch = BuilderScratch::default();
-        b.add_backlink(1, 0, 2, l0_m, &mut scratch);
-
-        let slot = b.get_neighbors(1, 0);
-        assert!(slot.contains(&2), "expected backlink insertion to include C when slots are free");
-        assert!(slot.contains(&0), "expected original neighbor A to remain present");
-    }
-
-    #[test]
-    fn pruning_rejects_ties() {
-        // Construct a tie case where the candidate is exactly as close to a
-        // selected neighbor as it is to the query. Ties are rejected (<=).
-        let params = HnswIndexParams {
-            m: 1,
-            ef_construction: 8,
-            scaling_factor: 50,
-            metric: MetricType::InnerProduct,
-            quantize: QuantizeType::Undefined,
-            build_concurrency: None,
-        };
-        let mut b = HnswSparseBuilder::new(params);
-        b.vectors = vec![
-            sv(&[0], &[1.0]), // Q/S
-            sv(&[0], &[1.0]), // identical to Q/S
-            sv(&[0], &[0.3]), // C
-        ];
-
-        // Candidate set sorted by dist_to_query (neg IP) w.r.t query = vector[0]:
-        // S (id=1) first, then C (id=2).
-        let candidates = vec![
-            (sparse_neg_ip(&b.vectors[0], &b.vectors[1]), 1),
-            (sparse_neg_ip(&b.vectors[0], &b.vectors[2]), 2),
-        ];
-
-        // Force pruning path by setting prune_cnt < candidates.len().
-        let mut out = Vec::new();
-        b.select_neighbors_heuristic(&candidates, 2, 1, &mut out);
-
-        assert_eq!(out, vec![1], "expected tie to be rejected; only the first neighbor should remain");
-    }
-}
-
-pub struct HnswSparseSearcher {
-    keys: SegmentArray<u64>,
-    vec_bytes: SegmentBytes,
-    offsets: SegmentArray<u64>, // count + 1
-    l0_neighbors: SegmentArray<u32>, // flat: count × (2*m)
-    upper_bytes: Option<SegmentBytes>,
-    upper_index: Vec<UpperLevelIndex>,
-    entry_point: u32,
-    max_level: usize,
-    count: usize,
-    m: usize,
-    quantize: QuantizeType,
-}
-
-impl HnswSparseSearcher {
-    #[inline]
-    fn vector_slice(&self, node: u32) -> &[u8] {
-        let offs = self.offsets.as_slice();
-        let start = offs[node as usize] as usize;
-        let end = offs[node as usize + 1] as usize;
-        &self.vec_bytes.as_slice()[start..end]
-    }
-
-    fn validate_vector_encoding(n: usize, vec_bytes: &[u8], offsets: &[u64], quantize: QuantizeType) -> ZResult<()> {
-        if offsets.len() != n + 1 {
-            return Err(Status::io_error("HNSW_SPARSE offsets length mismatch"));
-        }
-        let total = vec_bytes.len() as u64;
-        for i in 0..n {
-            let start = offsets[i];
-            let end = offsets[i + 1];
-            if start > end || end > total {
-                return Err(Status::io_error("HNSW_SPARSE vector offsets out of range"));
-            }
-            let len = (end - start) as usize;
-            if len < 4 {
-                return Err(Status::io_error("HNSW_SPARSE vector entry truncated"));
-            }
-            let base = start as usize;
-            let cnt = u32::from_le_bytes([
-                vec_bytes[base],
-                vec_bytes[base + 1],
-                vec_bytes[base + 2],
-                vec_bytes[base + 3],
-            ]) as usize;
-            let expected = match quantize {
-                QuantizeType::Fp16 => 4usize.saturating_add(cnt.saturating_mul(6)),
-                _ => 4usize.saturating_add(cnt.saturating_mul(8)),
-            };
-            if expected != len {
-                return Err(Status::io_error("HNSW_SPARSE vector entry length mismatch"));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn load_with_params(storage: &dyn StorageReader, params: &HnswIndexParams) -> ZResult<Self> {
-        let meta = storage.read_segment(SEG_META)?;
-        let mut cur = Cursor::new(meta.as_slice());
-        let n = cur
-            .read_u64::<LittleEndian>()
-            .map_err(|e| Status::io_error(e.to_string()))? as usize;
-        let ep = cur
-            .read_u32::<LittleEndian>()
-            .map_err(|e| Status::io_error(e.to_string()))?;
-        let max_level = cur
-            .read_u32::<LittleEndian>()
-            .map_err(|e| Status::io_error(e.to_string()))? as usize;
-        let m = cur
-            .read_u32::<LittleEndian>()
-            .map_err(|e| Status::io_error(e.to_string()))? as usize;
-        let quantize = if (cur.position() as usize) + 4 <= meta.as_slice().len() {
-            let raw = cur
-                .read_u32::<LittleEndian>()
-                .map_err(|e| Status::io_error(e.to_string()))?;
-            match raw {
-                1 => QuantizeType::Fp16,
-                2 => QuantizeType::Int8,
-                3 => QuantizeType::Int4,
-                _ => QuantizeType::Undefined,
-            }
-        } else {
-            QuantizeType::Undefined
-        };
-        let ef_construction = if (cur.position() as usize) + 4 <= meta.as_slice().len() {
-            cur.read_u32::<LittleEndian>()
-                .map_err(|e| Status::io_error(e.to_string()))? as usize
-        } else {
-            params.ef_construction
-        };
-        let scaling_factor = if (cur.position() as usize) + 4 <= meta.as_slice().len() {
-            cur.read_u32::<LittleEndian>()
-                .map_err(|e| Status::io_error(e.to_string()))? as usize
-        } else {
-            params.scaling_factor
-        };
-
-        if quantize != params.quantize {
-            return Err(Status::invalid_argument("sparse quantize mismatch between index and params"));
-        }
-        if m != params.m {
-            return Err(Status::invalid_argument("sparse HNSW m mismatch between index and params"));
-        }
-        if ef_construction != params.ef_construction {
-            return Err(Status::invalid_argument(
-                "sparse HNSW ef_construction mismatch between index and params",
-            ));
-        }
-        if scaling_factor != params.scaling_factor {
-            return Err(Status::invalid_argument(
-                "sparse HNSW scaling_factor mismatch between index and params",
-            ));
-        }
-
-        // Keys
-        let keys_data = storage.read_segment(SEG_KEYS)?;
-        let keys = segment_array_u64(keys_data)?;
-        if keys.len() != n {
-            return Err(Status::io_error("HNSW_SPARSE keys length mismatch"));
-        }
-
-        // Vectors
-        let vec_data = storage.read_segment(SEG_VECTORS)?;
-        let off_data = storage.read_segment(SEG_OFFSETS)?;
-        let offsets = segment_array_u64(off_data)?;
-        let vec_bytes = vec_data.as_slice();
-        Self::validate_vector_encoding(n, vec_bytes, offsets.as_slice(), quantize)?;
-
-        // Levels (optional for backward-compat)
-        if storage.exists(SEG_LEVELS) {
-            let lev_data = storage.read_segment(SEG_LEVELS)?;
-            let levels = segment_array_u32(lev_data)?;
-            if levels.len() != n {
-                return Err(Status::io_error("HNSW_SPARSE levels length mismatch"));
-            }
-        }
-
-        // L0 neighbors
-        let l0_data = storage.read_segment(SEG_L0_NEIGHBORS)?;
-        let l0_neighbors = segment_array_u32(l0_data)?;
-        let l0_m = m * 2;
-        if l0_neighbors.len() != n * l0_m {
-            return Err(Status::io_error("HNSW_SPARSE L0 neighbor length mismatch"));
-        }
-
-        // Upper neighbors (optional for backward-compat)
-        let (upper_bytes, upper_index, max_level_loaded) = if storage.exists(SEG_UPPER_NEIGHBORS) {
-            if !cfg!(target_endian = "little") {
-                return Err(Status::unimplemented("HNSW sparse mmap load not supported on big-endian targets"));
-            }
-            let upper_bytes = storage.read_segment(SEG_UPPER_NEIGHBORS)?;
-            let mut ucur = Cursor::new(upper_bytes.as_slice());
-            let num_levels = ucur
-                .read_u32::<LittleEndian>()
-                .map_err(|e| Status::io_error(e.to_string()))? as usize;
-            let mut upper_index: Vec<UpperLevelIndex> = Vec::with_capacity(num_levels);
-            for _ in 0..num_levels {
-                let node_count = ucur
-                    .read_u32::<LittleEndian>()
-                    .map_err(|e| Status::io_error(e.to_string()))? as usize;
-                let mut offsets: Vec<(u32, u32)> = Vec::with_capacity(node_count);
-                for _ in 0..node_count {
-                    let nb_count = ucur
-                        .read_u32::<LittleEndian>()
-                        .map_err(|e| Status::io_error(e.to_string()))? as usize;
-                    let start = ucur.position() as usize;
-                    let skip = nb_count
-                        .checked_mul(4)
-                        .ok_or_else(|| Status::io_error("HNSW_SPARSE upper neighbor overflow"))?;
-                    let end = start
-                        .checked_add(skip)
-                        .ok_or_else(|| Status::io_error("HNSW_SPARSE upper neighbor overflow"))?;
-                    if end > upper_bytes.as_slice().len() {
-                        return Err(Status::io_error("HNSW_SPARSE upper neighbor segment truncated"));
-                    }
-                    offsets.push((start as u32, nb_count as u32));
-                    ucur.set_position(end as u64);
-                }
-                upper_index.push(UpperLevelIndex { node_offsets: offsets });
-            }
-            (Some(upper_bytes), upper_index, num_levels)
-        } else {
-            (None, Vec::new(), 0)
-        };
-
-        if max_level_loaded != 0 && max_level_loaded != max_level {
-            return Err(Status::io_error("HNSW_SPARSE upper level count mismatch"));
-        }
-
-        Ok(Self {
-            keys,
-            vec_bytes: vec_data,
-            offsets,
-            l0_neighbors,
-            upper_bytes,
-            upper_index,
-            entry_point: ep,
-            max_level,
-            count: n,
-            m,
-            quantize,
-        })
-    }
-
-    pub fn load(storage: &dyn StorageReader) -> ZResult<Self> {
-        // Backward-compatible load: trusts whatever encoding the index stored.
-        let meta = storage.read_segment(SEG_META)?;
-        let mut cur = Cursor::new(meta.as_slice());
-        let n = cur
-            .read_u64::<LittleEndian>()
-            .map_err(|e| Status::io_error(e.to_string()))? as usize;
-        let ep = cur
-            .read_u32::<LittleEndian>()
-            .map_err(|e| Status::io_error(e.to_string()))?;
-        let max_level = cur
-            .read_u32::<LittleEndian>()
-            .map_err(|e| Status::io_error(e.to_string()))? as usize;
-        let m = cur
-            .read_u32::<LittleEndian>()
-            .map_err(|e| Status::io_error(e.to_string()))? as usize;
-        let quantize = if (cur.position() as usize) + 4 <= meta.as_slice().len() {
-            let raw = cur
-                .read_u32::<LittleEndian>()
-                .map_err(|e| Status::io_error(e.to_string()))?;
-            match raw {
-                1 => QuantizeType::Fp16,
-                2 => QuantizeType::Int8,
-                3 => QuantizeType::Int4,
-                _ => QuantizeType::Undefined,
-            }
-        } else {
-            QuantizeType::Undefined
-        };
-
-        let keys_data = storage.read_segment(SEG_KEYS)?;
-        let keys = segment_array_u64(keys_data)?;
-        if keys.len() != n {
-            return Err(Status::io_error("HNSW_SPARSE keys length mismatch"));
-        }
-
-        let vec_data = storage.read_segment(SEG_VECTORS)?;
-        let off_data = storage.read_segment(SEG_OFFSETS)?;
-        let offsets = segment_array_u64(off_data)?;
-        let vec_bytes = vec_data.as_slice();
-        Self::validate_vector_encoding(n, vec_bytes, offsets.as_slice(), quantize)?;
-
-        let l0_data = storage.read_segment(SEG_L0_NEIGHBORS)?;
-        let l0_neighbors = segment_array_u32(l0_data)?;
-        let l0_m = m * 2;
-        if l0_neighbors.len() != n * l0_m {
-            return Err(Status::io_error("HNSW_SPARSE L0 neighbor length mismatch"));
-        }
-
-        let (upper_bytes, upper_index, max_level_loaded) = if storage.exists(SEG_UPPER_NEIGHBORS) {
-            if !cfg!(target_endian = "little") {
-                return Err(Status::unimplemented("HNSW sparse mmap load not supported on big-endian targets"));
-            }
-            let upper_bytes = storage.read_segment(SEG_UPPER_NEIGHBORS)?;
-            let mut ucur = Cursor::new(upper_bytes.as_slice());
-            let num_levels = ucur
-                .read_u32::<LittleEndian>()
-                .map_err(|e| Status::io_error(e.to_string()))? as usize;
-            let mut upper_index: Vec<UpperLevelIndex> = Vec::with_capacity(num_levels);
-            for _ in 0..num_levels {
-                let node_count = ucur
-                    .read_u32::<LittleEndian>()
-                    .map_err(|e| Status::io_error(e.to_string()))? as usize;
-                let mut offsets: Vec<(u32, u32)> = Vec::with_capacity(node_count);
-                for _ in 0..node_count {
-                    let nb_count = ucur
-                        .read_u32::<LittleEndian>()
-                        .map_err(|e| Status::io_error(e.to_string()))? as usize;
-                    let start = ucur.position() as usize;
-                    let skip = nb_count
-                        .checked_mul(4)
-                        .ok_or_else(|| Status::io_error("HNSW_SPARSE upper neighbor overflow"))?;
-                    let end = start
-                        .checked_add(skip)
-                        .ok_or_else(|| Status::io_error("HNSW_SPARSE upper neighbor overflow"))?;
-                    if end > upper_bytes.as_slice().len() {
-                        return Err(Status::io_error("HNSW_SPARSE upper neighbor segment truncated"));
-                    }
-                    offsets.push((start as u32, nb_count as u32));
-                    ucur.set_position(end as u64);
-                }
-                upper_index.push(UpperLevelIndex { node_offsets: offsets });
-            }
-            (Some(upper_bytes), upper_index, num_levels)
-        } else {
-            (None, Vec::new(), 0)
-        };
-
-        if max_level_loaded != 0 && max_level_loaded != max_level {
-            return Err(Status::io_error("HNSW_SPARSE upper level count mismatch"));
-        }
-
-        Ok(Self {
-            keys,
-            vec_bytes: vec_data,
-            offsets,
-            l0_neighbors,
-            upper_bytes,
-            upper_index,
-            entry_point: ep,
-            max_level,
-            count: n,
-            m,
-            quantize,
-        })
-    }
-
-    #[inline]
-    fn get_neighbors(&self, node: u32, level: usize) -> &[u32] {
-        if level == 0 {
-            let l0_m = self.m * 2;
-            let start = node as usize * l0_m;
-            let end = start + l0_m;
-            return &self.l0_neighbors.as_slice()[start..end];
-        }
-        let lv_idx = level - 1;
-        if lv_idx >= self.upper_index.len() {
-            return &[];
-        }
-        let Some((off, len)) = self.upper_index[lv_idx].node_offsets.get(node as usize) else {
-            return &[];
-        };
-        if *len == 0 {
-            return &[];
-        }
-        let Some(bytes) = self.upper_bytes.as_ref() else {
-            return &[];
-        };
-        let off = *off as usize;
-        let len = *len as usize;
-        let byte_len = len * 4;
-        let raw = bytes.as_slice();
-        if off + byte_len > raw.len() {
-            return &[];
-        }
-        let ptr = unsafe { raw.as_ptr().add(off) };
-        if !(ptr as usize).is_multiple_of(std::mem::align_of::<u32>()) {
-            return &[];
-        }
-        unsafe { std::slice::from_raw_parts(ptr as *const u32, len) }
-    }
-
-    fn beam_search_into(&self, query: &SparseVector, entry: u32, ef: usize, level: usize, scratch: &mut SearchScratch) {
-        let entry_dist = sparse_neg_ip_encoded(query, self.vector_slice(entry), self.quantize);
-
-        VISITED_LIST.with(|visited_cell| {
-            let mut visited = visited_cell.borrow_mut();
-            visited.reset_for_len(self.count);
-
-            scratch.reset(ef);
-            scratch.candidates.push(MinDistNode(entry_dist, entry));
-            scratch.results.push(DistNode(entry_dist, entry));
-            visited.insert(entry);
-
-            while let Some(MinDistNode(dist, node)) = scratch.candidates.pop() {
-                if let Some(DistNode(worst, _)) = scratch.results.peek() {
-                    if dist > *worst && scratch.results.len() >= ef {
-                        break;
-                    }
-                }
-
-                for &nb in self.get_neighbors(node, level) {
-                    if nb == u32::MAX || visited.contains(nb) {
-                        continue;
-                    }
-                    visited.insert(nb);
-                    let d = sparse_neg_ip_encoded(query, self.vector_slice(nb), self.quantize);
-                    if let Some(DistNode(worst, _)) = scratch.results.peek() {
-                        if d > *worst && scratch.results.len() >= ef {
-                            continue;
-                        }
-                    }
-                    scratch.candidates.push(MinDistNode(d, nb));
-                    scratch.results.push(DistNode(d, nb));
-                    if scratch.results.len() > ef {
-                        scratch.results.pop();
-                    }
-                }
-            }
-
-            scratch.out.clear();
-            scratch.out.reserve(scratch.results.len());
-            while let Some(d) = scratch.results.pop() {
-                scratch.out.push((d.0, d.1));
-            }
-            scratch.out.sort_by(|a, b| {
-                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-            });
-        });
-    }
-
-    pub fn search(
-        &self,
-        query: &SparseVector,
-        topk: usize,
-        ef: usize,
-        filter: Option<&dyn DocFilter>,
-    ) -> ZResult<Vec<(u64, f32)>> {
-        if self.count == 0 {
-            return Ok(Vec::new());
-        }
-        let ef = ef.max(topk);
-
-        let mut heap = TopkHeap::new(topk);
-        HNSW_SPARSE_SEARCH_SCRATCH.with(|scratch_cell| -> ZResult<()> {
-            let mut scratch = scratch_cell.borrow_mut();
-
-            // Greedy descent to level 1.
-            let mut ep = self.entry_point;
-            let mut ep_dist = sparse_neg_ip_encoded(query, self.vector_slice(ep), self.quantize);
-            for lv in (1..=self.max_level).rev() {
-                let mut changed = true;
-                while changed {
-                    changed = false;
-                    for &nb in self.get_neighbors(ep, lv) {
-                        if nb == u32::MAX {
-                            continue;
-                        }
-                        let d = sparse_neg_ip_encoded(query, self.vector_slice(nb), self.quantize);
-                        if d < ep_dist {
-                            ep_dist = d;
-                            ep = nb;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-
-            // Beam search at level 0.
-            self.beam_search_into(query, ep, ef, 0, &mut scratch);
-
-            for (dist, node) in scratch.out.iter().copied() {
-                let key = self.keys.as_slice()[node as usize];
-                if doc_filter_allows(filter, key)? {
-                    // return distance-like scores (negative inner product).
-                    heap.push(dist, key);
-                }
-            }
-            Ok(())
-        })?;
-
-        Ok(heap.into_sorted())
-    }
-}
+pub use searcher::HnswSparseSearcher;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use finch_types::MetricType;
-    use crate::algorithm::flat::MemoryStorage;
-
-    fn make_unit_norm_sparse_vec(seed: u64) -> SparseVector {
-        let indices: Vec<u32> = (0..32).collect();
-        let mut values: Vec<f32> = Vec::with_capacity(indices.len());
-        for j in 0..indices.len() {
-            let x = (seed as u32)
-                .wrapping_mul(1_315_423_911)
-                .wrapping_add((j as u32).wrapping_mul(2_654_435_761));
-            let v = (x % 1000) as f32 / 1000.0 - 0.5;
-            values.push(v);
-        }
-        let norm = values.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
-        for v in &mut values {
-            *v /= norm;
-        }
-        SparseVector::new(indices, values)
-    }
-
-    #[test]
-    fn test_hnsw_sparse_build_dump_load_search() {
-        let params = HnswIndexParams {
-            m: 16,
-            ef_construction: 128,
-            // scaling_factor=2 => random_level deterministically hits the cap (all nodes have many levels).
-            scaling_factor: 2,
-            metric: MetricType::InnerProduct,
-            quantize: QuantizeType::Undefined,
-            build_concurrency: None,
-        };
-
-        let mut builder = HnswSparseBuilder::new(params.clone());
-        for i in 0..64u64 {
-            // Deterministic unit-norm vectors => self inner-product is exactly 1.0 and is the unique best match.
-            builder.add(i, make_unit_norm_sparse_vec(i)).unwrap();
-        }
-
-        let mut stg = MemoryStorage::new();
-        builder.dump(&mut stg).unwrap();
-
-        let searcher = HnswSparseSearcher::load_with_params(&stg, &params).unwrap();
-        let q = make_unit_norm_sparse_vec(10);
-        let out = searcher.search(&q, 5, 256, None).unwrap();
-        assert!(!out.is_empty());
-        assert_eq!(out[0].0, 10);
-    }
-}
+mod tests;

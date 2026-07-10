@@ -11,14 +11,16 @@ import urllib.error
 import urllib.request
 
 
-DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
+DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"
 DEFAULT_MEME_ANSWER_MODEL = "gpt-4.1-mini"
 
 
 def main() -> int:
     load_dotenv()
     parser = argparse.ArgumentParser()
-    parser.add_argument("purpose", choices=["reader", "judge", "rerank", "extractor"])
+    parser.add_argument(
+        "purpose", choices=["reader", "judge", "rerank", "extractor", "state-selector"]
+    )
     parser.add_argument("--model", default=None)
     args = parser.parse_args()
     request = json.load(sys.stdin)
@@ -39,17 +41,84 @@ def main() -> int:
         print("OPENAI_API_KEY is required", file=sys.stderr)
         return 2
 
-    schema = schema_for(args.purpose)
+    schema = schema_for(args.purpose, request)
+    parsed, raw = structured_response(
+        key,
+        model,
+        args.purpose,
+        schema,
+        system_prompt(args.purpose, request),
+        user_prompt(args.purpose, request),
+    )
+    if parsed is None:
+        return 1
+    raws = [raw]
+    if args.purpose == "extractor" and parsed.get("rules"):
+        ensure_local_binding_ids(parsed)
+        binding, binding_raw = structured_response(
+            key,
+            model,
+            args.purpose,
+            rule_binding_schema(),
+            (
+                "Bind each explicit dependency rule to canonical claim or slot references. "
+                "Use only the visible events, candidate extraction, and prior canonical slots. "
+                "Resolve meaning across languages and naming variants, but never infer a dependency or invent an ID. "
+                "The candidate rule already defines direction: its trigger is the upstream state whose change causes an effect, and its target is the downstream dependent state. Never reverse those roles because of sentence order. "
+                "Bind trigger to the state matching the candidate trigger fields and target to the state matching the candidate target fields. "
+                "A claim that merely describes the dependency relationship is not itself an endpoint state. "
+                "For each missing trigger or target, select exactly one same-response claim_index or one exact prior slot_id. "
+                "Use null references when no supplied claim or slot has the same meaning. "
+                "Return one binding for every candidate rule and only JSON matching the schema."
+            ),
+            "\n\n".join(
+                [
+                    "Visible events:\n"
+                    + json.dumps(request.get("events", []), ensure_ascii=False),
+                    "Prior canonical slots:\n"
+                    + json.dumps(request.get("known_slots", []), ensure_ascii=False),
+                    "Candidate extraction:\n"
+                    + json.dumps(indexed_binding_candidates(parsed), ensure_ascii=False),
+                ]
+            ),
+            schema_name="finch_memory_rule_binding",
+        )
+        if binding is None:
+            return 1
+        apply_rule_bindings(parsed, binding, request.get("known_slots", []))
+        raws.append(binding_raw)
+
+    usage = aggregate_usage(raws)
+    if usage:
+        parsed["_openai_usage"] = usage
+    models = [raw.get("model") for raw in raws if raw.get("model")]
+    if models:
+        parsed["_openai_model"] = models[-1]
+    if args.purpose == "extractor":
+        parsed["_extractor_passes"] = len(raws)
+    print(json.dumps(parsed, ensure_ascii=False))
+    return 0
+
+
+def structured_response(
+    key: str,
+    model: str,
+    purpose: str,
+    schema: dict,
+    system: str,
+    user: str,
+    schema_name: str | None = None,
+):
     payload = {
         "model": model,
         "input": [
-            {"role": "system", "content": system_prompt(args.purpose)},
-            {"role": "user", "content": user_prompt(args.purpose, request)},
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
         ],
         "text": {
             "format": {
                 "type": "json_schema",
-                "name": f"finch_memory_{args.purpose}",
+                "name": schema_name or f"finch_memory_{purpose}",
                 "strict": True,
                 "schema": schema,
             }
@@ -67,19 +136,117 @@ def main() -> int:
     )
     raw = post_with_retries(http_request)
     if raw is None:
-        return 1
+        return None, None
 
     text = extract_text(raw)
     if text is None:
         print("OpenAI response did not contain output text", file=sys.stderr)
-        return 1
-    parsed = json.loads(text)
-    if raw.get("usage") is not None:
-        parsed["_openai_usage"] = raw["usage"]
-    if raw.get("model") is not None:
-        parsed["_openai_model"] = raw["model"]
-    print(json.dumps(parsed, ensure_ascii=False))
-    return 0
+        return None, raw
+    return json.loads(text), raw
+
+
+def aggregate_usage(raws: list[dict]) -> dict:
+    usage: dict[str, int] = {}
+    for raw in raws:
+        for key, value in (raw.get("usage") or {}).items():
+            if isinstance(value, int):
+                usage[key] = usage.get(key, 0) + value
+    return usage
+
+
+def ensure_local_binding_ids(extraction: dict) -> None:
+    for index, claim in enumerate(extraction.get("claims", [])):
+        if not claim.get("id"):
+            claim["id"] = f"local_claim_{index}"
+    for index, rule in enumerate(extraction.get("rules", [])):
+        if not rule.get("id"):
+            rule["id"] = f"local_rule_{index}"
+
+
+def indexed_binding_candidates(extraction: dict) -> dict:
+    claims = []
+    for index, claim in enumerate(extraction.get("claims", [])):
+        claims.append(
+            {
+                "claim_index": index,
+                "claim_id": claim.get("id"),
+                "text": claim.get("text"),
+                "activation": claim.get("activation"),
+                "subject": claim.get("subject"),
+                "predicate": claim.get("predicate"),
+                "slot_id": claim.get("slot_id"),
+                "object_value": claim.get("object_value"),
+                "claim_kind": claim.get("claim_kind"),
+                "source_event_ids": claim.get("source_event_ids", []),
+            }
+        )
+    rules = []
+    for index, rule in enumerate(extraction.get("rules", [])):
+        candidate = dict(rule)
+        candidate["rule_index"] = index
+        rules.append(candidate)
+    return {"claims": claims, "rules": rules}
+
+
+def apply_rule_bindings(extraction: dict, response: dict, known_slots: list[dict]) -> None:
+    bindings = {}
+    duplicate_indexes = set()
+    for binding in response.get("bindings", []):
+        index = binding.get("rule_index")
+        if not isinstance(index, int) or index < 0:
+            continue
+        if index in bindings:
+            duplicate_indexes.add(index)
+        else:
+            bindings[index] = binding
+
+    claims = extraction.get("claims", [])
+    claim_id_counts: dict[str, int] = {}
+    for claim in claims:
+        claim_id = claim.get("id")
+        if isinstance(claim_id, str) and claim_id:
+            claim_id_counts[claim_id] = claim_id_counts.get(claim_id, 0) + 1
+    known_slot_ids = {
+        slot.get("slot_id")
+        for slot in known_slots
+        if isinstance(slot.get("slot_id"), str) and slot.get("slot_id")
+    }
+    for index, rule in enumerate(extraction.get("rules", [])):
+        if index in duplicate_indexes:
+            continue
+        binding = bindings.get(index)
+        if binding is None:
+            continue
+        for side in ("trigger", "target"):
+            claim_id = rule.get(f"{side}_claim_id")
+            slot_id = rule.get(f"{side}_slot_id")
+            existing_claim_is_valid = (
+                isinstance(claim_id, str) and claim_id_counts.get(claim_id) == 1
+            )
+            existing_slot_is_valid = (
+                isinstance(slot_id, str) and slot_id in known_slot_ids
+            )
+            if existing_claim_is_valid or existing_slot_is_valid:
+                continue
+            rule[f"{side}_claim_id"] = None
+            rule[f"{side}_slot_id"] = None
+            apply_binding_side(rule, side, binding, claims)
+
+
+def apply_binding_side(rule: dict, side: str, binding: dict, claims: list[dict]) -> None:
+    claim_index = binding.get(f"{side}_claim_index")
+    slot_id = binding.get(f"{side}_slot_id")
+    has_claim = isinstance(claim_index, int) and 0 <= claim_index < len(claims)
+    has_slot = isinstance(slot_id, str) and bool(slot_id.strip())
+    if has_claim == has_slot:
+        return
+    if has_claim:
+        claim = claims[claim_index]
+        rule[f"{side}_claim_id"] = claim.get("id")
+        if claim.get("slot_id"):
+            rule[f"{side}_slot_id"] = claim["slot_id"]
+    else:
+        rule[f"{side}_slot_id"] = slot_id
 
 
 def selected_model(purpose: str, explicit_model: str | None, request: dict) -> str:
@@ -94,11 +261,19 @@ def post_with_retries(http_request):
     for attempt in range(3):
         try:
             with urllib.request.urlopen(
-                http_request, timeout=120, context=ssl_context()
+                http_request, timeout=300, context=ssl_context()
             ) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
             message = err.read().decode("utf-8", errors="replace")
+            if err.code == 429 and attempt < 2:
+                retry_after = err.headers.get("Retry-After")
+                try:
+                    delay = float(retry_after) if retry_after else 2 * (attempt + 1)
+                except ValueError:
+                    delay = 2 * (attempt + 1)
+                time.sleep(max(delay, 1))
+                continue
             if err.code < 500 or attempt == 2:
                 print(message, file=sys.stderr)
                 return None
@@ -134,13 +309,15 @@ def load_dotenv(path: str = ".env") -> None:
                 os.environ[key] = value
 
 
-def system_prompt(purpose: str) -> str:
+def system_prompt(purpose: str, request: dict | None = None) -> str:
+    request = request or {}
     if purpose == "reader":
         return (
             "Answer using only the provided memory context. "
             "First write concise evidence notes tied to allowed memory IDs. "
             "Then answer using those notes and the context. "
             "If the context is insufficient, say so. "
+            "Return support state and source IDs consistent with the supplied memory projection. "
             "Return only JSON matching the schema."
         )
     if purpose == "rerank":
@@ -150,18 +327,37 @@ def system_prompt(purpose: str) -> str:
             "Prefer candidates that directly support the answer over merely related candidates. "
             "Return only JSON matching the schema."
         )
+    if purpose == "state-selector":
+        return (
+            "Select the current memory slots needed to answer the question. "
+            "Use only the supplied question, time, and state catalog. "
+            "Match meaning across languages and naming variants. "
+            "Use state descriptions and dependency links to resolve terse or drifted slot names. "
+            "Select the directly requested target slot and any linked trigger slots needed to resolve it. "
+            "Copy only exact opaque slot_id values from the catalog. "
+            "Return only JSON matching the schema."
+        )
     if purpose == "extractor":
         return (
             "Extract durable memory facts from visible events only. "
+            "Extract provenance-backed entities and aliases only when the visible events support that identity. "
             "Create typed, source-anchored claims with stable subject and predicate slots. "
+            "Represent state as subject=the stable entity being described, predicate=its attribute or relation, and object_value=the asserted value. "
+            "Do not invert an attribute assertion into value-as-subject with a Boolean object. "
+            "Use the supplied prior entity and slot registry to preserve identity and slot continuity across sessions. "
+            "Reuse an existing canonical entity name and predicate when the new event updates that same concept; do not force a match when identity or slot meaning is ambiguous. "
+            "When an existing slot is an unambiguous semantic match, copy its opaque slot_id into the corresponding claim, rule, or correction reference. "
+            "Give every claim used by a same-response dependency rule a local id, and bind the rule with trigger_claim_id and target_claim_id. "
+            "Claims represent values asserted true at their valid time. Never treat a conditional, hypothetical, or future consequent as current. "
+            "Mark such a claim conditional and represent the conditional effect as a dependency rule. "
             "Use relationship claims for set/list memberships, one object per claim. "
             "Emit dependency rules only when explicitly stated in the text. "
             "Do not infer hidden dependencies or world knowledge. "
             "Use dependency rules (not only constraint claims) when text states dependency or reassessment conditions. "
-            "When an explicit rule and later visible change determine a dependent current value, "
-            "emit that value as a derived claim with all source_event_ids. "
-            "When an upstream change makes a dependent value unsupported and no explicit replacement exists, "
-            "emit an uncertain claim or correction for that slot. "
+            "When a conditional explicitly supplies the consequent value, emit derive_value with that literal in value; do not emit the consequent as an active claim before the trigger changes. "
+            "When the consequent refers to the trigger's new value rather than a fixed literal, use value_template {value} and leave value empty. "
+            "The current dependent value is not a replacement mapping; if no post-trigger value is explicitly stated, use mark_unsupported. "
+            "Set derived=false and source_rule_ids=[] on every extracted claim; Finch core exclusively materializes derived and unsupported state. "
             "Use valid_from_ms from the source event time when possible. "
             "For explicit deletions, retractions, or stale/unsupported changes, create corrections. "
             "Do not infer benchmark answers, tasks, labels, or evaluation criteria. "
@@ -183,7 +379,9 @@ def user_prompt(purpose: str, request: dict) -> str:
                 "Allowed citation memory IDs:\n"
                 + json.dumps(request.get("memory_ids", []), ensure_ascii=False),
                 "Return evidence_notes with memory_id values from the allowed list. "
-                "Citations must be memory IDs used for the final answer.",
+                "Citations must be memory IDs used for the final answer. "
+                "The support object must use only source IDs from the supplied support contract.\n"
+                + json.dumps(request.get("support", {}), ensure_ascii=False),
             ]
         )
     if purpose == "rerank":
@@ -207,8 +405,20 @@ def user_prompt(purpose: str, request: dict) -> str:
                 "Return ordered_ids containing candidate IDs from most useful to least useful.",
             ]
         )
+    if purpose == "state-selector":
+        return "\n\n".join(
+            [
+                f"Question:\n{request.get('question', '')}",
+                f"Question time (ms):\n{request.get('question_time_ms', '')}",
+                "Current state catalog:\n"
+                + json.dumps(request.get("slots", []), ensure_ascii=False),
+                "Return at most eight selected_slot_ids. Use an empty array when no slot is relevant.",
+            ]
+        )
     if purpose == "extractor":
         events = request.get("events", [])
+        known_entities = request.get("known_entities", [])
+        known_slots = request.get("known_slots", [])
         rendered = []
         for event in events:
             rendered.append(
@@ -224,41 +434,42 @@ def user_prompt(purpose: str, request: dict) -> str:
             )
         return "\n\n".join(
             [
+                "Prior canonical entity registry:\n"
+                + json.dumps(known_entities, ensure_ascii=False),
+                "Prior canonical slot registry:\n"
+                + json.dumps(known_slots, ensure_ascii=False),
                 "Events:\n" + "\n\n---\n\n".join(rendered),
                 (
                     "Extract atomic facts, preferences, relationships, constraints, events, "
                     "and task states that may be useful later. "
+                    "Set claim activation to active only for values asserted true now or at the event's valid time. "
+                    "Set activation to conditional for hypothetical or future consequents, and do not use those claims as current state. "
+                    "Encode every state assertion as a stable entity subject, an attribute/relation predicate, and its asserted object_value. "
+                    "A named value is not the subject merely because it fills a role; do not encode ordinary attribute values as Boolean claims. "
                     "For changing values, use the same subject and predicate slot and the new object_value. "
                     "For list or membership facts, emit one relationship claim per member with the same "
                     "subject and predicate and a distinct object_value. "
-                    "For dependency statements, emit rules only when explicitly stated.\n\n"
-                    "Dependency mapping cues:\n"
-                    "1) when X changes, Y follows X -> derive_value\n"
-                    "2) when X changes, Y must be reconfirmed -> mark_unsupported\n"
-                    "3) Y depends on X -> mark_unsupported unless a replacement value is explicitly specified\n"
-                    "4) Y is assigned by / mirrors / follows X -> derive_value only when the text explicitly maps values\n\n"
-                    "For a cue like \"Y depends on X\", emit a dependency rule even when no replacement value is provided. "
-                    "Use conservative slots from visible text:\n"
-                    "- choose trigger_subject from the dependency source noun phrase (example: \"deployment region\" -> deployment_region)\n"
-                    "- choose trigger_predicate from the explicit dependency source slot\n"
-                    "- choose target_subject from the dependent value noun phrase (example: \"tool config\" -> tool_config)\n"
-                    "- choose target_predicate from the explicit dependent slot\n"
-                    "- use target_match='any_active_slot_for_subject' only when the text says the whole dependent subject must be reconfirmed, not just one exact slot\n\n"
-                    "Use neutral examples only:\n"
-                    "project owner/reviewer:\n"
-                    "'Project owner is Dana' and 'reviewer follows owner' -> rule with action derive_value and value_template '{value}'.\n"
-                    "vendor/billing_contact:\n"
-                    "'If the vendor changes, billing contact must be reconfirmed' -> rule with action mark_unsupported.\n"
-                    "'The tool config depends on the deployment region' -> trigger_subject=deployment_region, trigger_predicate=region; "
-                    "target_subject=tool_config, target_predicate=config; action=mark_unsupported.\n"
-                    "team/member:\n"
-                    "'team members follows team roster' -> derive_value only if value assignment is explicit.\n"
-                    "tool/config:\n"
-                    "'tool config follows selected config' -> derive_value only when explicit.\n\n"
-                    "If a dependency is implicit, contextual, or speculative, omit the rule. "
-                    "Every rule must include source_event_ids. "
-                    "If an upstream change leaves a dependent value unsupported and no explicit replacement exists, "
-                    "emit an uncertain claim for that slot or a correction."
+                    "Extract entity identity before claims. Include aliases only when the events explicitly establish "
+                    "that they denote the same entity; keep ambiguous mentions separate. "
+                    "When a prior registry entry unambiguously identifies the same entity or slot, use its canonical_name "
+                    "as subject and its existing predicate exactly, and copy the matching slot_id. Treat registry IDs as opaque references, not subject text. "
+                    "When a visible event updates a known slot, preserve that slot's subject and predicate and place only the new value in object_value. "
+                    "Emit one claim for one asserted fact; do not duplicate a fact under translated or alternate slot names. "
+                    "For an explicit dependency, identify the structured trigger slot and target slot from its meaning "
+                    "in the source language. Use derive_value when the text explicitly supplies a value mapping or literal consequent, "
+                    "placing a fixed stated consequent in value. If the dependent should take the trigger's new value, use value_template {value} "
+                    "and leave value empty; a role phrase that refers to the new trigger value is not itself the literal result. "
+                    "Never copy the current target value into value merely because the target depends on the trigger. "
+                    "When trigger or target claims are emitted in this response, give those claims ids and set trigger_claim_id or "
+                    "target_claim_id so the rule reuses their exact slots. Leave a claim reference null only when that slot has no same-response claim. "
+                    "A rule bound to a specific target claim must use exact_slot; any_active_slot_for_subject is only for a rule that explicitly invalidates every active slot of the target entity. "
+                    "Use mark_unsupported when the text explicitly makes target validity depend on the trigger but "
+                    "does not supply a replacement. Use any_active_slot_for_subject only when the dependency applies "
+                    "to the whole target entity rather than one exact slot. Omit implicit, contextual, speculative, "
+                    "or world-knowledge dependencies. Every entity, rule, and correction must include source_event_ids. "
+                    "A correction to prior memory must identify target_subject and target_predicate; target_ids are "
+                    "only for claims emitted in this same response. Use target_selector only when the visible text "
+                    "cannot identify a structured slot. A replace correction must include new_value."
                 ),
             ]
         )
@@ -300,16 +511,31 @@ def reader_schema() -> dict:
             "answer": {"type": "string"},
             "citations": {"type": "array", "items": {"type": "string"}},
             "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+            "support": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "state": {
+                        "type": "string",
+                        "enum": ["supported", "unsupported", "deleted", "no_evidence"],
+                    },
+                    "source_claim_ids": {"type": "array", "items": {"type": "string"}},
+                    "source_span_ids": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["state", "source_claim_ids", "source_span_ids"],
+            },
         },
-        "required": ["evidence_notes", "answer", "citations", "confidence"],
+        "required": ["evidence_notes", "answer", "citations", "confidence", "support"],
     }
 
 
-def schema_for(purpose: str) -> dict:
+def schema_for(purpose: str, request: dict | None = None) -> dict:
     if purpose == "reader":
         return reader_schema()
     if purpose == "rerank":
         return rerank_schema()
+    if purpose == "state-selector":
+        return state_selector_schema()
     if purpose == "extractor":
         return extractor_schema()
     return judge_schema()
@@ -326,16 +552,66 @@ def rerank_schema() -> dict:
     }
 
 
+def state_selector_schema() -> dict:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "selected_slot_ids": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {"type": "string"},
+            }
+        },
+        "required": ["selected_slot_ids"],
+    }
+
+
 def extractor_schema() -> dict:
+    entity = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": ["string", "null"]},
+            "entity_type": {"type": "string"},
+            "canonical_name": {"type": "string"},
+            "aliases": {"type": "array", "items": {"type": "string"}},
+            "source_event_ids": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string"},
+            },
+            "confidence": {"type": ["number", "null"]},
+        },
+        "required": [
+            "id",
+            "entity_type",
+            "canonical_name",
+            "aliases",
+            "source_event_ids",
+            "confidence",
+        ],
+    }
     claim = {
         "type": "object",
         "additionalProperties": False,
         "properties": {
             "id": {"type": ["string", "null"]},
             "text": {"type": "string"},
-            "subject": {"type": ["string", "null"]},
-            "predicate": {"type": ["string", "null"]},
-            "object_value": {"type": ["string", "null"]},
+            "activation": {"type": "string", "enum": ["active", "conditional"]},
+            "subject": {
+                "type": ["string", "null"],
+                "description": "Stable entity whose state is being described; never the attribute value merely filling a role.",
+            },
+            "predicate": {
+                "type": ["string", "null"],
+                "description": "Stable attribute or relation slot on the subject.",
+            },
+            "slot_id": {"type": ["string", "null"]},
+            "object_value": {
+                "type": ["string", "null"],
+                "description": "Value asserted for the subject and predicate; use a Boolean only for an explicitly Boolean state.",
+            },
             "claim_kind": {
                 "type": "string",
                 "enum": [
@@ -358,6 +634,10 @@ def extractor_schema() -> dict:
                 "minItems": 1,
                 "items": {"type": "string"},
             },
+            "source_rule_ids": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
             "valid_from_ms": {"type": ["integer", "null"]},
             "valid_to_ms": {"type": ["integer", "null"]},
             "confidence": {"type": ["number", "null"]},
@@ -365,13 +645,16 @@ def extractor_schema() -> dict:
         "required": [
             "id",
             "text",
+            "activation",
             "subject",
             "predicate",
+            "slot_id",
             "object_value",
             "claim_kind",
             "polarity",
             "derived",
             "source_event_ids",
+            "source_rule_ids",
             "valid_from_ms",
             "valid_to_ms",
             "confidence",
@@ -382,10 +665,14 @@ def extractor_schema() -> dict:
         "additionalProperties": False,
         "properties": {
             "id": {"type": ["string", "null"]},
+            "trigger_claim_id": {"type": ["string", "null"]},
             "trigger_subject": {"type": "string"},
             "trigger_predicate": {"type": "string"},
+            "trigger_slot_id": {"type": ["string", "null"]},
             "target_subject": {"type": "string"},
             "target_predicate": {"type": "string"},
+            "target_slot_id": {"type": ["string", "null"]},
+            "target_claim_id": {"type": ["string", "null"]},
             "target_match": {
                 "type": "string",
                 "enum": ["exact_slot", "any_active_slot_for_subject"],
@@ -403,10 +690,14 @@ def extractor_schema() -> dict:
         },
         "required": [
             "id",
+            "trigger_claim_id",
             "trigger_subject",
             "trigger_predicate",
+            "trigger_slot_id",
             "target_subject",
             "target_predicate",
+            "target_slot_id",
+            "target_claim_id",
             "target_match",
             "action",
             "value_template",
@@ -428,6 +719,15 @@ def extractor_schema() -> dict:
             "target_type": {"type": "string", "enum": ["claim", "span"]},
             "target_ids": {"type": "array", "items": {"type": "string"}},
             "target_selector": {"type": ["string", "null"]},
+            "target_subject": {"type": ["string", "null"]},
+            "target_predicate": {"type": ["string", "null"]},
+            "target_slot_id": {"type": ["string", "null"]},
+            "new_value": {"type": ["string", "null"]},
+            "source_event_ids": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string"},
+            },
             "effective_at_ms": {"type": ["integer", "null"]},
             "reason": {"type": ["string", "null"]},
         },
@@ -437,6 +737,11 @@ def extractor_schema() -> dict:
             "target_type",
             "target_ids",
             "target_selector",
+            "target_subject",
+            "target_predicate",
+            "target_slot_id",
+            "new_value",
+            "source_event_ids",
             "effective_at_ms",
             "reason",
         ],
@@ -445,11 +750,43 @@ def extractor_schema() -> dict:
         "type": "object",
         "additionalProperties": False,
         "properties": {
+            "entities": {"type": "array", "items": entity},
             "claims": {"type": "array", "items": claim},
             "rules": {"type": "array", "items": rule},
             "corrections": {"type": "array", "items": correction},
         },
-        "required": ["claims", "rules", "corrections"],
+        "required": ["entities", "claims", "rules", "corrections"],
+    }
+
+
+def rule_binding_schema() -> dict:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "bindings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "rule_index": {"type": "integer", "minimum": 0},
+                        "trigger_claim_index": {"type": ["integer", "null"]},
+                        "trigger_slot_id": {"type": ["string", "null"]},
+                        "target_claim_index": {"type": ["integer", "null"]},
+                        "target_slot_id": {"type": ["string", "null"]},
+                    },
+                    "required": [
+                        "rule_index",
+                        "trigger_claim_index",
+                        "trigger_slot_id",
+                        "target_claim_index",
+                        "target_slot_id",
+                    ],
+                },
+            }
+        },
+        "required": ["bindings"],
     }
 
 

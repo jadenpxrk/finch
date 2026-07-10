@@ -54,9 +54,7 @@ pub fn init_logging() {
             .with_writer(writer)
             .try_init();
     } else {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .try_init();
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
     }
 }
 
@@ -89,7 +87,9 @@ pub fn initialize_global_config(config: GlobalConfigData) -> ZResult<()> {
 
 /// Get the active global config (initializes to defaults on first use).
 pub fn global_config() -> &'static GlobalConfigData {
-    GLOBAL_CONFIG.get().unwrap_or_else(|| DEFAULT_CONFIG.get_or_init(GlobalConfigData::default))
+    GLOBAL_CONFIG
+        .get()
+        .unwrap_or_else(|| DEFAULT_CONFIG.get_or_init(GlobalConfigData::default))
 }
 
 pub fn validate_global_config(config: &GlobalConfigData) -> ZResult<()> {
@@ -137,7 +137,9 @@ pub fn validate_global_config(config: &GlobalConfigData) -> ZResult<()> {
         return Err(Status::invalid_argument("query_thread_count must be > 0"));
     }
     if config.optimize_thread_count == 0 {
-        return Err(Status::invalid_argument("optimize_thread_count must be > 0"));
+        return Err(Status::invalid_argument(
+            "optimize_thread_count must be > 0",
+        ));
     }
     // WAL knobs are best-effort and accept 0 to disable.
     // No additional validation required beyond type bounds.
@@ -222,7 +224,10 @@ struct RotatingFileState {
 }
 
 impl RotatingFileState {
-    fn open_active(dir: &Path, basename: &str) -> io::Result<(io::BufWriter<std::fs::File>, PathBuf)> {
+    fn open_active(
+        dir: &Path,
+        basename: &str,
+    ) -> io::Result<(io::BufWriter<std::fs::File>, PathBuf)> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join(basename);
         let f = std::fs::OpenOptions::new()
@@ -233,20 +238,36 @@ impl RotatingFileState {
     }
 
     fn cleanup_overdue(&self) {
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return; };
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
         let cutoff = SystemTime::now()
-            .checked_sub(Duration::from_secs(86400u64.saturating_mul(self.overdue_days as u64)))
+            .checked_sub(Duration::from_secs(
+                86400u64.saturating_mul(self.overdue_days as u64),
+            ))
             .unwrap_or(SystemTime::UNIX_EPOCH);
 
         let prefix = format!("{}.", self.basename);
         for ent in rd.flatten() {
-            let Ok(ft) = ent.file_type() else { continue; };
-            if !ft.is_file() { continue; }
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
             let name = ent.file_name();
-            let Some(name) = name.to_str() else { continue; };
-            if !name.starts_with(&prefix) { continue; }
-            let Ok(meta) = ent.metadata() else { continue; };
-            let Ok(mtime) = meta.modified() else { continue; };
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            let Ok(meta) = ent.metadata() else {
+                continue;
+            };
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
             if mtime < cutoff {
                 let _ = std::fs::remove_file(ent.path());
             }
@@ -307,11 +328,14 @@ struct RotatingFileMakeWriter {
 impl RotatingFileMakeWriter {
     fn new(dir: &Path, basename: &str, max_mb: u32, overdue_days: u32) -> Self {
         let max_bytes = (max_mb as u64).saturating_mul(1024 * 1024);
-        let (file, active_path) = RotatingFileState::open_active(dir, basename)
-            .unwrap_or_else(|_| {
+        let (file, active_path) =
+            RotatingFileState::open_active(dir, basename).unwrap_or_else(|_| {
                 // As a last resort, fall back to stderr by writing to a temp file.
                 let tmp = std::env::temp_dir().join("finch.log");
-                let f = std::fs::OpenOptions::new().create(true).append(true).open(&tmp)
+                let f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&tmp)
                     .expect("failed to open fallback finch.log");
                 (io::BufWriter::new(f), tmp)
             });
@@ -326,7 +350,9 @@ impl RotatingFileMakeWriter {
             approx_written: 0,
         };
         state.cleanup_overdue();
-        RotatingFileMakeWriter { state: std::sync::Arc::new(std::sync::Mutex::new(state)) }
+        RotatingFileMakeWriter {
+            state: std::sync::Arc::new(std::sync::Mutex::new(state)),
+        }
     }
 }
 
@@ -338,7 +364,9 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingFileMakeWriter {
     type Writer = RotatingFileWriterGuard;
 
     fn make_writer(&'a self) -> Self::Writer {
-        RotatingFileWriterGuard { state: self.state.clone() }
+        RotatingFileWriterGuard {
+            state: self.state.clone(),
+        }
     }
 }
 

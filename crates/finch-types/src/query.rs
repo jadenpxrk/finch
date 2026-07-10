@@ -1,7 +1,7 @@
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use crate::doc::Value;
 use crate::types::FileFormat;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Runtime query parameters
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -132,7 +132,11 @@ impl VectorQuery {
         }
     }
 
-    pub fn new_binary32(field_name: impl Into<String>, query_vector: Vec<u32>, topk: usize) -> Self {
+    pub fn new_binary32(
+        field_name: impl Into<String>,
+        query_vector: Vec<u32>,
+        topk: usize,
+    ) -> Self {
         VectorQuery {
             topk,
             field_name: field_name.into(),
@@ -150,7 +154,11 @@ impl VectorQuery {
         }
     }
 
-    pub fn new_binary64(field_name: impl Into<String>, query_vector: Vec<u64>, topk: usize) -> Self {
+    pub fn new_binary64(
+        field_name: impl Into<String>,
+        query_vector: Vec<u64>,
+        topk: usize,
+    ) -> Self {
         VectorQuery {
             topk,
             field_name: field_name.into(),

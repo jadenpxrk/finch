@@ -24,10 +24,22 @@ pub mod avx512 {
         let chunks4 = n / 64;
         for i in 0..chunks4 {
             let base = i * 64;
-            let d0 = _mm512_sub_ps(_mm512_loadu_ps(a_ptr.add(base)),      _mm512_loadu_ps(b_ptr.add(base)));
-            let d1 = _mm512_sub_ps(_mm512_loadu_ps(a_ptr.add(base + 16)), _mm512_loadu_ps(b_ptr.add(base + 16)));
-            let d2 = _mm512_sub_ps(_mm512_loadu_ps(a_ptr.add(base + 32)), _mm512_loadu_ps(b_ptr.add(base + 32)));
-            let d3 = _mm512_sub_ps(_mm512_loadu_ps(a_ptr.add(base + 48)), _mm512_loadu_ps(b_ptr.add(base + 48)));
+            let d0 = _mm512_sub_ps(
+                _mm512_loadu_ps(a_ptr.add(base)),
+                _mm512_loadu_ps(b_ptr.add(base)),
+            );
+            let d1 = _mm512_sub_ps(
+                _mm512_loadu_ps(a_ptr.add(base + 16)),
+                _mm512_loadu_ps(b_ptr.add(base + 16)),
+            );
+            let d2 = _mm512_sub_ps(
+                _mm512_loadu_ps(a_ptr.add(base + 32)),
+                _mm512_loadu_ps(b_ptr.add(base + 32)),
+            );
+            let d3 = _mm512_sub_ps(
+                _mm512_loadu_ps(a_ptr.add(base + 48)),
+                _mm512_loadu_ps(b_ptr.add(base + 48)),
+            );
             sum0 = _mm512_fmadd_ps(d0, d0, sum0);
             sum1 = _mm512_fmadd_ps(d1, d1, sum1);
             sum2 = _mm512_fmadd_ps(d2, d2, sum2);
@@ -38,7 +50,10 @@ pub mod avx512 {
         // Handle remaining 16-wide chunks.
         let chunks = n / 16;
         for i in (chunks4 * 4)..chunks {
-            let d = _mm512_sub_ps(_mm512_loadu_ps(a_ptr.add(i * 16)), _mm512_loadu_ps(b_ptr.add(i * 16)));
+            let d = _mm512_sub_ps(
+                _mm512_loadu_ps(a_ptr.add(i * 16)),
+                _mm512_loadu_ps(b_ptr.add(i * 16)),
+            );
             acc = _mm512_fmadd_ps(d, d, acc);
         }
 
@@ -66,16 +81,36 @@ pub mod avx512 {
         let chunks4 = n / 64;
         for i in 0..chunks4 {
             let base = i * 64;
-            sum0 = _mm512_fmadd_ps(_mm512_loadu_ps(a_ptr.add(base)),      _mm512_loadu_ps(b_ptr.add(base)),      sum0);
-            sum1 = _mm512_fmadd_ps(_mm512_loadu_ps(a_ptr.add(base + 16)), _mm512_loadu_ps(b_ptr.add(base + 16)), sum1);
-            sum2 = _mm512_fmadd_ps(_mm512_loadu_ps(a_ptr.add(base + 32)), _mm512_loadu_ps(b_ptr.add(base + 32)), sum2);
-            sum3 = _mm512_fmadd_ps(_mm512_loadu_ps(a_ptr.add(base + 48)), _mm512_loadu_ps(b_ptr.add(base + 48)), sum3);
+            sum0 = _mm512_fmadd_ps(
+                _mm512_loadu_ps(a_ptr.add(base)),
+                _mm512_loadu_ps(b_ptr.add(base)),
+                sum0,
+            );
+            sum1 = _mm512_fmadd_ps(
+                _mm512_loadu_ps(a_ptr.add(base + 16)),
+                _mm512_loadu_ps(b_ptr.add(base + 16)),
+                sum1,
+            );
+            sum2 = _mm512_fmadd_ps(
+                _mm512_loadu_ps(a_ptr.add(base + 32)),
+                _mm512_loadu_ps(b_ptr.add(base + 32)),
+                sum2,
+            );
+            sum3 = _mm512_fmadd_ps(
+                _mm512_loadu_ps(a_ptr.add(base + 48)),
+                _mm512_loadu_ps(b_ptr.add(base + 48)),
+                sum3,
+            );
         }
 
         let mut acc = _mm512_add_ps(_mm512_add_ps(sum0, sum1), _mm512_add_ps(sum2, sum3));
         let chunks = n / 16;
         for i in (chunks4 * 4)..chunks {
-            acc = _mm512_fmadd_ps(_mm512_loadu_ps(a_ptr.add(i * 16)), _mm512_loadu_ps(b_ptr.add(i * 16)), acc);
+            acc = _mm512_fmadd_ps(
+                _mm512_loadu_ps(a_ptr.add(i * 16)),
+                _mm512_loadu_ps(b_ptr.add(i * 16)),
+                acc,
+            );
         }
 
         let mut result = _mm512_reduce_add_ps(acc);
@@ -93,8 +128,8 @@ pub mod avx512 {
         let a_ptr = a.as_ptr();
         let b_ptr = b.as_ptr();
 
-        let mut vdot0    = _mm512_setzero_ps();
-        let mut vdot1    = _mm512_setzero_ps();
+        let mut vdot0 = _mm512_setzero_ps();
+        let mut vdot1 = _mm512_setzero_ps();
         let mut vnorm_a0 = _mm512_setzero_ps();
         let mut vnorm_a1 = _mm512_setzero_ps();
         let mut vnorm_b0 = _mm512_setzero_ps();
@@ -107,37 +142,41 @@ pub mod avx512 {
             let vb0 = _mm512_loadu_ps(b_ptr.add(base));
             let va1 = _mm512_loadu_ps(a_ptr.add(base + 16));
             let vb1 = _mm512_loadu_ps(b_ptr.add(base + 16));
-            vdot0    = _mm512_fmadd_ps(va0, vb0, vdot0);
-            vdot1    = _mm512_fmadd_ps(va1, vb1, vdot1);
+            vdot0 = _mm512_fmadd_ps(va0, vb0, vdot0);
+            vdot1 = _mm512_fmadd_ps(va1, vb1, vdot1);
             vnorm_a0 = _mm512_fmadd_ps(va0, va0, vnorm_a0);
             vnorm_a1 = _mm512_fmadd_ps(va1, va1, vnorm_a1);
             vnorm_b0 = _mm512_fmadd_ps(vb0, vb0, vnorm_b0);
             vnorm_b1 = _mm512_fmadd_ps(vb1, vb1, vnorm_b1);
         }
 
-        let mut vdot    = _mm512_add_ps(vdot0, vdot1);
+        let mut vdot = _mm512_add_ps(vdot0, vdot1);
         let mut vnorm_a = _mm512_add_ps(vnorm_a0, vnorm_a1);
         let mut vnorm_b = _mm512_add_ps(vnorm_b0, vnorm_b1);
         let chunks = n / 16;
         for i in (chunks2 * 2)..chunks {
             let va = _mm512_loadu_ps(a_ptr.add(i * 16));
             let vb = _mm512_loadu_ps(b_ptr.add(i * 16));
-            vdot    = _mm512_fmadd_ps(va, vb, vdot);
+            vdot = _mm512_fmadd_ps(va, vb, vdot);
             vnorm_a = _mm512_fmadd_ps(va, va, vnorm_a);
             vnorm_b = _mm512_fmadd_ps(vb, vb, vnorm_b);
         }
 
-        let mut dot    = _mm512_reduce_add_ps(vdot);
+        let mut dot = _mm512_reduce_add_ps(vdot);
         let mut norm_a = _mm512_reduce_add_ps(vnorm_a);
         let mut norm_b = _mm512_reduce_add_ps(vnorm_b);
         for i in (chunks * 16)..n {
-            dot    += a[i] * b[i];
+            dot += a[i] * b[i];
             norm_a += a[i] * a[i];
             norm_b += b[i] * b[i];
         }
 
         let denom = (norm_a * norm_b).sqrt();
-        if denom < 1e-10 { 0.0 } else { 1.0 - (dot / denom) }
+        if denom < 1e-10 {
+            0.0
+        } else {
+            1.0 - (dot / denom)
+        }
     }
 
     /// AVX-512 scatter L2 batch
@@ -201,7 +240,7 @@ pub mod avx512 {
                 r2 += d2 * d2;
                 r3 += d3 * d3;
             }
-            out[g * 4]     = r0;
+            out[g * 4] = r0;
             out[g * 4 + 1] = r1;
             out[g * 4 + 2] = r2;
             out[g * 4 + 3] = r3;
@@ -265,7 +304,7 @@ pub mod avx512 {
                 r2 += *p2.add(j) * qv;
                 r3 += *p3.add(j) * qv;
             }
-            out[g * 4]     = r0;
+            out[g * 4] = r0;
             out[g * 4 + 1] = r1;
             out[g * 4 + 2] = r2;
             out[g * 4 + 3] = r3;
@@ -302,10 +341,22 @@ pub mod avx2 {
         let chunks4 = n / 32;
         for i in 0..chunks4 {
             let base = i * 32;
-            let d0 = _mm256_sub_ps(_mm256_loadu_ps(a_ptr.add(base)),      _mm256_loadu_ps(b_ptr.add(base)));
-            let d1 = _mm256_sub_ps(_mm256_loadu_ps(a_ptr.add(base + 8)),  _mm256_loadu_ps(b_ptr.add(base + 8)));
-            let d2 = _mm256_sub_ps(_mm256_loadu_ps(a_ptr.add(base + 16)), _mm256_loadu_ps(b_ptr.add(base + 16)));
-            let d3 = _mm256_sub_ps(_mm256_loadu_ps(a_ptr.add(base + 24)), _mm256_loadu_ps(b_ptr.add(base + 24)));
+            let d0 = _mm256_sub_ps(
+                _mm256_loadu_ps(a_ptr.add(base)),
+                _mm256_loadu_ps(b_ptr.add(base)),
+            );
+            let d1 = _mm256_sub_ps(
+                _mm256_loadu_ps(a_ptr.add(base + 8)),
+                _mm256_loadu_ps(b_ptr.add(base + 8)),
+            );
+            let d2 = _mm256_sub_ps(
+                _mm256_loadu_ps(a_ptr.add(base + 16)),
+                _mm256_loadu_ps(b_ptr.add(base + 16)),
+            );
+            let d3 = _mm256_sub_ps(
+                _mm256_loadu_ps(a_ptr.add(base + 24)),
+                _mm256_loadu_ps(b_ptr.add(base + 24)),
+            );
             sum0 = _mm256_fmadd_ps(d0, d0, sum0);
             sum1 = _mm256_fmadd_ps(d1, d1, sum1);
             sum2 = _mm256_fmadd_ps(d2, d2, sum2);
@@ -316,7 +367,10 @@ pub mod avx2 {
         let mut acc = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
         let chunks = n / 8;
         for i in (chunks4 * 4)..chunks {
-            let d = _mm256_sub_ps(_mm256_loadu_ps(a_ptr.add(i * 8)), _mm256_loadu_ps(b_ptr.add(i * 8)));
+            let d = _mm256_sub_ps(
+                _mm256_loadu_ps(a_ptr.add(i * 8)),
+                _mm256_loadu_ps(b_ptr.add(i * 8)),
+            );
             acc = _mm256_fmadd_ps(d, d, acc);
         }
 
@@ -344,16 +398,36 @@ pub mod avx2 {
         let chunks4 = n / 32;
         for i in 0..chunks4 {
             let base = i * 32;
-            sum0 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(base)),      _mm256_loadu_ps(b_ptr.add(base)),      sum0);
-            sum1 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(base + 8)),  _mm256_loadu_ps(b_ptr.add(base + 8)),  sum1);
-            sum2 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(base + 16)), _mm256_loadu_ps(b_ptr.add(base + 16)), sum2);
-            sum3 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(base + 24)), _mm256_loadu_ps(b_ptr.add(base + 24)), sum3);
+            sum0 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a_ptr.add(base)),
+                _mm256_loadu_ps(b_ptr.add(base)),
+                sum0,
+            );
+            sum1 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a_ptr.add(base + 8)),
+                _mm256_loadu_ps(b_ptr.add(base + 8)),
+                sum1,
+            );
+            sum2 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a_ptr.add(base + 16)),
+                _mm256_loadu_ps(b_ptr.add(base + 16)),
+                sum2,
+            );
+            sum3 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a_ptr.add(base + 24)),
+                _mm256_loadu_ps(b_ptr.add(base + 24)),
+                sum3,
+            );
         }
 
         let mut acc = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
         let chunks = n / 8;
         for i in (chunks4 * 4)..chunks {
-            acc = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(i * 8)), _mm256_loadu_ps(b_ptr.add(i * 8)), acc);
+            acc = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a_ptr.add(i * 8)),
+                _mm256_loadu_ps(b_ptr.add(i * 8)),
+                acc,
+            );
         }
 
         let mut result = hsum256_ps(acc);
@@ -371,8 +445,8 @@ pub mod avx2 {
         let a_ptr = a.as_ptr();
         let b_ptr = b.as_ptr();
 
-        let mut vdot0   = _mm256_setzero_ps();
-        let mut vdot1   = _mm256_setzero_ps();
+        let mut vdot0 = _mm256_setzero_ps();
+        let mut vdot1 = _mm256_setzero_ps();
         let mut vnorm_a0 = _mm256_setzero_ps();
         let mut vnorm_a1 = _mm256_setzero_ps();
         let mut vnorm_b0 = _mm256_setzero_ps();
@@ -387,37 +461,41 @@ pub mod avx2 {
             let vb0 = _mm256_loadu_ps(b_ptr.add(base));
             let va1 = _mm256_loadu_ps(a_ptr.add(base + 8));
             let vb1 = _mm256_loadu_ps(b_ptr.add(base + 8));
-            vdot0    = _mm256_fmadd_ps(va0, vb0, vdot0);
-            vdot1    = _mm256_fmadd_ps(va1, vb1, vdot1);
+            vdot0 = _mm256_fmadd_ps(va0, vb0, vdot0);
+            vdot1 = _mm256_fmadd_ps(va1, vb1, vdot1);
             vnorm_a0 = _mm256_fmadd_ps(va0, va0, vnorm_a0);
             vnorm_a1 = _mm256_fmadd_ps(va1, va1, vnorm_a1);
             vnorm_b0 = _mm256_fmadd_ps(vb0, vb0, vnorm_b0);
             vnorm_b1 = _mm256_fmadd_ps(vb1, vb1, vnorm_b1);
         }
 
-        let mut vdot    = _mm256_add_ps(vdot0, vdot1);
+        let mut vdot = _mm256_add_ps(vdot0, vdot1);
         let mut vnorm_a = _mm256_add_ps(vnorm_a0, vnorm_a1);
         let mut vnorm_b = _mm256_add_ps(vnorm_b0, vnorm_b1);
         let chunks = n / 8;
         for i in (chunks2 * 2)..chunks {
             let va = _mm256_loadu_ps(a_ptr.add(i * 8));
             let vb = _mm256_loadu_ps(b_ptr.add(i * 8));
-            vdot    = _mm256_fmadd_ps(va, vb, vdot);
+            vdot = _mm256_fmadd_ps(va, vb, vdot);
             vnorm_a = _mm256_fmadd_ps(va, va, vnorm_a);
             vnorm_b = _mm256_fmadd_ps(vb, vb, vnorm_b);
         }
 
-        let mut dot    = hsum256_ps(vdot);
+        let mut dot = hsum256_ps(vdot);
         let mut norm_a = hsum256_ps(vnorm_a);
         let mut norm_b = hsum256_ps(vnorm_b);
         for i in (chunks * 8)..n {
-            dot    += a[i] * b[i];
+            dot += a[i] * b[i];
             norm_a += a[i] * a[i];
             norm_b += b[i] * b[i];
         }
 
         let denom = (norm_a * norm_b).sqrt();
-        if denom < 1e-10 { 0.0 } else { 1.0 - (dot / denom) }
+        if denom < 1e-10 {
+            0.0
+        } else {
+            1.0 - (dot / denom)
+        }
     }
 
     /// AVX2 batch L2 with query vector hoisting.
@@ -426,7 +504,13 @@ pub mod avx2 {
     /// halving memory traffic for the query.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn l2_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+    pub unsafe fn l2_batch_f32(
+        matrix: &[f32],
+        query: &[f32],
+        m: usize,
+        dim: usize,
+        out: &mut [f32],
+    ) {
         let chunks = dim / 8;
         let q_ptr = query.as_ptr();
         let m_ptr = matrix.as_ptr();
@@ -466,7 +550,13 @@ pub mod avx2 {
     /// AVX2 batch inner product with query vector hoisting.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn ip_batch_f32(matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
+    pub unsafe fn ip_batch_f32(
+        matrix: &[f32],
+        query: &[f32],
+        m: usize,
+        dim: usize,
+        out: &mut [f32],
+    ) {
         let chunks = dim / 8;
         let q_ptr = query.as_ptr();
         let m_ptr = matrix.as_ptr();
@@ -589,7 +679,7 @@ pub mod avx2 {
                 r2 += d2 * d2;
                 r3 += d3 * d3;
             }
-            out[g * 4]     = r0;
+            out[g * 4] = r0;
             out[g * 4 + 1] = r1;
             out[g * 4 + 2] = r2;
             out[g * 4 + 3] = r3;
@@ -658,7 +748,7 @@ pub mod avx2 {
                 r2 += *p2.add(j) * qv;
                 r3 += *p3.add(j) * qv;
             }
-            out[g * 4]     = r0;
+            out[g * 4] = r0;
             out[g * 4 + 1] = r1;
             out[g * 4 + 2] = r2;
             out[g * 4 + 3] = r3;
@@ -739,7 +829,11 @@ pub mod sse4 {
             norm_b += b[i] * b[i];
         }
         let denom = (norm_a * norm_b).sqrt();
-        if denom < 1e-10 { 0.0 } else { 1.0 - (dot / denom) }
+        if denom < 1e-10 {
+            0.0
+        } else {
+            1.0 - (dot / denom)
+        }
     }
 
     #[cfg(target_arch = "x86_64")]

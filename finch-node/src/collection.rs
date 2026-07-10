@@ -1,10 +1,10 @@
-use std::path::Path;
-use std::sync::Arc;
+use crate::doc::{docobject_to_doc, DocObject, GroupResultObject, VectorQueryOptions};
+use crate::schema::{CollectionSchemaOptions, FieldSchemaOptions};
+use finch_db::Collection as RustCollection;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use finch_db::Collection as RustCollection;
-use crate::schema::{CollectionSchemaOptions, FieldSchemaOptions};
-use crate::doc::{DocObject, VectorQueryOptions, GroupResultObject, docobject_to_doc};
+use std::path::Path;
+use std::sync::Arc;
 
 fn to_napi_err(e: finch_types::Status) -> napi::Error {
     napi::Error::from_reason(e.to_string())
@@ -47,11 +47,20 @@ fn collection_options_from_node_args(
     Ok(finch_types::CollectionOptions {
         read_only: read_only.unwrap_or(false),
         enable_mmap: enable_mmap.unwrap_or(true),
-        index_storage: index_storage.as_deref().map(parse_storage_type).transpose()?,
-        forward_storage: forward_storage.as_deref().map(parse_storage_type).transpose()?,
+        index_storage: index_storage
+            .as_deref()
+            .map(parse_storage_type)
+            .transpose()?,
+        forward_storage: forward_storage
+            .as_deref()
+            .map(parse_storage_type)
+            .transpose()?,
         max_buffer_size: max_buffer_size
             .unwrap_or(finch_types::CollectionOptions::DEFAULT_MAX_BUFFER_SIZE),
-        forward_file_format: forward_file_format.as_deref().map(parse_file_format).transpose()?,
+        forward_file_format: forward_file_format
+            .as_deref()
+            .map(parse_file_format)
+            .transpose()?,
     })
 }
 
@@ -133,7 +142,8 @@ impl Collection {
 
     #[napi]
     pub fn delete_by_filter(&self, filter: String) -> Result<StatusObject> {
-        self.inner_arc()?.delete_by_filter(&filter)
+        self.inner_arc()?
+            .delete_by_filter(&filter)
             .map(StatusObject::from)
             .map_err(to_napi_err)
     }
@@ -144,19 +154,26 @@ impl Collection {
     pub fn query(&self, opts: VectorQueryOptions) -> Result<Vec<DocObject>> {
         let query = finch_types::VectorQuery::try_from(opts)?;
         let results = self.inner_arc()?.query(query).map_err(to_napi_err)?;
-        Ok(results.into_iter().map(|doc| DocObject::from((*doc).clone())).collect())
+        Ok(results
+            .into_iter()
+            .map(|doc| DocObject::from((*doc).clone()))
+            .collect())
     }
 
     #[napi]
     pub fn query_sql(&self, sql: String) -> Result<Vec<DocObject>> {
         let results = self.inner_arc()?.query_sql(&sql).map_err(to_napi_err)?;
-        Ok(results.into_iter().map(|doc| DocObject::from((*doc).clone())).collect())
+        Ok(results
+            .into_iter()
+            .map(|doc| DocObject::from((*doc).clone()))
+            .collect())
     }
 
     #[napi]
     pub fn fetch(&self, pks: Vec<String>) -> Result<std::collections::HashMap<String, DocObject>> {
         let results = self.inner_arc()?.fetch(pks).map_err(to_napi_err)?;
-        Ok(results.into_iter()
+        Ok(results
+            .into_iter()
             .map(|(pk, doc)| (pk, DocObject::from((*doc).clone())))
             .collect())
     }
@@ -194,10 +211,16 @@ impl Collection {
         let params = field_schema.index_params.ok_or_else(|| {
             napi::Error::from_reason("FieldSchemaOptions must carry an index param variant")
         })?;
-        self.inner_arc()?.create_index(&field, params, finch_types::CreateIndexOptions {
-            rebuild: rebuild.unwrap_or(false),
-            concurrency: concurrency.map(|n| n as usize),
-        }).map_err(to_napi_err)
+        self.inner_arc()?
+            .create_index(
+                &field,
+                params,
+                finch_types::CreateIndexOptions {
+                    rebuild: rebuild.unwrap_or(false),
+                    concurrency: concurrency.map(|n| n as usize),
+                },
+            )
+            .map_err(to_napi_err)
     }
 
     #[napi]
@@ -244,26 +267,30 @@ impl Collection {
             None => None,
             Some(opts) => Some(finch_types::FieldSchema::try_from(opts)?),
         };
-        self.inner_arc()?.alter_column(
-            &field,
-            rename_to.as_deref(),
-            field_schema,
-            finch_types::AlterColumnOptions {
-                rebuild_index: rebuild_index.unwrap_or(false),
-                concurrency: concurrency.map(|n| n as usize),
-            },
-        ).map_err(to_napi_err)
+        self.inner_arc()?
+            .alter_column(
+                &field,
+                rename_to.as_deref(),
+                field_schema,
+                finch_types::AlterColumnOptions {
+                    rebuild_index: rebuild_index.unwrap_or(false),
+                    concurrency: concurrency.map(|n| n as usize),
+                },
+            )
+            .map_err(to_napi_err)
     }
 
     // ── Admin ─────────────────────────────────────────────────────────────────
 
     #[napi]
     pub fn optimize(&self, max_segments: Option<u32>, concurrency: Option<u32>) -> Result<()> {
-        self.inner_arc()?.optimize(finch_types::OptimizeOptions {
-            max_segments: max_segments.map(|n| n as usize),
-            concurrency: concurrency.map(|n| n as usize),
-            ..Default::default()
-        }).map_err(to_napi_err)
+        self.inner_arc()?
+            .optimize(finch_types::OptimizeOptions {
+                max_segments: max_segments.map(|n| n as usize),
+                concurrency: concurrency.map(|n| n as usize),
+                ..Default::default()
+            })
+            .map_err(to_napi_err)
     }
 
     #[napi]
@@ -366,8 +393,7 @@ pub fn open(
         index_storage,
         forward_storage,
     )?;
-    let col = RustCollection::open(Path::new(&path), options)
-        .map_err(to_napi_err)?;
+    let col = RustCollection::open(Path::new(&path), options).map_err(to_napi_err)?;
     Ok(Collection { inner: Some(col) })
 }
 
@@ -412,17 +438,39 @@ fn global_config_from_node_options(
                 _ => finch_types::LogLevel::Fatal,
             };
         }
-        if let Some(v) = opts.log_to_file { cfg.log_to_file = v; }
-        if let Some(v) = opts.log_dir { cfg.log_dir = v; }
-        if let Some(v) = opts.log_basename { cfg.log_basename = v; }
-        if let Some(v) = opts.log_file_size_mb { cfg.log_file_size_mb = v; }
-        if let Some(v) = opts.log_overdue_days { cfg.log_overdue_days = v; }
-        if let Some(v) = opts.query_thread_count { cfg.query_thread_count = v; }
-        if let Some(v) = opts.wal_flush_every_docs { cfg.wal_flush_every_docs = v; }
-        if let Some(v) = opts.wal_fsync_every_docs { cfg.wal_fsync_every_docs = v; }
-        if let Some(v) = opts.invert_to_forward_scan_ratio { cfg.invert_to_forward_scan_ratio = v as f32; }
-        if let Some(v) = opts.brute_force_by_keys_ratio { cfg.brute_force_by_keys_ratio = v as f32; }
-        if let Some(v) = opts.optimize_thread_count { cfg.optimize_thread_count = v; }
+        if let Some(v) = opts.log_to_file {
+            cfg.log_to_file = v;
+        }
+        if let Some(v) = opts.log_dir {
+            cfg.log_dir = v;
+        }
+        if let Some(v) = opts.log_basename {
+            cfg.log_basename = v;
+        }
+        if let Some(v) = opts.log_file_size_mb {
+            cfg.log_file_size_mb = v;
+        }
+        if let Some(v) = opts.log_overdue_days {
+            cfg.log_overdue_days = v;
+        }
+        if let Some(v) = opts.query_thread_count {
+            cfg.query_thread_count = v;
+        }
+        if let Some(v) = opts.wal_flush_every_docs {
+            cfg.wal_flush_every_docs = v;
+        }
+        if let Some(v) = opts.wal_fsync_every_docs {
+            cfg.wal_fsync_every_docs = v;
+        }
+        if let Some(v) = opts.invert_to_forward_scan_ratio {
+            cfg.invert_to_forward_scan_ratio = v as f32;
+        }
+        if let Some(v) = opts.brute_force_by_keys_ratio {
+            cfg.brute_force_by_keys_ratio = v as f32;
+        }
+        if let Some(v) = opts.optimize_thread_count {
+            cfg.optimize_thread_count = v;
+        }
     }
     Ok(cfg)
 }

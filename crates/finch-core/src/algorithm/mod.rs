@@ -1,9 +1,9 @@
+pub mod cluster;
 pub mod flat;
 pub mod flat_sparse;
 pub mod hnsw;
 pub mod hnsw_sparse;
 pub mod ivf;
-pub mod cluster;
 
 use finch_types::ZResult;
 
@@ -15,7 +15,9 @@ pub trait DocFilter: Send + Sync {
 /// Allow-all filter (no filtering)
 pub struct AllowAllFilter;
 impl DocFilter for AllowAllFilter {
-    fn is_valid(&self, _doc_id: u64) -> ZResult<bool> { Ok(true) }
+    fn is_valid(&self, _doc_id: u64) -> ZResult<bool> {
+        Ok(true)
+    }
 }
 
 pub(crate) fn doc_filter_allows(filter: Option<&dyn DocFilter>, doc_id: u64) -> ZResult<bool> {
@@ -44,13 +46,18 @@ impl PartialOrd for OrderedPair {
 
 impl Ord for OrderedPair {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.partial_cmp(&other.0).unwrap_or(std::cmp::Ordering::Equal)
+        self.0
+            .partial_cmp(&other.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
     }
 }
 
 impl TopkHeap {
     pub fn new(k: usize) -> Self {
-        TopkHeap { k, heap: std::collections::BinaryHeap::with_capacity(k + 1) }
+        TopkHeap {
+            k,
+            heap: std::collections::BinaryHeap::with_capacity(k + 1),
+        }
     }
 
     pub fn reset(&mut self, k: usize) {

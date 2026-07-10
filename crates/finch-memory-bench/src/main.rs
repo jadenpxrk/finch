@@ -33,6 +33,7 @@ fn run() -> ZResult<()> {
     let mut judge_command = None;
     let mut embedding_cache_path = None;
     let mut rerank_command = None;
+    let mut state_selector_command = None;
     let mut extractor_command = None;
     let mut work_dir = PathBuf::from("target/finch-memory-bench-work");
     let mut write_policy = None;
@@ -67,6 +68,9 @@ fn run() -> ZResult<()> {
             }
             "--judge-command" => judge_command = Some(next_value(&mut args, "--judge-command")?),
             "--rerank-command" => rerank_command = Some(next_value(&mut args, "--rerank-command")?),
+            "--state-selector-command" => {
+                state_selector_command = Some(next_value(&mut args, "--state-selector-command")?)
+            }
             "--extractor-command" => {
                 extractor_command = Some(next_value(&mut args, "--extractor-command")?)
             }
@@ -100,10 +104,11 @@ fn run() -> ZResult<()> {
         && (embedding_cache_path.is_some()
             || write_policy.is_some()
             || rerank_command.is_some()
+            || state_selector_command.is_some()
             || extractor_command.is_some())
     {
         return Err(Status::invalid_argument(
-            "--embedding-cache, --write-policy, --rerank-command, and --extractor-command must be set during prepare or run",
+            "--embedding-cache, --write-policy, --rerank-command, --state-selector-command, and --extractor-command must be set during prepare or run",
         ));
     }
 
@@ -177,6 +182,7 @@ fn run() -> ZResult<()> {
         write_policy: write_policy.unwrap_or_else(|| "raw-only".to_string()),
         rerank_command,
         rerank_cache_dir,
+        state_selector_command,
         extractor_command,
         extractor_cache_dir,
         limit,

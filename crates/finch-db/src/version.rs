@@ -1,11 +1,11 @@
 //! Manifest-based version manager for collection metadata
 
-use std::path::{Path, PathBuf};
-use std::fs;
-use std::sync::Arc;
-use parking_lot::{Mutex, RwLock};
+use finch_proto::manifest::{CollectionSchema as MSchema, Manifest, SegmentMeta};
 use finch_types::{CollectionSchema, Status, ZResult};
-use finch_proto::manifest::{Manifest, SegmentMeta, CollectionSchema as MSchema};
+use parking_lot::{Mutex, RwLock};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const MANIFEST_PREFIX: &str = "manifest";
 const MANIFEST_TMP: &str = "manifest.tmp";
@@ -82,7 +82,8 @@ impl VersionManager {
     /// Atomically update the manifest: write to .tmp then rename
     pub fn flush(&self, version: &Version) -> ZResult<()> {
         let manifest = encode_manifest(version)?;
-        let buf = manifest.encode()
+        let buf = manifest
+            .encode()
             .map_err(|e| Status::io_error(format!("manifest encode error: {}", e)))?;
 
         let mut next_id_guard = self.next_manifest_id.lock();
@@ -148,8 +149,10 @@ fn sync_dir(path: &Path) -> ZResult<()> {
 fn encode_manifest(v: &Version) -> ZResult<Manifest> {
     let schema: MSchema = v.schema.clone().into();
 
-    let persisted: Vec<SegmentMeta> = v.persisted_segments.iter().map(|seg| {
-        SegmentMeta {
+    let persisted: Vec<SegmentMeta> = v
+        .persisted_segments
+        .iter()
+        .map(|seg| SegmentMeta {
             segment_id: seg.segment_id,
             persisted_blocks: Vec::new(),
             writing_forward_block: None,
@@ -157,8 +160,8 @@ fn encode_manifest(v: &Version) -> ZResult<Manifest> {
             min_doc_id: seg.min_doc_id,
             max_doc_id: seg.max_doc_id,
             doc_count: seg.doc_count,
-        }
-    }).collect();
+        })
+        .collect();
 
     Ok(Manifest {
         // This field is not set explicitly when persisting manifests.
@@ -177,18 +180,22 @@ fn encode_manifest(v: &Version) -> ZResult<Manifest> {
 }
 
 fn decode_manifest(m: Manifest) -> ZResult<Version> {
-    let schema = m.schema.ok_or_else(|| Status::internal("manifest missing schema"))?;
+    let schema = m
+        .schema
+        .ok_or_else(|| Status::internal("manifest missing schema"))?;
     let schema: CollectionSchema = schema.try_into()?;
 
-    let persisted = m.persisted_segment_metas.into_iter().map(|sm| {
-        PersistedSegmentVersion {
+    let persisted = m
+        .persisted_segment_metas
+        .into_iter()
+        .map(|sm| PersistedSegmentVersion {
             segment_id: sm.segment_id,
             min_doc_id: sm.min_doc_id,
             max_doc_id: sm.max_doc_id,
             doc_count: sm.doc_count,
             indexed_vector_fields: sm.indexed_vector_fields,
-        }
-    }).collect();
+        })
+        .collect();
 
     let writing_segment_id = m.writing_segment_meta.map(|sm| sm.segment_id);
 
@@ -233,8 +240,8 @@ fn load_latest_valid_version(path: &Path) -> ZResult<(Version, u64)> {
         // If it is corrupt/truncated, open fails even if older manifest files exist.
         let manifest_path = manifest_path_for_id(path, max_id);
         let data = fs::read(&manifest_path).map_err(|e| Status::io_error(e.to_string()))?;
-        let manifest =
-            Manifest::decode(&data).map_err(|e| Status::io_error(format!("manifest decode error: {}", e)))?;
+        let manifest = Manifest::decode(&data)
+            .map_err(|e| Status::io_error(format!("manifest decode error: {}", e)))?;
         let version = decode_manifest(manifest)?;
         return Ok((version, next_id));
     }
@@ -284,7 +291,8 @@ mod tests {
     fn rotates_manifest_files_on_update() {
         let dir = test_dir("rotate");
 
-        let manager = VersionManager::create(&dir, test_schema(), false).expect("create should work");
+        let manager =
+            VersionManager::create(&dir, test_schema(), false).expect("create should work");
         assert!(dir.join("manifest.0").exists());
 
         let mut version = (*manager.current()).clone();
@@ -302,7 +310,8 @@ mod tests {
     fn load_uses_latest_manifest_file() {
         let dir = test_dir("latest");
 
-        let manager = VersionManager::create(&dir, test_schema(), false).expect("create should work");
+        let manager =
+            VersionManager::create(&dir, test_schema(), false).expect("create should work");
         let mut v1 = (*manager.current()).clone();
         v1.next_segment_id += 1;
         manager.update(v1).expect("first update should work");
@@ -325,7 +334,8 @@ mod tests {
     fn load_fails_on_corrupt_latest_manifest_even_if_previous_exists() {
         let dir = test_dir("corrupt_latest");
 
-        let manager = VersionManager::create(&dir, test_schema(), false).expect("create should work");
+        let manager =
+            VersionManager::create(&dir, test_schema(), false).expect("create should work");
         let v0 = (*manager.current()).clone();
 
         let mut v1 = v0.clone();
@@ -353,7 +363,9 @@ mod tests {
 
         let initial = Version::new(test_schema(), true);
         let manifest = encode_manifest(&initial).expect("manifest encode struct should work");
-        let data = manifest.encode().expect("manifest binary encode should work");
+        let data = manifest
+            .encode()
+            .expect("manifest binary encode should work");
         fs::write(dir.join(LEGACY_MANIFEST_FILE), data).expect("legacy manifest should be written");
 
         let loaded = VersionManager::load(&dir).expect("load should support legacy MANIFEST");

@@ -8,12 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 fn temp_dir(name: &str) -> std::path::PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "finch_test_{}_{}_{}",
-        name,
-        std::process::id(),
-        n
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("finch_test_{}_{}_{}", name, std::process::id(), n));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -57,6 +53,8 @@ fn test_open_and_query_with_enable_mmap_false() {
 
     // Reopen: options.enable_mmap is taken from the manifest (created with false).
     let col = Collection::open(&path, CollectionOptions::default()).unwrap();
-    let res = col.query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 2)).unwrap();
+    let res = col
+        .query(VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 2))
+        .unwrap();
     assert_eq!(res[0].pk, "d0");
 }

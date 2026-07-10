@@ -7,8 +7,8 @@ use std::process::Command;
 
 use finch_db::Collection;
 use finch_types::{
-    CollectionOptions, CollectionSchema, DataType, Doc, FieldSchema, InvertIndexParams, IndexParams,
-    VectorQuery,
+    CollectionOptions, CollectionSchema, DataType, Doc, FieldSchema, IndexParams,
+    InvertIndexParams, VectorQuery,
 };
 
 const ENV_CRASH_PATH: &str = "FINCH_CRASH_PATH";
@@ -92,7 +92,10 @@ fn crash_helper_write_wal_and_exit() {
             .set("emb", vec![0.0f32, 0.0, 1.0, 0.0]),
     ];
     let statuses = col.insert(docs).expect("insert");
-    assert!(statuses.iter().all(|s| s.is_ok()), "insert statuses: {statuses:?}");
+    assert!(
+        statuses.iter().all(|s| s.is_ok()),
+        "insert statuses: {statuses:?}"
+    );
 
     // Delete one doc and ensure the delete is also WAL-recorded.
     col.delete(vec!["c".to_string()]).expect("delete");

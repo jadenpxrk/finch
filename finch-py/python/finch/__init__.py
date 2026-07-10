@@ -64,6 +64,17 @@ from .model.param.vector_query import VectorQuery
 
 # —— Schema & field definitions ——
 from .model.schema import CollectionSchema, CollectionStats, FieldSchema, VectorSchema
+from .memory import (
+    ArtifactInput,
+    ClaimInput,
+    CorrectionInput,
+    EpisodeInput,
+    FinchMemory,
+    MemoryScope,
+    PackContextRequest,
+    SearchRequest,
+    TargetRef,
+)
 
 # —— tools ——
 from .tool import require_module
@@ -85,6 +96,16 @@ __all__ = [
     "FieldSchema",
     "VectorSchema",
     "CollectionStats",
+    # Memory
+    "FinchMemory",
+    "MemoryScope",
+    "EpisodeInput",
+    "ArtifactInput",
+    "ClaimInput",
+    "TargetRef",
+    "CorrectionInput",
+    "SearchRequest",
+    "PackContextRequest",
     # Parameters
     "VectorQuery",
     "InvertIndexParam",

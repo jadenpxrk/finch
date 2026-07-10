@@ -6,17 +6,19 @@ static GLOBAL: MiMalloc = MiMalloc;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-mod types;
-mod schema;
-mod doc;
 mod collection;
+mod doc;
+mod memory;
+mod schema;
 mod stats;
+mod types;
 
-use types::*;
-use schema::*;
-use doc::*;
 use collection::*;
+use doc::*;
+use memory::*;
+use schema::*;
 use stats::*;
+use types::*;
 
 /// finch Python bindings module
 #[pymodule]
@@ -99,6 +101,7 @@ fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Collection
     m.add_class::<PyCollection>()?;
+    m.add_class::<PyMemoryStore>()?;
     m.add_function(wrap_pyfunction!(create_and_open, m)?)?;
     m.add_function(wrap_pyfunction!(open_collection, m)?)?;
     m.add_function(wrap_pyfunction!(init_global_config, m)?)?;
@@ -124,10 +127,7 @@ fn create_and_open(
 /// Open an existing collection
 #[pyfunction(name = "open")]
 #[pyo3(signature = (path, option))]
-fn open_collection(
-    path: &str,
-    option: &PyCollectionOption,
-) -> PyResult<PyCollection> {
+fn open_collection(path: &str, option: &PyCollectionOption) -> PyResult<PyCollection> {
     collection::open_impl(path, option)
 }
 
@@ -167,7 +167,9 @@ fn init_global_config(
     use pyo3::exceptions::PyRuntimeError;
 
     let mut cfg = finch_types::GlobalConfigData::default();
-    if let Some(v) = memory_limit_bytes { cfg.memory_limit_bytes = v; }
+    if let Some(v) = memory_limit_bytes {
+        cfg.memory_limit_bytes = v;
+    }
     if let Some(v) = log_level {
         cfg.log_level = match v {
             0 => finch_types::LogLevel::Debug,
@@ -177,20 +179,41 @@ fn init_global_config(
             _ => finch_types::LogLevel::Fatal,
         };
     }
-    if let Some(v) = log_to_file { cfg.log_to_file = v; }
-    if let Some(v) = log_dir { cfg.log_dir = v; }
-    if let Some(v) = log_basename { cfg.log_basename = v; }
-    if let Some(v) = log_file_size_mb { cfg.log_file_size_mb = v; }
-    if let Some(v) = log_overdue_days { cfg.log_overdue_days = v; }
-    if let Some(v) = query_thread_count { cfg.query_thread_count = v; }
-    if let Some(v) = wal_flush_every_docs { cfg.wal_flush_every_docs = v; }
-    if let Some(v) = wal_fsync_every_docs { cfg.wal_fsync_every_docs = v; }
-    if let Some(v) = invert_to_forward_scan_ratio { cfg.invert_to_forward_scan_ratio = v; }
-    if let Some(v) = brute_force_by_keys_ratio { cfg.brute_force_by_keys_ratio = v; }
-    if let Some(v) = optimize_thread_count { cfg.optimize_thread_count = v; }
+    if let Some(v) = log_to_file {
+        cfg.log_to_file = v;
+    }
+    if let Some(v) = log_dir {
+        cfg.log_dir = v;
+    }
+    if let Some(v) = log_basename {
+        cfg.log_basename = v;
+    }
+    if let Some(v) = log_file_size_mb {
+        cfg.log_file_size_mb = v;
+    }
+    if let Some(v) = log_overdue_days {
+        cfg.log_overdue_days = v;
+    }
+    if let Some(v) = query_thread_count {
+        cfg.query_thread_count = v;
+    }
+    if let Some(v) = wal_flush_every_docs {
+        cfg.wal_flush_every_docs = v;
+    }
+    if let Some(v) = wal_fsync_every_docs {
+        cfg.wal_fsync_every_docs = v;
+    }
+    if let Some(v) = invert_to_forward_scan_ratio {
+        cfg.invert_to_forward_scan_ratio = v;
+    }
+    if let Some(v) = brute_force_by_keys_ratio {
+        cfg.brute_force_by_keys_ratio = v;
+    }
+    if let Some(v) = optimize_thread_count {
+        cfg.optimize_thread_count = v;
+    }
 
-    finch_db::initialize_global_config(cfg)
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    finch_db::initialize_global_config(cfg).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
 /// reference-compat `init(...)` API (best-effort mapping to Finch global config).
@@ -269,6 +292,5 @@ fn init(
         cfg.wal_fsync_every_docs = v;
     }
 
-    finch_db::initialize_global_config(cfg)
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    finch_db::initialize_global_config(cfg).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }

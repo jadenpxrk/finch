@@ -1,9 +1,9 @@
 //! Python schema and index param classes
 
+use crate::types::{PyDataType, PyIndexType, PyMetricType, PyQuantizeType};
+use finch_types::{CollectionSchema, FieldSchema, IndexParams};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use finch_types::{CollectionSchema, FieldSchema, IndexParams};
-use crate::types::{PyDataType, PyIndexType, PyMetricType, PyQuantizeType};
 
 // ── reference-ish option wrappers ────────────────────────────────────────────────
 
@@ -52,7 +52,11 @@ impl PyIndexOption {
 
 impl PyIndexOption {
     pub fn as_concurrency_option(&self) -> Option<usize> {
-        if self.concurrency == 0 { None } else { Some(self.concurrency) }
+        if self.concurrency == 0 {
+            None
+        } else {
+            Some(self.concurrency)
+        }
     }
 }
 
@@ -101,7 +105,11 @@ impl PyOptimizeOption {
 
 impl PyOptimizeOption {
     pub fn as_concurrency_option(&self) -> Option<usize> {
-        if self.concurrency == 0 { None } else { Some(self.concurrency) }
+        if self.concurrency == 0 {
+            None
+        } else {
+            Some(self.concurrency)
+        }
     }
 }
 
@@ -144,7 +152,11 @@ impl PyAddColumnOption {
 
 impl PyAddColumnOption {
     pub fn as_concurrency_option(&self) -> Option<usize> {
-        if self.concurrency == 0 { None } else { Some(self.concurrency) }
+        if self.concurrency == 0 {
+            None
+        } else {
+            Some(self.concurrency)
+        }
     }
 }
 
@@ -187,7 +199,11 @@ impl PyAlterColumnOption {
 
 impl PyAlterColumnOption {
     pub fn as_concurrency_option(&self) -> Option<usize> {
-        if self.concurrency == 0 { None } else { Some(self.concurrency) }
+        if self.concurrency == 0 {
+            None
+        } else {
+            Some(self.concurrency)
+        }
     }
 }
 
@@ -333,8 +349,14 @@ impl PyInvertIndexParam {
 
     fn to_dict(&self, py: Python<'_>) -> PyResult<PyObject> {
         let d = PyDict::new_bound(py);
-        d.set_item("enable_range_optimization", self.inner.enable_range_optimization)?;
-        d.set_item("enable_extended_wildcard", self.inner.enable_extended_wildcard)?;
+        d.set_item(
+            "enable_range_optimization",
+            self.inner.enable_range_optimization,
+        )?;
+        d.set_item(
+            "enable_extended_wildcard",
+            self.inner.enable_extended_wildcard,
+        )?;
         Ok(d.into())
     }
 
@@ -496,7 +518,10 @@ impl PyFieldSchema {
     }
 
     fn __repr__(&self) -> String {
-        format!("FieldSchema(name='{}', type={:?})", self.inner.name, self.inner.data_type)
+        format!(
+            "FieldSchema(name='{}', type={:?})",
+            self.inner.name, self.inner.data_type
+        )
     }
 }
 
@@ -573,7 +598,11 @@ impl PyCollectionSchema {
     }
 
     fn __repr__(&self) -> String {
-        format!("CollectionSchema(name='{}', fields={})", self.inner.name, self.inner.fields.len())
+        format!(
+            "CollectionSchema(name='{}', fields={})",
+            self.inner.name,
+            self.inner.fields.len()
+        )
     }
 }
 
@@ -616,7 +645,17 @@ impl PyQueryParam {
         refiner_k: Option<u32>,
         refiner_scale_factor: Option<f32>,
     ) -> Self {
-        PyQueryParam { ef, n_probe, concurrency, bf_pks, radius, is_linear, use_refiner, refiner_k, refiner_scale_factor }
+        PyQueryParam {
+            ef,
+            n_probe,
+            concurrency,
+            bf_pks,
+            radius,
+            is_linear,
+            use_refiner,
+            refiner_k,
+            refiner_scale_factor,
+        }
     }
 
     // ── reference-ish getters for query params ─────────────────────────────────
@@ -806,7 +845,8 @@ impl PyCollectionOption {
 
     fn __setstate__(&mut self, state: &Bound<'_, PyAny>) -> PyResult<()> {
         // Backward compat: older pickles stored a 3-tuple.
-        if let Ok((read_only, enable_mmap, max_buffer_size)) = state.extract::<(bool, bool, u32)>() {
+        if let Ok((read_only, enable_mmap, max_buffer_size)) = state.extract::<(bool, bool, u32)>()
+        {
             self.inner.read_only = read_only;
             self.inner.enable_mmap = enable_mmap;
             self.inner.index_storage = None;
@@ -816,7 +856,14 @@ impl PyCollectionOption {
             return Ok(());
         }
 
-        let (read_only, enable_mmap, index_storage, forward_storage, max_buffer_size, forward_file_format): (
+        let (
+            read_only,
+            enable_mmap,
+            index_storage,
+            forward_storage,
+            max_buffer_size,
+            forward_file_format,
+        ): (
             bool,
             bool,
             Option<crate::types::PyStorageType>,

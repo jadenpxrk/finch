@@ -1,8 +1,8 @@
 //! Filter expression evaluator
 
-use roaring::{RoaringBitmap, RoaringTreemap};
-use finch_types::{CompareOp, Doc, Value, SYS_GLOBAL_DOC_ID, SYS_LOCAL_ROW_ID, SYS_USER_ID};
 use super::parser::FilterExpr;
+use finch_types::{CompareOp, Doc, Value, SYS_GLOBAL_DOC_ID, SYS_LOCAL_ROW_ID, SYS_USER_ID};
+use roaring::{RoaringBitmap, RoaringTreemap};
 
 /// Evaluates filter expressions against documents or bitmaps
 pub struct DocFilterEvaluator;
@@ -38,7 +38,9 @@ impl DocFilterEvaluator {
 
             // Check delete
             if let Some(bitmap) = delete_bitmap {
-                if bitmap.contains(doc_id_u64) { continue; }
+                if bitmap.contains(doc_id_u64) {
+                    continue;
+                }
             }
 
             if let Some(doc) = doc_fetch(doc_id_u64) {
@@ -66,7 +68,11 @@ impl Truth {
 }
 
 fn truth_from_bool(v: bool) -> Truth {
-    if v { Truth::True } else { Truth::False }
+    if v {
+        Truth::True
+    } else {
+        Truth::False
+    }
 }
 
 fn truth_not(v: Truth) -> Truth {
@@ -108,23 +114,35 @@ fn eval_expr(filter: &FilterExpr, doc: &Doc, row_id: Option<u64>) -> Truth {
 
             match field.as_str() {
                 SYS_USER_ID => match value {
-                    Value::String(rhs) => truth_from_bool(compare_str(doc.pk.as_str(), op, rhs.as_str())),
+                    Value::String(rhs) => {
+                        truth_from_bool(compare_str(doc.pk.as_str(), op, rhs.as_str()))
+                    }
                     _ => Truth::False,
                 },
                 SYS_GLOBAL_DOC_ID => match value {
                     Value::U64(rhs) => truth_from_bool(compare_u64(doc.doc_id, op, *rhs)),
                     Value::U32(rhs) => truth_from_bool(compare_u64(doc.doc_id, op, *rhs as u64)),
-                    Value::I64(rhs) if *rhs >= 0 => truth_from_bool(compare_u64(doc.doc_id, op, *rhs as u64)),
-                    Value::I32(rhs) if *rhs >= 0 => truth_from_bool(compare_u64(doc.doc_id, op, *rhs as u64)),
+                    Value::I64(rhs) if *rhs >= 0 => {
+                        truth_from_bool(compare_u64(doc.doc_id, op, *rhs as u64))
+                    }
+                    Value::I32(rhs) if *rhs >= 0 => {
+                        truth_from_bool(compare_u64(doc.doc_id, op, *rhs as u64))
+                    }
                     _ => Truth::False,
                 },
                 SYS_LOCAL_ROW_ID => {
-                    let Some(row_id) = row_id else { return Truth::Unknown; };
+                    let Some(row_id) = row_id else {
+                        return Truth::Unknown;
+                    };
                     match value {
                         Value::U64(rhs) => truth_from_bool(compare_u64(row_id, op, *rhs)),
                         Value::U32(rhs) => truth_from_bool(compare_u64(row_id, op, *rhs as u64)),
-                        Value::I64(rhs) if *rhs >= 0 => truth_from_bool(compare_u64(row_id, op, *rhs as u64)),
-                        Value::I32(rhs) if *rhs >= 0 => truth_from_bool(compare_u64(row_id, op, *rhs as u64)),
+                        Value::I64(rhs) if *rhs >= 0 => {
+                            truth_from_bool(compare_u64(row_id, op, *rhs as u64))
+                        }
+                        Value::I32(rhs) if *rhs >= 0 => {
+                            truth_from_bool(compare_u64(row_id, op, *rhs as u64))
+                        }
                         _ => Truth::False,
                     }
                 }
@@ -140,34 +158,44 @@ fn eval_expr(filter: &FilterExpr, doc: &Doc, row_id: Option<u64>) -> Truth {
         FilterExpr::And(a, b) => truth_and(eval_expr(a, doc, row_id), eval_expr(b, doc, row_id)),
         FilterExpr::Or(a, b) => truth_or(eval_expr(a, doc, row_id), eval_expr(b, doc, row_id)),
         FilterExpr::Not(inner) => truth_not(eval_expr(inner, doc, row_id)),
-        FilterExpr::IsNull(field) => {
-            match field.as_str() {
-                SYS_USER_ID | SYS_GLOBAL_DOC_ID => Truth::False,
-                SYS_LOCAL_ROW_ID => if row_id.is_some() { Truth::False } else { Truth::Unknown },
-                _ => {
-                    if doc.fields.get(field).map(|v| v.is_null()).unwrap_or(true) {
-                        Truth::True
-                    } else {
-                        Truth::False
-                    }
+        FilterExpr::IsNull(field) => match field.as_str() {
+            SYS_USER_ID | SYS_GLOBAL_DOC_ID => Truth::False,
+            SYS_LOCAL_ROW_ID => {
+                if row_id.is_some() {
+                    Truth::False
+                } else {
+                    Truth::Unknown
                 }
             }
-        }
-        FilterExpr::IsNotNull(field) => {
-            match field.as_str() {
-                SYS_USER_ID | SYS_GLOBAL_DOC_ID => Truth::True,
-                SYS_LOCAL_ROW_ID => if row_id.is_some() { Truth::True } else { Truth::Unknown },
-                _ => {
-                    if doc.fields.get(field).map(|v| !v.is_null()).unwrap_or(false) {
-                        Truth::True
-                    } else {
-                        Truth::False
-                    }
+            _ => {
+                if doc.fields.get(field).map(|v| v.is_null()).unwrap_or(true) {
+                    Truth::True
+                } else {
+                    Truth::False
                 }
             }
-        }
+        },
+        FilterExpr::IsNotNull(field) => match field.as_str() {
+            SYS_USER_ID | SYS_GLOBAL_DOC_ID => Truth::True,
+            SYS_LOCAL_ROW_ID => {
+                if row_id.is_some() {
+                    Truth::True
+                } else {
+                    Truth::Unknown
+                }
+            }
+            _ => {
+                if doc.fields.get(field).map(|v| !v.is_null()).unwrap_or(false) {
+                    Truth::True
+                } else {
+                    Truth::False
+                }
+            }
+        },
         FilterExpr::ArrayLengthCompare { field, op, len } => {
-            let Some(v) = doc.fields.get(field) else { return Truth::Unknown; };
+            let Some(v) = doc.fields.get(field) else {
+                return Truth::Unknown;
+            };
             if v.is_null() {
                 return Truth::Unknown;
             }
@@ -183,24 +211,36 @@ fn eval_expr(filter: &FilterExpr, doc: &Doc, row_id: Option<u64>) -> Truth {
                 Value::ArrayF64(items) => Some(items.len() as u32),
                 _ => None,
             };
-            let Some(actual) = actual_len else { return Truth::False; };
+            let Some(actual) = actual_len else {
+                return Truth::False;
+            };
             if compare_u32(actual, op, *len) {
                 Truth::True
             } else {
                 Truth::False
             }
         }
-        FilterExpr::InList { field, values, negated } => {
+        FilterExpr::InList {
+            field,
+            values,
+            negated,
+        } => {
             let doc_val: Value = match field.as_str() {
                 SYS_USER_ID => Value::String(doc.pk.clone()),
                 SYS_GLOBAL_DOC_ID => Value::U64(doc.doc_id),
                 SYS_LOCAL_ROW_ID => {
-                    let Some(row_id) = row_id else { return Truth::Unknown; };
+                    let Some(row_id) = row_id else {
+                        return Truth::Unknown;
+                    };
                     Value::U64(row_id)
                 }
                 _ => {
-                    let Some(v) = doc.fields.get(field) else { return Truth::Unknown; };
-                    if v.is_null() { return Truth::Unknown; }
+                    let Some(v) = doc.fields.get(field) else {
+                        return Truth::Unknown;
+                    };
+                    if v.is_null() {
+                        return Truth::Unknown;
+                    }
                     v.clone()
                 }
             };
@@ -215,8 +255,16 @@ fn eval_expr(filter: &FilterExpr, doc: &Doc, row_id: Option<u64>) -> Truth {
                 }
             }
 
-            let base = if has_null { Truth::Unknown } else { Truth::False };
-            if *negated { truth_not(base) } else { base }
+            let base = if has_null {
+                Truth::Unknown
+            } else {
+                Truth::False
+            };
+            if *negated {
+                truth_not(base)
+            } else {
+                base
+            }
         }
         FilterExpr::HasPrefix { field, prefix } => {
             let s = match field.as_str() {
@@ -291,10 +339,18 @@ fn array_contains(array: &Value, needle: &Value) -> bool {
             Value::Bool(b) => arr.contains(b),
             _ => false,
         },
-        Value::ArrayI32(arr) => to_i128(needle).map(|n| arr.iter().any(|v| (*v as i128) == n)).unwrap_or(false),
-        Value::ArrayI64(arr) => to_i128(needle).map(|n| arr.iter().any(|v| (*v as i128) == n)).unwrap_or(false),
-        Value::ArrayU32(arr) => to_i128(needle).map(|n| arr.iter().any(|v| (*v as i128) == n)).unwrap_or(false),
-        Value::ArrayU64(arr) => to_i128(needle).map(|n| arr.iter().any(|v| (*v as i128) == n)).unwrap_or(false),
+        Value::ArrayI32(arr) => to_i128(needle)
+            .map(|n| arr.iter().any(|v| (*v as i128) == n))
+            .unwrap_or(false),
+        Value::ArrayI64(arr) => to_i128(needle)
+            .map(|n| arr.iter().any(|v| (*v as i128) == n))
+            .unwrap_or(false),
+        Value::ArrayU32(arr) => to_i128(needle)
+            .map(|n| arr.iter().any(|v| (*v as i128) == n))
+            .unwrap_or(false),
+        Value::ArrayU64(arr) => to_i128(needle)
+            .map(|n| arr.iter().any(|v| (*v as i128) == n))
+            .unwrap_or(false),
         Value::ArrayF32(arr) => to_f32(needle).map(|n| arr.contains(&n)).unwrap_or(false),
         Value::ArrayF64(arr) => to_f64(needle).map(|n| arr.contains(&n)).unwrap_or(false),
         _ => false,
@@ -516,8 +572,10 @@ mod tests {
     fn test_like_escape_semantics_match_reference() {
         let mut doc = Doc::new("a");
         doc.doc_id = 1;
-        doc.fields.insert("name".to_string(), Value::String("user-%22".to_string()));
-        doc.fields.insert("name2".to_string(), Value::String("user-_22".to_string()));
+        doc.fields
+            .insert("name".to_string(), Value::String("user-%22".to_string()));
+        doc.fields
+            .insert("name2".to_string(), Value::String("user-_22".to_string()));
 
         // Escaped '%' matches literal '%'.
         let expr = parse_filter("name LIKE 'user-\\%22'").unwrap();

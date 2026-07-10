@@ -79,8 +79,7 @@ impl MultiQuerySetup {
     where
         F: FnMut(VectorQuery) -> ZResult<Vec<Arc<Doc>>>,
     {
-        let mut lists: Vec<(String, Vec<(String, f32)>)> =
-            Vec::with_capacity(self.queries.len());
+        let mut lists: Vec<(String, Vec<(String, f32)>)> = Vec::with_capacity(self.queries.len());
         for query in self.into_pk_only_queries(topk) {
             let name = query.field_name.clone();
             let docs = execute(query)?;

@@ -1,11 +1,11 @@
 //! Deleted document bitmap store
 
-use std::path::{Path, PathBuf};
+use finch_types::{Status, ZResult};
+use roaring::RoaringTreemap;
 use std::fs;
 use std::io::{BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use roaring::RoaringTreemap;
-use finch_types::{Status, ZResult};
 
 pub struct DeleteStore {
     bitmap: Arc<RoaringTreemap>,
@@ -63,7 +63,9 @@ impl DeleteStore {
         self.bitmap
             .serialize_into(&mut writer)
             .map_err(|e| Status::io_error(e.to_string()))?;
-        writer.flush().map_err(|e| Status::io_error(e.to_string()))?;
+        writer
+            .flush()
+            .map_err(|e| Status::io_error(e.to_string()))?;
         let _ = writer.get_ref().sync_all();
         let _ = fs::File::open(&self.base_path).and_then(|d| d.sync_all());
         self.path_suffix = new_suffix;
@@ -74,13 +76,17 @@ impl DeleteStore {
     /// Persist the current bitmap without advancing suffix.
     /// Used for the initial `delete_0.bitmap` snapshot at collection creation.
     pub fn snapshot_current(&self) -> ZResult<u32> {
-        let path = self.base_path.join(format!("delete_{}.bitmap", self.path_suffix));
+        let path = self
+            .base_path
+            .join(format!("delete_{}.bitmap", self.path_suffix));
         let file = fs::File::create(&path).map_err(|e| Status::io_error(e.to_string()))?;
         let mut writer = BufWriter::new(file);
         self.bitmap
             .serialize_into(&mut writer)
             .map_err(|e| Status::io_error(e.to_string()))?;
-        writer.flush().map_err(|e| Status::io_error(e.to_string()))?;
+        writer
+            .flush()
+            .map_err(|e| Status::io_error(e.to_string()))?;
         let _ = writer.get_ref().sync_all();
         let _ = fs::File::open(&self.base_path).and_then(|d| d.sync_all());
         Ok(self.path_suffix)

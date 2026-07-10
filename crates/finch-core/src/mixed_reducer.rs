@@ -118,8 +118,14 @@ mod tests {
     #[test]
     fn test_rrf_fuse_prefers_consensus() {
         let r = RrfReducer { rank_constant: 60 };
-        let a = vec!["d1", "d2", "d3"].into_iter().map(|s| s.to_string()).collect();
-        let b = vec!["d2", "d1", "d4"].into_iter().map(|s| s.to_string()).collect();
+        let a = vec!["d1", "d2", "d3"]
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+        let b = vec!["d2", "d1", "d4"]
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
         let out = r.fuse::<String>(&[a, b]);
         let keys: Vec<String> = out.into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys[0], "d1".to_string());
@@ -128,13 +134,19 @@ mod tests {
 
     #[test]
     fn test_weighted_normalization_matches_reference_shapes() {
-        let w = WeightedReducer { metric: MetricType::L2, weights: HashMap::new() };
+        let w = WeightedReducer {
+            metric: MetricType::L2,
+            weights: HashMap::new(),
+        };
         // L2: distance 0 should be near 1.
         assert!(w.normalize_score(0.0) > 0.99);
         // Large distance -> near 0.
         assert!(w.normalize_score(1e6) < 0.01);
 
-        let w = WeightedReducer { metric: MetricType::InnerProduct, weights: HashMap::new() };
+        let w = WeightedReducer {
+            metric: MetricType::InnerProduct,
+            weights: HashMap::new(),
+        };
         // IP: score 0 -> 0.5
         let s = w.normalize_score(0.0);
         assert!((s - 0.5).abs() < 1e-6);

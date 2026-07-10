@@ -1,10 +1,10 @@
 //! Storage abstraction: file, memory, and mmap backends
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::fs;
-use memmap2::Mmap;
 use finch_types::{Status, ZResult};
+use memmap2::Mmap;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// Read/write abstraction for named byte segments
 pub trait StorageSegment: Send + Sync {
@@ -79,7 +79,8 @@ impl StorageSegment for FileStorage {
             .append(true)
             .open(&path)
             .map_err(|e| Status::io_error(e.to_string()))?;
-        file.write_all(data).map_err(|e| Status::io_error(e.to_string()))
+        file.write_all(data)
+            .map_err(|e| Status::io_error(e.to_string()))
     }
 
     fn exists(&self, segment_id: &str) -> bool {
@@ -111,7 +112,9 @@ pub struct MemStorage {
 
 impl MemStorage {
     pub fn new() -> Self {
-        MemStorage { map: HashMap::new() }
+        MemStorage {
+            map: HashMap::new(),
+        }
     }
 
     pub fn into_map(self) -> HashMap<String, Vec<u8>> {
@@ -127,7 +130,9 @@ impl Default for MemStorage {
 
 impl StorageSegment for MemStorage {
     fn read(&self, segment_id: &str) -> ZResult<Vec<u8>> {
-        self.map.get(segment_id).cloned()
+        self.map
+            .get(segment_id)
+            .cloned()
             .ok_or_else(|| Status::not_found(format!("segment '{}' not found", segment_id)))
     }
 
@@ -137,7 +142,8 @@ impl StorageSegment for MemStorage {
     }
 
     fn append(&mut self, segment_id: &str, data: &[u8]) -> ZResult<()> {
-        self.map.entry(segment_id.to_string())
+        self.map
+            .entry(segment_id.to_string())
             .or_default()
             .extend_from_slice(data);
         Ok(())
@@ -148,7 +154,8 @@ impl StorageSegment for MemStorage {
     }
 
     fn size(&self, segment_id: &str) -> ZResult<u64> {
-        self.map.get(segment_id)
+        self.map
+            .get(segment_id)
             .map(|v| v.len() as u64)
             .ok_or_else(|| Status::not_found(format!("segment '{}' not found", segment_id)))
     }
