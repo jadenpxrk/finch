@@ -45,24 +45,14 @@ def request(slots: list[dict[str, Any]], aggregate: str = "supported") -> dict[s
 
 
 class SupportedTargets(unittest.TestCase):
-    def test_supported_current_target_is_state_authoritative(self):
+    def test_supported_current_target_uses_the_original_unified_prompt(self):
         prompt = reader.build_prompt(request([slot("slot_a", "supported")]))
-        self.assertIn(
-            "- slot_id: slot_a; slot: project / owner; read_view: current; "
-            "support_state: supported",
-            prompt,
-        )
-        self.assertIn("authoritative for each listed slot", prompt)
-        self.assertIn("may supply additional, directly stated details", prompt)
-        self.assertIn("never override a listed current value", prompt)
-        self.assertIn(
-            "supported with read_view current: answer from that slot's current_value", prompt
-        )
-        self.assertIn("from its members when the entry has members and no current_value", prompt)
+        self.assertNotIn("Answer-target state:", prompt)
+        self.assertNotIn("support_state", prompt)
         self.assertIn("question text", prompt)
         self.assertIn("### ResolvedAnswerState slot_a", prompt)
 
-    def test_set_and_timeline_views_reach_the_prompt(self):
+    def test_supported_set_and_timeline_targets_use_the_original_prompt(self):
         prompt = reader.build_prompt(
             request(
                 [
@@ -71,12 +61,7 @@ class SupportedTargets(unittest.TestCase):
                 ]
             )
         )
-        self.assertIn("- slot_id: slot_members; slot: project / owner; read_view: set", prompt)
-        self.assertIn(
-            "- slot_id: slot_history; slot: project / owner; read_view: timeline", prompt
-        )
-        self.assertIn("supported with read_view set: answer from that slot's members", prompt)
-        self.assertIn("supported with read_view timeline", prompt)
+        self.assertNotIn("Answer-target state:", prompt)
 
     def test_concise_answer_behavior_is_preserved(self):
         prompt = reader.build_prompt(request([slot("slot_a", "supported")]))
@@ -111,6 +96,15 @@ class FailClosedTargets(unittest.TestCase):
         self.assertIn("do not answer it from an older value", prompt)
         self.assertIn("say you don't have that information", prompt.lower())
 
+    def test_mixed_targets_keep_per_slot_state_in_the_negative_contract(self):
+        prompt = reader.build_prompt(
+            request([slot("slot_ok", "supported"), slot("slot_gone", "deleted")])
+        )
+        self.assertIn("support_state: supported", prompt)
+        self.assertIn("support_state: deleted", prompt)
+        self.assertIn("never merge the listed slots into one state", prompt)
+
+
 class GenericContracts(unittest.TestCase):
     def test_prompt_without_answer_targets_answers_from_context(self):
         empty_slots = reader.build_prompt(
@@ -120,11 +114,10 @@ class GenericContracts(unittest.TestCase):
                 "support_contract": {"state": "supported", "slots": []},
             }
         )
-        self.assertIn("Answer-target state:\n- none", empty_slots)
-        self.assertIn("When no answer-target\nslot is listed, answer from the context.", empty_slots)
+        self.assertNotIn("Answer-target state:", empty_slots)
         self.assertIn("### Memory span_1", empty_slots)
         missing_contract = reader.build_prompt({"question": "q", "context": "c"})
-        self.assertIn("Answer-target state:\n- none", missing_contract)
+        self.assertNotIn("Answer-target state:", missing_contract)
 
     def test_slot_fields_are_copied_verbatim_in_any_language(self):
         rendered = reader.render_support_contract(
@@ -147,7 +140,11 @@ class GenericContracts(unittest.TestCase):
 
     def test_context_and_question_are_inserted_verbatim(self):
         prompt = reader.build_prompt(
-            {"question": "who owns {x}?", "context": "body {y}", "support_contract": {}}
+            {
+                "question": "who owns {x}?",
+                "context": "body {y}",
+                "support_contract": {"slots": [slot("slot_x", "unsupported")]},
+            }
         )
         self.assertIn("who owns {x}?", prompt)
         self.assertIn("body {y}", prompt)

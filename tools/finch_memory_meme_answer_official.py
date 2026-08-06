@@ -18,6 +18,14 @@ UNIFIED_ANSWER_PROMPT = """Answer the user's question based ONLY on the context 
 If the information is not in the context, say you don't have that information.
 Answer with ONLY the value. Do not explain or add context.
 
+Context:
+{context}
+
+Question: {question}"""
+NEGATIVE_STATE_ANSWER_PROMPT = """Answer the user's question based ONLY on the context provided below.
+If the information is not in the context, say you don't have that information.
+Answer with ONLY the value. Do not explain or add context.
+
 The answer-target state listed below is authoritative for each listed slot. Its
 packed values are in the matching ResolvedAnswerState entry. Read each slot on
 its own support_state; never merge the listed slots into one state:
@@ -40,6 +48,7 @@ Context:
 {context}
 
 Question: {question}"""
+NEGATIVE_SUPPORT_STATES = frozenset({"unsupported", "deleted", "no_evidence"})
 
 
 def main() -> int:
@@ -74,11 +83,22 @@ def main() -> int:
 
 
 def build_prompt(request: dict[str, Any]) -> str:
-    return UNIFIED_ANSWER_PROMPT.format(
-        support=render_support_contract(request.get("support_contract")),
-        context=request.get("context", ""),
-        question=request.get("question", ""),
+    contract = request.get("support_contract")
+    slots = contract.get("slots") if isinstance(contract, dict) else None
+    has_negative_target = any(
+        isinstance(slot, dict) and slot.get("state") in NEGATIVE_SUPPORT_STATES
+        for slot in slots or []
     )
+    values = {
+        "context": request.get("context", ""),
+        "question": request.get("question", ""),
+    }
+    if has_negative_target:
+        return NEGATIVE_STATE_ANSWER_PROMPT.format(
+            support=render_support_contract(contract),
+            **values,
+        )
+    return UNIFIED_ANSWER_PROMPT.format(**values)
 
 
 def render_support_contract(contract: Any) -> str:
