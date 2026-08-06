@@ -506,6 +506,13 @@ fn candidate_slot_parts(candidate: &Value) -> Option<(String, String)> {
     (!subject.is_empty() && !predicate.is_empty()).then_some((subject, predicate))
 }
 
+fn compact_slot_part(value: &str) -> String {
+    canonical_slot_part(value)
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect()
+}
+
 fn slot_catalog_supports_candidate(slot: &Value, candidate: &Value) -> bool {
     let Some((subject, predicate)) = candidate_slot_parts(candidate) else {
         return false;
@@ -530,7 +537,9 @@ fn slot_catalog_supports_candidate(slot: &Value, candidate: &Value) -> bool {
         )
         .map(canonical_slot_part)
         .collect::<HashSet<_>>();
-    if predicate == canonical_predicate && canonical_subjects.contains(&subject) {
+    let predicate_matches = predicate == canonical_predicate
+        || compact_slot_part(&predicate) == compact_slot_part(&canonical_predicate);
+    if predicate_matches && canonical_subjects.contains(&subject) {
         return true;
     }
     slot["slot_aliases"]

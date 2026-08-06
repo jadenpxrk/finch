@@ -407,6 +407,15 @@ fn unanchored_rule_bindings_require_canonical_surface_or_alias_evidence() {
                 "target_subject": "プロジェクト",
                 "target_predicate": "承認者",
                 "target_match": "exact_slot"
+            },
+            {
+                "trigger_claim_id": null,
+                "trigger_subject": "utilisateur",
+                "trigger_predicate": "étatDeSanté",
+                "target_claim_id": null,
+                "target_subject": "utilisateur",
+                "target_predicate": "traitement",
+                "target_match": "exact_slot"
             }
         ],
         "corrections": []
@@ -418,7 +427,9 @@ fn unanchored_rule_bindings_require_canonical_surface_or_alias_evidence() {
             {"candidate_id":"rule:1:trigger","subject":"projet","predicate":"payment_vendor"},
             {"candidate_id":"rule:1:target","subject":"projet","predicate":"billing_contact"},
             {"candidate_id":"rule:2:trigger","subject":"プロジェクト","predicate":"責任者"},
-            {"candidate_id":"rule:2:target","subject":"プロジェクト","predicate":"承認者"}
+            {"candidate_id":"rule:2:target","subject":"プロジェクト","predicate":"承認者"},
+            {"candidate_id":"rule:3:trigger","subject":"utilisateur","predicate":"étatDeSanté"},
+            {"candidate_id":"rule:3:target","subject":"utilisateur","predicate":"traitement"}
         ],
         "known_slots": [
             {
@@ -444,6 +455,14 @@ fn unanchored_rule_bindings_require_canonical_surface_or_alias_evidence() {
                 "canonical_entity_name":"project",
                 "entity_aliases":[],
                 "slot_aliases":[{"subject":"プロジェクト","predicate":"責任者"}]
+            },
+            {
+                "slot_id":"slot_health",
+                "subject":"utilisateur",
+                "predicate":"état de santé",
+                "canonical_entity_name":"utilisateur",
+                "entity_aliases":[],
+                "slot_aliases":[]
             }
         ]
     });
@@ -454,17 +473,20 @@ fn unanchored_rule_bindings_require_canonical_surface_or_alias_evidence() {
             {"candidate_id":"rule:1:trigger","slot_id":"slot_vendor"},
             {"candidate_id":"rule:1:target","slot_id":null},
             {"candidate_id":"rule:2:trigger","slot_id":"slot_owner"},
-            {"candidate_id":"rule:2:target","slot_id":null}
+            {"candidate_id":"rule:2:target","slot_id":null},
+            {"candidate_id":"rule:3:trigger","slot_id":"slot_health"},
+            {"candidate_id":"rule:3:target","slot_id":null}
         ]
     });
 
     assert_eq!(
         apply_slot_binding_response(&mut response, &request, &binding).unwrap(),
-        2
+        3
     );
     assert!(response["rules"][0].get("trigger_slot_id").is_none());
     assert_eq!(response["rules"][1]["trigger_slot_id"], "slot_vendor");
     assert_eq!(response["rules"][2]["trigger_slot_id"], "slot_owner");
+    assert_eq!(response["rules"][3]["trigger_slot_id"], "slot_health");
 }
 
 #[test]
