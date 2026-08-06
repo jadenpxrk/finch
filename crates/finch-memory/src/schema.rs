@@ -17,6 +17,7 @@ pub const RULES_COLLECTION: &str = "memory_rules";
 pub const STATE_RECORDS_COLLECTION: &str = "memory_state_records";
 pub const DEPENDENCY_TRACES_COLLECTION: &str = "memory_dependency_traces";
 pub const SLOTS_COLLECTION: &str = "memory_slots";
+pub const SLOT_ALIASES_COLLECTION: &str = "memory_slot_aliases";
 
 fn string_field(name: &str) -> FieldSchema {
     FieldSchema::new(name, DataType::String)
@@ -124,6 +125,7 @@ pub fn correction_schema() -> CollectionSchema {
         .with_field(string_field("status"))
         .with_field(string_field("operation"))
         .with_field(string_field("target_type"))
+        .with_field(string_field("target_match"))
         .with_field(array_string_field("target_ids"))
         .with_field(string_field("target_ids_json"))
         .with_field(string_field("target_selector"))
@@ -160,6 +162,7 @@ pub fn claim_schema(embedding_dim: usize) -> CollectionSchema {
         .with_field(string_field("status"))
         .with_field(string_field("claim_text"))
         .with_field(string_field("subject"))
+        .with_field(string_field("subject_key"))
         .with_field(string_field("predicate"))
         .with_field(string_field("object_value"))
         .with_field(string_field("subject_entity_id"))
@@ -221,6 +224,21 @@ pub fn entity_alias_schema() -> CollectionSchema {
         .with_field(i64_field("superseded_at_ms"))
 }
 
+pub fn slot_alias_schema() -> CollectionSchema {
+    add_scope_fields(CollectionSchema::new(SLOT_ALIASES_COLLECTION))
+        .with_field(string_field("id"))
+        .with_field(string_field("status"))
+        .with_field(string_field("alias_subject_key"))
+        .with_field(string_field("alias_predicate_key"))
+        .with_field(string_field("alias_subject_entity_id"))
+        .with_field(string_field("canonical_slot_id"))
+        .with_field(string_field("source_claims_json"))
+        .with_field(i64_field("valid_from_ms"))
+        .with_field(i64_field("valid_to_ms"))
+        .with_field(i64_field("recorded_at_ms"))
+        .with_field(i64_field("superseded_at_ms"))
+}
+
 pub fn edge_schema() -> CollectionSchema {
     add_scope_fields(CollectionSchema::new(EDGES_COLLECTION))
         .with_field(string_field("id"))
@@ -247,11 +265,14 @@ pub fn rule_schema() -> CollectionSchema {
         .with_field(string_field("target_subject_entity_id"))
         .with_field(string_field("trigger_slot_id"))
         .with_field(string_field("target_slot_id"))
+        .with_field(string_field("trigger_binding_status"))
+        .with_field(string_field("target_binding_status"))
         .with_field(string_field("trigger_subject"))
         .with_field(string_field("trigger_predicate"))
         .with_field(string_field("target_subject"))
         .with_field(string_field("target_predicate"))
         .with_field(string_field("target_match"))
+        .with_field(string_field("activation"))
         .with_field(string_field("action"))
         .with_field(string_field("value_template"))
         .with_field(string_field("value"))
@@ -296,6 +317,7 @@ pub fn dependency_trace_schema() -> CollectionSchema {
         .with_field(string_field("status"))
         .with_field(string_field("rule_id"))
         .with_field(string_field("trigger_claim_id"))
+        .with_field(string_field("prior_trigger_claim_id"))
         .with_field(string_field("derived_claim_id"))
         .with_field(string_field("target_subject_key"))
         .with_field(string_field("target_predicate_key"))
@@ -353,6 +375,7 @@ pub fn active_collection_schemas(embedding_dim: usize) -> Vec<CollectionSchema> 
         state_record_schema(),
         dependency_trace_schema(),
         slot_schema(),
+        slot_alias_schema(),
     ]
 }
 

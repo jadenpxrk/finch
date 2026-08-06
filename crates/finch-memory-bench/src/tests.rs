@@ -1,8 +1,11 @@
 use super::*;
 use crate::runner::{
-    apply_extractor, canonical_slot_part, extractor_request, ingest_case, local_task_type,
-    normalize_extractor_local_rule_slots, rerank_request, retain_verified_rule_bindings,
-    run_bench_case_output, select_state_slots, validate_reader_support, validate_write_policy,
+    apply_extractor, apply_prepared_extractor, apply_prepared_extractor_with_embeddings,
+    apply_slot_binding_response, canonical_slot_part, extractor_request,
+    identity_extractor_request, ingest_case, local_task_type, normalize_extractor_local_rule_slots,
+    partition_state_selections, prepare_extractor, rerank_request, retain_durable_rule_bindings,
+    run_bench_case_output, select_state_slots, slot_binding_request, validate_write_policy,
+    PreparedExtractor,
 };
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +24,31 @@ fn temp_dir(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn reader_command(root: &Path) -> String {
+    let path = root.join("reader.py");
+    fs::write(
+        &path,
+        r#"import json
+import sys
+
+request = json.load(sys.stdin)
+memory_ids = request.get("memory_ids", [])
+citations = memory_ids[:1]
+notes = [
+    {"memory_id": citations[0], "note": request.get("question", "")}
+] if citations else []
+print(json.dumps({
+    "evidence_notes": notes,
+    "answer": request.get("question", ""),
+    "citations": citations,
+    "confidence": "high",
+}, ensure_ascii=False))
+"#,
+    )
+    .unwrap();
+    format!("python3 {}", path.display())
 }
 
 mod adapters;

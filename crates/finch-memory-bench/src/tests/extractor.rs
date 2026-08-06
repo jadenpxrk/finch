@@ -1,0 +1,1583 @@
+use super::*;
+use finch_memory::{SlotSurfaceAlias, SlotTemporalState, StateRecordKind};
+
+#[test]
+fn extraction_and_slot_binding_keep_record_discovery_separate() {
+    let case = BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: "catalog-case".to_string(),
+        memory_stream_id: "catalog-stream".to_string(),
+        checkpoint_sequence: 1,
+        task_type: String::new(),
+        question: "ignored by extraction".to_string(),
+        answer: None,
+        question_time_ms: Some(20),
+        events: vec![BenchEvent {
+            event_id: "evento".to_string(),
+            session_id: "sesión".to_string(),
+            actor: "user".to_string(),
+            text: "La persona responsable ahora es Bea.".to_string(),
+            event_time_ms: Some(20),
+            metadata: json!({}),
+        }],
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: json!({}),
+    };
+    let slot = CanonicalSlotBindingContext {
+        slot_id: "slot_responsable".to_string(),
+        subject: "proyecto".to_string(),
+        predicate: "responsable".to_string(),
+        subject_entity_id: Some("entity_project".to_string()),
+        entity_type: Some("project".to_string()),
+        canonical_entity_name: Some("Proyecto Aurora".to_string()),
+        entity_aliases: vec!["Aurora".to_string(), "オーロラ".to_string()],
+        slot_aliases: vec![SlotSurfaceAlias {
+            subject: "オーロラ".to_string(),
+            predicate: "責任者".to_string(),
+        }],
+        temporal_state: vec![SlotTemporalState {
+            state_kind: StateRecordKind::Current,
+            state_text: "La responsable es Ana.".to_string(),
+            observed_at_ms: 10,
+            valid_from_ms: Some(10),
+            valid_to_ms: None,
+        }],
+        dependency_trigger_slot_ids: vec!["slot_region".to_string()],
+        dependency_target_slot_ids: vec!["slot_revisor".to_string()],
+    };
+
+    let extraction = extractor_request(&case);
+    assert_eq!(extraction["phase"], "extract_records");
+    assert!(extraction.get("known_slots").is_none());
+    assert!(extraction["response_schema"].get("entities").is_none());
+    assert!(extraction["response_schema"].get("slot_aliases").is_none());
+    assert_eq!(
+        extraction["response_schema"]["supports_identity_extraction"],
+        true
+    );
+
+    let mut response = json!({
+        "claims": [{
+            "id": "owner",
+            "subject": "proyecto",
+            "predicate": "responsable",
+            "object_value": "Bea"
+        }],
+        "rules": [{
+            "trigger_claim_id": "owner",
+            "trigger_subject": "proyecto",
+            "trigger_predicate": "responsable",
+            "target_claim_id": null,
+            "target_subject": "informe",
+            "target_predicate": "revisor"
+        }],
+        "corrections": []
+    });
+    let binding = slot_binding_request(&response, &[slot]).unwrap();
+    assert_eq!(binding["phase"], "bind_slots");
+    assert_eq!(binding["known_slots"][0]["slot_id"], "slot_responsable");
+    assert_eq!(binding["known_slots"][0]["subject"], "proyecto");
+    assert_eq!(binding["known_slots"][0]["predicate"], "responsable");
+    assert_eq!(
+        binding["known_slots"][0]["canonical_entity_name"],
+        "Proyecto Aurora"
+    );
+    assert_eq!(binding["known_slots"][0]["entity_aliases"][1], "オーロラ");
+    assert_eq!(
+        binding["known_slots"][0]["dependency_target_slot_ids"][0],
+        "slot_revisor"
+    );
+    assert!(binding["candidates"][0].get("object_value").is_none());
+    let mut response_with_unknown_slot = response.clone();
+    assert_eq!(
+        apply_slot_binding_response(
+            &mut response_with_unknown_slot,
+            &binding,
+            &json!({
+                "bindings": [{"candidate_id": "claim:0", "slot_id": "slot_unknown"}]
+            }),
+        )
+        .unwrap(),
+        0
+    );
+    assert!(response_with_unknown_slot["claims"][0]
+        .get("slot_id")
+        .is_none());
+    assert_eq!(
+        apply_slot_binding_response(
+            &mut response,
+            &binding,
+            &json!({
+                "bindings": [{"candidate_id": "claim:0", "slot_id": "slot_responsable"}]
+            }),
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(response["claims"][0]["slot_id"], "slot_responsable");
+    assert_eq!(response["rules"][0]["trigger_slot_id"], "slot_responsable");
+
+    let identity = identity_extractor_request(&case, &response);
+    assert_eq!(identity["phase"], "extract_identity_records");
+    assert!(identity["response_schema"].get("claims").is_none());
+    assert!(identity["response_schema"].get("rules").is_none());
+    assert!(identity["response_schema"].get("corrections").is_none());
+    assert_eq!(identity["claim_endpoints"][0]["claim_id"], "owner");
+
+    let serialized = format!("{extraction}{identity}{binding}");
+    for forbidden in ["gold_answer", "task_type", "entity_values", "question_id"] {
+        assert!(!serialized.contains(forbidden));
+    }
+}
+
+#[test]
+fn slot_binding_does_not_collapse_distinct_rule_fields_without_alias_evidence() {
+    let mut response = json!({
+        "claims": [
+            {"id": "marco", "subject": "proyecto", "predicate": "framework"},
+            {"id": "pruebas", "subject": "proyecto", "predicate": "test_framework"}
+        ],
+        "rules": [{
+            "trigger_claim_id": "marco",
+            "trigger_subject": "proyecto",
+            "trigger_predicate": "framework",
+            "target_claim_id": "pruebas",
+            "target_subject": "proyecto",
+            "target_predicate": "test_framework",
+            "target_match": "exact_slot"
+        }]
+    });
+    let request = json!({
+        "candidates": [
+            {"candidate_id": "claim:0", "subject": "proyecto", "predicate": "framework"},
+            {"candidate_id": "claim:1", "subject": "proyecto", "predicate": "test_framework"},
+            {"candidate_id": "rule:0:trigger", "subject": "proyecto", "predicate": "framework"},
+            {"candidate_id": "rule:0:target", "subject": "proyecto", "predicate": "test_framework"}
+        ],
+        "known_slots": [{
+            "slot_id": "slot_marco",
+            "subject": "proyecto",
+            "subject_key": "proyecto",
+            "predicate": "framework",
+            "predicate_key": "framework",
+            "canonical_entity_name": "proyecto",
+            "entity_aliases": [],
+            "slot_aliases": []
+        }]
+    });
+    let binding = json!({
+        "bindings": [
+            {"candidate_id": "claim:0", "slot_id": "slot_marco"},
+            {"candidate_id": "claim:1", "slot_id": "slot_marco"},
+            {"candidate_id": "rule:0:trigger", "slot_id": "slot_marco"},
+            {"candidate_id": "rule:0:target", "slot_id": null}
+        ]
+    });
+
+    assert_eq!(
+        apply_slot_binding_response(&mut response, &request, &binding).unwrap(),
+        2
+    );
+    assert_eq!(response["claims"][0]["slot_id"], "slot_marco");
+    assert!(response["claims"][1]["slot_id"].is_null());
+    assert_eq!(response["rules"][0]["trigger_slot_id"], "slot_marco");
+    assert!(response["rules"][0]["target_slot_id"].is_null());
+    assert_eq!(response["rules"][0]["trigger_predicate"], "framework");
+    assert_eq!(response["rules"][0]["target_predicate"], "test_framework");
+}
+
+#[test]
+fn slot_binding_accepts_distinct_surfaces_proven_as_slot_aliases() {
+    let mut response = json!({
+        "claims": [
+            {"id": "principal", "subject": "proyecto", "predicate": "responsable"},
+            {"id": "alias", "subject": "プロジェクト", "predicate": "責任者"}
+        ],
+        "rules": [{
+            "trigger_claim_id": "principal",
+            "trigger_subject": "proyecto",
+            "trigger_predicate": "responsable",
+            "target_claim_id": "alias",
+            "target_subject": "プロジェクト",
+            "target_predicate": "責任者",
+            "target_match": "exact_slot"
+        }]
+    });
+    let request = json!({
+        "candidates": [
+            {"candidate_id": "claim:0", "subject": "proyecto", "predicate": "responsable"},
+            {"candidate_id": "claim:1", "subject": "プロジェクト", "predicate": "責任者"},
+            {"candidate_id": "rule:0:trigger", "subject": "proyecto", "predicate": "responsable"},
+            {"candidate_id": "rule:0:target", "subject": "プロジェクト", "predicate": "責任者"}
+        ],
+        "known_slots": [{
+            "slot_id": "slot_responsable",
+            "subject": "proyecto",
+            "subject_key": "proyecto",
+            "predicate": "responsable",
+            "predicate_key": "responsable",
+            "canonical_entity_name": "proyecto",
+            "entity_aliases": [],
+            "slot_aliases": [{"subject": "プロジェクト", "predicate": "責任者"}]
+        }]
+    });
+    let binding = json!({
+        "bindings": [
+            {"candidate_id": "claim:0", "slot_id": "slot_responsable"},
+            {"candidate_id": "claim:1", "slot_id": "slot_responsable"},
+            {"candidate_id": "rule:0:trigger", "slot_id": "slot_responsable"},
+            {"candidate_id": "rule:0:target", "slot_id": "slot_responsable"}
+        ]
+    });
+
+    assert_eq!(
+        apply_slot_binding_response(&mut response, &request, &binding).unwrap(),
+        4
+    );
+    assert_eq!(response["claims"][1]["slot_id"], "slot_responsable");
+    assert_eq!(response["rules"][0]["target_slot_id"], "slot_responsable");
+}
+
+#[test]
+fn state_and_identity_extraction_use_independent_cached_phases() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("split_state_identity_extraction");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let case = BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: "identity-case".to_string(),
+        memory_stream_id: "identity-stream".to_string(),
+        checkpoint_sequence: 0,
+        task_type: String::new(),
+        question: "ignored".to_string(),
+        answer: None,
+        question_time_ms: Some(20),
+        events: vec![BenchEvent {
+            event_id: "evento_identidad".to_string(),
+            session_id: "sesion_identidad".to_string(),
+            actor: "user".to_string(),
+            text: "El Proyecto Aurora, tambien llamado オーロラ, tiene a Bea como responsable."
+                .to_string(),
+            event_time_ms: Some(10),
+            metadata: json!({}),
+        }],
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: json!({}),
+    };
+    let command = r#"payload=$(cat); if printf '%s' "$payload" | grep -q 'extract_identity_records'; then printf '%s' '{"entities":[{"id":"aurora","entity_type":"project","canonical_name":"Proyecto Aurora","aliases":["オーロラ"],"source_event_ids":["evento_identidad"],"confidence":1.0}],"slot_aliases":[]}'; elif printf '%s' "$payload" | grep -q 'extract_records'; then printf '%s' '{"supports_slot_binding":true,"supports_identity_extraction":true,"claims":[{"id":"responsable","text":"Bea es responsable.","activation":"active","subject":"Proyecto Aurora","predicate":"responsable","object_value":"Bea","claim_kind":"fact","polarity":"affirmative","derived":false,"source_event_ids":["evento_identidad"],"valid_from_ms":10,"valid_to_ms":null,"confidence":1.0}],"rules":[],"corrections":[]}'; else exit 9; fi"#;
+    let cache_dir = root.join("cache");
+    let config = BenchmarkRunConfig {
+        benchmark: BenchmarkKind::Memora,
+        input_path: root.join("unused"),
+        work_dir: root.join("work"),
+        output_path: root.join("unused.jsonl"),
+        budgets: vec![512],
+        k: 5,
+        scan_limit: 32,
+        embedding_dim: 3,
+        embedding_cache_path: None,
+        write_policy: "raw-only".to_string(),
+        rerank_command: None,
+        rerank_cache_dir: None,
+        state_selector_command: None,
+        extractor_command: Some(command.to_string()),
+        extractor_cache_dir: Some(cache_dir.clone()),
+        limit: None,
+    };
+
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    let ingest = ingest_case(&store, &case, &embeddings).unwrap();
+    let prepared = prepare_extractor(&store, &case, &config).unwrap().unwrap();
+    assert_eq!(prepared.response["claims"].as_array().unwrap().len(), 1);
+    assert_eq!(prepared.response["entities"].as_array().unwrap().len(), 1);
+    assert_eq!(prepared.response["entities"][0]["aliases"][0], "オーロラ");
+    let cache_names = fs::read_dir(cache_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert!(cache_names
+        .iter()
+        .any(|name| name.starts_with(EXTRACTOR_PROMPT_VERSION)));
+    assert!(cache_names
+        .iter()
+        .any(|name| name.starts_with(IDENTITY_EXTRACTOR_PROMPT_VERSION)));
+    let rows = apply_prepared_extractor(&store, &case, &ingest, prepared).unwrap();
+    assert!(rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "claim"));
+    assert!(rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "entity"));
+    let scope = scope_for_case(&case);
+    let current = store.scan_current_claims(&scope, 10, Some(20)).unwrap();
+    assert!(current.iter().any(|claim| {
+        claim.subject.as_deref() == Some("Proyecto Aurora")
+            && claim.predicate.as_deref() == Some("responsable")
+            && claim.object_value.as_deref() == Some("Bea")
+    }));
+    let entities = store.scan_entities(&scope, 10).unwrap();
+    assert!(entities.iter().any(|entity| {
+        entity.canonical_name == "Proyecto Aurora"
+            && entity.aliases.iter().any(|alias| alias == "オーロラ")
+    }));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn direct_rule_endpoint_bindings_outrank_a_reused_claim_anchor() {
+    let mut response = json!({
+        "claims": [{
+            "id": "ancrage",
+            "subject": "projet",
+            "predicate": "propriétaire"
+        }],
+        "rules": [{
+            "trigger_claim_id": "ancrage",
+            "trigger_subject": "projet",
+            "trigger_predicate": "propriétaire",
+            "target_claim_id": "ancrage",
+            "target_subject": "projet",
+            "target_predicate": "réviseuse"
+        }],
+        "corrections": []
+    });
+    let request = json!({
+        "candidates": [
+            {"candidate_id": "claim:0"},
+            {"candidate_id": "rule:0:trigger"},
+            {"candidate_id": "rule:0:target"}
+        ],
+        "known_slots": [
+            {"slot_id": "slot_propriétaire"},
+            {"slot_id": "slot_réviseuse"}
+        ]
+    });
+    let binding = json!({
+        "bindings": [
+            {"candidate_id": "claim:0", "slot_id": "slot_propriétaire"},
+            {"candidate_id": "rule:0:trigger", "slot_id": "slot_propriétaire"},
+            {"candidate_id": "rule:0:target", "slot_id": "slot_réviseuse"}
+        ]
+    });
+
+    assert_eq!(
+        apply_slot_binding_response(&mut response, &request, &binding).unwrap(),
+        3
+    );
+    assert_eq!(response["rules"][0]["trigger_slot_id"], "slot_propriétaire");
+    assert_eq!(response["rules"][0]["target_slot_id"], "slot_réviseuse");
+}
+
+#[test]
+fn extractor_normalizes_unsupported_rule_to_on_change() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("extractor_invalid_rule");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let case = BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: "invalid-rule-case".to_string(),
+        memory_stream_id: "invalid-rule-stream".to_string(),
+        checkpoint_sequence: 0,
+        task_type: String::new(),
+        question: "誰が担当しますか？".to_string(),
+        answer: None,
+        question_time_ms: Some(20),
+        events: vec![BenchEvent {
+            event_id: "evento".to_string(),
+            session_id: "sesión".to_string(),
+            actor: "user".to_string(),
+            text: "La responsable depende de la propietaria.".to_string(),
+            event_time_ms: Some(10),
+            metadata: json!({}),
+        }],
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: json!({}),
+    };
+    let embeddings = EmbeddingLookup {
+        dim: 3,
+        vectors: Some(BTreeMap::from([
+            (text_hash(&case.events[0].text), vec![0.0, 0.0, 1.0]),
+            (text_hash("La propietaria es Ana."), vec![1.0, 0.0, 0.0]),
+            (text_hash("La responsable es Bea."), vec![0.0, 1.0, 0.0]),
+        ])),
+    };
+    let ingest = ingest_case(&store, &case, &embeddings).unwrap();
+
+    let rows = apply_prepared_extractor_with_embeddings(
+        &store,
+        &case,
+        &ingest,
+        Some(&embeddings),
+        PreparedExtractor {
+            response: json!({
+                "claims": [
+                    {"id":"owner","text":"La propietaria es Ana.","subject":"proyecto","predicate":"propietaria","object_value":"Ana","claim_kind":"fact","polarity":"affirmative","source_event_ids":["evento"],"valid_from_ms":10,"confidence":1.0},
+                    {"id":"reviewer","text":"La responsable es Bea.","subject":"proyecto","predicate":"responsable","object_value":"Bea","claim_kind":"fact","polarity":"affirmative","source_event_ids":["evento"],"valid_from_ms":10,"confidence":1.0}
+                ],
+                "rules": [{"id":"invalid","trigger_claim_id":"owner","trigger_subject":"proyecto","trigger_predicate":"propietaria","target_claim_id":"reviewer","target_subject":"proyecto","target_predicate":"responsable","target_match":"exact_slot","activation":"continuous_projection","action":"mark_unsupported","value_template":null,"value":null,"source_event_ids":["evento"],"valid_from_ms":10,"confidence":1.0}],
+                "corrections": [],
+                "entities": [],
+                "slot_aliases": []
+            }),
+            cache_hit: false,
+            latency_ms: 0,
+            cache_key: "invalid_rule".to_string(),
+            request_hash: 1,
+        },
+    )
+    .unwrap();
+
+    assert!(rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "rule"));
+    assert_eq!(
+        store
+            .scan_current_claims(&scope_for_case(&case), 10, Some(20))
+            .unwrap()
+            .len(),
+        2
+    );
+    let rules = store
+        .scan_rules(&scope_for_case(&case), 10, Some(20))
+        .unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].activation, finch_memory::RuleActivation::OnChange);
+    assert_eq!(rules[0].action, finch_memory::RuleAction::MarkUnsupported);
+    assert_eq!(
+        store
+            .query_claim_slot_ids(
+                &scope_for_case(&case),
+                vec![1.0, 0.0, 0.0],
+                1,
+                case.question_time_ms,
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn extractor_deletion_binds_persisted_slot_and_tombstones_repeated_claim() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("extractor_persisted_deletion_target");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let case = BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: "persisted-deletion-case".to_string(),
+        memory_stream_id: "persisted-deletion-stream".to_string(),
+        checkpoint_sequence: 1,
+        task_type: String::new(),
+        question: "現在の担当者は誰ですか？".to_string(),
+        answer: None,
+        question_time_ms: Some(30),
+        events: vec![BenchEvent {
+            event_id: "evento_borrado".to_string(),
+            session_id: "sesión_borrado".to_string(),
+            actor: "user".to_string(),
+            text: "La asignación anterior de Ana fue eliminada.".to_string(),
+            event_time_ms: Some(20),
+            metadata: json!({}),
+        }],
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: json!({}),
+    };
+    let scope = scope_for_case(&case);
+    store
+        .add_manual_claim(
+            ManualClaimInput {
+                id: Some("owner_prior".to_string()),
+                scope: scope.clone(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                claim_text: "La responsable es Ana.".to_string(),
+                subject: Some("proyecto".to_string()),
+                predicate: Some("responsable".to_string()),
+                object_value: Some("Ana".to_string()),
+                claim_kind: ClaimKind::Fact,
+                polarity: ClaimPolarity::Affirmative,
+                source_span_ids: Vec::new(),
+                source_episode_ids: Vec::new(),
+                asserted_by: "user".to_string(),
+                confidence: Some(1.0),
+                observed_at_ms: 10,
+                valid_from_ms: Some(10),
+                valid_to_ms: None,
+            },
+            None,
+        )
+        .unwrap();
+    let embeddings = EmbeddingLookup::load(&BenchmarkRunConfig {
+        benchmark: BenchmarkKind::Memora,
+        input_path: root.join("unused"),
+        work_dir: root.join("work"),
+        output_path: root.join("unused.jsonl"),
+        budgets: vec![512],
+        k: 5,
+        scan_limit: 32,
+        embedding_dim: 3,
+        embedding_cache_path: None,
+        write_policy: "raw-only".to_string(),
+        rerank_command: None,
+        rerank_cache_dir: None,
+        state_selector_command: None,
+        extractor_command: None,
+        extractor_cache_dir: None,
+        limit: None,
+    })
+    .unwrap();
+    let ingest = ingest_case(&store, &case, &embeddings).unwrap();
+
+    let rows = apply_prepared_extractor(
+        &store,
+        &case,
+        &ingest,
+        PreparedExtractor {
+            response: json!({
+                "claims": [{
+                    "id": "owner_repeated",
+                    "text": "La responsable era Ana.",
+                    "subject": "proyecto",
+                    "predicate": "responsable",
+                    "object_value": "Ana",
+                    "claim_kind": "fact",
+                    "polarity": "affirmative",
+                    "source_event_ids": ["evento_borrado"],
+                    "valid_from_ms": 20,
+                    "confidence": 1.0
+                }],
+                "rules": [],
+                "corrections": [{
+                    "id": "owner_deleted",
+                    "operation": "tombstone",
+                    "target_type": "claim",
+                    "target_ids": ["owner_repeated"],
+                    "target_subject": "proyecto",
+                    "target_predicate": "responsable",
+                    "source_event_ids": ["evento_borrado"],
+                    "effective_at_ms": 20
+                }],
+                "entities": [],
+                "slot_aliases": []
+            }),
+            cache_hit: false,
+            latency_ms: 0,
+            cache_key: "persisted_deletion".to_string(),
+            request_hash: 7,
+        },
+    )
+    .unwrap();
+
+    assert!(!rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "suppressed_claim"));
+    assert!(rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "correction"));
+    let current = store.scan_current_claims(&scope, 10, Some(30)).unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].status, MemoryStatus::Tombstoned);
+    assert_eq!(store.scan_claims(&scope, 10, None).unwrap().len(), 2);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn extractor_structured_deletion_binds_a_same_batch_grounded_slot() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("extractor_same_batch_deletion_target");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let case = BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: "same-batch-deletion-case".to_string(),
+        memory_stream_id: "same-batch-deletion-stream".to_string(),
+        checkpoint_sequence: 1,
+        task_type: String::new(),
+        question: "현재 수면 일정이 있습니까?".to_string(),
+        answer: None,
+        question_time_ms: Some(30),
+        events: vec![BenchEvent {
+            event_id: "삭제_이벤트".to_string(),
+            session_id: "삭제_세션".to_string(),
+            actor: "user".to_string(),
+            text: "이전 수면 일정을 기억에서 삭제해 주세요.".to_string(),
+            event_time_ms: Some(20),
+            metadata: json!({}),
+        }],
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: json!({}),
+    };
+    let scope = scope_for_case(&case);
+    let embeddings = EmbeddingLookup::load(&BenchmarkRunConfig {
+        benchmark: BenchmarkKind::Memora,
+        input_path: root.join("unused"),
+        work_dir: root.join("work"),
+        output_path: root.join("unused.jsonl"),
+        budgets: vec![512],
+        k: 5,
+        scan_limit: 32,
+        embedding_dim: 3,
+        embedding_cache_path: None,
+        write_policy: "raw-only".to_string(),
+        rerank_command: None,
+        rerank_cache_dir: None,
+        state_selector_command: None,
+        extractor_command: None,
+        extractor_cache_dir: None,
+        limit: None,
+    })
+    .unwrap();
+    let ingest = ingest_case(&store, &case, &embeddings).unwrap();
+
+    let rows = apply_prepared_extractor(
+        &store,
+        &case,
+        &ingest,
+        PreparedExtractor {
+            response: json!({
+                "claims": [{
+                    "id": "수면_일정",
+                    "text": "사용자의 수면 일정은 교대 근무에 따라 달라졌습니다.",
+                    "subject": "사용자",
+                    "predicate": "수면 일정",
+                    "object_value": "교대 근무에 따라 달라짐",
+                    "claim_kind": "fact",
+                    "polarity": "affirmative",
+                    "source_event_ids": ["삭제_이벤트"],
+                    "valid_from_ms": 20,
+                    "confidence": 1.0
+                }],
+                "rules": [],
+                "corrections": [{
+                    "id": "수면_일정_삭제",
+                    "operation": "tombstone",
+                    "target_type": "claim",
+                    "target_ids": [],
+                    "target_subject": "사용자",
+                    "target_predicate": "수면 일정",
+                    "source_event_ids": ["삭제_이벤트"],
+                    "effective_at_ms": 20
+                }],
+                "entities": [],
+                "slot_aliases": []
+            }),
+            cache_hit: false,
+            latency_ms: 0,
+            cache_key: "same_batch_deletion".to_string(),
+            request_hash: 8,
+        },
+    )
+    .unwrap();
+
+    assert!(rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "correction"));
+    assert!(!rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "dropped_correction"));
+    let current = store.scan_current_claims(&scope, 10, Some(30)).unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].status, MemoryStatus::Tombstoned);
+    let state = store.scan_state_records(&scope, 10, Some(30)).unwrap();
+    assert!(state
+        .iter()
+        .any(|record| record.state_kind == finch_memory::StateRecordKind::Tombstone));
+    assert!(!state
+        .iter()
+        .any(|record| record.state_kind == finch_memory::StateRecordKind::Current));
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn extractor_persists_explicit_multilingual_slot_aliases() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("extractor_slot_alias");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let mut case = BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: "slot_alias_case".to_string(),
+        memory_stream_id: "slot_alias_stream".to_string(),
+        checkpoint_sequence: 0,
+        task_type: String::new(),
+        question: "¿Quién es el responsable?".to_string(),
+        answer: None,
+        question_time_ms: Some(30),
+        events: Vec::new(),
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: json!({}),
+    };
+    let scope = scope_for_case(&case);
+    let ingest_event = |store: &MemoryStore, event_id: &str, text: &str, at: i64| {
+        let episode_id = format!("ep_{}", safe_id(event_id));
+        let ingested = store
+            .ingest_episode(
+                finch_memory::EpisodeInput {
+                    id: Some(episode_id),
+                    scope: scope.clone(),
+                    visibility: Visibility::Private,
+                    policy_tags: Vec::new(),
+                    source_kind: finch_memory::SourceKind::UserMessage,
+                    actor: finch_memory::ActorKind::User,
+                    sequence_no: at,
+                    event_time_ms: Some(at),
+                    valid_from_ms: Some(at),
+                    valid_to_ms: None,
+                    raw_text: text.to_string(),
+                    blob_ref: None,
+                    mime_type: Some("text/plain".to_string()),
+                    causal_parent_ids: Vec::new(),
+                    metadata_json: None,
+                },
+                at,
+                &finch_memory::ChunkOptions::default(),
+            )
+            .unwrap();
+        IngestCaseOutput {
+            span_ids_by_event_id: BTreeMap::from([(
+                event_id.to_string(),
+                ingested.spans.iter().map(|span| span.id.clone()).collect(),
+            )]),
+        }
+    };
+    let first_ingest = ingest_event(
+        &store,
+        "evento_alias",
+        "Encargado y responsable principal nombran el mismo campo.",
+        10,
+    );
+    case.events = vec![BenchEvent {
+        event_id: "evento_alias".to_string(),
+        session_id: "sesión_1".to_string(),
+        actor: "user".to_string(),
+        text: "Encargado y responsable principal nombran el mismo campo.".to_string(),
+        event_time_ms: Some(10),
+        metadata: json!({}),
+    }];
+    let rows = apply_prepared_extractor(
+        &store,
+        &case,
+        &first_ingest,
+        PreparedExtractor {
+            response: json!({
+                "claims": [
+                    {"id":"claim_target","text":"El responsable principal es Ana.","subject":"servicio","predicate":"responsable principal","object_value":"Ana","claim_kind":"fact","polarity":"affirmative","source_event_ids":["evento_alias"],"valid_from_ms":10,"confidence":1.0},
+                    {"id":"claim_equivalence","text":"Encargado y responsable principal nombran el mismo campo.","subject":"esquema","predicate":"equivalencia","object_value":"encargado = responsable principal","claim_kind":"fact","polarity":"affirmative","source_event_ids":["evento_alias"],"valid_from_ms":10,"confidence":1.0}
+                ],
+                "slot_aliases": [
+                    {"id":"alias_encargado","alias_subject":"servicio","alias_predicate":"encargado","source_claim_id":"claim_equivalence","target_claim_id":"claim_target","target_slot_id":null,"source_event_ids":["evento_alias"],"valid_from_ms":10,"valid_to_ms":null},
+                    {"id":"alias_sin_fuente","alias_subject":"servicio","alias_predicate":"dueño","source_claim_id":null,"target_claim_id":"claim_target","target_slot_id":null,"source_event_ids":["evento_alias"],"valid_from_ms":10,"valid_to_ms":null}
+                ],
+                "rules": [],
+                "corrections": [],
+                "entities": []
+            }),
+            cache_hit: false,
+            latency_ms: 0,
+            cache_key: "slot_alias_first".to_string(),
+            request_hash: 1,
+        },
+    )
+    .unwrap();
+    assert!(rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "slot_alias"));
+    assert!(rows.iter().any(|row| {
+        row["generated_record_type"] == "dropped_slot_alias"
+            && row["drop_reason"] == "missing_source_claim"
+    }));
+    let aliases = store.scan_slot_aliases(&scope, 10, Some(10)).unwrap();
+    assert_eq!(aliases.len(), 1);
+    let known_slot_id = aliases[0].canonical_slot_id.clone();
+
+    let second_ingest = ingest_event(
+        &store,
+        "evento_actualización",
+        "La persona a cargo ahora es Bea.",
+        20,
+    );
+    case.events = vec![BenchEvent {
+        event_id: "evento_actualización".to_string(),
+        session_id: "sesión_2".to_string(),
+        actor: "user".to_string(),
+        text: "La persona a cargo ahora es Bea.".to_string(),
+        event_time_ms: Some(20),
+        metadata: json!({}),
+    }];
+    apply_prepared_extractor(
+        &store,
+        &case,
+        &second_ingest,
+        PreparedExtractor {
+            response: json!({
+                "claims": [{"id":"claim_update","text":"La persona a cargo ahora es Bea.","subject":"servicio","predicate":"persona a cargo","slot_id":known_slot_id,"object_value":"Bea","claim_kind":"fact","polarity":"affirmative","source_event_ids":["evento_actualización"],"valid_from_ms":20,"confidence":1.0}],
+                "slot_aliases": [],
+                "rules": [],
+                "corrections": [],
+                "entities": []
+            }),
+            cache_hit: false,
+            latency_ms: 0,
+            cache_key: "slot_alias_second".to_string(),
+            request_hash: 2,
+        },
+    )
+    .unwrap();
+    let current = store.scan_current_claims(&scope, 20, Some(20)).unwrap();
+    let update = current
+        .iter()
+        .find(|claim| claim.object_value.as_deref() == Some("Bea"))
+        .unwrap();
+    assert_eq!(
+        update.slot_id.as_deref(),
+        Some(aliases[0].canonical_slot_id.as_str())
+    );
+    assert!(!current
+        .iter()
+        .any(|claim| claim.object_value.as_deref() == Some("Ana")));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn extractor_command_writes_audited_claims_without_question_labels() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("extractor_runner");
+    let persona = root.join("weekly").join("software_engineer");
+    fs::create_dir_all(persona.join("conversations")).unwrap();
+    fs::write(
+            persona.join("conversations/session_0001.json"),
+            r#"{
+                "session_id": 1,
+                "date": "2025-06-01",
+                "persona": "software_engineer",
+                "conversation": [
+                    {"turn":1,"speaker":"user","message":"Remember project Codex alpha.","share_memory":false}
+                ]
+            }"#,
+        )
+        .unwrap();
+    fs::write(
+        persona.join("evaluation_questions_software_engineer.json"),
+        r#"{
+                "persona":"software_engineer",
+                "questions":{
+                    "remembering":[{
+                        "question_id":"q1",
+                        "question":"What project should be remembered?",
+                        "question_date":"2025-06-07",
+                        "memory_evidence":{"fact":"project Codex alpha"},
+                        "forgetting_evidence":{}
+                    }]
+                }
+            }"#,
+    )
+    .unwrap();
+
+    let run_dir = root.join("run");
+    run_benchmark_artifact_dir(
+            &BenchmarkRunConfig {
+                benchmark: BenchmarkKind::Memora,
+                input_path: root.join("weekly"),
+                work_dir: root.join("ignored_work"),
+                output_path: root.join("ignored.jsonl"),
+                budgets: vec![4096],
+                k: 5,
+                scan_limit: 32,
+                embedding_dim: 32,
+                embedding_cache_path: None,
+                write_policy: "raw-only".to_string(),
+                rerank_command: None,
+                rerank_cache_dir: None,
+                state_selector_command: None,
+                extractor_command: Some(r#"cat >/dev/null; printf '{"claims":[{"id":"claim:extracted/alpha","text":"Extracted project Codex alpha","subject":"user","predicate":"remembered_project","object_value":"Codex alpha","claim_kind":"fact","polarity":"affirmative","source_event_ids":["1:0"],"confidence":1.0},{"text":"Duplicate project Codex alpha","subject":"user","predicate":"remembered_project","object_value":"Codex alpha","claim_kind":"fact","polarity":"affirmative","source_event_ids":["1:0"],"confidence":1.0},{"text":"Duplicate project Codex alpha","subject":"user","predicate":"remembered_project","object_value":"Codex alpha","claim_kind":"fact","polarity":"affirmative","source_event_ids":["1:0"],"confidence":1.0},{"id":"claim-user-offers-discount-for-multiple-jars-and-referrals-when-orders-include-seasonal-bundles-and-repeat-customers-after-launch","text":"Extracted project Codex long id","subject":"user","predicate":"remembered_project","object_value":"Codex long id","claim_kind":"fact","polarity":"affirmative","source_event_ids":["1:0"],"confidence":1.0},{"id":"claim_unanchored","text":"Unanchored project Codex beta","subject":"user","predicate":"remembered_project","object_value":"Codex beta","claim_kind":"fact","polarity":"affirmative","source_event_ids":["made-up-event"],"confidence":1.0}],"rules":[],"corrections":[{"id":"correction:external/id","operation":"forget","target_type":"claim","target_ids":["claim:extracted/alpha"],"target_selector":null,"new_value":null,"source_event_ids":["1:0"],"effective_at_ms":1750000000000}]}'"#.to_string()),
+                extractor_cache_dir: None,
+                limit: None,
+            },
+            &run_dir,
+        )
+        .unwrap();
+
+    let extractions = fs::read_to_string(run_dir.join("ingest/extractions.jsonl")).unwrap();
+    assert_eq!(extractions.lines().count(), 6);
+    assert!(extractions.contains(r#""generated_record_type":"claim""#));
+    assert!(extractions.contains(r#""generated_record_type":"dropped_claim""#));
+    assert!(extractions.contains(r#""generated_record_type":"correction""#));
+    assert!(!extractions.contains(r#""generated_record_type":"dropped_correction""#));
+    assert!(extractions.contains(r#""generated_record_type":"suppressed_claim""#));
+    assert!(extractions.contains(r#""drop_reason":"duplicate_record_id""#));
+    assert!(extractions.contains(r#""unknown_event_id":"made-up-event""#));
+    assert!(extractions.contains(r#""leakage_fields_used":false"#));
+    let contexts = fs::read_to_string(run_dir.join("packing/packed_contexts.jsonl")).unwrap();
+    let context_row: Value = serde_json::from_str(contexts.lines().next().unwrap()).unwrap();
+    let body = context_row["context"]["body"].as_str().unwrap();
+    let long_id_row = extractions
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| {
+            row["external_record_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("claim-user-offers-discount"))
+        })
+        .unwrap();
+    assert!(long_id_row["generated_record_id"].as_str().unwrap().len() <= 64);
+    let long_id = long_id_row["generated_record_id"].as_str().unwrap();
+    assert!(body.contains("### ResolvedAnswerState"));
+    assert!(body.contains(&format!("source_claim_ids: {long_id}")));
+    assert!(!body.contains("claim_unanchored"));
+    assert!(body.contains("slot: user / remembered_project"));
+    assert!(body.contains("current_value: Codex long id"));
+    let traces = fs::read_to_string(run_dir.join("packing/projection_traces.jsonl")).unwrap();
+    assert_eq!(traces.lines().count(), 1);
+    let trace: Value = serde_json::from_str(traces.lines().next().unwrap()).unwrap();
+    assert!(!trace["projection"]["candidates"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!trace["projection"]["slot_histories"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(trace.get("task_type").is_none());
+    assert!(trace.get("question").is_none());
+    assert!(trace.get("answer").is_none());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn extractor_cache_is_shared_for_identical_visible_events() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("extractor_shared_cache");
+    let cache_dir = root.join("caches").join("llm");
+    let config = BenchmarkRunConfig {
+        benchmark: BenchmarkKind::Memora,
+        input_path: root.join("unused"),
+        work_dir: root.join("work"),
+        output_path: root.join("unused.jsonl"),
+        budgets: vec![512],
+        k: 5,
+        scan_limit: 32,
+        embedding_dim: 32,
+        embedding_cache_path: None,
+        write_policy: "raw-only".to_string(),
+        rerank_command: None,
+        rerank_cache_dir: None,
+        state_selector_command: None,
+        extractor_command: Some(r#"cat >/dev/null; printf '{"claims":[{"id":"claim_project","text":"Project Codex alpha is active.","subject":"project","predicate":"status","object_value":"active","claim_kind":"fact","polarity":"affirmative","source_event_ids":["event_1"],"confidence":1.0}],"rules":[],"corrections":[]}'"#.to_string()),
+        extractor_cache_dir: Some(cache_dir),
+        limit: None,
+    };
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    let event = BenchEvent {
+        event_id: "event_1".to_string(),
+        session_id: "session_1".to_string(),
+        actor: "user".to_string(),
+        text: "Remember that project Codex alpha is active.".to_string(),
+        event_time_ms: Some(10),
+        metadata: Value::Null,
+    };
+    let case = |case_id: &str, question: &str| BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: case_id.to_string(),
+        memory_stream_id: case_id.to_string(),
+        checkpoint_sequence: 0,
+        task_type: "remembering".to_string(),
+        question: question.to_string(),
+        answer: None,
+        question_time_ms: Some(20),
+        events: vec![event.clone()],
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: Value::Null,
+    };
+
+    let first = run_bench_case_output(
+        &case("case_one", "What project is active?"),
+        &config,
+        &embeddings,
+    )
+    .unwrap();
+    let second = run_bench_case_output(
+        &case("case_two", "Which project should I remember?"),
+        &config,
+        &embeddings,
+    )
+    .unwrap();
+    let first_key = first.extraction_rows[0]["cache_key"].as_str().unwrap();
+    let second_key = second.extraction_rows[0]["cache_key"].as_str().unwrap();
+    assert_eq!(first_key, second_key);
+    assert_eq!(first.extraction_rows[0]["cache_hit"], false);
+    assert_eq!(second.extraction_rows[0]["cache_hit"], true);
+    assert!(!first_key.contains("case_one"));
+    assert!(!second_key.contains("case_two"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn memory_stream_replays_checkpoints_once_and_preserves_dependency_state() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("persistent_memory_stream");
+    let cache_dir = root.join("caches").join("llm");
+    let command = r#"payload=$(cat); if printf '%s' "$payload" | grep -q 'event_after'; then printf '%s' "$payload" | grep -q 'known_rules\|known_state\|maintenance_triggers' && exit 10; printf '%s' '{"entities":[],"claims":[{"id":"owner","text":"La propriétaire du projet est Béa.","subject":"le projet","predicate":"propriétaire","object_value":"Béa","claim_kind":"fact","polarity":"affirmative","derived":false,"source_event_ids":["event_after"],"valid_from_ms":20,"valid_to_ms":null,"confidence":1.0}],"rules":[],"corrections":[]}'; else printf '%s' '{"entities":[{"id":"project","entity_type":"project","canonical_name":"projet","aliases":["le projet"],"source_event_ids":["event_before"],"confidence":1.0}],"claims":[{"id":"owner","text":"La propriétaire du projet est Ana.","subject":"projet","predicate":"propriétaire","object_value":"Ana","claim_kind":"fact","polarity":"affirmative","derived":false,"source_event_ids":["event_before"],"valid_from_ms":10,"valid_to_ms":null,"confidence":1.0},{"id":"reviewer","text":"La réviseuse du projet est Ana.","subject":"projet","predicate":"réviseuse","object_value":"Ana","claim_kind":"fact","polarity":"affirmative","derived":false,"source_event_ids":["event_before"],"valid_from_ms":10,"valid_to_ms":null,"confidence":1.0}],"rules":[{"id":"reviewer_follows_owner","trigger_claim_id":"owner","trigger_subject":"projet","trigger_predicate":"propriétaire","target_subject":"projet","target_predicate":"réviseuse","target_claim_id":"reviewer","target_match":"exact_slot","action":"derive_value","value_template":"{value}","value":null,"source_event_ids":["event_before"],"valid_from_ms":10,"confidence":1.0}],"corrections":[]}'; fi"#;
+    let config = BenchmarkRunConfig {
+        benchmark: BenchmarkKind::Memora,
+        input_path: root.join("unused"),
+        work_dir: root.join("work"),
+        output_path: root.join("unused.jsonl"),
+        budgets: vec![1024],
+        k: 5,
+        scan_limit: 32,
+        embedding_dim: 32,
+        embedding_cache_path: None,
+        write_policy: "raw-only".to_string(),
+        rerank_command: None,
+        rerank_cache_dir: None,
+        state_selector_command: None,
+        extractor_command: Some(command.to_string()),
+        extractor_cache_dir: Some(cache_dir),
+        limit: None,
+    };
+    let before_event = BenchEvent {
+        event_id: "event_before".to_string(),
+        session_id: "session_before".to_string(),
+        actor: "user".to_string(),
+        text: "La propriétaire du projet est Ana; la réviseuse suit cette valeur.".to_string(),
+        event_time_ms: Some(10),
+        metadata: Value::Null,
+    };
+    let after_event = BenchEvent {
+        event_id: "event_after".to_string(),
+        session_id: "session_after".to_string(),
+        actor: "user".to_string(),
+        text: "La propriétaire du projet est maintenant Béa.".to_string(),
+        event_time_ms: Some(20),
+        metadata: Value::Null,
+    };
+    let make_case = |case_id: &str,
+                     checkpoint_sequence: usize,
+                     events: Vec<BenchEvent>,
+                     question_time_ms: i64| BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: case_id.to_string(),
+        memory_stream_id: "project_stream".to_string(),
+        checkpoint_sequence,
+        task_type: "remembering".to_string(),
+        question: "Qui est la réviseuse du projet ?".to_string(),
+        answer: None,
+        question_time_ms: Some(question_time_ms),
+        events,
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: Value::Null,
+    };
+    let before = make_case("before", 0, vec![before_event.clone()], 10);
+    let after = make_case("after", 1, vec![before_event, after_event], 20);
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+
+    let outputs =
+        crate::runner::run_bench_stream_outputs(&[&before, &after], &config, &embeddings).unwrap();
+
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(
+        outputs[0]
+            .extraction_rows
+            .iter()
+            .filter(|row| row["generated_record_type"] == "rule")
+            .count(),
+        1
+    );
+    assert!(outputs[1]
+        .extraction_rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "derived_claim"));
+    assert!(!outputs[1]
+        .extraction_rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "rule"));
+    let after_context = &outputs[1].contexts[0].context.body;
+    assert!(after_context.contains("### ResolvedAnswerState"));
+    assert!(after_context.contains("state_kind: derived"));
+    assert!(after_context.contains("Béa"));
+    assert_eq!(
+        fs::read_dir(root.join("caches").join("llm"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .count(),
+        2
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn core_rule_engine_applies_prior_rule_to_multilingual_slot_updates() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("core_rule_engine");
+    let script = root.join("extractor.py");
+    fs::write(
+        &script,
+        r#"import json
+import sys
+
+request = json.load(sys.stdin)
+event = request["events"][-1]
+if event["event_id"] == "event_rule":
+    response = {
+        "entities": [{"id": "project", "entity_type": "project", "canonical_name": "projet", "aliases": [], "source_event_ids": ["event_rule"], "confidence": 1.0}],
+        "claims": [
+            {"id": "owner", "text": "La propriétaire est Ana.", "activation": "active", "subject": "projet", "predicate": "propriétaire", "slot_id": None, "object_value": "Ana", "claim_kind": "fact", "polarity": "affirmative", "derived": False, "source_event_ids": ["event_rule"], "source_rule_ids": [], "valid_from_ms": 10, "valid_to_ms": None, "confidence": 1.0},
+            {"id": "reviewer", "text": "La réviseuse est Ana.", "activation": "active", "subject": "projet", "predicate": "réviseuse", "slot_id": None, "object_value": "Ana", "claim_kind": "fact", "polarity": "affirmative", "derived": False, "source_event_ids": ["event_rule"], "source_rule_ids": [], "valid_from_ms": 10, "valid_to_ms": None, "confidence": 1.0}
+        ],
+        "rules": [{"id": "reviewer_follows_owner", "trigger_claim_id": None, "trigger_subject": "projet", "trigger_predicate": "propriétaire", "trigger_slot_id": None, "target_subject": "projet", "target_predicate": "réviseuse", "target_slot_id": None, "target_claim_id": None, "target_match": "exact_slot", "action": "derive_value", "value_template": "{value}", "value": None, "source_event_ids": ["event_rule"], "valid_from_ms": 10, "confidence": 1.0}],
+        "corrections": []
+    }
+else:
+    value = "ミナ" if event["event_id"] == "event_after" else "ユキ"
+    response = {
+        "entities": [],
+        "claims": [{"id": "owner_after", "text": event["text"], "activation": "active", "subject": "projet", "predicate": "propriétaire", "slot_id": None, "object_value": value, "claim_kind": "fact", "polarity": "affirmative", "derived": False, "source_event_ids": [event["event_id"]], "source_rule_ids": [], "valid_from_ms": event["event_time_ms"], "valid_to_ms": None, "confidence": 1.0}],
+        "rules": [],
+        "corrections": []
+    }
+json.dump(response, sys.stdout, ensure_ascii=False)
+"#,
+    )
+    .unwrap();
+    let config = BenchmarkRunConfig {
+        benchmark: BenchmarkKind::Memora,
+        input_path: root.join("unused"),
+        work_dir: root.join("work"),
+        output_path: root.join("unused.jsonl"),
+        budgets: vec![1024],
+        k: 5,
+        scan_limit: 32,
+        embedding_dim: 32,
+        embedding_cache_path: None,
+        write_policy: "raw-only".to_string(),
+        rerank_command: None,
+        rerank_cache_dir: None,
+        state_selector_command: None,
+        extractor_command: Some(format!("python3 {}", script.display())),
+        extractor_cache_dir: Some(root.join("cache")),
+        limit: None,
+    };
+    let event_rule = BenchEvent {
+        event_id: "event_rule".to_string(),
+        session_id: "session_rule".to_string(),
+        actor: "user".to_string(),
+        text: "La réviseuse suit toujours la propriétaire du projet.".to_string(),
+        event_time_ms: Some(10),
+        metadata: Value::Null,
+    };
+    let event_after = BenchEvent {
+        event_id: "event_after".to_string(),
+        session_id: "session_after".to_string(),
+        actor: "user".to_string(),
+        text: "プロジェクトの所有者はミナです。".to_string(),
+        event_time_ms: Some(20),
+        metadata: Value::Null,
+    };
+    let event_unknown = BenchEvent {
+        event_id: "event_unknown".to_string(),
+        session_id: "session_unknown".to_string(),
+        actor: "user".to_string(),
+        text: "プロジェクトの所有者はユキです。".to_string(),
+        event_time_ms: Some(30),
+        metadata: Value::Null,
+    };
+    let make_case = |case_id: &str,
+                     checkpoint_sequence: usize,
+                     events: Vec<BenchEvent>,
+                     question_time_ms: i64| BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: case_id.to_string(),
+        memory_stream_id: "transition_stream".to_string(),
+        checkpoint_sequence,
+        task_type: "remembering".to_string(),
+        question: "Qui est la réviseuse du projet ?".to_string(),
+        answer: None,
+        question_time_ms: Some(question_time_ms),
+        events,
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: Value::Null,
+    };
+    let before = make_case("before", 0, vec![event_rule.clone()], 10);
+    let after = make_case(
+        "after",
+        1,
+        vec![event_rule.clone(), event_after.clone()],
+        20,
+    );
+    let unknown = make_case(
+        "unknown",
+        2,
+        vec![event_rule, event_after, event_unknown],
+        30,
+    );
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+
+    let outputs =
+        crate::runner::run_bench_stream_outputs(&[&before, &after, &unknown], &config, &embeddings)
+            .unwrap();
+
+    assert!(!outputs.iter().any(|output| output
+        .extraction_rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "transition_writer")));
+    assert!(outputs[1]
+        .extraction_rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "derived_claim"));
+    assert!(outputs[1].contexts[0]
+        .context
+        .body
+        .contains("### ResolvedAnswerState"));
+    assert!(outputs[1].contexts[0]
+        .context
+        .body
+        .contains("state_kind: derived"));
+    assert!(outputs[1].contexts[0].context.body.contains("ミナ"));
+    assert!(outputs[2]
+        .extraction_rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "derived_claim"));
+    assert!(outputs[2].contexts[0].context.body.contains("ユキ"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn memory_stream_extracts_ordered_bounded_event_batches() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("session_granular_extraction");
+    let cache_dir = root.join("caches").join("llm");
+    let command = r#"payload=$(cat); if printf '%s' "$payload" | grep -q 'bind_slots'; then printf '%s' '{"bindings":[]}'; elif printf '%s' "$payload" | grep -Eq 'secret_case_id|secret_task_type'; then exit 8; elif printf '%s' "$payload" | grep -q 'event_claim'; then printf '%s' '{"supports_slot_binding":true,"entities":[],"claims":[{"id":"owner_after","text":"La propriétaire est ミナ.","activation":"active","subject":"project_local_first","predicate":"owner","object_value":"ミナ","claim_kind":"fact","polarity":"affirmative","derived":false,"source_event_ids":["event_claim"],"valid_from_ms":2,"valid_to_ms":null,"confidence":1.0}],"rules":[],"corrections":[]}'; elif printf '%s' "$payload" | grep -q 'event_rule'; then printf '%s' '{"supports_slot_binding":true,"entities":[{"id":"project_local_first","entity_type":"project","canonical_name":"project","aliases":[],"source_event_ids":["event_rule"],"confidence":1.0}],"claims":[{"id":"owner_before","text":"The project owner is Ana.","activation":"active","subject":"project_local_first","predicate":"owner","object_value":"Ana","claim_kind":"fact","polarity":"affirmative","derived":false,"source_event_ids":["event_rule"],"valid_from_ms":null,"valid_to_ms":null,"confidence":1.0},{"id":"reviewer_slot","text":"The reviewer slot is rule-defined.","activation":"conditional","subject":"project_local_first","predicate":"reviewer","object_value":null,"claim_kind":"constraint","polarity":"uncertain","derived":false,"source_event_ids":["event_rule"],"valid_from_ms":null,"valid_to_ms":null,"confidence":1.0}],"rules":[{"id":"rule_owner_reviewer","trigger_claim_id":"owner_before","trigger_subject":"project_local_first","trigger_predicate":"owner","target_subject":"project_local_first","target_predicate":"reviewer","target_claim_id":"reviewer_slot","target_match":"exact_slot","action":"derive_value","value_template":"{value}","value":null,"source_event_ids":["event_rule"],"valid_from_ms":null,"confidence":1.0}],"corrections":[]}'; else exit 9; fi"#;
+    let config = BenchmarkRunConfig {
+        benchmark: BenchmarkKind::Memora,
+        input_path: root.join("unused"),
+        work_dir: root.join("work"),
+        output_path: root.join("unused.jsonl"),
+        budgets: vec![1024],
+        k: 5,
+        scan_limit: 32,
+        embedding_dim: 32,
+        embedding_cache_path: None,
+        write_policy: "raw-only".to_string(),
+        rerank_command: None,
+        rerank_cache_dir: None,
+        state_selector_command: None,
+        extractor_command: Some(command.to_string()),
+        extractor_cache_dir: Some(cache_dir.clone()),
+        limit: None,
+    };
+    let mut events = vec![BenchEvent {
+        event_id: "event_rule".to_string(),
+        session_id: "session_rule".to_string(),
+        actor: "user".to_string(),
+        text: "The reviewer follows the project owner.".to_string(),
+        event_time_ms: None,
+        metadata: Value::Null,
+    }];
+    events.extend((0..31).map(|index| BenchEvent {
+        event_id: format!("event_filler_{index}"),
+        session_id: format!("session_filler_{index}"),
+        actor: "user".to_string(),
+        text: format!("Unrelated visible event {index}."),
+        event_time_ms: None,
+        metadata: Value::Null,
+    }));
+    events.push(BenchEvent {
+        event_id: "event_claim".to_string(),
+        session_id: "session_claim".to_string(),
+        actor: "user".to_string(),
+        text: "プロジェクトの所有者はミナです。".to_string(),
+        event_time_ms: None,
+        metadata: Value::Null,
+    });
+    let case = BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: "secret_case_id".to_string(),
+        memory_stream_id: "session-granular".to_string(),
+        checkpoint_sequence: 0,
+        task_type: "secret_task_type".to_string(),
+        question: "プロジェクトのレビュアーは誰ですか？".to_string(),
+        answer: None,
+        question_time_ms: Some(30),
+        events,
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: Value::Null,
+    };
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+
+    let outputs = crate::runner::run_bench_stream_outputs(&[&case], &config, &embeddings).unwrap();
+
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(
+        outputs[0]
+            .extraction_rows
+            .iter()
+            .filter(|row| row["generated_record_type"] == "rule")
+            .count(),
+        1
+    );
+    assert!(
+        outputs[0]
+            .extraction_rows
+            .iter()
+            .any(|row| row["generated_record_type"] == "derived_claim"),
+        "extraction rows: {:?}",
+        outputs[0].extraction_rows
+    );
+    assert_eq!(
+        outputs[0]
+            .extraction_rows
+            .iter()
+            .filter(|row| row["generated_record_type"] == "derived_claim")
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count(),
+        3
+    );
+    assert!(fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .any(|cached| cached["request"]["known_slots"]
+            .as_array()
+            .is_some_and(|slots| !slots.is_empty())));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn state_selector_uses_only_question_and_scoped_slot_catalog() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("state_selector_contract");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let case = BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: "secret_case_id".to_string(),
+        memory_stream_id: "selector_stream".to_string(),
+        checkpoint_sequence: 0,
+        task_type: "secret_task_type".to_string(),
+        question: "Quel est le contact de facturation actuel ?".to_string(),
+        answer: None,
+        question_time_ms: Some(20),
+        events: Vec::new(),
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: json!({"secret_metadata": true}),
+    };
+    let case_scope = scope_for_case(&case);
+    let evidence = store
+        .ingest_episode(
+            finch_memory::EpisodeInput {
+                id: Some("episode_billing".to_string()),
+                scope: case_scope.clone(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                source_kind: finch_memory::SourceKind::UserMessage,
+                actor: finch_memory::ActorKind::User,
+                sequence_no: 1,
+                event_time_ms: Some(10),
+                valid_from_ms: Some(10),
+                valid_to_ms: None,
+                raw_text: "Le contact de facturation est Mina.".to_string(),
+                blob_ref: None,
+                mime_type: Some("text/plain".to_string()),
+                causal_parent_ids: Vec::new(),
+                metadata_json: None,
+            },
+            10,
+            &finch_memory::ChunkOptions::default(),
+        )
+        .unwrap();
+    let claim = finch_memory::create_manual_claim(ManualClaimInput {
+        id: Some("claim_billing_contact".to_string()),
+        scope: case_scope,
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        claim_text: "Le contact de facturation est Mina.".to_string(),
+        subject: Some("compte".to_string()),
+        predicate: Some("contact de facturation".to_string()),
+        object_value: Some("Mina".to_string()),
+        claim_kind: ClaimKind::Fact,
+        polarity: ClaimPolarity::Affirmative,
+        source_span_ids: vec![evidence.spans[0].id.clone()],
+        source_episode_ids: vec![evidence.episode.id],
+        asserted_by: "test".to_string(),
+        confidence: Some(1.0),
+        observed_at_ms: 10,
+        valid_from_ms: Some(10),
+        valid_to_ms: None,
+    });
+    store.append_claim(&claim, None).unwrap();
+    let slot_id = store
+        .scan_claims(&scope_for_case(&case), 10, None)
+        .unwrap()
+        .into_iter()
+        .find(|stored| stored.id == claim.id)
+        .unwrap()
+        .slot_id
+        .unwrap();
+    store
+        .add_slot_alias(
+            finch_memory::SlotAliasInput {
+                id: Some("slot_alias_billing_contact".to_string()),
+                scope: scope_for_case(&case),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                alias_subject: "abonnement".to_string(),
+                alias_predicate: "personne de facturation".to_string(),
+                canonical_slot_id: Some(slot_id),
+                target_claim_id: None,
+                source_claim_ids: vec![claim.id.clone()],
+                valid_from_ms: Some(10),
+                valid_to_ms: None,
+            },
+            10,
+        )
+        .unwrap();
+    let config = BenchmarkRunConfig {
+        benchmark: BenchmarkKind::Memora,
+        input_path: root.join("unused"),
+        work_dir: root.join("work"),
+        output_path: root.join("unused.jsonl"),
+        budgets: vec![1024],
+        k: 5,
+        scan_limit: 32,
+        embedding_dim: 3,
+        embedding_cache_path: None,
+        write_policy: "raw-only".to_string(),
+        rerank_command: None,
+        rerank_cache_dir: None,
+        state_selector_command: Some(
+            r#"payload=$(cat); if printf '%s' "$payload" | grep -Eq 'secret_case_id|secret_task_type|secret_metadata'; then exit 8; fi; if ! printf '%s' "$payload" | grep -q 'personne de facturation'; then exit 9; fi; slot=$(printf '%s' "$payload" | jq -r '.slots[0].slot_id'); printf '{"selections":[{"slot_id":"%s","view":"timeline","role":"answer_target"}]}' "$slot""#.to_string(),
+        ),
+        extractor_command: None,
+        extractor_cache_dir: Some(root.join("cache")),
+        limit: None,
+    };
+
+    let selected = select_state_slots(&store, &case, &config).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert!(selected[0].slot_id.starts_with("slot_"));
+    assert_eq!(selected[0].view, StateReadView::Timeline);
+    assert_eq!(selected[0].role, StateReadRole::AnswerTarget);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn structured_state_targets_preserve_their_view_and_vector_coverage() {
+    let target = StateReadSelection {
+        slot_id: "slot_facturation".to_string(),
+        view: StateReadView::Timeline,
+        role: StateReadRole::AnswerTarget,
+    };
+    let coverage = StateReadSelection {
+        slot_id: "slot_履歴".to_string(),
+        view: StateReadView::Current,
+        role: StateReadRole::Supporting,
+    };
+
+    let (targets, coverage_slots) = partition_state_selections(
+        vec![target.clone()],
+        vec![
+            StateReadSelection {
+                slot_id: target.slot_id.clone(),
+                view: StateReadView::Current,
+                role: StateReadRole::Supporting,
+            },
+            coverage.clone(),
+        ],
+    );
+
+    assert_eq!(targets, vec![target]);
+    assert_eq!(coverage_slots, vec![coverage]);
+}
+
+#[test]
+fn vector_state_becomes_the_target_when_structured_selection_is_empty() {
+    let target = StateReadSelection {
+        slot_id: "slot_現在".to_string(),
+        view: StateReadView::Current,
+        role: StateReadRole::Supporting,
+    };
+
+    let (targets, coverage) =
+        partition_state_selections(Vec::new(), vec![target.clone(), target.clone()]);
+
+    assert_eq!(
+        targets,
+        vec![StateReadSelection {
+            role: StateReadRole::AnswerTarget,
+            ..target
+        }]
+    );
+    assert!(coverage.is_empty());
+}
+
+#[test]
+fn structured_supporting_slots_do_not_become_answer_targets() {
+    let answer_target = StateReadSelection {
+        slot_id: "slot_responsable".to_string(),
+        view: StateReadView::Current,
+        role: StateReadRole::AnswerTarget,
+    };
+    let dependency = StateReadSelection {
+        slot_id: "slot_région".to_string(),
+        view: StateReadView::Timeline,
+        role: StateReadRole::Supporting,
+    };
+
+    let (targets, coverage) = partition_state_selections(
+        vec![answer_target.clone(), dependency.clone()],
+        vec![dependency.clone()],
+    );
+
+    assert_eq!(targets, vec![answer_target]);
+    assert_eq!(coverage, vec![dependency]);
+}

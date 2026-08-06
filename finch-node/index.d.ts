@@ -166,6 +166,25 @@ export interface SearchRequest {
   includeNeighbors?: boolean
 }
 
+export type StateReadView = 'current' | 'timeline' | 'set'
+
+export interface StateReadSelection {
+  slotId: string
+  view?: StateReadView
+}
+
+export interface ProjectAnswerReadyStateRequest {
+  projectionSeed: string
+  scope: MemoryScope
+  query: string
+  evidenceHits?: Record<string, unknown>[]
+  stateSelections?: StateReadSelection[]
+  claimLimit?: number
+  entityLimit?: number
+  validAt?: string | number | Date
+  transactionAt?: string | number | Date
+}
+
 export interface PackContextRequest {
   scope: MemoryScope
   query: string
@@ -175,6 +194,111 @@ export interface PackContextRequest {
   queryEmbedding?: number[]
   includeProvenance?: boolean
   completeEvidence?: boolean
+  preferredSlotIds?: string[]
+  stateSelections?: StateReadSelection[]
+}
+
+export type AnswerSupportState = 'supported' | 'unsupported' | 'deleted' | 'no_evidence'
+
+export interface AnswerSlotSupport {
+  slot_id: string
+  subject: string | null
+  predicate: string | null
+  view: StateReadView
+  state: AnswerSupportState
+  source_claim_ids: string[]
+  source_span_ids: string[]
+}
+
+export interface AnswerSupportContract {
+  state: AnswerSupportState
+  source_claim_ids: string[]
+  source_span_ids: string[]
+  slots: AnswerSlotSupport[]
+}
+
+export interface PackedContextItem {
+  id: string
+  kind: string
+  estimated_tokens: number
+  slot_ids?: string[]
+  source_text?: string
+}
+
+export interface PackedMemoryContext {
+  body: string
+  estimated_tokens: number
+  budget: number
+  included: PackedContextItem[]
+  truncated: boolean
+  support: AnswerSupportContract
+  rule_outcomes: Record<string, unknown>[]
+}
+
+export interface AnswerEvidence {
+  span_id: string
+  quote: string
+}
+
+export interface GroundedAnswerClaim {
+  text: string
+  slot_id?: string
+  evidence: AnswerEvidence[]
+}
+
+export interface AnswerEmission {
+  disposition: 'answer' | 'refuse'
+  claims: GroundedAnswerClaim[]
+}
+
+export interface ValidatedAnswerEmission extends AnswerEmission {
+  source_span_ids: string[]
+}
+
+export type AnswerClaimRejectionReason =
+  | 'refusal_contains_claims'
+  | 'missing_text'
+  | 'missing_evidence'
+  | 'ambiguous_slot'
+  | 'unknown_slot'
+  | 'unsupported_slot'
+  | 'deleted_slot'
+  | 'no_evidence'
+  | 'evidence_outside_support'
+  | 'evidence_unavailable'
+  | 'quote_mismatch'
+
+export interface AnswerClaimValidation {
+  input_index: number
+  decision: 'emitted' | 'rejected'
+  slot_id: string | null
+  rejection_reason: AnswerClaimRejectionReason | null
+}
+
+export interface GroundedAnswerResult extends AnswerEmission {
+  source_span_ids: string[]
+  refusal_reason: 'requested' | 'unsupported_state' | 'deleted_state' | 'no_evidence' | 'no_valid_claims' | null
+  claim_validations: AnswerClaimValidation[]
+}
+
+export interface ValidateAnswerRequest {
+  scope: MemoryScope
+  context: PackedMemoryContext
+  emission: AnswerEmission
+}
+
+export interface SlotAliasInput {
+  id?: string
+  scope: MemoryScope
+  visibility?: string
+  policyTags?: string[]
+  aliasSubject: string
+  aliasPredicate: string
+  canonicalSlotId?: string
+  targetClaimId?: string
+  sourceClaimIds: string[]
+  validFrom?: string | number | Date
+  validTo?: string | number | Date
 }
 
 export interface SearchResponse {
@@ -208,14 +332,28 @@ export declare class FinchMemory {
   addCorrection(input: CorrectionInput): Promise<Record<string, unknown>>
   tombstone(input: Omit<CorrectionInput, 'operation'>): Promise<Record<string, unknown>>
   restore(input: Omit<CorrectionInput, 'operation'>): Promise<Record<string, unknown>>
+  addSlotAlias(input: SlotAliasInput): Promise<Record<string, unknown>>
   search(input: SearchRequest): Promise<SearchResponse>
-  packContext(input: PackContextRequest): Promise<Record<string, unknown>>
+  projectAnswerReadyState(input: ProjectAnswerReadyStateRequest): Promise<Record<string, unknown>>
+  packContext(input: PackContextRequest): Promise<PackedMemoryContext>
+  validateAnswer(input: ValidateAnswerRequest): Promise<ValidatedAnswerEmission>
+  finalizeAnswer(input: ValidateAnswerRequest): Promise<GroundedAnswerResult>
   compareSearchModes(input: Record<string, unknown>): Promise<Record<string, unknown>>
 }
 
 export declare class MemoryStore {
   static create(path: string, embeddingDim: number, options?: MemoryStoreOptions): MemoryStore
   static open(path: string, options?: MemoryStoreOptions): MemoryStore
+  projectAnswerReadyStateBitemporalForSelectionsJson(
+    projectionSeed: string,
+    scopeJson: string,
+    queryText: string,
+    evidenceHitsJson: string,
+    selectionsJson: string,
+    claimLimit: number,
+    entityLimit: number,
+    temporalJson: string
+  ): string
   ingestEpisodeJson(inputJson: string, ingestedAtMs: number, chunkOptionsJson?: string): string
   appendArtifactJson(recordJson: string): string
   ingestArtifactTextJson(recordJson: string, text: string, chunkOptionsJson?: string): string
@@ -224,6 +362,8 @@ export declare class MemoryStore {
   addProfileJson(inputJson: string): string
   addEntityJson(inputJson: string, embedding?: number[]): string
   addEdgeJson(inputJson: string): string
+  addSlotAliasJson(inputJson: string, recordedAtMs: number): string
+  scanSlotAliasesJson(scopeJson: string, limit: number, atMs?: number): string
   querySpansJson(
     scopeJson: string,
     queryEmbedding: number[],
@@ -312,6 +452,33 @@ export declare class MemoryStore {
     tokenBudget: number,
     includeProvenance: boolean
   ): string
+  buildAnswerReadyContextForSlotsJson(
+    scopeJson: string,
+    queryText: string,
+    hitsJson: string,
+    preferredSlotIdsJson: string,
+    profileLimit: number,
+    claimLimit: number,
+    artifactLimit: number,
+    atMs: number | undefined,
+    tokenBudget: number,
+    includeProvenance: boolean
+  ): string
+  buildAnswerReadyContextForSelectionsJson(
+    scopeJson: string,
+    queryText: string,
+    hitsJson: string,
+    selectionsJson: string,
+    profileLimit: number,
+    claimLimit: number,
+    artifactLimit: number,
+    atMs: number | undefined,
+    tokenBudget: number,
+    includeProvenance: boolean
+  ): string
+  validateAnswerEmissionJson(scopeJson: string, supportJson: string, emissionJson: string): string
+  validateAnswerContextJson(scopeJson: string, contextJson: string, emissionJson: string): string
+  finalizeAnswerContextJson(scopeJson: string, contextJson: string, emissionJson: string): string
   searchMemoryContextJson(
     scopeJson: string,
     queryEmbedding: number[],

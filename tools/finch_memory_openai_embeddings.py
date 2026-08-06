@@ -21,7 +21,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Build Finch benchmark embedding-cache JSONL with OpenAI embeddings."
     )
-    parser.add_argument("--input", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--input", type=Path)
+    source.add_argument("--extractor-cache-dir", type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--model", default=os.getenv("FINCH_MEMORY_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL))
     parser.add_argument("--batch-size", type=int, default=128)
@@ -35,7 +37,11 @@ def main() -> int:
         print("--batch-size must be positive", file=sys.stderr)
         return 2
 
-    records = load_embedding_inputs(args.input)
+    records = (
+        load_embedding_inputs(args.input)
+        if args.input is not None
+        else load_extractor_claim_inputs(args.extractor_cache_dir)
+    )
     done = existing_hashes(args.out)
     pending = [record for record in records if record["text_hash"] not in done]
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -77,6 +83,34 @@ def load_embedding_inputs(path: Path) -> list[dict[str, str]]:
             seen.add(text_hash)
             out.append({"text_hash": text_hash, "text": text})
     return out
+
+
+def load_extractor_claim_inputs(path: Path) -> list[dict[str, str]]:
+    seen = set()
+    out = []
+    for cache_path in sorted(path.glob("extractor-*.json")):
+        value = json.loads(cache_path.read_text(encoding="utf-8"))
+        response = value.get("response")
+        if not isinstance(response, dict):
+            continue
+        for claim in response.get("claims", []):
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if not isinstance(text, str) or not text:
+                continue
+            text_hash = fnv1a_hex(text)
+            if text_hash in seen:
+                continue
+            seen.add(text_hash)
+            out.append({"text_hash": text_hash, "text": text})
+    return out
+
+
+def fnv1a_hex(text: str) -> str:
+    value = 0xCBF29CE484222325
+    for byte in text.encode("utf-8"):
+        value ^= byte
+        value = (value * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{value:016x}"
 
 
 def existing_hashes(path: Path) -> set[str]:

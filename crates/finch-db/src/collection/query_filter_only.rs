@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use finch_types::{CollectionSchema, Doc, Status, VectorQuery, ZResult};
 
+use crate::query_filter::prepare_filter_expr;
 use crate::query_output::QueryOutputSelection;
 use crate::sqlengine::parser::FilterExpr;
 use crate::vector_normalization::has_query_vector_payload;
@@ -9,6 +10,26 @@ use crate::vector_normalization::has_query_vector_payload;
 use super::{Collection, MAX_OUTPUT_FIELDS};
 
 impl Collection {
+    /// Scan every document matching a scalar filter.
+    ///
+    /// Unlike `query`, this is not a ranked top-k operation and is intended for
+    /// correctness-sensitive maintenance work that must not silently truncate.
+    pub fn scan_filter_only(&self, mut query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
+        let version = self.cur_version();
+        let output_selection =
+            QueryOutputSelection::prepare(&version.schema, &mut query, MAX_OUTPUT_FIELDS)?;
+        if has_query_vector_payload(&query) {
+            return Err(Status::invalid_argument(
+                "scan validate failed: scan_filter_only does not accept query vectors",
+            ));
+        }
+        let filter_expr = prepare_filter_expr(&version.schema, query.filter.as_deref())?;
+        let delete_bitmap = self.delete_store.read().bitmap();
+        let matched_ids =
+            self.collect_filter_only_doc_ids(filter_expr.as_ref(), &delete_bitmap, usize::MAX)?;
+        self.materialize_filter_only_results(&matched_ids, &query, &output_selection)
+    }
+
     fn collect_filter_only_doc_ids(
         &self,
         filter_expr: Option<&FilterExpr>,

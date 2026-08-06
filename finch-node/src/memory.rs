@@ -105,6 +105,32 @@ impl MemoryStore {
     }
 
     #[napi]
+    pub fn project_answer_ready_state_bitemporal_for_selections_json(
+        &self,
+        projection_seed: String,
+        scope_json: String,
+        query_text: String,
+        evidence_hits_json: String,
+        selections_json: String,
+        claim_limit: u32,
+        entity_limit: u32,
+        temporal_json: String,
+    ) -> Result<String> {
+        self.inner()?
+            .project_answer_ready_state_bitemporal_for_selections_json(
+                &projection_seed,
+                &scope_json,
+                &query_text,
+                &evidence_hits_json,
+                &selections_json,
+                claim_limit as usize,
+                entity_limit as usize,
+                &temporal_json,
+            )
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
     pub fn ingest_episode_json(
         &self,
         input_json: String,
@@ -181,6 +207,25 @@ impl MemoryStore {
     pub fn add_edge_json(&self, input_json: String) -> Result<String> {
         self.inner()?
             .add_edge_json(&input_json)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn add_slot_alias_json(&self, input_json: String, recorded_at_ms: i64) -> Result<String> {
+        self.inner()?
+            .add_slot_alias_json(&input_json, recorded_at_ms)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn scan_slot_aliases_json(
+        &self,
+        scope_json: String,
+        limit: u32,
+        at_ms: Option<i64>,
+    ) -> Result<String> {
+        self.inner()?
+            .scan_slot_aliases_json(&scope_json, limit as usize, at_ms)
             .map_err(to_napi_err)
     }
 
@@ -486,6 +531,102 @@ impl MemoryStore {
                 token_budget as usize,
                 include_provenance,
             )
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn build_answer_ready_context_for_slots_json(
+        &self,
+        scope_json: String,
+        query_text: String,
+        hits_json: String,
+        preferred_slot_ids_json: String,
+        profile_limit: u32,
+        claim_limit: u32,
+        artifact_limit: u32,
+        at_ms: Option<i64>,
+        token_budget: u32,
+        include_provenance: bool,
+    ) -> Result<String> {
+        self.inner()?
+            .build_answer_ready_context_for_slots_json(
+                &scope_json,
+                &query_text,
+                &hits_json,
+                &preferred_slot_ids_json,
+                profile_limit as usize,
+                claim_limit as usize,
+                artifact_limit as usize,
+                at_ms,
+                token_budget as usize,
+                include_provenance,
+            )
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn build_answer_ready_context_for_selections_json(
+        &self,
+        scope_json: String,
+        query_text: String,
+        hits_json: String,
+        selections_json: String,
+        profile_limit: u32,
+        claim_limit: u32,
+        artifact_limit: u32,
+        at_ms: Option<i64>,
+        token_budget: u32,
+        include_provenance: bool,
+    ) -> Result<String> {
+        self.inner()?
+            .build_answer_ready_context_for_selections_json(
+                &scope_json,
+                &query_text,
+                &hits_json,
+                &selections_json,
+                profile_limit as usize,
+                claim_limit as usize,
+                artifact_limit as usize,
+                at_ms,
+                token_budget as usize,
+                include_provenance,
+            )
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn validate_answer_emission_json(
+        &self,
+        scope_json: String,
+        support_json: String,
+        emission_json: String,
+    ) -> Result<String> {
+        self.inner()?
+            .validate_answer_emission_json(&scope_json, &support_json, &emission_json)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn validate_answer_context_json(
+        &self,
+        scope_json: String,
+        context_json: String,
+        emission_json: String,
+    ) -> Result<String> {
+        self.inner()?
+            .validate_answer_context_json(&scope_json, &context_json, &emission_json)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn finalize_answer_context_json(
+        &self,
+        scope_json: String,
+        context_json: String,
+        emission_json: String,
+    ) -> Result<String> {
+        self.inner()?
+            .finalize_answer_context_json(&scope_json, &context_json, &emission_json)
             .map_err(to_napi_err)
     }
 

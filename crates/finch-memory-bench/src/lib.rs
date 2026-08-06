@@ -1,11 +1,12 @@
 use finch_memory::{
     build_answer_ready_state_context, build_context, evaluate_retrieval_baseline,
-    evaluate_span_hits_with_admission, ingest_episode, ActorKind, AnswerSupportContract,
-    AnswerSupportState, BaselineDelta, CanonicalSlotRecord, ChunkOptions, ClaimKind, ClaimPolarity,
-    CompiledMemoryContext, ContextOptions, CorrectionAuthority, CorrectionInput,
-    CorrectionOperation, EntityInput, EntityRecord, EpisodeInput, ManualClaimInput, MemoryScope,
-    MemoryStatus, MemoryStore, RetrievalMetrics, RuleAction, RuleRecord, SourceKind, SpanSearchHit,
-    StateMutationBatch, StateRecord, Visibility,
+    evaluate_span_hits_with_admission, ingest_episode, ActorKind, AnswerReadyStateProjectionTrace,
+    AnswerSupportContract, BaselineDelta, CanonicalSlotBindingContext, CanonicalSlotRecord,
+    ChunkOptions, ClaimKind, ClaimPolarity, CompiledMemoryContext, ContextOptions,
+    CorrectionAuthority, CorrectionInput, CorrectionOperation, CorrectionTargetMatch, EntityInput,
+    EpisodeInput, ManualClaimInput, MemoryScope, MemoryStatus, MemoryStore, RetrievalMetrics,
+    RuleAction, SourceKind, SpanSearchHit, StateMutationBatch, StateReadRole, StateReadSelection,
+    StateReadView, Visibility,
 };
 use finch_types::{CollectionOptions, Status, ZResult};
 use serde::{Deserialize, Serialize};
@@ -17,12 +18,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const READER_PROMPT_VERSION: &str = "reader-v2-evidence-notes";
+const READER_PROMPT_VERSION: &str = "reader-v3-grounded-emission";
 const JUDGE_PROMPT_VERSION: &str = "judge-v1";
 const RERANK_PROMPT_VERSION: &str = "rerank-v1";
-const EXTRACTOR_PROMPT_VERSION: &str = "extractor-v13-canonical-rule-binding";
-const STATE_SELECTOR_PROMPT_VERSION: &str = "state-selector-v2-semantic-graph";
+const EXTRACTOR_PROMPT_VERSION: &str = "extractor-v29-state-records";
+const IDENTITY_EXTRACTOR_PROMPT_VERSION: &str = "identity-extractor-v1-evidence-aliases";
+const SLOT_BINDER_PROMPT_VERSION: &str = "slot-binder-v2-identity-context";
+const STATE_SELECTOR_PROMPT_VERSION: &str = "state-selector-v4-output-role";
 const MAX_RULE_MATERIALIZATION_HOPS: usize = 3;
+const MAX_EXTRACTOR_EVENTS_PER_BATCH: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,11 +91,29 @@ struct ExtractorResponse {
     #[serde(default)]
     rules: Vec<ExtractorRule>,
     #[serde(default)]
+    slot_aliases: Vec<ExtractorSlotAlias>,
+    #[serde(default)]
     corrections: Vec<ExtractorCorrection>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ExtractorSlotAlias {
+    id: Option<String>,
+    alias_subject: String,
+    alias_predicate: String,
+    source_claim_id: Option<String>,
+    target_claim_id: Option<String>,
+    target_slot_id: Option<String>,
+    #[serde(default)]
+    source_event_ids: Vec<String>,
+    valid_from_ms: Option<i64>,
+    valid_to_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct StateSelectorResponse {
+    #[serde(default)]
+    selections: Vec<StateReadSelection>,
     #[serde(default)]
     selected_slot_ids: Vec<String>,
 }
@@ -160,6 +182,7 @@ struct ExtractorRule {
     target_slot_id: Option<String>,
     target_claim_id: Option<String>,
     target_match: Option<String>,
+    activation: Option<String>,
     action: Option<String>,
     value_template: Option<String>,
     value: Option<String>,
@@ -200,6 +223,10 @@ impl EmbeddingLookup {
             }),
             None => Ok(hash_embedding(text, self.dim)),
         }
+    }
+
+    fn cached_embedding(&self, text: &str) -> Option<Vec<f32>> {
+        self.vectors.as_ref()?.get(&text_hash(text)).cloned()
     }
 }
 
@@ -273,10 +300,24 @@ pub struct BenchPackedContextRow {
     pub support: AnswerSupportContract,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchProjectionTraceRow {
+    pub benchmark: String,
+    pub case_id: String,
+    pub mode: String,
+    pub budget_tokens: usize,
+    pub question_time_ms: Option<i64>,
+    pub projection: AnswerReadyStateProjectionTrace,
+    pub packed_item_ids: Vec<String>,
+    pub packed_slot_ids: Vec<String>,
+    pub omitted_projected_item_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 struct BenchCaseOutput {
     rows: Vec<BenchJsonlRow>,
     contexts: Vec<BenchPackedContextRow>,
+    projection_traces: Vec<BenchProjectionTraceRow>,
     extraction_rows: Vec<Value>,
 }
 

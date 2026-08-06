@@ -52,50 +52,21 @@ def main() -> int:
     )
     if parsed is None:
         return 1
-    raws = [raw]
-    if args.purpose == "extractor" and parsed.get("rules"):
-        ensure_local_binding_ids(parsed)
-        binding, binding_raw = structured_response(
-            key,
-            model,
-            args.purpose,
-            rule_binding_schema(),
-            (
-                "Bind each explicit dependency rule to canonical claim or slot references. "
-                "Use only the visible events, candidate extraction, and prior canonical slots. "
-                "Resolve meaning across languages and naming variants, but never infer a dependency or invent an ID. "
-                "The candidate rule already defines direction: its trigger is the upstream state whose change causes an effect, and its target is the downstream dependent state. Never reverse those roles because of sentence order. "
-                "Bind trigger to the state matching the candidate trigger fields and target to the state matching the candidate target fields. "
-                "A claim that merely describes the dependency relationship is not itself an endpoint state. "
-                "For each missing trigger or target, select exactly one same-response claim_index or one exact prior slot_id. "
-                "Use null references when no supplied claim or slot has the same meaning. "
-                "Return one binding for every candidate rule and only JSON matching the schema."
-            ),
-            "\n\n".join(
-                [
-                    "Visible events:\n"
-                    + json.dumps(request.get("events", []), ensure_ascii=False),
-                    "Prior canonical slots:\n"
-                    + json.dumps(request.get("known_slots", []), ensure_ascii=False),
-                    "Candidate extraction:\n"
-                    + json.dumps(indexed_binding_candidates(parsed), ensure_ascii=False),
-                ]
-            ),
-            schema_name="finch_memory_rule_binding",
-        )
-        if binding is None:
-            return 1
-        apply_rule_bindings(parsed, binding, request.get("known_slots", []))
-        raws.append(binding_raw)
-
-    usage = aggregate_usage(raws)
+    usage = aggregate_usage([raw])
     if usage:
         parsed["_openai_usage"] = usage
-    models = [raw.get("model") for raw in raws if raw.get("model")]
+    models = [raw.get("model")] if raw.get("model") else []
     if models:
         parsed["_openai_model"] = models[-1]
+    if args.purpose == "reader":
+        parsed["_finch_reader_protocol"] = "grounded-emission-v1"
     if args.purpose == "extractor":
-        parsed["_extractor_passes"] = len(raws)
+        if request.get("phase") == "bind_slots":
+            parsed["_slot_binder_passes"] = 1
+        elif request.get("phase") == "extract_identity_records":
+            parsed["_identity_extractor_passes"] = 1
+        else:
+            parsed["_extractor_passes"] = 1
     print(json.dumps(parsed, ensure_ascii=False))
     return 0
 
@@ -152,101 +123,6 @@ def aggregate_usage(raws: list[dict]) -> dict:
             if isinstance(value, int):
                 usage[key] = usage.get(key, 0) + value
     return usage
-
-
-def ensure_local_binding_ids(extraction: dict) -> None:
-    for index, claim in enumerate(extraction.get("claims", [])):
-        if not claim.get("id"):
-            claim["id"] = f"local_claim_{index}"
-    for index, rule in enumerate(extraction.get("rules", [])):
-        if not rule.get("id"):
-            rule["id"] = f"local_rule_{index}"
-
-
-def indexed_binding_candidates(extraction: dict) -> dict:
-    claims = []
-    for index, claim in enumerate(extraction.get("claims", [])):
-        claims.append(
-            {
-                "claim_index": index,
-                "claim_id": claim.get("id"),
-                "text": claim.get("text"),
-                "activation": claim.get("activation"),
-                "subject": claim.get("subject"),
-                "predicate": claim.get("predicate"),
-                "slot_id": claim.get("slot_id"),
-                "object_value": claim.get("object_value"),
-                "claim_kind": claim.get("claim_kind"),
-                "source_event_ids": claim.get("source_event_ids", []),
-            }
-        )
-    rules = []
-    for index, rule in enumerate(extraction.get("rules", [])):
-        candidate = dict(rule)
-        candidate["rule_index"] = index
-        rules.append(candidate)
-    return {"claims": claims, "rules": rules}
-
-
-def apply_rule_bindings(extraction: dict, response: dict, known_slots: list[dict]) -> None:
-    bindings = {}
-    duplicate_indexes = set()
-    for binding in response.get("bindings", []):
-        index = binding.get("rule_index")
-        if not isinstance(index, int) or index < 0:
-            continue
-        if index in bindings:
-            duplicate_indexes.add(index)
-        else:
-            bindings[index] = binding
-
-    claims = extraction.get("claims", [])
-    claim_id_counts: dict[str, int] = {}
-    for claim in claims:
-        claim_id = claim.get("id")
-        if isinstance(claim_id, str) and claim_id:
-            claim_id_counts[claim_id] = claim_id_counts.get(claim_id, 0) + 1
-    known_slot_ids = {
-        slot.get("slot_id")
-        for slot in known_slots
-        if isinstance(slot.get("slot_id"), str) and slot.get("slot_id")
-    }
-    for index, rule in enumerate(extraction.get("rules", [])):
-        if index in duplicate_indexes:
-            continue
-        binding = bindings.get(index)
-        if binding is None:
-            continue
-        for side in ("trigger", "target"):
-            claim_id = rule.get(f"{side}_claim_id")
-            slot_id = rule.get(f"{side}_slot_id")
-            existing_claim_is_valid = (
-                isinstance(claim_id, str) and claim_id_counts.get(claim_id) == 1
-            )
-            existing_slot_is_valid = (
-                isinstance(slot_id, str) and slot_id in known_slot_ids
-            )
-            if existing_claim_is_valid or existing_slot_is_valid:
-                continue
-            rule[f"{side}_claim_id"] = None
-            rule[f"{side}_slot_id"] = None
-            apply_binding_side(rule, side, binding, claims)
-
-
-def apply_binding_side(rule: dict, side: str, binding: dict, claims: list[dict]) -> None:
-    claim_index = binding.get(f"{side}_claim_index")
-    slot_id = binding.get(f"{side}_slot_id")
-    has_claim = isinstance(claim_index, int) and 0 <= claim_index < len(claims)
-    has_slot = isinstance(slot_id, str) and bool(slot_id.strip())
-    if has_claim == has_slot:
-        return
-    if has_claim:
-        claim = claims[claim_index]
-        rule[f"{side}_claim_id"] = claim.get("id")
-        if claim.get("slot_id"):
-            rule[f"{side}_slot_id"] = claim["slot_id"]
-    else:
-        rule[f"{side}_slot_id"] = slot_id
 
 
 def selected_model(purpose: str, explicit_model: str | None, request: dict) -> str:
@@ -314,10 +190,11 @@ def system_prompt(purpose: str, request: dict | None = None) -> str:
     if purpose == "reader":
         return (
             "Answer using only the provided memory context. "
-            "First write concise evidence notes tied to allowed memory IDs. "
-            "Then answer using those notes and the context. "
-            "If the context is insufficient, say so. "
-            "Return support state and source IDs consistent with the supplied memory projection. "
+            "Follow the supplied structured support contract. "
+            "When it supports an answer, emit one or more claims whose text exactly forms the final answer, and ground every claim in a verbatim quote from an allowed raw span. "
+            "When it does not support an answer, emit disposition refuse, no claims, an empty answer, and no citations. "
+            "Do not infer support from stale raw evidence that conflicts with unsupported or deleted state. "
+            "This protocol is language independent; reason from the supplied structure and source text rather than matching words or phrases. "
             "Return only JSON matching the schema."
         )
     if purpose == "rerank":
@@ -329,37 +206,60 @@ def system_prompt(purpose: str, request: dict | None = None) -> str:
         )
     if purpose == "state-selector":
         return (
-            "Select the current memory slots needed to answer the question. "
+            "Select the canonical memory slots needed to answer the question and the read view required for each slot. "
             "Use only the supplied question, time, and state catalog. "
             "Match meaning across languages and naming variants. "
             "Use state descriptions and dependency links to resolve terse or drifted slot names. "
-            "Select the directly requested target slot and any linked trigger slots needed to resolve it. "
+            "Mark directly requested output slots as answer targets. "
+            "Mark other selected slots as supporting when they provide dependency or state context; Finch also expands dependency closure. "
+            "Use current for present supported state, timeline for an ordered change history, and set for complete active membership. "
+            "Do not select timeline merely because a slot has changed before. "
             "Copy only exact opaque slot_id values from the catalog. "
             "Return only JSON matching the schema."
         )
     if purpose == "extractor":
+        if request.get("phase") == "bind_slots":
+            return (
+                "Bind extracted memory slot endpoints to an existing canonical slot catalog. "
+                "Match semantic identity across languages and naming variants using the supplied canonical entity, evidence-backed aliases, temporal state, and dependency neighbors. "
+                "Treat state values and dependency neighbors as disambiguating context, never as new facts. "
+                "Copy exact opaque slot_id values from the catalog. "
+                "Return null when no slot is equivalent or when the match is ambiguous. "
+                "Do not create facts, infer values, merge candidates, or rewrite any endpoint. "
+                "Return one binding for every supplied candidate and only JSON matching the schema."
+            )
+        if request.get("phase") == "extract_identity_records":
+            return (
+                "Extract durable entity identity and explicit slot aliases from visible events only. "
+                "Use the supplied claim endpoints only as identifiers for state slots already extracted from those events. "
+                "Create entity aliases only when the visible events explicitly establish that the names refer to the same entity. "
+                "Create slot aliases only when the visible events explicitly establish that two supplied claim endpoints identify the same state slot. "
+                "Never infer identity from topical similarity, shared values, naming resemblance, or world knowledge. "
+                "Do not create claims, rules, corrections, or new state values. "
+                "Return only JSON matching the schema."
+            )
         return (
             "Extract durable memory facts from visible events only. "
-            "Extract provenance-backed entities and aliases only when the visible events support that identity. "
             "Create typed, source-anchored claims with stable subject and predicate slots. "
-            "Represent state as subject=the stable entity being described, predicate=its attribute or relation, and object_value=the asserted value. "
-            "Do not invert an attribute assertion into value-as-subject with a Boolean object. "
-            "Use the supplied prior entity and slot registry to preserve identity and slot continuity across sessions. "
-            "Reuse an existing canonical entity name and predicate when the new event updates that same concept; do not force a match when identity or slot meaning is ambiguous. "
-            "When an existing slot is an unambiguous semantic match, copy its opaque slot_id into the corresponding claim, rule, or correction reference. "
-            "Give every claim used by a same-response dependency rule a local id, and bind the rule with trigger_claim_id and target_claim_id. "
-            "Claims represent values asserted true at their valid time. Never treat a conditional, hypothetical, or future consequent as current. "
-            "Mark such a claim conditional and represent the conditional effect as a dependency rule. "
+            "Identify every durable claim, explicit dependency rule, and lifecycle correction supported by the events. "
+            "Complete state-record discovery independently of entity or alias extraction. "
             "Use relationship claims for set/list memberships, one object per claim. "
             "Emit dependency rules only when explicitly stated in the text. "
             "Do not infer hidden dependencies or world knowledge. "
             "Use dependency rules (not only constraint claims) when text states dependency or reassessment conditions. "
-            "When a conditional explicitly supplies the consequent value, emit derive_value with that literal in value; do not emit the consequent as an active claim before the trigger changes. "
-            "When the consequent refers to the trigger's new value rather than a fixed literal, use value_template {value} and leave value empty. "
-            "The current dependent value is not a replacement mapping; if no post-trigger value is explicitly stated, use mark_unsupported. "
-            "Set derived=false and source_rule_ids=[] on every extracted claim; Finch core exclusively materializes derived and unsupported state. "
+            "A dependency does not mean the target equals the trigger. Never copy the trigger value into the target unless the text explicitly says the target takes that value. "
+            "When the target merely depends on or is determined by the trigger, use an on_change mark_unsupported rule from the real changing state slot. "
+            "Do not emit or bind synthetic claims whose slot describes the dependency relationship itself; the dependency rule is the durable record. "
+            "Represent an explicitly stated fixed outcome after a change as an on_change derive_value rule with value, not as an active current claim. "
+            "Every conditional claim must have a corresponding rule whose trigger is the condition clause and whose target and fixed value come from the conditional outcome; otherwise omit the conditional claim. "
+            "Leave trigger_claim_id null when the condition's current value is not asserted in the same events, and use the real condition attribute as the trigger predicate. "
+            "Never bind the same claim as both trigger and target. "
+            "Classify every rule as continuous_projection when it defines the target from the "
+            "current trigger state, or on_change when it applies only after a trigger transition. "
+            "mark_unsupported rules must use on_change. "
             "Use valid_from_ms from the source event time when possible. "
             "For explicit deletions, retractions, or stale/unsupported changes, create corrections. "
+            "Treat lifecycle extraction as a required coverage pass: an explicit removal, replacement, restoration, or loss of support must not be represented only as a new or negative claim. "
             "Do not infer benchmark answers, tasks, labels, or evaluation criteria. "
             "Return only JSON matching the schema."
         )
@@ -376,12 +276,13 @@ def user_prompt(purpose: str, request: dict) -> str:
             [
                 f"Question:\n{request.get('question', '')}",
                 f"Memory context:\n{request.get('context', '')}",
+                "Structured support contract:\n"
+                + json.dumps(request.get("support_contract", {}), ensure_ascii=False),
                 "Allowed citation memory IDs:\n"
                 + json.dumps(request.get("memory_ids", []), ensure_ascii=False),
-                "Return evidence_notes with memory_id values from the allowed list. "
-                "Citations must be memory IDs used for the final answer. "
-                "The support object must use only source IDs from the supplied support contract.\n"
-                + json.dumps(request.get("support", {}), ensure_ascii=False),
+                "For disposition answer, set answer to the claim texts joined by a newline in their emitted order, and set citations to exactly the distinct span_id values used by claim evidence. "
+                "For disposition refuse, return no claims, an empty answer, and no citations. "
+                "Evidence quotes must occur verbatim in the cited raw span.",
             ]
         )
     if purpose == "rerank":
@@ -412,13 +313,57 @@ def user_prompt(purpose: str, request: dict) -> str:
                 f"Question time (ms):\n{request.get('question_time_ms', '')}",
                 "Current state catalog:\n"
                 + json.dumps(request.get("slots", []), ensure_ascii=False),
-                "Return at most eight selected_slot_ids. Use an empty array when no slot is relevant.",
+                (
+                    "Return at most eight selections. Mark a slot answer_target only when its value, members, or timeline directly form part of the requested answer. "
+                    "Mark dependency ancestors or other useful context as supporting. Multiple answer_target slots are allowed only when the requested answer genuinely requires multiple slots. "
+                    "Use an empty array when no slot is relevant."
+                ),
             ]
         )
     if purpose == "extractor":
+        if request.get("phase") == "bind_slots":
+            return "\n\n".join(
+                [
+                    "Extracted slot endpoints:\n"
+                    + json.dumps(request.get("candidates", []), ensure_ascii=False),
+                    "Known canonical slots:\n"
+                    + json.dumps(request.get("known_slots", []), ensure_ascii=False),
+                    (
+                        "Return each candidate_id exactly once. Set slot_id to an exact catalog ID only when the endpoint describes the same entity attribute or relationship. "
+                        "Aliases, current temporal state, and dependency neighbors may disambiguate identity but cannot justify a loose topical match. "
+                        "Use null for unmatched or ambiguous candidates."
+                    ),
+                ]
+            )
+        if request.get("phase") == "extract_identity_records":
+            events = request.get("events", [])
+            rendered = []
+            for event in events:
+                rendered.append(
+                    "\n".join(
+                        [
+                            f"event_id: {event.get('event_id', '')}",
+                            f"session_id: {event.get('session_id', '')}",
+                            f"actor: {event.get('actor', '')}",
+                            f"event_time_ms: {event.get('event_time_ms', '')}",
+                            f"text: {event.get('text', '')}",
+                        ]
+                    )
+                )
+            return "\n\n".join(
+                [
+                    "Events:\n" + "\n\n---\n\n".join(rendered),
+                    "Extracted claim endpoints:\n"
+                    + json.dumps(request.get("claim_endpoints", []), ensure_ascii=False),
+                    (
+                        "Return provenance-backed entities and aliases only. "
+                        "Alias surfaces must appear in the visible events. "
+                        "A slot alias must reference two supplied claim IDs whose endpoints the events explicitly identify as the same state. "
+                        "Use an empty array when identity is not explicit."
+                    ),
+                ]
+            )
         events = request.get("events", [])
-        known_entities = request.get("known_entities", [])
-        known_slots = request.get("known_slots", [])
         rendered = []
         for event in events:
             rendered.append(
@@ -434,42 +379,26 @@ def user_prompt(purpose: str, request: dict) -> str:
             )
         return "\n\n".join(
             [
-                "Prior canonical entity registry:\n"
-                + json.dumps(known_entities, ensure_ascii=False),
-                "Prior canonical slot registry:\n"
-                + json.dumps(known_slots, ensure_ascii=False),
                 "Events:\n" + "\n\n---\n\n".join(rendered),
                 (
                     "Extract atomic facts, preferences, relationships, constraints, events, "
                     "and task states that may be useful later. "
-                    "Set claim activation to active only for values asserted true now or at the event's valid time. "
-                    "Set activation to conditional for hypothetical or future consequents, and do not use those claims as current state. "
-                    "Encode every state assertion as a stable entity subject, an attribute/relation predicate, and its asserted object_value. "
-                    "A named value is not the subject merely because it fills a role; do not encode ordinary attribute values as Boolean claims. "
                     "For changing values, use the same subject and predicate slot and the new object_value. "
+                    "Set claim activation to conditional for values that apply only after a future condition; otherwise set it to active. "
+                    "For each conditional claim, emit a matching on_change rule; conditional claims without rules are unusable and must be omitted. "
                     "For list or membership facts, emit one relationship claim per member with the same "
                     "subject and predicate and a distinct object_value. "
-                    "Extract entity identity before claims. Include aliases only when the events explicitly establish "
-                    "that they denote the same entity; keep ambiguous mentions separate. "
-                    "When a prior registry entry unambiguously identifies the same entity or slot, use its canonical_name "
-                    "as subject and its existing predicate exactly, and copy the matching slot_id. Treat registry IDs as opaque references, not subject text. "
-                    "When a visible event updates a known slot, preserve that slot's subject and predicate and place only the new value in object_value. "
-                    "Emit one claim for one asserted fact; do not duplicate a fact under translated or alternate slot names. "
-                    "For an explicit dependency, identify the structured trigger slot and target slot from its meaning "
-                    "in the source language. Use derive_value when the text explicitly supplies a value mapping or literal consequent, "
-                    "placing a fixed stated consequent in value. If the dependent should take the trigger's new value, use value_template {value} "
-                    "and leave value empty; a role phrase that refers to the new trigger value is not itself the literal result. "
-                    "Never copy the current target value into value merely because the target depends on the trigger. "
-                    "When trigger or target claims are emitted in this response, give those claims ids and set trigger_claim_id or "
-                    "target_claim_id so the rule reuses their exact slots. Leave a claim reference null only when that slot has no same-response claim. "
-                    "A rule bound to a specific target claim must use exact_slot; any_active_slot_for_subject is only for a rule that explicitly invalidates every active slot of the target entity. "
-                    "Use mark_unsupported when the text explicitly makes target validity depend on the trigger but "
-                    "does not supply a replacement. Use any_active_slot_for_subject only when the dependency applies "
-                    "to the whole target entity rather than one exact slot. Omit implicit, contextual, speculative, "
-                    "or world-knowledge dependencies. Every entity, rule, and correction must include source_event_ids. "
-                    "A correction to prior memory must identify target_subject and target_predicate; target_ids are "
-                    "only for claims emitted in this same response. Use target_selector only when the visible text "
-                    "cannot identify a structured slot. A replace correction must include new_value."
+                    "For every dependency explicitly stated in the source language, emit a rule using the semantic trigger and target slots expressed by that text. "
+                    "When this response contains a claim for a rule endpoint, set trigger_claim_id or target_claim_id to that claim's id so the endpoint uses the exact same structured slot. "
+                    "Set activation to continuous_projection only when the rule continuously defines the target from current trigger state. Set it to on_change only when the rule applies after a trigger transition. "
+                    "Use derive_value only when the stated rule determines the replacement value. Use value_template '{value}' when the target takes the trigger's current value, or value for an explicitly fixed result. "
+                    "Use mark_unsupported when the stated dependency invalidates the target after a trigger change but does not determine a replacement. "
+                    "Use any_active_slot_for_subject only when the stated dependency applies to every active slot of the target subject; otherwise use exact_slot. "
+                    "Omit dependencies that are implicit, contextual, speculative, or based on world knowledge. "
+                    "Every rule must include source_event_ids. "
+                    "For an explicit deletion, retraction, replacement, restoration, or stale-state statement, emit a correction with source_event_ids. "
+                    "Identify the previously stored target by structured subject and predicate so it can bind to an existing canonical slot. "
+                    "Do not emit the removed or stale value as a new active claim merely because the change statement repeats it."
                 ),
             ]
         )
@@ -491,7 +420,7 @@ def user_prompt(purpose: str, request: dict) -> str:
     return longmemeval_judge_prompt(request)
 
 
-def reader_schema() -> dict:
+def reader_schema(request: dict | None = None) -> dict:
     return {
         "type": "object",
         "additionalProperties": False,
@@ -511,32 +440,55 @@ def reader_schema() -> dict:
             "answer": {"type": "string"},
             "citations": {"type": "array", "items": {"type": "string"}},
             "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
-            "support": {
+            "emission": {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
-                    "state": {
-                        "type": "string",
-                        "enum": ["supported", "unsupported", "deleted", "no_evidence"],
+                    "disposition": {"type": "string", "enum": ["answer", "refuse"]},
+                    "claims": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "text": {"type": "string"},
+                                "slot_id": {"type": ["string", "null"]},
+                                "evidence": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "properties": {
+                                            "span_id": {"type": "string"},
+                                            "quote": {"type": "string"},
+                                        },
+                                        "required": ["span_id", "quote"],
+                                    },
+                                },
+                            },
+                            "required": ["text", "slot_id", "evidence"],
+                        },
                     },
-                    "source_claim_ids": {"type": "array", "items": {"type": "string"}},
-                    "source_span_ids": {"type": "array", "items": {"type": "string"}},
                 },
-                "required": ["state", "source_claim_ids", "source_span_ids"],
+                "required": ["disposition", "claims"],
             },
         },
-        "required": ["evidence_notes", "answer", "citations", "confidence", "support"],
+        "required": ["evidence_notes", "answer", "citations", "confidence", "emission"],
     }
 
 
 def schema_for(purpose: str, request: dict | None = None) -> dict:
     if purpose == "reader":
-        return reader_schema()
+        return reader_schema(request)
     if purpose == "rerank":
         return rerank_schema()
     if purpose == "state-selector":
         return state_selector_schema()
     if purpose == "extractor":
+        if (request or {}).get("phase") == "bind_slots":
+            return slot_binder_schema()
+        if (request or {}).get("phase") == "extract_identity_records":
+            return identity_extractor_schema()
         return extractor_schema()
     return judge_schema()
 
@@ -557,17 +509,215 @@ def state_selector_schema() -> dict:
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "selected_slot_ids": {
+            "selections": {
                 "type": "array",
                 "maxItems": 8,
-                "items": {"type": "string"},
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "slot_id": {"type": "string"},
+                        "view": {
+                            "type": "string",
+                            "enum": ["current", "timeline", "set"],
+                        },
+                        "role": {
+                            "type": "string",
+                            "enum": ["answer_target", "supporting"],
+                        },
+                    },
+                    "required": ["slot_id", "view", "role"],
+                },
             }
         },
-        "required": ["selected_slot_ids"],
+        "required": ["selections"],
+    }
+
+
+def slot_binder_schema() -> dict:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "bindings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "candidate_id": {"type": "string"},
+                        "slot_id": {"type": ["string", "null"]},
+                    },
+                    "required": ["candidate_id", "slot_id"],
+                },
+            }
+        },
+        "required": ["bindings"],
     }
 
 
 def extractor_schema() -> dict:
+    claim = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": ["string", "null"]},
+            "text": {"type": "string"},
+            "subject": {"type": ["string", "null"]},
+            "predicate": {"type": ["string", "null"]},
+            "object_value": {"type": ["string", "null"]},
+            "claim_kind": {
+                "type": "string",
+                "enum": [
+                    "preference",
+                    "fact",
+                    "event",
+                    "relationship",
+                    "constraint",
+                    "task_state",
+                    "other",
+                ],
+            },
+            "polarity": {
+                "type": "string",
+                "enum": ["affirmative", "negative", "uncertain"],
+            },
+            "derived": {"type": "boolean"},
+            "activation": {
+                "type": "string",
+                "enum": ["active", "conditional"],
+            },
+            "source_event_ids": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string"},
+            },
+            "valid_from_ms": {"type": ["integer", "null"]},
+            "valid_to_ms": {"type": ["integer", "null"]},
+            "confidence": {"type": ["number", "null"]},
+        },
+        "required": [
+            "id",
+            "text",
+            "subject",
+            "predicate",
+            "object_value",
+            "claim_kind",
+            "polarity",
+            "derived",
+            "activation",
+            "source_event_ids",
+            "valid_from_ms",
+            "valid_to_ms",
+            "confidence",
+        ],
+    }
+    rule = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": ["string", "null"]},
+            "trigger_claim_id": {"type": ["string", "null"]},
+            "trigger_subject": {"type": "string"},
+            "trigger_predicate": {"type": "string"},
+            "target_claim_id": {"type": ["string", "null"]},
+            "target_subject": {"type": "string"},
+            "target_predicate": {"type": "string"},
+            "target_match": {
+                "type": "string",
+                "enum": ["exact_slot", "any_active_slot_for_subject"],
+            },
+            "activation": {
+                "type": "string",
+                "enum": ["continuous_projection", "on_change"],
+            },
+            "action": {"type": "string", "enum": ["derive_value", "mark_unsupported"]},
+            "value_template": {"type": ["string", "null"]},
+            "value": {"type": ["string", "null"]},
+            "source_event_ids": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string"},
+            },
+            "valid_from_ms": {"type": ["integer", "null"]},
+            "confidence": {"type": ["number", "null"]},
+        },
+        "required": [
+            "id",
+            "trigger_claim_id",
+            "trigger_subject",
+            "trigger_predicate",
+            "target_claim_id",
+            "target_subject",
+            "target_predicate",
+            "target_match",
+            "activation",
+            "action",
+            "value_template",
+            "value",
+            "source_event_ids",
+            "valid_from_ms",
+            "confidence",
+        ],
+    }
+    correction = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": ["string", "null"]},
+            "operation": {
+                "type": "string",
+                "enum": ["retract", "replace", "tombstone", "restore", "forget", "mark_stale"],
+            },
+            "target_type": {"type": "string", "enum": ["claim", "span"]},
+            "target_ids": {"type": "array", "items": {"type": "string"}},
+            "target_selector": {"type": ["string", "null"]},
+            "target_subject": {"type": ["string", "null"]},
+            "target_predicate": {"type": ["string", "null"]},
+            "new_value": {"type": ["string", "null"]},
+            "source_event_ids": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string"},
+            },
+            "effective_at_ms": {"type": ["integer", "null"]},
+            "reason": {"type": ["string", "null"]},
+        },
+        "required": [
+            "id",
+            "operation",
+            "target_type",
+            "target_ids",
+            "target_selector",
+            "target_subject",
+            "target_predicate",
+            "new_value",
+            "source_event_ids",
+            "effective_at_ms",
+            "reason",
+        ],
+    }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "supports_slot_binding": {"type": "boolean", "enum": [True]},
+            "supports_identity_extraction": {"type": "boolean", "enum": [True]},
+            "claims": {"type": "array", "items": claim},
+            "rules": {"type": "array", "items": rule},
+            "corrections": {"type": "array", "items": correction},
+        },
+        "required": [
+            "supports_slot_binding",
+            "supports_identity_extraction",
+            "claims",
+            "rules",
+            "corrections",
+        ],
+    }
+
+
+def identity_extractor_schema() -> dict:
     entity = {
         "type": "object",
         "additionalProperties": False,
@@ -592,158 +742,34 @@ def extractor_schema() -> dict:
             "confidence",
         ],
     }
-    claim = {
+    slot_alias = {
         "type": "object",
         "additionalProperties": False,
         "properties": {
             "id": {"type": ["string", "null"]},
-            "text": {"type": "string"},
-            "activation": {"type": "string", "enum": ["active", "conditional"]},
-            "subject": {
-                "type": ["string", "null"],
-                "description": "Stable entity whose state is being described; never the attribute value merely filling a role.",
-            },
-            "predicate": {
-                "type": ["string", "null"],
-                "description": "Stable attribute or relation slot on the subject.",
-            },
-            "slot_id": {"type": ["string", "null"]},
-            "object_value": {
-                "type": ["string", "null"],
-                "description": "Value asserted for the subject and predicate; use a Boolean only for an explicitly Boolean state.",
-            },
-            "claim_kind": {
-                "type": "string",
-                "enum": [
-                    "preference",
-                    "fact",
-                    "event",
-                    "relationship",
-                    "constraint",
-                    "task_state",
-                    "other",
-                ],
-            },
-            "polarity": {
-                "type": "string",
-                "enum": ["affirmative", "negative", "uncertain"],
-            },
-            "derived": {"type": "boolean"},
+            "alias_subject": {"type": "string"},
+            "alias_predicate": {"type": "string"},
+            "source_claim_id": {"type": ["string", "null"]},
+            "target_claim_id": {"type": ["string", "null"]},
+            "target_slot_id": {"type": ["string", "null"]},
             "source_event_ids": {
                 "type": "array",
                 "minItems": 1,
-                "items": {"type": "string"},
-            },
-            "source_rule_ids": {
-                "type": "array",
                 "items": {"type": "string"},
             },
             "valid_from_ms": {"type": ["integer", "null"]},
             "valid_to_ms": {"type": ["integer", "null"]},
-            "confidence": {"type": ["number", "null"]},
         },
         "required": [
             "id",
-            "text",
-            "activation",
-            "subject",
-            "predicate",
-            "slot_id",
-            "object_value",
-            "claim_kind",
-            "polarity",
-            "derived",
+            "alias_subject",
+            "alias_predicate",
+            "source_claim_id",
+            "target_claim_id",
+            "target_slot_id",
             "source_event_ids",
-            "source_rule_ids",
             "valid_from_ms",
             "valid_to_ms",
-            "confidence",
-        ],
-    }
-    rule = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "id": {"type": ["string", "null"]},
-            "trigger_claim_id": {"type": ["string", "null"]},
-            "trigger_subject": {"type": "string"},
-            "trigger_predicate": {"type": "string"},
-            "trigger_slot_id": {"type": ["string", "null"]},
-            "target_subject": {"type": "string"},
-            "target_predicate": {"type": "string"},
-            "target_slot_id": {"type": ["string", "null"]},
-            "target_claim_id": {"type": ["string", "null"]},
-            "target_match": {
-                "type": "string",
-                "enum": ["exact_slot", "any_active_slot_for_subject"],
-            },
-            "action": {"type": "string", "enum": ["derive_value", "mark_unsupported"]},
-            "value_template": {"type": ["string", "null"]},
-            "value": {"type": ["string", "null"]},
-            "source_event_ids": {
-                "type": "array",
-                "minItems": 1,
-                "items": {"type": "string"},
-            },
-            "valid_from_ms": {"type": ["integer", "null"]},
-            "confidence": {"type": ["number", "null"]},
-        },
-        "required": [
-            "id",
-            "trigger_claim_id",
-            "trigger_subject",
-            "trigger_predicate",
-            "trigger_slot_id",
-            "target_subject",
-            "target_predicate",
-            "target_slot_id",
-            "target_claim_id",
-            "target_match",
-            "action",
-            "value_template",
-            "value",
-            "source_event_ids",
-            "valid_from_ms",
-            "confidence",
-        ],
-    }
-    correction = {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "id": {"type": ["string", "null"]},
-            "operation": {
-                "type": "string",
-                "enum": ["retract", "replace", "tombstone", "restore", "forget", "mark_stale"],
-            },
-            "target_type": {"type": "string", "enum": ["claim", "span"]},
-            "target_ids": {"type": "array", "items": {"type": "string"}},
-            "target_selector": {"type": ["string", "null"]},
-            "target_subject": {"type": ["string", "null"]},
-            "target_predicate": {"type": ["string", "null"]},
-            "target_slot_id": {"type": ["string", "null"]},
-            "new_value": {"type": ["string", "null"]},
-            "source_event_ids": {
-                "type": "array",
-                "minItems": 1,
-                "items": {"type": "string"},
-            },
-            "effective_at_ms": {"type": ["integer", "null"]},
-            "reason": {"type": ["string", "null"]},
-        },
-        "required": [
-            "id",
-            "operation",
-            "target_type",
-            "target_ids",
-            "target_selector",
-            "target_subject",
-            "target_predicate",
-            "target_slot_id",
-            "new_value",
-            "source_event_ids",
-            "effective_at_ms",
-            "reason",
         ],
     }
     return {
@@ -751,42 +777,9 @@ def extractor_schema() -> dict:
         "additionalProperties": False,
         "properties": {
             "entities": {"type": "array", "items": entity},
-            "claims": {"type": "array", "items": claim},
-            "rules": {"type": "array", "items": rule},
-            "corrections": {"type": "array", "items": correction},
+            "slot_aliases": {"type": "array", "items": slot_alias},
         },
-        "required": ["entities", "claims", "rules", "corrections"],
-    }
-
-
-def rule_binding_schema() -> dict:
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "bindings": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "rule_index": {"type": "integer", "minimum": 0},
-                        "trigger_claim_index": {"type": ["integer", "null"]},
-                        "trigger_slot_id": {"type": ["string", "null"]},
-                        "target_claim_index": {"type": ["integer", "null"]},
-                        "target_slot_id": {"type": ["string", "null"]},
-                    },
-                    "required": [
-                        "rule_index",
-                        "trigger_claim_index",
-                        "trigger_slot_id",
-                        "target_claim_index",
-                        "target_slot_id",
-                    ],
-                },
-            }
-        },
-        "required": ["bindings"],
+        "required": ["entities", "slot_aliases"],
     }
 
 

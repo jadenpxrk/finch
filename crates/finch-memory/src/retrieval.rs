@@ -568,6 +568,7 @@ mod tests {
             policy_tags: Vec::new(),
             operation,
             target_type: "span".to_string(),
+            target_match: crate::CorrectionTargetMatch::ClaimVersions,
             target_ids: vec![target_id.to_string()],
             target_selector: None,
             target_subject_key: None,

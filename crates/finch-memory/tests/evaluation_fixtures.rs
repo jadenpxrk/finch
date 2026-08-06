@@ -1,7 +1,8 @@
 use finch_memory::{
     add_correction, evaluate_retrieval_baseline, evaluate_span_hits_with_admission, ActorKind,
-    ChunkOptions, CorrectionAuthority, CorrectionInput, CorrectionOperation, EpisodeInput,
-    MemoryScope, MemoryStore, SourceKind, Visibility,
+    ChunkOptions, ClaimKind, ClaimPolarity, CorrectionAuthority, CorrectionInput,
+    CorrectionOperation, EpisodeInput, ManualClaimInput, MemoryScope, MemoryStore, SourceKind,
+    Visibility,
 };
 use finch_types::CollectionOptions;
 use std::path::PathBuf;
@@ -65,6 +66,44 @@ fn remember(
         )
         .unwrap();
     ingested.spans[0].id.clone()
+}
+
+#[test]
+fn production_writes_reject_fabricated_evidence_references() {
+    let _guard = STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("provenance_guard");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope("provenance");
+    let base = ManualClaimInput {
+        id: Some("claim_provenance".to_string()),
+        scope,
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        claim_text: "La configuración está activa.".to_string(),
+        subject: Some("configuración".to_string()),
+        predicate: Some("estado".to_string()),
+        object_value: Some("activa".to_string()),
+        claim_kind: ClaimKind::Fact,
+        polarity: ClaimPolarity::Affirmative,
+        source_span_ids: vec!["missing_span".to_string()],
+        source_episode_ids: vec!["missing_episode".to_string()],
+        asserted_by: "extractor".to_string(),
+        confidence: Some(1.0),
+        observed_at_ms: 10,
+        valid_from_ms: Some(10),
+        valid_to_ms: None,
+    };
+    assert!(store.add_manual_claim(base.clone(), None).is_err());
+
+    let direct = ManualClaimInput {
+        id: Some("claim_direct_assertion".to_string()),
+        source_span_ids: Vec::new(),
+        source_episode_ids: Vec::new(),
+        asserted_by: "user".to_string(),
+        ..base
+    };
+    assert!(store.add_manual_claim(direct, None).is_ok());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

@@ -65,15 +65,21 @@ from .model.param.vector_query import VectorQuery
 # —— Schema & field definitions ——
 from .model.schema import CollectionSchema, CollectionStats, FieldSchema, VectorSchema
 from .memory import (
+    AnswerEmission,
+    AnswerEvidence,
     ArtifactInput,
     ClaimInput,
     CorrectionInput,
     EpisodeInput,
     FinchMemory,
+    GroundedAnswerClaim,
     MemoryScope,
     PackContextRequest,
     SearchRequest,
+    SlotAliasInput,
+    StateReadSelection,
     TargetRef,
+    ValidateAnswerRequest,
 )
 
 # —— tools ——
@@ -105,7 +111,13 @@ __all__ = [
     "TargetRef",
     "CorrectionInput",
     "SearchRequest",
+    "StateReadSelection",
     "PackContextRequest",
+    "AnswerEvidence",
+    "GroundedAnswerClaim",
+    "AnswerEmission",
+    "ValidateAnswerRequest",
+    "SlotAliasInput",
     # Parameters
     "VectorQuery",
     "InvertIndexParam",

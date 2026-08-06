@@ -64,6 +64,17 @@ def _parse(raw: str) -> Any:
     return json.loads(raw)
 
 
+def _state_selections(values: Sequence[object]) -> List[Dict[str, str]]:
+    selections = []
+    for value in values:
+        raw = _raw(value)
+        slot_id = raw.get("slot_id")
+        if not slot_id:
+            raise ValueError("state selection slot_id is required")
+        selections.append({"slot_id": str(slot_id), "view": str(raw.get("view", "current"))})
+    return selections
+
+
 def _native_memory_store() -> Any:
     from . import _finch
 
@@ -147,6 +158,12 @@ class SearchRequest:
 
 
 @dataclass(frozen=True)
+class StateReadSelection:
+    slot_id: str
+    view: str = "current"
+
+
+@dataclass(frozen=True)
 class PackContextRequest:
     scope: Union[MemoryScope, Mapping[str, Any]]
     query: str
@@ -156,6 +173,51 @@ class PackContextRequest:
     query_embedding: Sequence[float] = field(default_factory=list)
     include_provenance: bool = True
     complete_evidence: bool = True
+    preferred_slot_ids: Sequence[str] = field(default_factory=list)
+    state_selections: Sequence[Union[StateReadSelection, Mapping[str, Any]]] = field(
+        default_factory=list
+    )
+
+
+@dataclass(frozen=True)
+class AnswerEvidence:
+    span_id: str
+    quote: str
+
+
+@dataclass(frozen=True)
+class GroundedAnswerClaim:
+    text: str
+    evidence: Sequence[Union[AnswerEvidence, Mapping[str, Any]]]
+    slot_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class AnswerEmission:
+    disposition: str
+    claims: Sequence[Union[GroundedAnswerClaim, Mapping[str, Any]]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ValidateAnswerRequest:
+    scope: Union[MemoryScope, Mapping[str, Any]]
+    emission: Union[AnswerEmission, Mapping[str, Any]]
+    context: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class SlotAliasInput:
+    scope: Union[MemoryScope, Mapping[str, Any]]
+    alias_subject: str
+    alias_predicate: str
+    source_claim_ids: Sequence[str]
+    canonical_slot_id: Optional[str] = None
+    target_claim_id: Optional[str] = None
+    id: Optional[str] = None
+    visibility: str = "private"
+    policy_tags: Sequence[str] = field(default_factory=list)
+    valid_from: object = None
+    valid_to: object = None
 
 
 class _EvalApi:
@@ -211,13 +273,26 @@ class FinchMemory:
         entity_limit: int = 256,
         valid_at: object = None,
         transaction_at: object = None,
+        state_selections: Sequence[Union[StateReadSelection, Mapping[str, Any]]] = (),
     ) -> Dict[str, Any]:
         temporal = {
             "valid_at_ms": _ms(valid_at),
             "transaction_at_ms": _ms(transaction_at),
         }
-        return _parse(
-            self._store.project_answer_ready_state_bitemporal_json(
+        selections = _state_selections(state_selections)
+        if selections:
+            result = self._store.project_answer_ready_state_bitemporal_for_selections_json(
+                projection_seed,
+                _json(_scope(scope)),
+                query,
+                _json(list(evidence_hits)),
+                _json(selections),
+                claim_limit,
+                entity_limit,
+                _json(temporal),
+            )
+        else:
+            result = self._store.project_answer_ready_state_bitemporal_json(
                 projection_seed,
                 _json(_scope(scope)),
                 query,
@@ -226,7 +301,7 @@ class FinchMemory:
                 entity_limit,
                 _json(temporal),
             )
-        )
+        return _parse(result)
 
     def ingest_episode(self, input: Union[EpisodeInput, Mapping[str, Any]]) -> Dict[str, Any]:
         raw = _raw(input)
@@ -348,6 +423,23 @@ class FinchMemory:
         raw["operation"] = "restore"
         return self.add_correction(raw)
 
+    def add_slot_alias(self, input: Union[SlotAliasInput, Mapping[str, Any]]) -> Dict[str, Any]:
+        raw = _raw(input)
+        payload = {
+            "id": raw.get("id"),
+            "scope": _scope(raw["scope"]),
+            "visibility": raw.get("visibility", "private"),
+            "policy_tags": raw.get("policy_tags", []),
+            "alias_subject": raw["alias_subject"],
+            "alias_predicate": raw["alias_predicate"],
+            "canonical_slot_id": raw.get("canonical_slot_id"),
+            "target_claim_id": raw.get("target_claim_id"),
+            "source_claim_ids": list(raw["source_claim_ids"]),
+            "valid_from_ms": _ms(raw.get("valid_from")),
+            "valid_to_ms": _ms(raw.get("valid_to")),
+        }
+        return _parse(self._store.add_slot_alias_json(_json(payload), _now_ms()))
+
     def search(self, input: Union[SearchRequest, Mapping[str, Any]]) -> Dict[str, Any]:
         raw = _raw(input)
         scope = _json(_scope(raw["scope"]))
@@ -380,10 +472,12 @@ class FinchMemory:
             "query_embedding": raw.get("query_embedding", []),
             "include_neighbors": raw.get("complete_evidence", True),
         })
-        packed = self._store.build_answer_ready_context_json(
+        args = (
             scope,
             raw["query"],
             _json(search["hits"]),
+        )
+        limits = (
             int(raw.get("profile_limit", 10)),
             int(raw.get("claim_limit", 20)),
             int(raw.get("artifact_limit", 10)),
@@ -391,7 +485,59 @@ class FinchMemory:
             int(raw["max_tokens"]),
             bool(raw.get("include_provenance", True)),
         )
+        preferred_slot_ids = list(raw.get("preferred_slot_ids", []))
+        state_selections = _state_selections(raw.get("state_selections", []))
+        if preferred_slot_ids and state_selections:
+            raise ValueError("state_selections and preferred_slot_ids are mutually exclusive")
+        if state_selections:
+            packed = self._store.build_answer_ready_context_for_selections_json(
+                *args,
+                _json(state_selections),
+                *limits,
+            )
+        elif preferred_slot_ids:
+            packed = self._store.build_answer_ready_context_for_slots_json(
+                *args,
+                _json(preferred_slot_ids),
+                *limits,
+            )
+        else:
+            packed = self._store.build_answer_ready_context_json(*args, *limits)
         return _parse(packed)
+
+    def validate_answer(
+        self,
+        input: Union[ValidateAnswerRequest, Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        raw = _raw(input)
+        emission = raw["emission"]
+        if is_dataclass(emission):
+            emission = asdict(emission)
+        scope_json = _json(_scope(raw["scope"]))
+        if raw.get("context") is None:
+            raise ValueError("validate_answer requires the packed context returned by pack_context")
+        return _parse(self._store.validate_answer_context_json(
+            scope_json,
+            _json(raw["context"]),
+            _json(emission),
+        ))
+
+    def finalize_answer(
+        self,
+        input: Union[ValidateAnswerRequest, Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        raw = _raw(input)
+        emission = raw["emission"]
+        if is_dataclass(emission):
+            emission = asdict(emission)
+        scope_json = _json(_scope(raw["scope"]))
+        if raw.get("context") is None:
+            raise ValueError("finalize_answer requires the packed context returned by pack_context")
+        return _parse(self._store.finalize_answer_context_json(
+            scope_json,
+            _json(raw["context"]),
+            _json(emission),
+        ))
 
     def compare_search_modes(self, input: Mapping[str, Any]) -> Dict[str, Any]:
         scope = _json(_scope(input["scope"]))

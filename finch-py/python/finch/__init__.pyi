@@ -9,15 +9,21 @@ from .model.doc import Doc
 from .model.group_result import GroupResult
 from .model.schema import CollectionSchema, FieldSchema, VectorSchema, CollectionStats
 from .memory import (
+    AnswerEmission,
+    AnswerEvidence,
     ArtifactInput,
     ClaimInput,
     CorrectionInput,
     EpisodeInput,
     FinchMemory,
+    GroundedAnswerClaim,
     MemoryScope,
     PackContextRequest,
     SearchRequest,
+    SlotAliasInput,
+    StateReadSelection,
     TargetRef,
+    ValidateAnswerRequest,
 )
 from .model.param import (
     AddColumnOption,

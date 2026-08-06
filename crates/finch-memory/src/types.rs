@@ -83,11 +83,48 @@ impl RuleAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleActivation {
+    ContinuousProjection,
+    #[default]
+    OnChange,
+}
+
+impl RuleActivation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ContinuousProjection => "continuous_projection",
+            Self::OnChange => "on_change",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleTargetMatch {
     ExactSlot,
     AnyActiveSlotForSubject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleBindingStatus {
+    Pending,
+    Bound,
+    Ambiguous,
+    Invalid,
+}
+
+impl RuleBindingStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Bound => "bound",
+            Self::Ambiguous => "ambiguous",
+            Self::Invalid => "invalid",
+        }
+    }
 }
 
 impl RuleTargetMatch {
@@ -110,11 +147,17 @@ pub struct RuleInput {
     pub trigger_predicate_key: String,
     pub target_subject_key: String,
     pub target_predicate_key: String,
+    #[serde(default)]
+    pub trigger_slot_id: Option<MemoryId>,
+    #[serde(default)]
+    pub target_slot_id: Option<MemoryId>,
     pub trigger_subject: Option<String>,
     pub trigger_predicate: Option<String>,
     pub target_subject: Option<String>,
     pub target_predicate: Option<String>,
     pub target_match: RuleTargetMatch,
+    #[serde(default)]
+    pub activation: RuleActivation,
     pub action: RuleAction,
     pub value_template: Option<String>,
     pub value: Option<String>,
@@ -140,11 +183,15 @@ pub struct RuleRecord {
     pub target_subject_entity_id: Option<MemoryId>,
     pub trigger_slot_id: Option<MemoryId>,
     pub target_slot_id: Option<MemoryId>,
+    pub trigger_binding_status: RuleBindingStatus,
+    pub target_binding_status: RuleBindingStatus,
     pub trigger_subject: Option<String>,
     pub trigger_predicate: Option<String>,
     pub target_subject: Option<String>,
     pub target_predicate: Option<String>,
     pub target_match: RuleTargetMatch,
+    #[serde(default)]
+    pub activation: RuleActivation,
     pub action: RuleAction,
     pub value_template: Option<String>,
     pub value: Option<String>,
@@ -160,11 +207,33 @@ pub struct ResolvedRuleApplication {
     pub rule_id: MemoryId,
     pub trace_id: MemoryId,
     pub trigger_claim_id: MemoryId,
+    #[serde(default)]
+    pub prior_trigger_claim_id: Option<MemoryId>,
     pub claim: ClaimRecord,
     pub target_subject_key: String,
     pub target_predicate_key: String,
     pub hop: usize,
     pub parent_trace_ids: Vec<MemoryId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleResolutionStatus {
+    AppliedDerived,
+    AppliedUnsupported,
+    MissingTrigger,
+    MissingTriggerValue,
+    OutsideValidityWindow,
+    NotApplicable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleResolutionOutcome {
+    pub rule_id: MemoryId,
+    pub trigger_slot_id: Option<MemoryId>,
+    pub target_slot_id: Option<MemoryId>,
+    pub status: RuleResolutionStatus,
+    pub resolved_claim_id: Option<MemoryId>,
 }
 
 impl MemoryStatus {
@@ -250,6 +319,37 @@ pub enum CorrectionOperation {
     Merge,
     Split,
     MarkStale,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrectionTargetMatch {
+    #[default]
+    ClaimVersions,
+    CanonicalSlot,
+}
+
+impl CorrectionTargetMatch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaimVersions => "claim_versions",
+            Self::CanonicalSlot => "canonical_slot",
+        }
+    }
+}
+
+impl CorrectionOperation {
+    pub fn requires_existing_claim_target(self) -> bool {
+        matches!(
+            self,
+            Self::Retract
+                | Self::Replace
+                | Self::Tombstone
+                | Self::Restore
+                | Self::Forget
+                | Self::MarkStale
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,6 +470,8 @@ pub struct CorrectionRecord {
     pub policy_tags: Vec<String>,
     pub operation: CorrectionOperation,
     pub target_type: String,
+    #[serde(default)]
+    pub target_match: CorrectionTargetMatch,
     pub target_ids: Vec<MemoryId>,
     pub target_selector: Option<String>,
     pub target_subject_key: Option<String>,
@@ -455,6 +557,58 @@ pub struct SetStateRecord {
     pub valid_to_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlotHistoryVersion {
+    pub state_id: MemoryId,
+    pub state_kind: StateRecordKind,
+    pub object_value: Option<String>,
+    pub members: Vec<String>,
+    pub claim_ids: Vec<MemoryId>,
+    pub correction_ids: Vec<MemoryId>,
+    pub rule_ids: Vec<MemoryId>,
+    pub source_span_ids: Vec<MemoryId>,
+    pub source_episode_ids: Vec<MemoryId>,
+    pub observed_at_ms: i64,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlotHistoryRecord {
+    pub id: MemoryId,
+    pub slot_id: MemoryId,
+    pub subject_entity_id: Option<MemoryId>,
+    pub subject: Option<String>,
+    pub predicate: Option<String>,
+    pub versions: Vec<SlotHistoryVersion>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateReadView {
+    #[default]
+    Current,
+    Timeline,
+    Set,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateReadRole {
+    #[default]
+    AnswerTarget,
+    Supporting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateReadSelection {
+    pub slot_id: MemoryId,
+    #[serde(default)]
+    pub view: StateReadView,
+    #[serde(default)]
+    pub role: StateReadRole,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StateRecordKind {
@@ -519,6 +673,8 @@ pub struct DependencyTraceRecord {
     pub policy_tags: Vec<String>,
     pub rule_id: MemoryId,
     pub trigger_claim_id: MemoryId,
+    #[serde(default)]
+    pub prior_trigger_claim_id: Option<MemoryId>,
     pub derived_claim_id: MemoryId,
     pub target_subject_key: String,
     pub target_predicate_key: String,
@@ -559,6 +715,69 @@ pub struct CanonicalSlotRecord {
     pub valid_from_ms: Option<i64>,
     pub valid_to_ms: Option<i64>,
     pub projected_at_ms: i64,
+    pub recorded_at_ms: i64,
+    pub superseded_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotSurfaceAlias {
+    pub subject: String,
+    pub predicate: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlotTemporalState {
+    pub state_kind: StateRecordKind,
+    pub state_text: String,
+    pub observed_at_ms: i64,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalSlotBindingContext {
+    pub slot_id: MemoryId,
+    pub subject: String,
+    pub predicate: String,
+    pub subject_entity_id: Option<MemoryId>,
+    pub entity_type: Option<String>,
+    pub canonical_entity_name: Option<String>,
+    pub entity_aliases: Vec<String>,
+    pub slot_aliases: Vec<SlotSurfaceAlias>,
+    pub temporal_state: Vec<SlotTemporalState>,
+    pub dependency_trigger_slot_ids: Vec<MemoryId>,
+    pub dependency_target_slot_ids: Vec<MemoryId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlotAliasInput {
+    pub id: Option<MemoryId>,
+    pub scope: MemoryScope,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub alias_subject: String,
+    pub alias_predicate: String,
+    pub canonical_slot_id: Option<MemoryId>,
+    pub target_claim_id: Option<MemoryId>,
+    pub source_claim_ids: Vec<MemoryId>,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlotAliasRecord {
+    pub id: MemoryId,
+    pub scope: MemoryScope,
+    pub status: MemoryStatus,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub alias_subject_key: String,
+    pub alias_predicate_key: String,
+    pub alias_subject_entity_id: Option<MemoryId>,
+    pub canonical_slot_id: MemoryId,
+    pub source_claim_ids: Vec<MemoryId>,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
     pub recorded_at_ms: i64,
     pub superseded_at_ms: Option<i64>,
 }

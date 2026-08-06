@@ -78,6 +78,32 @@ impl PyMemoryStore {
             .map_err(to_py_err)
     }
 
+    #[pyo3(signature = (projection_seed, scope_json, query_text, evidence_hits_json, selections_json, claim_limit=256, entity_limit=256, temporal_json="{}"))]
+    fn project_answer_ready_state_bitemporal_for_selections_json(
+        &self,
+        projection_seed: &str,
+        scope_json: &str,
+        query_text: &str,
+        evidence_hits_json: &str,
+        selections_json: &str,
+        claim_limit: usize,
+        entity_limit: usize,
+        temporal_json: &str,
+    ) -> PyResult<String> {
+        self.inner
+            .project_answer_ready_state_bitemporal_for_selections_json(
+                projection_seed,
+                scope_json,
+                query_text,
+                evidence_hits_json,
+                selections_json,
+                claim_limit,
+                entity_limit,
+                temporal_json,
+            )
+            .map_err(to_py_err)
+    }
+
     #[pyo3(signature = (input_json, ingested_at_ms, chunk_options_json=None))]
     fn ingest_episode_json(
         &self,
@@ -138,6 +164,24 @@ impl PyMemoryStore {
 
     fn add_edge_json(&self, input_json: &str) -> PyResult<String> {
         self.inner.add_edge_json(input_json).map_err(to_py_err)
+    }
+
+    fn add_slot_alias_json(&self, input_json: &str, recorded_at_ms: i64) -> PyResult<String> {
+        self.inner
+            .add_slot_alias_json(input_json, recorded_at_ms)
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (scope_json, limit=100, at_ms=None))]
+    fn scan_slot_aliases_json(
+        &self,
+        scope_json: &str,
+        limit: usize,
+        at_ms: Option<i64>,
+    ) -> PyResult<String> {
+        self.inner
+            .scan_slot_aliases_json(scope_json, limit, at_ms)
+            .map_err(to_py_err)
     }
 
     #[pyo3(signature = (scope_json, query_embedding, k=10, at_ms=None))]
@@ -405,6 +449,99 @@ impl PyMemoryStore {
                 token_budget,
                 include_provenance,
             )
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (scope_json, query_text, hits_json, preferred_slot_ids_json, profile_limit=10, claim_limit=20, artifact_limit=10, at_ms=None, token_budget=4096, include_provenance=true))]
+    fn build_answer_ready_context_for_slots_json(
+        &self,
+        scope_json: &str,
+        query_text: &str,
+        hits_json: &str,
+        preferred_slot_ids_json: &str,
+        profile_limit: usize,
+        claim_limit: usize,
+        artifact_limit: usize,
+        at_ms: Option<i64>,
+        token_budget: usize,
+        include_provenance: bool,
+    ) -> PyResult<String> {
+        self.inner
+            .build_answer_ready_context_for_slots_json(
+                scope_json,
+                query_text,
+                hits_json,
+                preferred_slot_ids_json,
+                profile_limit,
+                claim_limit,
+                artifact_limit,
+                at_ms,
+                token_budget,
+                include_provenance,
+            )
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (scope_json, query_text, hits_json, selections_json, profile_limit=10, claim_limit=20, artifact_limit=10, at_ms=None, token_budget=4096, include_provenance=true))]
+    fn build_answer_ready_context_for_selections_json(
+        &self,
+        scope_json: &str,
+        query_text: &str,
+        hits_json: &str,
+        selections_json: &str,
+        profile_limit: usize,
+        claim_limit: usize,
+        artifact_limit: usize,
+        at_ms: Option<i64>,
+        token_budget: usize,
+        include_provenance: bool,
+    ) -> PyResult<String> {
+        self.inner
+            .build_answer_ready_context_for_selections_json(
+                scope_json,
+                query_text,
+                hits_json,
+                selections_json,
+                profile_limit,
+                claim_limit,
+                artifact_limit,
+                at_ms,
+                token_budget,
+                include_provenance,
+            )
+            .map_err(to_py_err)
+    }
+
+    fn validate_answer_emission_json(
+        &self,
+        scope_json: &str,
+        support_json: &str,
+        emission_json: &str,
+    ) -> PyResult<String> {
+        self.inner
+            .validate_answer_emission_json(scope_json, support_json, emission_json)
+            .map_err(to_py_err)
+    }
+
+    fn validate_answer_context_json(
+        &self,
+        scope_json: &str,
+        context_json: &str,
+        emission_json: &str,
+    ) -> PyResult<String> {
+        self.inner
+            .validate_answer_context_json(scope_json, context_json, emission_json)
+            .map_err(to_py_err)
+    }
+
+    fn finalize_answer_context_json(
+        &self,
+        scope_json: &str,
+        context_json: &str,
+        emission_json: &str,
+    ) -> PyResult<String> {
+        self.inner
+            .finalize_answer_context_json(scope_json, context_json, emission_json)
             .map_err(to_py_err)
     }
 

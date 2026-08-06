@@ -7,7 +7,7 @@ mod stream;
 
 #[cfg(test)]
 pub(crate) use extractor::*;
-use extractor::{apply_prepared_extractor, prepare_extractor};
+pub(crate) use extractor::{apply_prepared_extractor_with_embeddings, prepare_extractor};
 pub use official::*;
 pub(crate) use rerank::*;
 use stream::run_memory_streams_concurrently;

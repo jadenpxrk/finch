@@ -344,17 +344,19 @@ pub(crate) fn load_meme_cases_limited(
         .unwrap_or("meme")
         .to_string();
     let mut cases = Vec::new();
+    let mut stream_index = 0usize;
     for file in files {
         let value = read_json(&file)?;
         if let Some(episodes) = value.as_array() {
             for episode in episodes {
-                append_meme_episode_cases(episode, &split, &mut cases, limit)?;
+                append_meme_episode_cases(episode, &split, stream_index, &mut cases, limit)?;
+                stream_index += 1;
                 if limit.is_some_and(|limit| cases.len() >= limit) {
                     break;
                 }
             }
         } else {
-            append_meme_episode_cases(&value, &split, &mut cases, limit)?;
+            append_meme_episode_cases(&value, &split, stream_index, &mut cases, limit)?;
         }
         if limit.is_some_and(|limit| cases.len() >= limit) {
             break;
@@ -366,6 +368,7 @@ pub(crate) fn load_meme_cases_limited(
 fn append_meme_episode_cases(
     episode: &Value,
     split: &str,
+    stream_index: usize,
     cases: &mut Vec<BenchCase>,
     limit: Option<usize>,
 ) -> ZResult<()> {
@@ -388,8 +391,7 @@ fn append_meme_episode_cases(
         .unwrap_or(&empty);
     let mut sessions = Vec::new();
     for (session_idx, session) in session_values.iter().enumerate() {
-        let session_id =
-            string_field(session, "session_id").unwrap_or_else(|| format!("session_{session_idx}"));
+        let session_id = format!("session_{session_idx:04}");
         let event_time_ms = session.get("timestamp").and_then(parse_time_ms);
         let turns = session
             .get("conversation")
@@ -403,7 +405,7 @@ fn append_meme_episode_cases(
             if text.trim().is_empty() {
                 continue;
             }
-            let event_id = format!("episode_{episode_id}:{session_id}:{turn_idx}");
+            let event_id = format!("event_{session_idx:04}_{turn_idx:04}");
             events.push(BenchEvent {
                 event_id,
                 session_id: session_id.clone(),
@@ -412,12 +414,7 @@ fn append_meme_episode_cases(
                     .unwrap_or_else(|| "user".to_string()),
                 text,
                 event_time_ms,
-                metadata: json!({
-                    "episode_id": episode_id,
-                    "session_id": session_id,
-                    "session_index": session_idx,
-                    "turn_index": turn_idx
-                }),
+                metadata: Value::Null,
             });
         }
         sessions.push(events);
@@ -455,21 +452,17 @@ fn append_meme_episode_cases(
                 .take(visible_sessions)
                 .flat_map(|session| session.iter().cloned())
                 .collect::<Vec<_>>();
-            let gold_event_ids = events
+            let gold_event_ids = sessions
                 .iter()
-                .filter(|event| {
-                    event
-                        .metadata
-                        .get("session_index")
-                        .and_then(Value::as_u64)
-                        .is_some_and(|idx| evidence_indices.contains(&(idx as usize)))
-                })
-                .map(|event| event.event_id.clone())
+                .enumerate()
+                .take(visible_sessions)
+                .filter(|(session_idx, _)| evidence_indices.contains(session_idx))
+                .flat_map(|(_, events)| events.iter().map(|event| event.event_id.clone()))
                 .collect();
             cases.push(BenchCase {
                 benchmark: BenchmarkKind::Meme.as_str().to_string(),
                 case_id: format!("{split}:episode_{episode_id}:{block_name}:{question_idx}"),
-                memory_stream_id: format!("{split}:episode_{episode_id}"),
+                memory_stream_id: format!("stream_{stream_index:04}"),
                 checkpoint_sequence: match block_name {
                     "before_questions" => 0,
                     _ => 1,

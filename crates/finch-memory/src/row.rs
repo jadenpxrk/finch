@@ -1,9 +1,10 @@
 use crate::types::{
-    ActorKind, ArtifactKind, ArtifactRecord, CanonicalSlotRecord, ClaimKind, ClaimPolarity,
-    ClaimRecord, CorrectionAuthority, CorrectionOperation, CorrectionRecord, DependencyTraceRecord,
-    EdgeRecord, EntityAliasRecord, EntityRecord, EpisodeRecord, MemoryScope, MemoryStatus,
-    ProfileRecord, ProvenanceRef, RuleAction, RuleRecord, RuleTargetMatch, SourceType, SpanRecord,
-    StateRecord, StateRecordKind, Visibility,
+    canonical_slot_part, ActorKind, ArtifactKind, ArtifactRecord, CanonicalSlotRecord, ClaimKind,
+    ClaimPolarity, ClaimRecord, CorrectionAuthority, CorrectionOperation, CorrectionRecord,
+    CorrectionTargetMatch, DependencyTraceRecord, EdgeRecord, EntityAliasRecord, EntityRecord,
+    EpisodeRecord, MemoryScope, MemoryStatus, ProfileRecord, ProvenanceRef, RuleAction,
+    RuleActivation, RuleBindingStatus, RuleRecord, RuleTargetMatch, SlotAliasRecord, SourceType,
+    SpanRecord, StateRecord, StateRecordKind, Visibility,
 };
 use finch_types::{Doc, Status, Value, ZResult};
 use serde::Serialize;
@@ -103,6 +104,10 @@ pub fn dependency_trace_doc(record: &DependencyTraceRecord) -> Result<Doc, serde
             Value::String(record.trigger_claim_id.clone()),
         )
         .set(
+            "prior_trigger_claim_id",
+            opt_string(&record.prior_trigger_claim_id),
+        )
+        .set(
             "derived_claim_id",
             Value::String(record.derived_claim_id.clone()),
         )
@@ -164,6 +169,7 @@ pub fn dependency_trace_from_doc(doc: &Doc) -> ZResult<DependencyTraceRecord> {
         policy_tags: json_vec(doc, "policy_tags_json")?,
         rule_id: required_string(doc, "rule_id")?,
         trigger_claim_id: required_string(doc, "trigger_claim_id")?,
+        prior_trigger_claim_id: optional_string(doc, "prior_trigger_claim_id")?,
         derived_claim_id: required_string(doc, "derived_claim_id")?,
         target_subject_key: required_string(doc, "target_subject_key")?,
         target_predicate_key: required_string(doc, "target_predicate_key")?,
@@ -421,6 +427,10 @@ pub fn correction_doc(record: &CorrectionRecord) -> Result<Doc, serde_json::Erro
     Ok(set_status(doc, record.status)
         .set("operation", Value::String(enum_name(record.operation)?))
         .set("target_type", Value::String(record.target_type.clone()))
+        .set(
+            "target_match",
+            Value::String(record.target_match.as_str().to_string()),
+        )
         .set("target_ids", Value::ArrayString(record.target_ids.clone()))
         .set("target_ids_json", json_string(&record.target_ids)?)
         .set("target_selector", opt_string(&record.target_selector))
@@ -464,6 +474,15 @@ pub fn claim_doc(
     Ok(set_status(doc, record.status)
         .set("claim_text", Value::String(record.claim_text.clone()))
         .set("subject", opt_string(&record.subject))
+        .set(
+            "subject_key",
+            record
+                .subject
+                .as_deref()
+                .map(canonical_slot_part)
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        )
         .set("predicate", opt_string(&record.predicate))
         .set("object_value", opt_string(&record.object_value))
         .set("subject_entity_id", opt_string(&record.subject_entity_id))
@@ -553,6 +572,14 @@ pub fn rule_doc(record: &RuleRecord) -> Result<Doc, serde_json::Error> {
         )
         .set("trigger_slot_id", opt_string(&record.trigger_slot_id))
         .set("target_slot_id", opt_string(&record.target_slot_id))
+        .set(
+            "trigger_binding_status",
+            Value::String(record.trigger_binding_status.as_str().to_string()),
+        )
+        .set(
+            "target_binding_status",
+            Value::String(record.target_binding_status.as_str().to_string()),
+        )
         .set("trigger_subject", opt_string(&record.trigger_subject))
         .set("trigger_predicate", opt_string(&record.trigger_predicate))
         .set("target_subject", opt_string(&record.target_subject))
@@ -560,6 +587,10 @@ pub fn rule_doc(record: &RuleRecord) -> Result<Doc, serde_json::Error> {
         .set(
             "target_match",
             Value::String(record.target_match.as_str().to_string()),
+        )
+        .set(
+            "activation",
+            Value::String(record.activation.as_str().to_string()),
         )
         .set("action", Value::String(record.action.as_str().to_string()))
         .set("value_template", opt_string(&record.value_template))
@@ -583,6 +614,7 @@ pub fn rule_from_doc(doc: &Doc) -> ZResult<RuleRecord> {
         project_id: optional_string(doc, "project_id")?,
         thread_id: optional_string(doc, "thread_id")?,
     };
+    let action = parse_rule_action(&required_string(doc, "action")?)?;
     Ok(RuleRecord {
         id: required_string(doc, "id")?,
         scope,
@@ -597,12 +629,21 @@ pub fn rule_from_doc(doc: &Doc) -> ZResult<RuleRecord> {
         target_subject_entity_id: optional_string(doc, "target_subject_entity_id")?,
         trigger_slot_id: optional_string(doc, "trigger_slot_id")?,
         target_slot_id: optional_string(doc, "target_slot_id")?,
+        trigger_binding_status: parse_rule_binding_status(
+            optional_string(doc, "trigger_binding_status")?,
+            optional_string(doc, "trigger_slot_id")?.as_deref(),
+        )?,
+        target_binding_status: parse_rule_binding_status(
+            optional_string(doc, "target_binding_status")?,
+            optional_string(doc, "target_slot_id")?.as_deref(),
+        )?,
         trigger_subject: optional_string(doc, "trigger_subject")?,
         trigger_predicate: optional_string(doc, "trigger_predicate")?,
         target_subject: optional_string(doc, "target_subject")?,
         target_predicate: optional_string(doc, "target_predicate")?,
         target_match: parse_rule_target_match(optional_string(doc, "target_match")?)?,
-        action: parse_rule_action(&required_string(doc, "action")?)?,
+        activation: parse_rule_activation(optional_string(doc, "activation")?, action)?,
+        action,
         value_template: optional_string(doc, "value_template")?,
         value: optional_string(doc, "value")?,
         source_span_ids: json_vec(doc, "source_span_ids_json")?,
@@ -763,6 +804,63 @@ pub fn entity_alias_from_doc(doc: &Doc) -> ZResult<EntityAliasRecord> {
     })
 }
 
+pub fn slot_alias_doc(record: &SlotAliasRecord) -> Result<Doc, serde_json::Error> {
+    let doc = set_scope(
+        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.scope,
+        record.visibility,
+        &record.policy_tags,
+    )?;
+    Ok(set_status(doc, record.status)
+        .set(
+            "alias_subject_key",
+            Value::String(record.alias_subject_key.clone()),
+        )
+        .set(
+            "alias_predicate_key",
+            Value::String(record.alias_predicate_key.clone()),
+        )
+        .set(
+            "alias_subject_entity_id",
+            opt_string(&record.alias_subject_entity_id),
+        )
+        .set(
+            "canonical_slot_id",
+            Value::String(record.canonical_slot_id.clone()),
+        )
+        .set("source_claims_json", json_string(&record.source_claim_ids)?)
+        .set("valid_from_ms", opt_i64(record.valid_from_ms))
+        .set("valid_to_ms", opt_i64(record.valid_to_ms))
+        .set("recorded_at_ms", Value::I64(record.recorded_at_ms))
+        .set("superseded_at_ms", opt_i64(record.superseded_at_ms)))
+}
+
+pub fn slot_alias_from_doc(doc: &Doc) -> ZResult<SlotAliasRecord> {
+    Ok(SlotAliasRecord {
+        id: required_string(doc, "id")?,
+        scope: MemoryScope {
+            space_id: required_string(doc, "space_id")?,
+            tenant_id: optional_string(doc, "tenant_id")?,
+            user_id: optional_string(doc, "user_id")?,
+            agent_id: optional_string(doc, "agent_id")?,
+            project_id: optional_string(doc, "project_id")?,
+            thread_id: optional_string(doc, "thread_id")?,
+        },
+        status: parse_status(&required_string(doc, "status")?)?,
+        visibility: parse_visibility(&required_string(doc, "visibility")?)?,
+        policy_tags: json_vec(doc, "policy_tags_json")?,
+        alias_subject_key: required_string(doc, "alias_subject_key")?,
+        alias_predicate_key: required_string(doc, "alias_predicate_key")?,
+        alias_subject_entity_id: optional_string(doc, "alias_subject_entity_id")?,
+        canonical_slot_id: required_string(doc, "canonical_slot_id")?,
+        source_claim_ids: json_vec(doc, "source_claims_json")?,
+        valid_from_ms: optional_i64(doc, "valid_from_ms")?,
+        valid_to_ms: optional_i64(doc, "valid_to_ms")?,
+        recorded_at_ms: required_i64(doc, "recorded_at_ms")?,
+        superseded_at_ms: optional_i64(doc, "superseded_at_ms")?,
+    })
+}
+
 pub fn edge_doc(record: &EdgeRecord) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
         Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
@@ -817,6 +915,8 @@ pub fn correction_from_doc(doc: &Doc) -> ZResult<CorrectionRecord> {
         thread_id: optional_string(doc, "thread_id")?,
     };
     let operation = required_string(doc, "operation")?;
+    let target_match =
+        optional_string(doc, "target_match")?.unwrap_or_else(|| "claim_versions".to_string());
     let actor = required_string(doc, "actor_kind")?;
     let authority = required_string(doc, "authority")?;
     Ok(CorrectionRecord {
@@ -827,6 +927,7 @@ pub fn correction_from_doc(doc: &Doc) -> ZResult<CorrectionRecord> {
         policy_tags: json_vec(doc, "policy_tags_json")?,
         operation: parse_enum::<CorrectionOperation>("operation", &operation)?,
         target_type: required_string(doc, "target_type")?,
+        target_match: parse_enum::<CorrectionTargetMatch>("target_match", &target_match)?,
         target_ids: json_vec(doc, "target_ids_json")?,
         target_selector: optional_string(doc, "target_selector")?,
         target_subject_key: optional_string(doc, "target_subject_key")?,

@@ -11,46 +11,58 @@ use crate::row::{
     artifact_doc, artifact_from_doc, claim_doc, claim_from_doc, correction_doc,
     correction_from_doc, dependency_trace_doc, dependency_trace_from_doc, edge_doc, edge_from_doc,
     entity_alias_doc, entity_alias_from_doc, entity_doc, entity_from_doc, episode_doc, profile_doc,
-    profile_from_doc, rule_doc, rule_from_doc, slot_doc, slot_from_doc, span_doc, span_from_doc,
-    state_record_doc, state_record_from_doc,
+    profile_from_doc, rule_doc, rule_from_doc, slot_alias_doc, slot_alias_from_doc, slot_doc,
+    slot_from_doc, span_doc, span_from_doc, state_record_doc, state_record_from_doc,
 };
 use crate::schema::{
     artifact_schema, claim_schema, correction_schema, dependency_trace_schema, edge_schema,
-    entity_alias_schema, entity_schema, episode_schema, profile_schema, slot_schema, span_schema,
-    state_record_schema, term_schema, ARTIFACTS_COLLECTION, CLAIMS_COLLECTION,
-    CORRECTIONS_COLLECTION, DEPENDENCY_TRACES_COLLECTION, EDGES_COLLECTION, ENTITIES_COLLECTION,
-    ENTITY_ALIASES_COLLECTION, EPISODES_COLLECTION, PROFILES_COLLECTION, RULES_COLLECTION,
-    SLOTS_COLLECTION, SPANS_COLLECTION, STATE_RECORDS_COLLECTION, TERMS_COLLECTION,
+    entity_alias_schema, entity_schema, episode_schema, profile_schema, slot_alias_schema,
+    slot_schema, span_schema, state_record_schema, term_schema, ARTIFACTS_COLLECTION,
+    CLAIMS_COLLECTION, CORRECTIONS_COLLECTION, DEPENDENCY_TRACES_COLLECTION, EDGES_COLLECTION,
+    ENTITIES_COLLECTION, ENTITY_ALIASES_COLLECTION, EPISODES_COLLECTION, PROFILES_COLLECTION,
+    RULES_COLLECTION, SLOTS_COLLECTION, SLOT_ALIASES_COLLECTION, SPANS_COLLECTION,
+    STATE_RECORDS_COLLECTION, TERMS_COLLECTION,
 };
-use crate::state::{AnswerSupportContract, AnswerSupportState, BiTemporalQuery};
+use crate::state::{
+    aggregate_support_state, AnswerSlotSupport, AnswerSupportContract, AnswerSupportState,
+    BiTemporalQuery,
+};
 use crate::types::{
-    canonical_slot_part, ArtifactRecord, CanonicalSlot, CanonicalSlotRecord, ClaimKind,
-    ClaimPolarity, ClaimRecord, CorrectionOperation, CorrectionRecord, DependencyTraceRecord,
-    EdgeRecord, EntityAliasRecord, EntityRecord, EpisodeRecord, MemoryId, MemoryScope,
-    MemoryStatus, ProfileRecord, ResolvedRuleApplication, RuleAction, RuleInput, RuleRecord,
-    RuleTargetMatch, SetStateRecord, SpanRecord, StateRecord, StateRecordKind, Visibility,
+    canonical_slot_part, ArtifactRecord, CanonicalSlot, CanonicalSlotBindingContext,
+    CanonicalSlotRecord, ClaimKind, ClaimPolarity, ClaimRecord, CorrectionOperation,
+    CorrectionRecord, CorrectionTargetMatch, DependencyTraceRecord, EdgeRecord, EntityAliasRecord,
+    EntityRecord, EpisodeRecord, MemoryId, MemoryScope, MemoryStatus, ProfileRecord,
+    ResolvedRuleApplication, RuleAction, RuleActivation, RuleBindingStatus, RuleInput, RuleRecord,
+    RuleResolutionOutcome, RuleResolutionStatus, RuleTargetMatch, SetStateRecord, SlotAliasInput,
+    SlotAliasRecord, SlotHistoryRecord, SlotHistoryVersion, SlotSurfaceAlias, SlotTemporalState,
+    SpanRecord, StateReadRole, StateReadSelection, StateReadView, StateRecord, StateRecordKind,
+    Visibility,
 };
 use finch_db::Collection;
 use finch_types::{CollectionOptions, Doc, Status, Value, VectorQuery, ZResult};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub(crate) mod canonical;
+mod corrections;
 mod graph;
 mod hybrid;
 mod lifecycle;
+mod mutation_journal;
 mod projection;
 mod records;
 mod rules;
 mod search;
 mod state_records;
+mod timeline;
 
 use canonical::*;
 use lifecycle::*;
 use state_records::*;
+use timeline::*;
 
 pub struct MemoryStore {
     pub path: PathBuf,
@@ -68,16 +80,107 @@ pub struct MemoryStore {
     pub state_records: Arc<Collection>,
     pub dependency_traces: Arc<Collection>,
     pub slots: Arc<Collection>,
+    pub slot_aliases: Arc<Collection>,
+    pub(crate) state_mutation_lock: Mutex<()>,
+}
+
+impl MemoryStore {
+    pub(crate) fn lock_state_mutation(&self) -> ZResult<MutexGuard<'_, ()>> {
+        self.state_mutation_lock
+            .lock()
+            .map_err(|_| Status::internal("state mutation lock poisoned"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnswerReadyStateProjection {
     pub claims: Vec<ClaimRecord>,
     pub set_states: Vec<SetStateRecord>,
+    #[serde(default)]
+    pub slot_histories: Vec<SlotHistoryRecord>,
+    pub rules: Vec<RuleRecord>,
+    #[serde(default)]
+    pub rule_outcomes: Vec<RuleResolutionOutcome>,
     pub corrections: Vec<CorrectionRecord>,
     pub entities: Vec<EntityRecord>,
     pub proof_span_ids: Vec<MemoryId>,
     pub support: AnswerSupportContract,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedAnswerSlot {
+    pub slot_id: MemoryId,
+    pub read_view: StateReadView,
+    pub support_state: AnswerSupportState,
+    pub state_kind: Option<StateRecordKind>,
+    pub subject: Option<String>,
+    pub predicate: Option<String>,
+    pub current_value: Option<String>,
+    pub members: Vec<String>,
+    pub source_claim_ids: Vec<MemoryId>,
+    pub source_span_ids: Vec<MemoryId>,
+    pub dependency_rule_ids: Vec<MemoryId>,
+    pub dependency_trigger_slot_ids: Vec<MemoryId>,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateSelectionDisposition {
+    Selected,
+    PreferredSlotFiltered,
+    CandidateFiltered,
+    NoSelectionSignal,
+    ClaimLimit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateSelectionSignals {
+    pub preferred_slot: bool,
+    pub evidence: bool,
+    pub anchored_slot: bool,
+    pub set_entity: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateSelectionTraceItem {
+    pub state_id: MemoryId,
+    pub state_kind: StateRecordKind,
+    pub slot_id: Option<MemoryId>,
+    pub subject_entity_id: Option<MemoryId>,
+    pub subject: Option<String>,
+    pub predicate: Option<String>,
+    pub score: u8,
+    pub signals: StateSelectionSignals,
+    pub disposition: StateSelectionDisposition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotHistoryTrace {
+    pub slot_id: MemoryId,
+    pub subject_entity_id: Option<MemoryId>,
+    pub subject: Option<String>,
+    pub predicate: Option<String>,
+    pub version_count: usize,
+    pub distinct_value_count: usize,
+    pub first_observed_at_ms: i64,
+    pub last_observed_at_ms: i64,
+    pub first_valid_from_ms: Option<i64>,
+    pub last_valid_from_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerReadyStateProjectionTrace {
+    pub preferred_slot_ids: Vec<MemoryId>,
+    #[serde(default)]
+    pub answer_target_slot_ids: Vec<MemoryId>,
+    pub evidence_span_ids: Vec<MemoryId>,
+    pub candidates: Vec<StateSelectionTraceItem>,
+    pub slot_histories: Vec<SlotHistoryTrace>,
+    pub projected_claim_ids: Vec<MemoryId>,
+    pub projected_set_state_ids: Vec<MemoryId>,
+    pub projected_rule_ids: Vec<MemoryId>,
 }
 
 const RULE_OUTPUT_FIELDS: &[&str] = &[
@@ -99,11 +202,14 @@ const RULE_OUTPUT_FIELDS: &[&str] = &[
     "target_subject_entity_id",
     "trigger_slot_id",
     "target_slot_id",
+    "trigger_binding_status",
+    "target_binding_status",
     "trigger_subject",
     "trigger_predicate",
     "target_subject",
     "target_predicate",
     "target_match",
+    "activation",
     "action",
     "value_template",
     "value",
@@ -112,6 +218,28 @@ const RULE_OUTPUT_FIELDS: &[&str] = &[
     "valid_from_ms",
     "valid_to_ms",
     "confidence",
+];
+
+const SLOT_ALIAS_OUTPUT_FIELDS: &[&str] = &[
+    "id",
+    "space_id",
+    "tenant_id",
+    "user_id",
+    "agent_id",
+    "project_id",
+    "thread_id",
+    "visibility",
+    "policy_tags_json",
+    "status",
+    "alias_subject_key",
+    "alias_predicate_key",
+    "alias_subject_entity_id",
+    "canonical_slot_id",
+    "source_claims_json",
+    "valid_from_ms",
+    "valid_to_ms",
+    "recorded_at_ms",
+    "superseded_at_ms",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -173,6 +301,7 @@ const CORRECTION_OUTPUT_FIELDS: &[&str] = &[
     "status",
     "operation",
     "target_type",
+    "target_match",
     "target_ids_json",
     "target_selector",
     "target_subject_key",
@@ -197,11 +326,18 @@ const DEFAULT_CORRECTION_SCAN_LIMIT: usize = 1024;
 const MAX_VECTOR_QUERY_TOPK: usize = 1024;
 const MAX_CONTAINS_FILTER_VALUES: usize = 31;
 const SPAN_VECTOR_FETCH_MULTIPLIER: usize = 8;
+const CLAIM_SLOT_VECTOR_FETCH_MULTIPLIER: usize = 8;
 
 const TERM_OUTPUT_FIELDS: &[&str] = &["term", "span_id", "tf", "doc_len"];
 
 fn expanded_span_vector_fetch_k(k: usize) -> usize {
     k.saturating_mul(SPAN_VECTOR_FETCH_MULTIPLIER)
+        .max(k)
+        .min(MAX_VECTOR_QUERY_TOPK)
+}
+
+fn expanded_claim_slot_vector_fetch_k(k: usize) -> usize {
+    k.saturating_mul(CLAIM_SLOT_VECTOR_FETCH_MULTIPLIER)
         .max(k)
         .min(MAX_VECTOR_QUERY_TOPK)
 }
@@ -395,6 +531,7 @@ const DEPENDENCY_TRACE_OUTPUT_FIELDS: &[&str] = &[
     "status",
     "rule_id",
     "trigger_claim_id",
+    "prior_trigger_claim_id",
     "derived_claim_id",
     "target_subject_key",
     "target_predicate_key",
@@ -446,7 +583,7 @@ const SLOT_OUTPUT_FIELDS: &[&str] = &[
 impl MemoryStore {
     pub fn create(path: &Path, embedding_dim: usize, options: CollectionOptions) -> ZResult<Self> {
         fs::create_dir_all(path).map_err(|e| Status::io_error(e.to_string()))?;
-        Ok(Self {
+        let store = Self {
             path: path.to_path_buf(),
             episodes: Collection::create_and_open(
                 &path.join(EPISODES_COLLECTION),
@@ -516,9 +653,17 @@ impl MemoryStore {
             slots: Collection::create_and_open(
                 &path.join(SLOTS_COLLECTION),
                 slot_schema(),
+                options.clone(),
+            )?,
+            slot_aliases: Collection::create_and_open(
+                &path.join(SLOT_ALIASES_COLLECTION),
+                slot_alias_schema(),
                 options,
             )?,
-        })
+            state_mutation_lock: Mutex::new(()),
+        };
+        store.recover_pending_state_mutation()?;
+        Ok(store)
     }
 
     pub fn open(path: &Path, options: CollectionOptions) -> ZResult<Self> {
@@ -526,6 +671,7 @@ impl MemoryStore {
         let dependency_traces_path = path.join(DEPENDENCY_TRACES_COLLECTION);
         let slots_path = path.join(SLOTS_COLLECTION);
         let entity_aliases_path = path.join(ENTITY_ALIASES_COLLECTION);
+        let slot_aliases_path = path.join(SLOT_ALIASES_COLLECTION);
         let state_records = if state_records_path.exists() {
             Collection::open(&state_records_path, options.clone())?
         } else if options.read_only {
@@ -578,7 +724,17 @@ impl MemoryStore {
                 options.clone(),
             )?
         };
-        Ok(Self {
+        let slot_aliases = if slot_aliases_path.exists() {
+            Collection::open(&slot_aliases_path, options.clone())?
+        } else if options.read_only {
+            return Err(Status::not_found(format!(
+                "memory slot alias registry collection missing at {}",
+                slot_aliases_path.display()
+            )));
+        } else {
+            Collection::create_and_open(&slot_aliases_path, slot_alias_schema(), options.clone())?
+        };
+        let store = Self {
             path: path.to_path_buf(),
             episodes: Collection::open(&path.join(EPISODES_COLLECTION), options.clone())?,
             spans: Collection::open(&path.join(SPANS_COLLECTION), options.clone())?,
@@ -594,7 +750,11 @@ impl MemoryStore {
             state_records,
             dependency_traces,
             slots,
-        })
+            slot_aliases,
+            state_mutation_lock: Mutex::new(()),
+        };
+        store.recover_pending_state_mutation()?;
+        Ok(store)
     }
 
     pub fn append_episode(&self, record: &EpisodeRecord) -> ZResult<()> {
@@ -657,11 +817,20 @@ impl MemoryStore {
     }
 
     pub fn add_correction(&self, record: &CorrectionRecord) -> ZResult<()> {
-        let registry = self.canonical_registry_for_names(
-            &record.scope,
-            record.target_subject_key.iter().map(String::as_str),
-        )?;
-        let record = canonicalize_correction(record, &registry);
+        let _mutation_guard = self.lock_state_mutation()?;
+        #[cfg(not(test))]
+        if !record.source_span_ids.is_empty() || !record.source_episode_ids.is_empty() {
+            self.validate_evidence_references(
+                &record.scope,
+                &record.source_span_ids,
+                &record.source_episode_ids,
+            )?;
+        } else if !matches!(record.actor, crate::ActorKind::User) {
+            return Err(Status::invalid_argument(
+                "non-user corrections require source evidence",
+            ));
+        }
+        let record = self.resolve_existing_correction_target(record)?;
         insert_one(
             &self.corrections,
             correction_doc(&record).map_err(json_error)?,

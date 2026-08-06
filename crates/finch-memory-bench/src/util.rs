@@ -1,7 +1,7 @@
 use super::*;
 
-pub(crate) fn scope_for_case(case: &BenchCase) -> MemoryScope {
-    MemoryScope::new(case.benchmark.clone())
+pub(crate) fn scope_for_case(_case: &BenchCase) -> MemoryScope {
+    MemoryScope::new("memory")
 }
 
 pub(crate) fn actor_kind(actor: &str) -> ActorKind {

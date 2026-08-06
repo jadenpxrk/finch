@@ -49,6 +49,17 @@ function stableId(prefix, text) {
   return `${prefix}_${stableHash(text).slice(0, 16)}`;
 }
 
+function normalizeStateSelections(selections = []) {
+  return selections.map((selection) => {
+    const slotId = selection.slotId ?? selection.slot_id;
+    if (!slotId) throw new TypeError('state selection slotId is required');
+    return {
+      slot_id: slotId,
+      view: selection.view ?? 'current',
+    };
+  });
+}
+
 class RawMemoryApi {
   constructor(store) {
     this.store = store;
@@ -209,6 +220,23 @@ class FinchMemory {
     return this.addCorrection({ ...input, operation: 'restore' });
   }
 
+  addSlotAlias(input) {
+    const payload = {
+      id: input.id ?? null,
+      scope: scope(input.scope),
+      visibility: input.visibility ?? 'private',
+      policy_tags: input.policyTags ?? [],
+      alias_subject: input.aliasSubject,
+      alias_predicate: input.aliasPredicate,
+      canonical_slot_id: input.canonicalSlotId ?? null,
+      target_claim_id: input.targetClaimId ?? null,
+      source_claim_ids: input.sourceClaimIds,
+      valid_from_ms: toMs(input.validFrom),
+      valid_to_ms: toMs(input.validTo),
+    };
+    return Promise.resolve(parse(this.store.addSlotAliasJson(JSON.stringify(payload), nowMs())));
+  }
+
   search(input) {
     const scopeJson = JSON.stringify(scope(input.scope));
     const k = input.topK ?? 10;
@@ -240,16 +268,81 @@ class FinchMemory {
       queryEmbedding: input.queryEmbedding ?? [],
       includeNeighbors: input.completeEvidence ?? true,
     });
-    return parse(this.store.buildAnswerReadyContextJson(
+    const args = [
       scopeJson,
       input.query,
       JSON.stringify(result.hits),
+    ];
+    const limits = [
       input.profileLimit ?? 10,
       input.claimLimit ?? 20,
       input.artifactLimit ?? 10,
       toMs(input.at),
       input.maxTokens,
       input.includeProvenance ?? true,
+    ];
+    const selections = normalizeStateSelections(input.stateSelections);
+    if (selections.length && input.preferredSlotIds?.length) {
+      throw new TypeError('stateSelections and preferredSlotIds are mutually exclusive');
+    }
+    let packed;
+    if (selections.length) {
+      packed = this.store.buildAnswerReadyContextForSelectionsJson(
+        ...args,
+        JSON.stringify(selections),
+        ...limits,
+      );
+    } else if (input.preferredSlotIds?.length) {
+      packed = this.store.buildAnswerReadyContextForSlotsJson(
+        ...args,
+        JSON.stringify(input.preferredSlotIds),
+        ...limits,
+      );
+    } else {
+      packed = this.store.buildAnswerReadyContextJson(...args, ...limits);
+    }
+    return parse(packed);
+  }
+
+  async projectAnswerReadyState(input) {
+    const selections = normalizeStateSelections(input.stateSelections);
+    const temporal = {
+      valid_at_ms: toMs(input.validAt),
+      transaction_at_ms: toMs(input.transactionAt),
+    };
+    return parse(this.store.projectAnswerReadyStateBitemporalForSelectionsJson(
+      input.projectionSeed,
+      JSON.stringify(scope(input.scope)),
+      input.query,
+      JSON.stringify(input.evidenceHits ?? []),
+      JSON.stringify(selections),
+      input.claimLimit ?? 256,
+      input.entityLimit ?? 256,
+      JSON.stringify(temporal),
+    ));
+  }
+
+  async validateAnswer(input) {
+    const scopeJson = JSON.stringify(scope(input.scope));
+    if (!input.context) {
+      throw new TypeError('validateAnswer requires the packed context returned by packContext');
+    }
+    return parse(this.store.validateAnswerContextJson(
+      scopeJson,
+      JSON.stringify(input.context),
+      JSON.stringify(input.emission),
+    ));
+  }
+
+  async finalizeAnswer(input) {
+    const scopeJson = JSON.stringify(scope(input.scope));
+    if (!input.context) {
+      throw new TypeError('finalizeAnswer requires the packed context returned by packContext');
+    }
+    return parse(this.store.finalizeAnswerContextJson(
+      scopeJson,
+      JSON.stringify(input.context),
+      JSON.stringify(input.emission),
     ));
   }
 

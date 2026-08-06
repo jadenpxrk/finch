@@ -290,6 +290,7 @@ pub fn add_correction(input: CorrectionInput, created_at_ms: i64) -> CorrectionR
         policy_tags: input.policy_tags,
         operation: input.operation,
         target_type: input.target_type,
+        target_match: crate::CorrectionTargetMatch::ClaimVersions,
         target_ids: input.target_ids,
         target_selector: input.target_selector,
         target_subject_key: None,

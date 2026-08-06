@@ -2,7 +2,7 @@
 
 Date: 2026-07-08
 
-## Implementation Status - 2026-07-10
+## Implementation Status - 2026-07-17
 
 The end-to-end architecture is now implemented in the real memory path:
 
@@ -10,23 +10,67 @@ The end-to-end architecture is now implemented in the real memory path:
   through before/after checkpoints.
 - `StateMutationBatch` performs provenance validation, entity/alias indexing,
   claim/rule/correction writes, bounded dependency propagation, and one
-  affected-slot projection update.
+  boundary-local affected-slot projection pass.
 - state, slot, and dependency trace records carry independent valid-time and
   transaction-time boundaries and retain superseded revisions.
 - `memory_entity_aliases` is a dedicated indexed, provenance-backed registry;
   ambiguous Unicode aliases fail closed and lookups are not capped by the old
   1,024-entity scan.
 - rules are queryable by canonical trigger and target slots; write-time and
-  read-time propagation no longer scan every rule.
+  read-time propagation no longer scan every rule. Explicit rules whose
+  endpoints are not known yet remain durable and bind after later claims or
+  evidence-backed entity aliases establish those slots.
 - structured corrections target canonical slots, start tombstone/unsupported
   validity at correction effective time, and propagate upstream deletion into
   explicit dependent invalidation.
 - answer-ready projection and public JSON/Node/Python APIs expose structured
-  support state and source claim/span IDs. Reader responses must return a
-  matching support contract; Finch does not inspect or rewrite answer text.
-- extraction uses two `gpt-4.1-mini` passes over the same visible events: a
-  primary extraction and a provenance-safe missing-record audit. Structural
-  Unicode-safe deduplication merges the results without benchmark metadata.
+  support state and source claim/span IDs. Product callers can finalize a
+  structured emission against the exact packed support surface: each claim is
+  checked against its canonical slot, scoped source span, and verbatim quote;
+  invalid claims are rejected with audit metadata, and an empty valid result
+  fails closed with a machine-readable refusal reason. This validates
+  structured claims rather than classifying answer text. The official MEME
+  reader remains unchanged on `official-unified-v1`;
+- extraction uses one capture-first `gpt-4.1-mini` pass. Explicit dependency
+  rules retain source-language endpoint mentions and provenance even when no
+  claim or canonical slot ID is available. Finch core, not a second LLM pass,
+  persists independent trigger/target binding status and rebinds rules after
+  claim, entity-alias, or slot-alias writes;
+- mutation batches project every claim start/end and correction boundary;
+  historical corrections load their actual target slots instead of relying on
+  the latest batch snapshot. Dependency rules fire only on trigger versions
+  later than the rule boundary; merely registering a rule does not fabricate a
+  change event. Derived claims use the intersection of trigger and rule
+  validity intervals;
+- state candidates are scored before answer limits are applied, dependency
+  traces remain active while their derived claims remain active, and canonical
+  slot provenance is versioned at each valid-time boundary. Preferred-slot
+  state reads and generic dependency-target reads use indexed canonical slot,
+  entity, or normalized subject fields;
+- crash recovery journals only touched primary keys and their before-images.
+  It no longer snapshots or restores an entire memory scope for each event;
+- query-state matching has a Unicode substring fallback for unsegmented
+  scripts. It does not use translated or language-specific query phrases.
+- answer-ready reads use explicit per-slot `current`, `timeline`, or `set`
+  views selected from the canonical slot catalog. Current reads no longer
+  receive history merely because a slot has multiple versions; timeline reads
+  request it explicitly. The canonical slot binder sees evidence-backed entity
+  and slot aliases, bounded temporal state, and dependency neighbors and fails
+  closed when an alias is ambiguous;
+- read-time dependency closure now fails closed when an exact dependency
+  trigger disappears or loses supported value. It suppresses stale derived
+  descendants across bounded multi-hop chains, projects unsupported target
+  state with rule provenance, and permits restoration only from later
+  independent evidence for that target slot.
+
+The remaining production scaling gap is query-time candidate indexing when a
+caller does not supply preferred canonical slot IDs. That fallback is complete
+but scans visible state before relevance scoring; it must not be described as
+the final large-tenant retrieval architecture. N71's exact extraction,
+confidence, and resolution scoring are proprietary and are not claimed here.
+The product finalization API is also deliberately separate from the fixed
+official MEME reader protocol, so its validated-emission behavior has no
+official benchmark score yet.
 
 Fixed-output multilingual A/B coverage proves that persistent replay retains an
 earlier dependency rule and derives a later state while the former isolated
@@ -43,22 +87,37 @@ No MEME labels, question IDs, gold answers, rubrics, `entity_values`,
 `evidence_session_indices`, task names, benchmark phrases, or answer values may
 shape memory behavior.
 
-## Current Best Official Baseline
+## Current Official Baselines
 
-- Overall `248/694 = 0.3573`
-- Cascade `32/164`
-- Absence `6/130`
-- Deletion `32/100`
-- Aggregation `6/100`
-- Tracking `74/100`
+Overall and lifecycle standing result:
+
+- Overall `271/694 = 0.3905`
+- Cascade `49/164`
+- Absence `13/130`
+- Deletion `48/100`
+- Aggregation `4/100`
+- Tracking `59/100`
 - Exact Recall `98/100`
-- Source: `target/bench-runs/meme-filler32k-entity-card-suppressed-artifact-20260708`
-- Export: `target/bench-runs/meme-official-filler32k-entity-card-suppressed-vector-20260708`
-- Judge: `target/bench-runs/meme-official-filler32k-entity-card-suppressed-vector-judge-20260708`
-- Summary: `target/bench-runs/meme-official-filler32k-entity-card-suppressed-vector-judge-20260708/summary.json`
+- Source: `target/bench-runs/meme-filler32k-no-evidence-targets-cache-only-20260717`
+- Export: `target/bench-runs/meme-official-filler32k-no-evidence-targets-vector-20260717`
+- Judge: `target/bench-runs/meme-official-filler32k-no-evidence-targets-vector-judge-20260717`
+- Summary: `target/bench-runs/meme-official-filler32k-no-evidence-targets-vector-judge-20260717/summary.json`
 
-Treat `237/694` as historical. Treat `235/694` entity-card-unsuppressed as
-rejected. The known regression risk in the current best is Deletion.
+Cascade-best checkpoint:
+
+- Overall `269/694 = 0.3876`
+- Cascade `51/164`
+- Absence `7/130`
+- Deletion `46/100`
+- Source: `target/bench-runs/meme-filler32k-read-time-conditional-closure-full-20260717`
+- Judge: `target/bench-runs/meme-official-filler32k-read-time-conditional-closure-vector-judge-20260717`
+
+Explicit no-evidence targets improved the prior checkpoint by two overall, six
+on Absence, and two on Deletion, while losing two each on Cascade, Aggregation,
+and Tracking. Keep both references: `271/694` is the standing overall/lifecycle
+result, while `269/694` remains the Cascade-best checkpoint. The historical
+`265/694` stale-admission run remains rejected because Cascade regressed to
+`39/164`.
 
 ## Architecture Target
 
@@ -203,6 +262,20 @@ Entity cards are production-useful, but they must not duplicate sharper state
 or displace tombstone/unsupported/current/set packets. The kept official best
 uses same-subject EntityStateCard suppression.
 
+Every explicitly selected answer-target slot must appear exactly once in the
+answer-ready support contract. A canonical slot with no current record is
+rendered as `no_evidence`, using its registry-backed subject and predicate,
+rather than disappearing and leaving historical raw text as the only visible
+signal. `no_evidence` is not interchangeable with `unsupported` or `deleted`:
+the latter require lifecycle or dependency evidence. A later direct assertion
+restores the same slot through normal validity ordering.
+
+The 2026-07-17 cache-only full-source gate confirmed this behavior on all 1,188
+vector/4096 contexts: the 49 previously omitted selected targets became 49
+explicit no-evidence packets, with no change to current, derived, unsupported,
+tombstone, set, rule, raw-evidence, or truncation counts. This is source-shape
+validation only; it is not an official score.
+
 ### 10. Reader Contract
 
 The reader prompt may state generic precedence:
@@ -216,6 +289,11 @@ Do not add deterministic answer-string validators, phrase detectors,
 query-word routers, or post-reader rewrite helpers. If answers are stale, fix
 the state surface and reader contract, not answer text after the fact.
 
+The generic reader may receive a structured support contract and return a
+machine-readable `answer` or `refuse` disposition with evidence fields. This is
+an output contract, not permission for the runner to classify phrases, repair
+answers, strip claims, or change benchmark results after generation.
+
 ## What Not To Do
 
 - Do not add benchmark hardening as a substitute for memory behavior.
@@ -224,7 +302,11 @@ the state surface and reader contract, not answer text after the fact.
 - Do not use local deterministic MEME diagnostics as performance evidence.
 - Do not inspect gold/rubrics/judge traces to design fixes.
 - Do not create phrase-based query intent routers.
-- Do not add deterministic answer helpers or answer validators.
+- Do not add semantic answer-text classifiers, phrase-based validators,
+  deterministic answer helpers, or post-reader rewrites. Product APIs may and
+  should validate structured slot IDs, evidence IDs, scope, and verbatim
+  citations; never insert that product finalizer into the fixed official MEME
+  reader/export path.
 - Do not solve MEME with task-specific adapters.
 
 ## Implementation Order For A New Chat
@@ -252,7 +334,8 @@ reader contract behavior, stop. Do not do support work instead.
 5. Add product-shaped tests for state transitions, not MEME fixtures.
 6. Run cheap artifact-only MEME shape checks before any official run.
 7. Run official MEME only after artifact shape plausibly improves the current
-   `248/694` baseline or addresses the known Deletion regression.
+   `271/694` overall/lifecycle result or `269/694` Cascade-best checkpoint, or
+   addresses a documented lifecycle gap.
 
 ## Required Product-Shaped Tests
 
@@ -276,7 +359,7 @@ Run full official MEME only when:
 - official export/model/protocol checks pass;
 - artifact-only source comparison is sane;
 - the change targets a real memory mechanism and plausibly moves the current
-  `248/694` baseline.
+  `271/694` overall/lifecycle result or `269/694` Cascade-best checkpoint.
 
 Use:
 
