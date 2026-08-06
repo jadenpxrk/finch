@@ -242,6 +242,7 @@ pub(crate) fn apply_slot_binding_response(
         resolved.insert(candidate_id.to_string(), slot_id.map(str::to_string));
     }
 
+    reject_unproven_unanchored_rule_bindings(extractor_response, binding_request, &mut resolved);
     reject_unproven_same_slot_rule_bindings(extractor_response, binding_request, &mut resolved);
 
     let mut applied = 0;
@@ -337,6 +338,55 @@ pub(crate) fn apply_slot_binding_response(
         }
     }
     Ok(applied)
+}
+
+fn reject_unproven_unanchored_rule_bindings(
+    extractor_response: &Value,
+    binding_request: &Value,
+    resolved: &mut HashMap<String, Option<String>>,
+) {
+    let candidates = binding_request["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|candidate| candidate["candidate_id"].as_str().map(|id| (id, candidate)))
+        .collect::<HashMap<_, _>>();
+    let slots = binding_request["known_slots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|slot| slot["slot_id"].as_str().map(|id| (id, slot)))
+        .collect::<HashMap<_, _>>();
+
+    for (index, rule) in extractor_response["rules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        for (side, claim_id_field) in [
+            ("trigger", "trigger_claim_id"),
+            ("target", "target_claim_id"),
+        ] {
+            if rule[claim_id_field]
+                .as_str()
+                .is_some_and(|claim_id| !claim_id.trim().is_empty())
+            {
+                continue;
+            }
+            let candidate_id = format!("rule:{index}:{side}");
+            let Some(slot_id) = resolved.get(&candidate_id).and_then(Option::as_deref) else {
+                continue;
+            };
+            let proven = candidates
+                .get(candidate_id.as_str())
+                .zip(slots.get(slot_id))
+                .is_some_and(|(candidate, slot)| slot_catalog_supports_candidate(slot, candidate));
+            if !proven {
+                resolved.insert(candidate_id, None);
+            }
+        }
+    }
 }
 
 fn reject_unproven_same_slot_rule_bindings(
