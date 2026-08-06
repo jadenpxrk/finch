@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const READER_PROMPT_VERSION: &str = "reader-v4-state-authority";
+const READER_PROMPT_VERSION: &str = "reader-v5-negative-state-authority";
 const JUDGE_PROMPT_VERSION: &str = "judge-v1";
 const RERANK_PROMPT_VERSION: &str = "rerank-v1";
 const EXTRACTOR_PROMPT_VERSION: &str = "extractor-v29-state-records";

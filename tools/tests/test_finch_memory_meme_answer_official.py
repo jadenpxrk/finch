@@ -52,8 +52,9 @@ class SupportedTargets(unittest.TestCase):
             "support_state: supported",
             prompt,
         )
-        self.assertIn("outranks older raw evidence", prompt)
-        self.assertIn("never override a listed slot's support_state", prompt)
+        self.assertIn("authoritative for each listed slot", prompt)
+        self.assertIn("may supply additional, directly stated details", prompt)
+        self.assertIn("never override a listed current value", prompt)
         self.assertIn(
             "supported with read_view current: answer from that slot's current_value", prompt
         )
@@ -120,7 +121,7 @@ class GenericContracts(unittest.TestCase):
             }
         )
         self.assertIn("Answer-target state:\n- none", empty_slots)
-        self.assertIn("When no answer-target slot is listed, answer from the context.", empty_slots)
+        self.assertIn("When no answer-target\nslot is listed, answer from the context.", empty_slots)
         self.assertIn("### Memory span_1", empty_slots)
         missing_contract = reader.build_prompt({"question": "q", "context": "c"})
         self.assertIn("Answer-target state:\n- none", missing_contract)

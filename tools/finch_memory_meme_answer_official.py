@@ -18,11 +18,9 @@ UNIFIED_ANSWER_PROMPT = """Answer the user's question based ONLY on the context 
 If the information is not in the context, say you don't have that information.
 Answer with ONLY the value. Do not explain or add context.
 
-The answer-target state listed below is the maintained state of this memory. It
-decides the current answer and outranks older raw evidence. The packed values of
-a listed slot are in its ResolvedAnswerState entry in the context. Read each
-listed slot on its own support_state; never merge the listed slots into one
-state:
+The answer-target state listed below is authoritative for each listed slot. Its
+packed values are in the matching ResolvedAnswerState entry. Read each slot on
+its own support_state; never merge the listed slots into one state:
 - supported with read_view current: answer from that slot's current_value, or
   from its members when the entry has members and no current_value.
 - supported with read_view set: answer from that slot's members.
@@ -30,9 +28,10 @@ state:
 - unsupported, deleted, or no_evidence: that slot has no current value. Say you
   don't have that information, and do not answer it from an older value, a raw
   memory span, another slot, or your own inference.
-Raw memory spans, and state for slots that are not listed, are history and
-supporting evidence only. They never override a listed slot's support_state.
-When no answer-target slot is listed, answer from the context.
+Raw memory and other state may supply additional, directly stated details for
+supported or unlisted slots. They never override a listed current value or a
+listed unsupported, deleted, or no_evidence disposition. When no answer-target
+slot is listed, answer from the context.
 
 Answer-target state:
 {support}
