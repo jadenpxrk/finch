@@ -18,6 +18,25 @@ UNIFIED_ANSWER_PROMPT = """Answer the user's question based ONLY on the context 
 If the information is not in the context, say you don't have that information.
 Answer with ONLY the value. Do not explain or add context.
 
+The answer-target state listed below is the maintained state of this memory. It
+decides the current answer and outranks older raw evidence. The packed values of
+a listed slot are in its ResolvedAnswerState entry in the context. Read each
+listed slot on its own support_state; never merge the listed slots into one
+state:
+- supported with read_view current: answer from that slot's current_value, or
+  from its members when the entry has members and no current_value.
+- supported with read_view set: answer from that slot's members.
+- supported with read_view timeline: answer from that slot's packed history.
+- unsupported, deleted, or no_evidence: that slot has no current value. Say you
+  don't have that information, and do not answer it from an older value, a raw
+  memory span, another slot, or your own inference.
+Raw memory spans, and state for slots that are not listed, are history and
+supporting evidence only. They never override a listed slot's support_state.
+When no answer-target slot is listed, answer from the context.
+
+Answer-target state:
+{support}
+
 Context:
 {context}
 
@@ -40,10 +59,7 @@ def main() -> int:
         return 2
 
     request = json.load(sys.stdin)
-    prompt = UNIFIED_ANSWER_PROMPT.format(
-        context=request.get("context", ""),
-        question=request.get("question", ""),
-    )
+    prompt = build_prompt(request)
     raw = chat_completion(key, args.model, prompt)
     answer = raw["choices"][0]["message"]["content"].strip()
     print(json.dumps({
@@ -56,6 +72,31 @@ def main() -> int:
         "_meme_answer_protocol": MEME_ANSWER_PROTOCOL,
     }, ensure_ascii=False))
     return 0
+
+
+def build_prompt(request: dict[str, Any]) -> str:
+    return UNIFIED_ANSWER_PROMPT.format(
+        support=render_support_contract(request.get("support_contract")),
+        context=request.get("context", ""),
+        question=request.get("question", ""),
+    )
+
+
+def render_support_contract(contract: Any) -> str:
+    """Render the packed per-slot answer-target states verbatim, no aggregate."""
+    slots = contract.get("slots") if isinstance(contract, dict) else None
+    lines = [
+        "- slot_id: {}; slot: {} / {}; read_view: {}; support_state: {}".format(
+            slot.get("slot_id", ""),
+            slot.get("subject") or "",
+            slot.get("predicate") or "",
+            slot.get("view", ""),
+            slot.get("state", ""),
+        )
+        for slot in slots or []
+        if isinstance(slot, dict)
+    ]
+    return "\n".join(lines) if lines else "- none"
 
 
 def chat_completion(key: str, model: str, prompt: str) -> dict[str, Any]:
