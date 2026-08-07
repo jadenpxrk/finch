@@ -52,7 +52,7 @@ pub enum MemoryStatus {
     Redacted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CanonicalSlot {
     pub subject_key: String,
     pub predicate_key: String,

@@ -521,7 +521,7 @@ fn compact_slot_part(value: &str) -> String {
         .collect()
 }
 
-fn slot_catalog_supports_candidate(slot: &Value, candidate: &Value) -> bool {
+pub(crate) fn slot_catalog_supports_candidate(slot: &Value, candidate: &Value) -> bool {
     let Some((subject, predicate)) = candidate_slot_parts(candidate) else {
         return false;
     };

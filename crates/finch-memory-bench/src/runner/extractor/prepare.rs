@@ -36,8 +36,14 @@ pub(crate) fn prepare_extractor(
         Some(command),
         "extractor cache miss; pass --extractor-command to fill cache",
     )?;
+    let primary_response = response.clone();
     if let Some(repair) = prepare_lifecycle_repair(store, case, config, &response)? {
         merge_lifecycle_repair_response(&mut response, &repair)?;
+        cache_hit &= repair.cache_hit;
+        latency_ms += repair.latency_ms;
+    }
+    if let Some(repair) = prepare_dependency_rule_repair(store, case, config, &primary_response)? {
+        merge_dependency_rule_repair_response(&mut response, &repair)?;
         cache_hit &= repair.cache_hit;
         latency_ms += repair.latency_ms;
     }
@@ -83,10 +89,12 @@ pub(crate) fn prepare_extractor(
                     "slot binder cache miss; pass --extractor-command to fill cache",
                 )?;
             apply_slot_binding_response(&mut response, &binding_request, &binding_response)?;
+            drop_dependency_rule_repair_unproven_bindings(&mut response, &binding_request);
             cache_hit &= binding_cache_hit;
             latency_ms += binding_latency_ms;
         }
     }
+    drop_dependency_rule_repair_self_loops(&mut response);
     Ok(Some(PreparedExtractor {
         response,
         cache_hit,

@@ -379,6 +379,93 @@ fn direct_rule_endpoint_bindings_outrank_a_reused_claim_anchor() {
 }
 
 #[test]
+fn dependency_rule_repair_drops_only_its_post_binding_self_loops() {
+    let mut response = json!({
+        "rules": [
+            {
+                "id": "primary_rule",
+                "trigger_slot_id": "slot_shared",
+                "target_slot_id": "slot_shared",
+                "trigger_subject": "servicio",
+                "trigger_predicate": "estado",
+                "target_subject": "servicio",
+                "target_predicate": "estado"
+            },
+            {
+                "id": "dependency_repair_01_same_slot",
+                "trigger_slot_id": "slot_shared",
+                "target_slot_id": "slot_shared",
+                "trigger_subject": "서비스",
+                "trigger_predicate": "상태",
+                "target_subject": "service",
+                "target_predicate": "status"
+            },
+            {
+                "id": "dependency_repair_02_distinct",
+                "trigger_slot_id": "slot_source",
+                "target_slot_id": "slot_target",
+                "trigger_subject": "배포",
+                "trigger_predicate": "지역",
+                "target_subject": "도구",
+                "target_predicate": "구성"
+            }
+        ]
+    });
+
+    assert_eq!(drop_dependency_rule_repair_self_loops(&mut response), 1);
+    assert_eq!(response["rules"].as_array().unwrap().len(), 2);
+    assert_eq!(response["rules"][0]["id"], "primary_rule");
+    assert_eq!(response["rules"][1]["id"], "dependency_repair_02_distinct");
+}
+
+#[test]
+fn dependency_rule_repair_drops_only_unproven_slot_bindings() {
+    let mut response = json!({
+        "rules": [
+            {
+                "id": "primary_rule",
+                "trigger_slot_id": "slot_unrelated",
+                "target_slot_id": "slot_unrelated"
+            },
+            {
+                "id": "dependency_repair_proven",
+                "trigger_slot_id": "slot_region",
+                "target_slot_id": "slot_config"
+            },
+            {
+                "id": "dependency_repair_unproven",
+                "trigger_slot_id": "slot_region",
+                "target_slot_id": "slot_unrelated"
+            }
+        ]
+    });
+    let request = json!({
+        "candidates": [
+            {"candidate_id":"rule:0:trigger","subject":"ignored","predicate":"ignored"},
+            {"candidate_id":"rule:0:target","subject":"ignored","predicate":"ignored"},
+            {"candidate_id":"rule:1:trigger","subject":"배포","predicate":"지역"},
+            {"candidate_id":"rule:1:target","subject":"도구","predicate":"설정"},
+            {"candidate_id":"rule:2:trigger","subject":"배포","predicate":"지역"},
+            {"candidate_id":"rule:2:target","subject":"도구","predicate":"설정"}
+        ],
+        "known_slots": [
+            {"slot_id":"slot_region","subject":"배포","predicate":"지역","entity_aliases":[],"slot_aliases":[]},
+            {"slot_id":"slot_config","subject":"도구","predicate":"설정","entity_aliases":[],"slot_aliases":[]},
+            {"slot_id":"slot_unrelated","subject":"계정","predicate":"상태","entity_aliases":[],"slot_aliases":[]}
+        ]
+    });
+
+    assert_eq!(
+        drop_dependency_rule_repair_unproven_bindings(&mut response, &request),
+        1
+    );
+    let rules = response["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0]["id"], "primary_rule");
+    assert_eq!(rules[1]["id"], "dependency_repair_proven");
+}
+
+#[test]
 fn unanchored_rule_bindings_require_canonical_surface_or_alias_evidence() {
     let mut response = json!({
         "claims": [],
@@ -2171,7 +2258,7 @@ json.dump(response, sys.stdout, ensure_ascii=False)
     )
     .unwrap();
     let command = format!("python3 {}", script.display());
-    let config = lifecycle_repair_config(&root, Some(command.clone()), false, Some(command));
+    let config = lifecycle_repair_config(&root, Some(command.clone()), true, Some(command));
     let embeddings = EmbeddingLookup::load(&config).unwrap();
     seed_waiting_on_change_rule(&store, &embeddings);
     let case = lifecycle_repair_update_case();
@@ -2217,18 +2304,9 @@ json.dump(response, sys.stdout, ensure_ascii=False)
         repair_request["events"][0]["event_id"],
         "evento_no_cubierto"
     );
-    let binding_request = cached
-        .iter()
-        .find(|(name, _)| name.starts_with(SLOT_BINDER_PROMPT_VERSION))
-        .map(|(_, cached)| cached["request"].clone())
-        .expect("slot binding runs after the repair merge");
     assert!(
-        binding_request["candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|candidate| candidate["predicate"] == "estado de salud"),
-        "repair claims must reach slot binding: {binding_request}"
+        merged_claims[1]["slot_id"].is_string(),
+        "the repaired claim keeps its catalog-proven slot binding"
     );
 
     let rows = apply_prepared_extractor(&store, &case, &ingest, prepared).unwrap();
@@ -2295,5 +2373,278 @@ fn lifecycle_repair_cache_only_run_reports_a_precise_cache_miss() {
         err.to_string().contains("lifecycle repair cache miss"),
         "unexpected error: {err}"
     );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn dependency_rule_repair_only_reviews_rule_uncovered_grounded_endpoints() {
+    let root = temp_dir("dependency_rule_repair_request");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let case = lifecycle_repair_case(
+        0,
+        20,
+        vec![
+            lifecycle_repair_event(
+                "evento_dependencia",
+                "user",
+                "배포 지역이 바뀌면 도구 설정을 다시 확인해야 합니다.",
+                10,
+            ),
+            lifecycle_repair_event(
+                "evento_con_regla",
+                "user",
+                "El calendario depende del turno.",
+                20,
+            ),
+        ],
+    );
+    let primary = json!({
+        "claims": [
+            {"id":"region","subject":"배포","predicate":"지역","object_value":"동부","activation":"active","source_event_ids":["evento_dependencia"]},
+            {"id":"configuracion","subject":"도구","predicate":"설정","object_value":"안정","activation":"active","source_event_ids":["evento_dependencia"]}
+        ],
+        "rules": [{
+            "trigger_subject":"turno","trigger_predicate":"valor",
+            "target_subject":"calendario","target_predicate":"valor",
+            "activation":"on_change","action":"mark_unsupported",
+            "value_template":null,"value":null,"source_event_ids":["evento_con_regla"]
+        }],
+        "corrections": []
+    });
+
+    let request = dependency_rule_repair_request(&store, &case, &primary)
+        .unwrap()
+        .expect("two known claim endpoints and uncovered evidence request rule repair");
+
+    assert_eq!(request["phase"], "repair_dependency_rules");
+    assert_eq!(request["events"].as_array().unwrap().len(), 1);
+    assert_eq!(request["events"][0]["event_id"], "evento_dependencia");
+    assert_eq!(request["extracted_claims"].as_array().unwrap().len(), 2);
+    let serialized = request.to_string();
+    for forbidden in [
+        "secret_case_id",
+        "secret_task_type",
+        "secret_question_text",
+        "secret_answer_text",
+        "secret_gold_event",
+        "secret_metadata",
+        "entity_values",
+        "evidence_session_indices",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "request leaked {forbidden}"
+        );
+    }
+
+    let mut covered = primary.clone();
+    covered["rules"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"source_event_ids":["evento_dependencia"]}));
+    assert!(dependency_rule_repair_request(&store, &case, &covered)
+        .unwrap()
+        .is_none());
+    let disabled = lifecycle_repair_config(&root, None, false, Some("exit 9".to_string()));
+    assert!(
+        prepare_dependency_rule_repair(&store, &case, &disabled, &primary)
+            .unwrap()
+            .is_none()
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn dependency_rule_repair_merges_only_known_exact_slot_rules() {
+    let repair = PreparedDependencyRuleRepair {
+        request: json!({
+            "events": [{"event_id":"evento_dependencia"}],
+            "extracted_claims": [
+                {"claim_id":"region"},
+                {"claim_id":"configuracion"}
+            ],
+            "known_slots": [{"slot_id":"slot_existente"}]
+        }),
+        response: json!({
+            "rules": [
+                {
+                    "id":"dependencia",
+                    "trigger_claim_id":"region","trigger_slot_id":"slot_existente",
+                    "trigger_subject":"배포","trigger_predicate":"지역",
+                    "target_claim_id":"configuracion","target_slot_id":null,
+                    "target_subject":"도구","target_predicate":"설정",
+                    "target_match":"exact_slot","activation":"continuous_projection",
+                    "action":"mark_unsupported","value_template":"{value}","value":"inventado",
+                    "source_event_ids":["evento_dependencia","evento_desconocido"],
+                    "valid_from_ms":10,"confidence":1.0
+                },
+                {
+                    "id":"sin_destino",
+                    "trigger_claim_id":"region","trigger_slot_id":null,
+                    "trigger_subject":"배포","trigger_predicate":"지역",
+                    "target_claim_id":"desconocido","target_slot_id":null,
+                    "target_subject":"도구","target_predicate":"otro",
+                    "target_match":"exact_slot","activation":"on_change",
+                    "action":"mark_unsupported","value_template":null,"value":null,
+                    "source_event_ids":["evento_dependencia"],
+                    "valid_from_ms":10,"confidence":1.0
+                }
+            ]
+        }),
+        cache_hit: false,
+        latency_ms: 0,
+        request_hash: 0x1234,
+    };
+    let mut primary = json!({"claims":[],"rules":[],"corrections":[]});
+
+    assert_eq!(
+        merge_dependency_rule_repair_response(&mut primary, &repair).unwrap(),
+        1
+    );
+    let rule = &primary["rules"][0];
+    assert!(rule["id"]
+        .as_str()
+        .unwrap()
+        .starts_with("dependency_repair_"));
+    assert_eq!(rule["trigger_claim_id"], "region");
+    assert!(rule["trigger_slot_id"].is_null());
+    assert_eq!(rule["target_claim_id"], "configuracion");
+    assert_eq!(rule["target_match"], "exact_slot");
+    assert_eq!(rule["activation"], "on_change");
+    assert_eq!(rule["action"], "mark_unsupported");
+    assert!(rule["value_template"].is_null());
+    assert!(rule["value"].is_null());
+    assert_eq!(rule["source_event_ids"], json!(["evento_dependencia"]));
+}
+
+#[test]
+fn dependency_rule_repair_rejects_cross_event_endpoints_and_semantic_self_loops() {
+    let request = json!({
+        "events": [
+            {"event_id":"evento_a","text":"가시적인 규칙 증거"},
+            {"event_id":"evento_b","text":"다른 기록"}
+        ],
+        "extracted_claims": [
+            {"claim_id":"origen","subject":"배포","predicate":"지역","object_value":"동부","source_event_ids":["evento_a"]},
+            {"claim_id":"destino_ajeno","subject":"도구","predicate":"설정","object_value":"안정","source_event_ids":["evento_b"]},
+            {"claim_id":"mismo_otro_id","subject":"배포","predicate":"지역","object_value":"서부","source_event_ids":["evento_a"]}
+        ],
+        "known_slots": []
+    });
+    let rule = |target_claim_id: &str| {
+        json!({
+            "trigger_claim_id":"origen","trigger_slot_id":null,
+            "trigger_subject":"배포","trigger_predicate":"지역",
+            "target_claim_id":target_claim_id,"target_slot_id":null,
+            "target_subject":"도구","target_predicate":"설정",
+            "target_match":"exact_slot","activation":"on_change",
+            "action":"mark_unsupported","value_template":null,"value":null,
+            "source_event_ids":["evento_a"],"valid_from_ms":10,"confidence":1.0
+        })
+    };
+    let response = json!({"rules":[rule("destino_ajeno"),rule("mismo_otro_id")]});
+
+    let verification = dependency_rule_repair_verification_request(&request, &response).unwrap();
+
+    assert!(verification["candidates"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn dependency_rule_repair_persists_and_applies_an_explicit_multilingual_rule() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("dependency_rule_repair_end_to_end");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let script = root.join("extractor.py");
+    fs::write(
+        &script,
+        r#"import json
+import sys
+
+request = json.load(sys.stdin)
+phase = request.get("phase")
+event_ids = {event["event_id"] for event in request.get("events", [])}
+if phase == "extract_records":
+    if "evento_dependencia" in event_ids:
+        claims = [
+            {"id":"region","text":"배포 지역은 동부입니다.","activation":"active","subject":"배포","predicate":"지역","object_value":"동부","claim_kind":"fact","polarity":"affirmative","derived":False,"source_event_ids":["evento_dependencia"],"valid_from_ms":10,"valid_to_ms":None,"confidence":1.0},
+            {"id":"configuracion","text":"도구 설정은 안정 상태입니다.","activation":"active","subject":"도구","predicate":"설정","object_value":"안정","claim_kind":"fact","polarity":"affirmative","derived":False,"source_event_ids":["evento_dependencia"],"valid_from_ms":10,"valid_to_ms":None,"confidence":1.0}
+        ]
+    else:
+        claims = [
+            {"id":"region_nueva","text":"배포 지역은 서부로 바뀌었습니다.","activation":"active","subject":"배포","predicate":"지역","object_value":"서부","claim_kind":"fact","polarity":"affirmative","derived":False,"source_event_ids":["evento_cambio"],"valid_from_ms":20,"valid_to_ms":None,"confidence":1.0},
+            {"id":"estado_equipo","text":"El equipo sigue activo.","activation":"active","subject":"equipo","predicate":"estado","object_value":"activo","claim_kind":"fact","polarity":"affirmative","derived":False,"source_event_ids":["evento_estado"],"valid_from_ms":20,"valid_to_ms":None,"confidence":1.0}
+        ]
+    response = {"claims":claims,"rules":[],"corrections":[]}
+elif phase == "repair_dependency_rules":
+    if "evento_dependencia" in event_ids:
+        response = {"rules":[{
+            "id":"regla_configuracion","trigger_claim_id":"region","trigger_slot_id":None,
+            "trigger_subject":"배포","trigger_predicate":"지역",
+            "target_claim_id":"configuracion","target_slot_id":None,
+            "target_subject":"도구","target_predicate":"설정","target_match":"exact_slot",
+            "activation":"on_change","action":"mark_unsupported","value_template":None,"value":None,
+            "source_event_ids":["evento_dependencia"],"valid_from_ms":10,"confidence":1.0
+        }]}
+    else:
+        response = {"rules":[]}
+elif phase == "verify_dependency_rule_repair":
+    response = {"decisions":[{"candidate_id":c["candidate_id"],"accepted":True} for c in request["candidates"]]}
+else:
+    raise SystemExit(9)
+json.dump(response, sys.stdout, ensure_ascii=False)
+"#,
+    )
+    .unwrap();
+    let command = format!("python3 {}", script.display());
+    let config = lifecycle_repair_config(&root, Some(command.clone()), true, Some(command));
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+
+    let initial = lifecycle_repair_case(
+        0,
+        10,
+        vec![lifecycle_repair_event(
+            "evento_dependencia",
+            "user",
+            "배포 지역이 바뀌면 도구 설정을 다시 확인해야 합니다. 현재 지역은 동부이고 설정은 안정 상태입니다.",
+            10,
+        )],
+    );
+    let initial_ingest = ingest_case(&store, &initial, &embeddings).unwrap();
+    let initial_prepared = prepare_extractor(&store, &initial, &config)
+        .unwrap()
+        .unwrap();
+    let initial_rows =
+        apply_prepared_extractor(&store, &initial, &initial_ingest, initial_prepared).unwrap();
+    assert!(initial_rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "rule"));
+
+    let update = lifecycle_repair_case(
+        1,
+        20,
+        vec![
+            lifecycle_repair_event(
+                "evento_cambio",
+                "user",
+                "배포 지역은 서부로 바뀌었습니다.",
+                20,
+            ),
+            lifecycle_repair_event("evento_estado", "user", "El equipo sigue activo.", 20),
+        ],
+    );
+    let update_ingest = ingest_case(&store, &update, &embeddings).unwrap();
+    let update_prepared = prepare_extractor(&store, &update, &config)
+        .unwrap()
+        .unwrap();
+    apply_prepared_extractor(&store, &update, &update_ingest, update_prepared).unwrap();
+
+    let states = store
+        .scan_state_records(&scope_for_case(&update), 64, Some(20))
+        .unwrap();
+    assert!(states.iter().any(|record| {
+        record.state_kind == StateRecordKind::Unsupported
+            && record.subject.as_deref() == Some("도구")
+            && record.predicate.as_deref() == Some("설정")
+    }));
     let _ = fs::remove_dir_all(root);
 }

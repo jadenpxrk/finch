@@ -1,12 +1,15 @@
 use super::*;
 use crate::runner::{
     apply_extractor, apply_prepared_extractor, apply_prepared_extractor_with_embeddings,
-    apply_slot_binding_response, canonical_slot_part, extractor_request,
-    identity_extractor_request, ingest_case, lifecycle_repair_request, local_task_type,
+    apply_slot_binding_response, canonical_slot_part, dependency_rule_repair_request,
+    dependency_rule_repair_verification_request, drop_dependency_rule_repair_self_loops,
+    drop_dependency_rule_repair_unproven_bindings, extractor_request, identity_extractor_request,
+    ingest_case, lifecycle_repair_request, local_task_type, merge_dependency_rule_repair_response,
     merge_lifecycle_repair_response, normalize_extractor_local_rule_slots,
-    partition_state_selections, prepare_extractor, rerank_request, retain_durable_rule_bindings,
-    run_bench_case_output, select_state_slots, slot_binding_request, uncovered_visible_user_events,
-    validate_write_policy, waiting_trigger_slots, PreparedExtractor, PreparedLifecycleRepair,
+    partition_state_selections, prepare_dependency_rule_repair, prepare_extractor, rerank_request,
+    retain_durable_rule_bindings, run_bench_case_output, select_state_slots, slot_binding_request,
+    uncovered_visible_user_events, validate_write_policy, waiting_trigger_slots,
+    PreparedDependencyRuleRepair, PreparedExtractor, PreparedLifecycleRepair,
 };
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};

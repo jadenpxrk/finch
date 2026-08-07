@@ -2,6 +2,7 @@ use super::*;
 
 mod apply;
 mod bindings;
+mod dependency_repair;
 mod parse;
 mod prepare;
 mod repair;
@@ -10,6 +11,7 @@ mod repair;
 pub(crate) use apply::apply_prepared_extractor;
 pub(crate) use apply::apply_prepared_extractor_with_embeddings;
 pub(crate) use bindings::*;
+pub(crate) use dependency_repair::*;
 pub(crate) use parse::*;
 pub(crate) use prepare::*;
 pub(crate) use repair::*;

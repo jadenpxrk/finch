@@ -986,6 +986,92 @@ fn memory_store_resolver_supports_two_hop_derivation() {
 }
 
 #[test]
+fn memory_store_resolver_orders_branching_dependency_applications() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("rule_branch_order");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+
+    for (id, trigger_subject, target_subject) in [
+        ("rule_source_alpha", "source", "alpha"),
+        ("rule_source_beta", "source", "beta"),
+        ("rule_alpha_leaf", "alpha", "alpha_leaf"),
+        ("rule_beta_leaf", "beta", "beta_leaf"),
+    ] {
+        store
+            .add_rule(RuleInput {
+                id: Some(id.to_string()),
+                scope: scope(),
+                status: MemoryStatus::Active,
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                trigger_subject_key: trigger_subject.to_string(),
+                trigger_predicate_key: "status".to_string(),
+                target_subject_key: target_subject.to_string(),
+                target_predicate_key: "status".to_string(),
+                trigger_slot_id: None,
+                target_slot_id: None,
+                trigger_subject: Some(trigger_subject.to_string()),
+                trigger_predicate: Some("status".to_string()),
+                target_subject: Some(target_subject.to_string()),
+                target_predicate: Some("status".to_string()),
+                target_match: RuleTargetMatch::ExactSlot,
+                activation: RuleActivation::ContinuousProjection,
+                action: RuleAction::DeriveValue,
+                value_template: Some("{value}".to_string()),
+                value: None,
+                source_span_ids: vec![format!("span_{id}")],
+                source_episode_ids: vec![format!("episode_{id}")],
+                valid_from_ms: Some(0),
+                valid_to_ms: None,
+                confidence: Some(1.0),
+            })
+            .unwrap();
+    }
+
+    let changed = make_claim(
+        &scope(),
+        "claim_source_status",
+        "source",
+        "status",
+        Some("green"),
+        10,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    let applications = store
+        .resolve_rules_for_changed_claims(
+            "case-branch-order",
+            &[changed],
+            &HashSet::from(["claim_source_status".to_string()]),
+            3,
+        )
+        .unwrap();
+
+    assert_eq!(
+        applications
+            .iter()
+            .map(|application| application.rule_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "rule_source_alpha",
+            "rule_source_beta",
+            "rule_alpha_leaf",
+            "rule_beta_leaf",
+        ]
+    );
+    assert_eq!(
+        applications[2].parent_trace_ids,
+        vec![applications[0].trace_id.clone()]
+    );
+    assert_eq!(
+        applications[3].parent_trace_ids,
+        vec![applications[1].trace_id.clone()]
+    );
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
 fn memory_store_rules_for_trigger_slot_and_scope_time_filtering() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("rule_trigger_slot_scope_time");

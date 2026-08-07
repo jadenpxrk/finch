@@ -494,7 +494,7 @@ fn primary_record_identities(primary_response: &Value) -> HashSet<String> {
         .collect()
 }
 
-fn namespaced_repair_id(
+pub(super) fn namespaced_repair_id(
     namespace: &str,
     index: usize,
     external_id: Option<&str>,
@@ -523,7 +523,7 @@ fn retain_known_slot_reference(record: &mut Value, field: &str, known_slot_ids: 
     }
 }
 
-fn retain_repair_source_event_ids(record: &mut Value, repair_event_ids: &HashSet<&str>) {
+pub(super) fn retain_repair_source_event_ids(record: &mut Value, repair_event_ids: &HashSet<&str>) {
     let source_event_ids = record["source_event_ids"]
         .as_array()
         .into_iter()
@@ -535,7 +535,11 @@ fn retain_repair_source_event_ids(record: &mut Value, repair_event_ids: &HashSet
     record["source_event_ids"] = Value::Array(source_event_ids);
 }
 
-fn extend_response_records(primary_response: &mut Value, field: &str, records: Vec<Value>) {
+pub(super) fn extend_response_records(
+    primary_response: &mut Value,
+    field: &str,
+    records: Vec<Value>,
+) {
     if records.is_empty() {
         return;
     }

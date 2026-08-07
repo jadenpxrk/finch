@@ -25,6 +25,10 @@ const EXTRACTOR_PROMPT_VERSION: &str = "extractor-v29-state-records";
 const LIFECYCLE_REPAIR_PROMPT_VERSION: &str = "lifecycle-repair-v1-uncovered-triggers";
 const LIFECYCLE_REPAIR_VERIFIER_PROMPT_VERSION: &str =
     "lifecycle-repair-verifier-v1-exact-slot-grounding";
+const DEPENDENCY_RULE_REPAIR_PROMPT_VERSION: &str =
+    "dependency-rule-repair-v1-rule-uncovered-evidence";
+const DEPENDENCY_RULE_REPAIR_VERIFIER_PROMPT_VERSION: &str =
+    "dependency-rule-repair-verifier-v1-explicit-grounding";
 const IDENTITY_EXTRACTOR_PROMPT_VERSION: &str = "identity-extractor-v1-evidence-aliases";
 const SLOT_BINDER_PROMPT_VERSION: &str = "slot-binder-v2-identity-context";
 const STATE_SELECTOR_PROMPT_VERSION: &str = "state-selector-v4-output-role";

@@ -692,7 +692,7 @@ impl MemoryStore {
                 }
             }
 
-            let mut by_target = std::collections::HashMap::<CanonicalSlot, Vec<&RuleRecord>>::new();
+            let mut by_target = BTreeMap::<CanonicalSlot, Vec<&RuleRecord>>::new();
             for rule in &rules {
                 by_target
                     .entry(CanonicalSlot {
@@ -795,7 +795,7 @@ impl MemoryStore {
                     continue;
                 }
 
-                let mut target_slots_for_unsupported = HashSet::new();
+                let mut target_slots_for_unsupported = BTreeSet::new();
                 let trigger_change_at = trigger.valid_from_ms.unwrap_or(trigger.observed_at_ms);
 
                 for claim in &target_claims {

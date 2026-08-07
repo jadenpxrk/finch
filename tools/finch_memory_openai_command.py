@@ -69,6 +69,10 @@ def main() -> int:
             parsed["_lifecycle_repair_passes"] = 1
         elif request.get("phase") == "verify_lifecycle_repair":
             parsed["_lifecycle_repair_verifier_passes"] = 1
+        elif request.get("phase") == "repair_dependency_rules":
+            parsed["_dependency_rule_repair_passes"] = 1
+        elif request.get("phase") == "verify_dependency_rule_repair":
+            parsed["_dependency_rule_repair_verifier_passes"] = 1
         else:
             parsed["_extractor_passes"] = 1
     print(json.dumps(parsed, ensure_ascii=False))
@@ -255,6 +259,31 @@ def system_prompt(purpose: str, request: dict | None = None) -> str:
                 "Evaluate every candidate independently across languages and scripts. "
                 "Return one decision for every supplied candidate and only JSON matching the schema."
             )
+        if request.get("phase") == "repair_dependency_rules":
+            return (
+                "Recover explicit dependency rules omitted by a prior joint extraction pass. "
+                "Use only the supplied visible events, extracted claims, and canonical slots. "
+                "Emit a rule only when an event explicitly states that one supplied state slot controls, determines, invalidates, or requires reassessment of another supplied state slot. "
+                "Reference each endpoint by an exact supplied claim_id or slot_id. "
+                "Use exact_slot target matching only. "
+                "Use derive_value only when the event explicitly specifies how to derive the target value; otherwise use on_change mark_unsupported. "
+                "Do not infer hidden dependencies, causal relationships, aliases, or world knowledge. "
+                "Do not repeat an existing rule. "
+                "Ground every rule in the event_id that explicitly states it. "
+                "Return an empty rules array when no explicit dependency is present. "
+                "Return only JSON matching the schema."
+            )
+        if request.get("phase") == "verify_dependency_rule_repair":
+            return (
+                "Verify proposed dependency rules against their visible evidence and supplied endpoint records. "
+                "Accept only when the evidence explicitly states the proposed directional dependency between the exact trigger and target attributes. "
+                "For derive_value, also require explicit support for the proposed fixed value or value transfer. "
+                "For mark_unsupported, require explicit support that a trigger change makes the target require reassessment or lose support. "
+                "Reject topical association, temporal co-occurrence, inferred causality, reversed direction, or related but different attributes. "
+                "Do not repair candidates, translate values, or use world knowledge. "
+                "Evaluate every candidate independently across languages and scripts. "
+                "Return one decision for every supplied candidate and only JSON matching the schema."
+            )
         if request.get("phase") == "extract_identity_records":
             return (
                 "Extract durable entity identity and explicit slot aliases from visible events only. "
@@ -404,6 +433,32 @@ def user_prompt(purpose: str, request: dict) -> str:
                         "For each candidate_id, set accepted=true only when its evidence_events explicitly "
                         "change the exact waiting_slot attribute represented by the proposed record. "
                         "A shared subject or related topic is insufficient."
+                    ),
+                ]
+            )
+        if request.get("phase") == "repair_dependency_rules":
+            return "\n\n".join(
+                [
+                    "Events:\n" + "\n\n---\n\n".join(rendered_events(request)),
+                    "Claims extracted from these events:\n"
+                    + json.dumps(request.get("extracted_claims", []), ensure_ascii=False),
+                    "Existing canonical slots:\n"
+                    + json.dumps(request.get("known_slots", []), ensure_ascii=False),
+                    "Rules already extracted:\n"
+                    + json.dumps(request.get("existing_rules", []), ensure_ascii=False),
+                    (
+                        "Return only additional explicit dependency rules. Each endpoint must copy an exact claim_id or slot_id from the supplied catalogs. "
+                        "Use an empty array when the events do not explicitly state a new dependency."
+                    ),
+                ]
+            )
+        if request.get("phase") == "verify_dependency_rule_repair":
+            return "\n\n".join(
+                [
+                    "Dependency rule candidates:\n"
+                    + json.dumps(request.get("candidates", []), ensure_ascii=False),
+                    (
+                        "For each candidate_id, set accepted=true only when its evidence_events explicitly support the exact directional rule and action between the supplied endpoints."
                     ),
                 ]
             )
@@ -565,6 +620,10 @@ def schema_for(purpose: str, request: dict | None = None) -> dict:
             return lifecycle_repair_schema()
         if (request or {}).get("phase") == "verify_lifecycle_repair":
             return lifecycle_repair_verifier_schema()
+        if (request or {}).get("phase") == "repair_dependency_rules":
+            return dependency_rule_repair_schema()
+        if (request or {}).get("phase") == "verify_dependency_rule_repair":
+            return dependency_rule_repair_verifier_schema()
         return extractor_schema()
     return judge_schema()
 
@@ -919,6 +978,71 @@ def lifecycle_repair_verifier_schema() -> dict:
         },
         "required": ["decisions"],
     }
+
+
+def dependency_rule_repair_schema() -> dict:
+    rule = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": ["string", "null"]},
+            "trigger_claim_id": {"type": ["string", "null"]},
+            "trigger_slot_id": {"type": ["string", "null"]},
+            "trigger_subject": {"type": "string"},
+            "trigger_predicate": {"type": "string"},
+            "target_claim_id": {"type": ["string", "null"]},
+            "target_slot_id": {"type": ["string", "null"]},
+            "target_subject": {"type": "string"},
+            "target_predicate": {"type": "string"},
+            "target_match": {"type": "string", "enum": ["exact_slot"]},
+            "activation": {
+                "type": "string",
+                "enum": ["continuous_projection", "on_change"],
+            },
+            "action": {
+                "type": "string",
+                "enum": ["derive_value", "mark_unsupported"],
+            },
+            "value_template": {"type": ["string", "null"]},
+            "value": {"type": ["string", "null"]},
+            "source_event_ids": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string"},
+            },
+            "valid_from_ms": {"type": ["integer", "null"]},
+            "confidence": {"type": ["number", "null"]},
+        },
+        "required": [
+            "id",
+            "trigger_claim_id",
+            "trigger_slot_id",
+            "trigger_subject",
+            "trigger_predicate",
+            "target_claim_id",
+            "target_slot_id",
+            "target_subject",
+            "target_predicate",
+            "target_match",
+            "activation",
+            "action",
+            "value_template",
+            "value",
+            "source_event_ids",
+            "valid_from_ms",
+            "confidence",
+        ],
+    }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {"rules": {"type": "array", "items": rule}},
+        "required": ["rules"],
+    }
+
+
+def dependency_rule_repair_verifier_schema() -> dict:
+    return lifecycle_repair_verifier_schema()
 
 
 def identity_extractor_schema() -> dict:
