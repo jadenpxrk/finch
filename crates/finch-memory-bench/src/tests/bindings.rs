@@ -859,6 +859,201 @@ fn extractor_drops_claims_and_rules_without_source_events() {
 }
 
 #[test]
+fn assistant_only_extractions_do_not_mutate_shared_state() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("assistant_only_shared_state");
+    let store_dir = root.join("store");
+    let config = BenchmarkRunConfig {
+        benchmark: BenchmarkKind::Memora,
+        input_path: root.join("unused"),
+        work_dir: root.join("work"),
+        output_path: root.join("unused.jsonl"),
+        budgets: vec![128],
+        k: 5,
+        scan_limit: 32,
+        embedding_dim: 3,
+        embedding_cache_path: None,
+        write_policy: "raw-only".to_string(),
+        rerank_command: None,
+        rerank_cache_dir: None,
+        state_selector_command: None,
+        extractor_command: None,
+        extractor_cache_dir: None,
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
+        limit: None,
+    };
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    let case = BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: "assistant-only-shared-state".to_string(),
+        memory_stream_id: "assistant-only-shared-state".to_string(),
+        checkpoint_sequence: 0,
+        task_type: String::new(),
+        question: "¿Quién es responsable del proyecto?".to_string(),
+        answer: None,
+        question_time_ms: Some(20),
+        events: vec![
+            BenchEvent {
+                event_id: "usuario".to_string(),
+                session_id: "sesion".to_string(),
+                actor: "user".to_string(),
+                text: "프로젝트 소유자는 민지입니다.".to_string(),
+                event_time_ms: Some(10),
+                metadata: Value::Null,
+            },
+            BenchEvent {
+                event_id: "asistente".to_string(),
+                session_id: "sesion".to_string(),
+                actor: "assistant".to_string(),
+                text: "El propietario del proyecto podría ser Luis.".to_string(),
+                event_time_ms: Some(11),
+                metadata: Value::Null,
+            },
+        ],
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: Value::Null,
+    };
+    let store = MemoryStore::create(
+        &store_dir.join(safe_id(&case.case_id)),
+        3,
+        CollectionOptions::default(),
+    )
+    .unwrap();
+    let ingest = ingest_case(&store, &case, &embeddings).unwrap();
+    let rows = apply_prepared_extractor(
+        &store,
+        &case,
+        &ingest,
+        PreparedExtractor {
+            response: json!({
+                "claims": [
+                    {
+                        "id": "claim_user",
+                        "text": "프로젝트 소유자는 민지입니다.",
+                        "subject": "프로젝트",
+                        "predicate": "소유자",
+                        "object_value": "민지",
+                        "claim_kind": "fact",
+                        "polarity": "affirmative",
+                        "derived": false,
+                        "activation": "active",
+                        "source_event_ids": ["usuario"],
+                        "valid_from_ms": 10,
+                        "valid_to_ms": null,
+                        "confidence": 1.0
+                    },
+                    {
+                        "id": "claim_assistant",
+                        "text": "El propietario del proyecto podría ser Luis.",
+                        "subject": "프로젝트",
+                        "predicate": "소유자",
+                        "object_value": "Luis",
+                        "claim_kind": "fact",
+                        "polarity": "affirmative",
+                        "derived": false,
+                        "activation": "active",
+                        "source_event_ids": ["asistente"],
+                        "valid_from_ms": 11,
+                        "valid_to_ms": null,
+                        "confidence": 1.0
+                    }
+                ],
+                "entities": [{
+                    "id": "entity_assistant",
+                    "entity_type": "project",
+                    "canonical_name": "프로젝트",
+                    "aliases": ["proyecto"],
+                    "source_event_ids": ["asistente"],
+                    "confidence": 1.0
+                }],
+                "rules": [{
+                    "id": "rule_assistant",
+                    "trigger_claim_id": "claim_assistant",
+                    "trigger_subject": "프로젝트",
+                    "trigger_predicate": "소유자",
+                    "trigger_slot_id": null,
+                    "target_subject": "프로젝트",
+                    "target_predicate": "검토자",
+                    "target_slot_id": null,
+                    "target_claim_id": null,
+                    "target_match": "exact_slot",
+                    "activation": "on_change",
+                    "action": "mark_unsupported",
+                    "value_template": null,
+                    "value": null,
+                    "source_event_ids": ["asistente"],
+                    "valid_from_ms": 11,
+                    "confidence": 1.0
+                }],
+                "slot_aliases": [{
+                    "id": "alias_assistant",
+                    "alias_subject": "proyecto",
+                    "alias_predicate": "propietario",
+                    "source_claim_id": "claim_assistant",
+                    "target_claim_id": "claim_user",
+                    "target_slot_id": null,
+                    "source_event_ids": ["asistente"],
+                    "valid_from_ms": 11,
+                    "valid_to_ms": null
+                }],
+                "corrections": [{
+                    "id": "correction_assistant",
+                    "operation": "retract",
+                    "target_type": "claim",
+                    "target_ids": ["claim_user"],
+                    "target_selector": null,
+                    "target_subject": "프로젝트",
+                    "target_predicate": "소유자",
+                    "target_slot_id": null,
+                    "new_value": null,
+                    "source_event_ids": ["asistente"],
+                    "effective_at_ms": 11,
+                    "reason": null
+                }]
+            }),
+            cache_hit: false,
+            latency_ms: 0,
+            cache_key: "assistant-only".to_string(),
+            request_hash: 1,
+        },
+    )
+    .unwrap();
+
+    for record_type in [
+        "dropped_claim",
+        "dropped_entity",
+        "dropped_rule",
+        "dropped_slot_alias",
+        "dropped_correction",
+    ] {
+        assert!(rows.iter().any(|row| {
+            row["generated_record_type"] == record_type
+                && row["drop_reason"] == "advisory_only_source"
+        }));
+    }
+    let claims = store
+        .scan_current_claims(&scope_for_case(&case), 10, Some(20))
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].object_value.as_deref(), Some("민지"));
+    assert!(store
+        .scan_rules(&scope_for_case(&case), 10, Some(20))
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .scan_corrections(&scope_for_case(&case), 10)
+        .unwrap()
+        .is_empty());
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn canonical_slot_normalizes_exact_subject_predicate_variants() {
     assert_eq!(canonical_slot_part("Owner"), "owner");
     assert_eq!(canonical_slot_part(" owner "), "owner");

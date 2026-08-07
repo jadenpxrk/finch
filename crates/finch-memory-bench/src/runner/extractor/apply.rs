@@ -1,5 +1,17 @@
 use super::*;
 
+fn has_state_bearing_source(case: &BenchCase, source_event_ids: &[String]) -> bool {
+    matches!(
+        finch_memory::shared_state_evidence_role(
+            case.events
+                .iter()
+                .filter(|event| source_event_ids.contains(&event.event_id))
+                .map(|event| actor_kind(&event.actor)),
+        ),
+        finch_memory::SharedStateEvidenceRole::StateBearing
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn apply_prepared_extractor(
     store: &MemoryStore,
@@ -112,6 +124,24 @@ pub(crate) fn apply_prepared_extractor_with_embeddings(
                 "external_record_id": claim.id,
                 "drop_reason": "unknown_source_event_id",
                 "unknown_event_id": event_id,
+                "leakage_fields_used": false,
+            }));
+            continue;
+        }
+        if !has_state_bearing_source(case, &claim.source_event_ids) {
+            rows.push(json!({
+                "benchmark": &case.benchmark,
+                "case_id": &case.case_id,
+                "extractor_profile": "external-command-v1",
+                "prompt_version": EXTRACTOR_PROMPT_VERSION,
+                "cache_key": cache_key,
+                "cache_hit": cache_hit,
+                "latency_ms": latency_ms,
+                "generated_record_type": "dropped_claim",
+                "generated_record_id": claim.id,
+                "external_record_id": claim.id,
+                "drop_reason": "advisory_only_source",
+                "source_event_ids": claim.source_event_ids,
                 "leakage_fields_used": false,
             }));
             continue;
@@ -239,6 +269,23 @@ pub(crate) fn apply_prepared_extractor_with_embeddings(
             }));
             continue;
         }
+        if !has_state_bearing_source(case, &entity.source_event_ids) {
+            rows.push(json!({
+                "benchmark": &case.benchmark,
+                "case_id": &case.case_id,
+                "extractor_profile": "external-command-v1",
+                "prompt_version": EXTRACTOR_PROMPT_VERSION,
+                "cache_key": cache_key,
+                "cache_hit": cache_hit,
+                "latency_ms": latency_ms,
+                "generated_record_type": "dropped_entity",
+                "generated_record_id": entity.id,
+                "drop_reason": "advisory_only_source",
+                "source_event_ids": entity.source_event_ids,
+                "leakage_fields_used": false,
+            }));
+            continue;
+        }
         let source_span_ids = source_span_ids_for_events(ingest, &entity.source_event_ids)?;
         let source_claim_ids = claim_records
             .iter()
@@ -312,6 +359,23 @@ pub(crate) fn apply_prepared_extractor_with_embeddings(
                 "generated_record_id": rule.id,
                 "drop_reason": "unknown_source_event_id",
                 "unknown_event_id": event_id,
+                "leakage_fields_used": false,
+            }));
+            continue;
+        }
+        if !has_state_bearing_source(case, &rule.source_event_ids) {
+            rows.push(json!({
+                "benchmark": &case.benchmark,
+                "case_id": &case.case_id,
+                "extractor_profile": "external-command-v1",
+                "prompt_version": EXTRACTOR_PROMPT_VERSION,
+                "cache_key": cache_key,
+                "cache_hit": cache_hit,
+                "latency_ms": latency_ms,
+                "generated_record_type": "dropped_rule",
+                "generated_record_id": rule.id,
+                "drop_reason": "advisory_only_source",
+                "source_event_ids": rule.source_event_ids,
                 "leakage_fields_used": false,
             }));
             continue;
@@ -404,6 +468,23 @@ pub(crate) fn apply_prepared_extractor_with_embeddings(
                 "generated_record_id": correction.id,
                 "drop_reason": "unknown_source_event_id",
                 "unknown_event_id": event_id,
+                "leakage_fields_used": false,
+            }));
+            continue;
+        }
+        if !has_state_bearing_source(case, &correction.source_event_ids) {
+            rows.push(json!({
+                "benchmark": &case.benchmark,
+                "case_id": &case.case_id,
+                "extractor_profile": "external-command-v1",
+                "prompt_version": EXTRACTOR_PROMPT_VERSION,
+                "cache_key": cache_key,
+                "cache_hit": cache_hit,
+                "latency_ms": latency_ms,
+                "generated_record_type": "dropped_correction",
+                "generated_record_id": correction.id,
+                "drop_reason": "advisory_only_source",
+                "source_event_ids": correction.source_event_ids,
                 "leakage_fields_used": false,
             }));
             continue;
@@ -666,6 +747,10 @@ pub(crate) fn apply_prepared_extractor_with_embeddings(
         }
         if first_unknown_event_id(ingest, &alias.source_event_ids).is_some() {
             rows.push(drop_alias("unknown_source_event_id", audit_base));
+            continue;
+        }
+        if !has_state_bearing_source(case, &alias.source_event_ids) {
+            rows.push(drop_alias("advisory_only_source", audit_base));
             continue;
         }
         let Some(source_claim_id) = alias

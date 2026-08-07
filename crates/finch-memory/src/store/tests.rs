@@ -26,6 +26,26 @@ fn scope() -> MemoryScope {
     MemoryScope::new("default")
 }
 
+#[test]
+fn shared_state_requires_a_non_assistant_source() {
+    assert_eq!(
+        crate::shared_state_evidence_role([ActorKind::Assistant]),
+        crate::SharedStateEvidenceRole::AdvisoryOnly
+    );
+    assert_eq!(
+        crate::shared_state_evidence_role([ActorKind::Assistant, ActorKind::User]),
+        crate::SharedStateEvidenceRole::StateBearing
+    );
+    assert_eq!(
+        crate::shared_state_evidence_role([ActorKind::Tool]),
+        crate::SharedStateEvidenceRole::StateBearing
+    );
+    assert_eq!(
+        crate::shared_state_evidence_role(std::iter::empty()),
+        crate::SharedStateEvidenceRole::AdvisoryOnly
+    );
+}
+
 fn span_record(id: &str, status: MemoryStatus, valid_from_ms: Option<i64>) -> SpanRecord {
     SpanRecord {
         id: id.to_string(),

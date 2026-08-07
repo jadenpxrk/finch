@@ -3,9 +3,9 @@ use crate::row::{claim_doc, correction_doc, entity_doc, rule_doc, slot_alias_doc
 use crate::store::canonical::{canonicalize_claim, canonicalize_correction};
 use crate::store::{insert_many, json_error, upsert_many, MemoryStore};
 use crate::{
-    ClaimRecord, CompiledMemoryContext, CorrectionRecord, EntityInput, EntityRecord, MemoryId,
-    MemoryScope, MemoryStatus, ResolvedRuleApplication, RuleInput, RuleRecord, StateReadView,
-    StateRecord,
+    ActorKind, ClaimRecord, CompiledMemoryContext, CorrectionRecord, EntityInput, EntityRecord,
+    MemoryId, MemoryScope, MemoryStatus, ResolvedRuleApplication, RuleInput, RuleRecord,
+    StateReadView, StateRecord,
 };
 use crate::{
     CLAIMS_COLLECTION, CORRECTIONS_COLLECTION, ENTITIES_COLLECTION, RULES_COLLECTION,
@@ -65,6 +65,24 @@ pub struct StateMutationResult {
     pub derived_claims: Vec<ClaimRecord>,
     pub rule_applications: Vec<ResolvedRuleApplication>,
     pub state_records: Vec<StateRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedStateEvidenceRole {
+    StateBearing,
+    AdvisoryOnly,
+}
+
+pub fn shared_state_evidence_role(
+    actors: impl IntoIterator<Item = ActorKind>,
+) -> SharedStateEvidenceRole {
+    for actor in actors {
+        if !matches!(actor, ActorKind::Assistant) {
+            return SharedStateEvidenceRole::StateBearing;
+        }
+    }
+    SharedStateEvidenceRole::AdvisoryOnly
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
