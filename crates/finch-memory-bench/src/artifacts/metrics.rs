@@ -194,6 +194,8 @@ pub(crate) fn config_json(config: &BenchmarkRunConfig) -> Value {
         "rerank_command": &config.rerank_command,
         "state_selector_command": &config.state_selector_command,
         "extractor_command": &config.extractor_command,
+        "lifecycle_repair": config.lifecycle_repair,
+        "lifecycle_repair_command": &config.lifecycle_repair_command,
         "limit": config.limit,
     })
 }
@@ -256,6 +258,14 @@ pub(crate) fn config_from_run_dir(run_dir: &Path) -> ZResult<BenchmarkRunConfig>
             .and_then(Value::as_str)
             .map(str::to_string),
         extractor_cache_dir: None,
+        lifecycle_repair: config
+            .get("lifecycle_repair")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        lifecycle_repair_command: config
+            .get("lifecycle_repair_command")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         limit: config
             .get("limit")
             .and_then(Value::as_u64)

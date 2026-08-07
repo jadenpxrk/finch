@@ -698,6 +698,8 @@ fn extractor_rules_are_written_to_memory_rule_store() {
         state_selector_command: None,
         extractor_command: Some(r#"cat >/dev/null; printf '{\"claims\":[{\"id\":\"claim_owner\",\"text\":\"The project owner is Dana.\",\"subject\":\"project\",\"predicate\":\"Owner\",\"object_value\":\"Dana\",\"claim_kind\":\"fact\",\"polarity\":\"affirmative\",\"source_event_ids\":[\"1:0\"],\"confidence\":1.0},{\"id\":\"claim_reviewer_slot\",\"text\":\"The reviewer slot is defined by the rule.\",\"activation\":\"conditional\",\"subject\":\"project\",\"predicate\":\"reviewer\",\"object_value\":null,\"claim_kind\":\"constraint\",\"polarity\":\"uncertain\",\"source_event_ids\":[\"1:0\"],\"confidence\":1.0}],\"rules\":[{\"id\":\"rule_owner_reviewer\",\"trigger_claim_id\":\"claim_owner\",\"trigger_subject\":\" project \",\"trigger_predicate\":\" owner \",\"target_subject\":\"project\",\"target_predicate\":\"reviewer\",\"target_claim_id\":\"claim_reviewer_slot\",\"action\":\"derive_value\",\"value_template\":\"{value}\",\"source_event_ids\":[\"1:0\"],\"valid_from_ms\":0,\"confidence\":1.0}],\"corrections\":[]}'\"#.to_string()),
         extractor_cache_dir: Some(cache_dir),
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     };
     let embeddings = EmbeddingLookup::load(&config).unwrap();
@@ -798,6 +800,8 @@ fn extractor_drops_claims_and_rules_without_source_events() {
         state_selector_command: None,
         extractor_command: Some(r#"cat >/dev/null; printf '{"claims":[{"id":"claim_without_source","text":"The project owner is Dana.","subject":"project","predicate":"owner","object_value":"Dana","claim_kind":"fact","polarity":"affirmative","derived":false,"source_event_ids":[],"valid_from_ms":10,"valid_to_ms":null,"confidence":1.0}],"rules":[{"id":"rule_without_source","trigger_subject":"project","trigger_predicate":"owner","target_subject":"project","target_predicate":"reviewer","action":"derive_value","value_template":"{value}","value":null,"source_event_ids":[],"valid_from_ms":0,"confidence":1.0}],"corrections":[]}'"#.to_string()),
         extractor_cache_dir: Some(cache_dir),
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     };
     let embeddings = EmbeddingLookup::load(&config).unwrap();
@@ -954,6 +958,8 @@ fn extractor_merges_compatible_duplicate_correction_ids() {
         state_selector_command: None,
         extractor_command: None,
         extractor_cache_dir: None,
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     })
     .unwrap();

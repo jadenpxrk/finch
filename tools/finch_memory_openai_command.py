@@ -65,6 +65,10 @@ def main() -> int:
             parsed["_slot_binder_passes"] = 1
         elif request.get("phase") == "extract_identity_records":
             parsed["_identity_extractor_passes"] = 1
+        elif request.get("phase") == "repair_lifecycle_state":
+            parsed["_lifecycle_repair_passes"] = 1
+        elif request.get("phase") == "verify_lifecycle_repair":
+            parsed["_lifecycle_repair_verifier_passes"] = 1
         else:
             parsed["_extractor_passes"] = 1
     print(json.dumps(parsed, ensure_ascii=False))
@@ -228,6 +232,29 @@ def system_prompt(purpose: str, request: dict | None = None) -> str:
                 "Do not create facts, infer values, merge candidates, or rewrite any endpoint. "
                 "Return one binding for every supplied candidate and only JSON matching the schema."
             )
+        if request.get("phase") == "repair_lifecycle_state":
+            return (
+                "Recover missed state changes from the supplied events only. "
+                "The supplied events carry no extracted record yet, and the supplied slots are existing state slots whose dependency rules are still waiting for a trigger change. "
+                "Emit a claim only when a supplied event states a new or updated value for one of the supplied slots. "
+                "Emit a correction only when a supplied event explicitly removes, replaces, restores, or invalidates one of those slots. "
+                "Reuse the supplied slot's exact slot_id, subject, and predicate so the record lands on that existing slot. "
+                "Match meaning across languages, scripts, and naming variants using the supplied slot descriptors; never translate a value, guess, or use world knowledge. "
+                "Ground every record in the supplied events and cite the event_id it came from. "
+                "Do not emit entities, aliases, dependency rules, answers, or evaluation fields. "
+                "Return empty arrays when no supplied event changes a supplied slot. "
+                "Return only JSON matching the schema."
+            )
+        if request.get("phase") == "verify_lifecycle_repair":
+            return (
+                "Verify proposed lifecycle records against their supplied evidence and exact waiting slot. "
+                "Accept only when the evidence event explicitly states a change, removal, restoration, or replacement for that exact attribute or relation. "
+                "Reject candidates that merely concern the same subject, organization, domain, or a related but different attribute. "
+                "Reject candidates that change the state mode, such as planned versus actual, membership versus feature, or component versus provider. "
+                "Do not infer, translate values, use world knowledge, or repair the candidate. "
+                "Evaluate every candidate independently across languages and scripts. "
+                "Return one decision for every supplied candidate and only JSON matching the schema."
+            )
         if request.get("phase") == "extract_identity_records":
             return (
                 "Extract durable entity identity and explicit slot aliases from visible events only. "
@@ -268,6 +295,23 @@ def system_prompt(purpose: str, request: dict | None = None) -> str:
         "Use only the provided reference/evaluation text. "
         "Return only JSON matching the schema."
     )
+
+
+def rendered_events(request: dict) -> list[str]:
+    rendered = []
+    for event in request.get("events", []):
+        rendered.append(
+            "\n".join(
+                [
+                    f"event_id: {event.get('event_id', '')}",
+                    f"session_id: {event.get('session_id', '')}",
+                    f"actor: {event.get('actor', '')}",
+                    f"event_time_ms: {event.get('event_time_ms', '')}",
+                    f"text: {event.get('text', '')}",
+                ]
+            )
+        )
+    return rendered
 
 
 def user_prompt(purpose: str, request: dict) -> str:
@@ -332,6 +376,34 @@ def user_prompt(purpose: str, request: dict) -> str:
                         "Return each candidate_id exactly once. Set slot_id to an exact catalog ID only when the endpoint describes the same entity attribute or relationship. "
                         "Aliases, current temporal state, and dependency neighbors may disambiguate identity but cannot justify a loose topical match. "
                         "Use null for unmatched or ambiguous candidates."
+                    ),
+                ]
+            )
+        if request.get("phase") == "repair_lifecycle_state":
+            return "\n\n".join(
+                [
+                    "Events:\n" + "\n\n---\n\n".join(rendered_events(request)),
+                    "Waiting dependency trigger slots:\n"
+                    + json.dumps(
+                        request.get("waiting_trigger_slots", []), ensure_ascii=False
+                    ),
+                    (
+                        "Return a claim only for a supplied slot whose value one of these events changes, "
+                        "with slot_id copied exactly from that slot and source_event_ids naming the events that state it. "
+                        "Return a correction only when an event explicitly deletes, replaces, restores, or invalidates a supplied slot. "
+                        "Use empty arrays when these events do not change any supplied slot."
+                    ),
+                ]
+            )
+        if request.get("phase") == "verify_lifecycle_repair":
+            return "\n\n".join(
+                [
+                    "Lifecycle candidates:\n"
+                    + json.dumps(request.get("candidates", []), ensure_ascii=False),
+                    (
+                        "For each candidate_id, set accepted=true only when its evidence_events explicitly "
+                        "change the exact waiting_slot attribute represented by the proposed record. "
+                        "A shared subject or related topic is insufficient."
                     ),
                 ]
             )
@@ -489,6 +561,10 @@ def schema_for(purpose: str, request: dict | None = None) -> dict:
             return slot_binder_schema()
         if (request or {}).get("phase") == "extract_identity_records":
             return identity_extractor_schema()
+        if (request or {}).get("phase") == "repair_lifecycle_state":
+            return lifecycle_repair_schema()
+        if (request or {}).get("phase") == "verify_lifecycle_repair":
+            return lifecycle_repair_verifier_schema()
         return extractor_schema()
     return judge_schema()
 
@@ -714,6 +790,134 @@ def extractor_schema() -> dict:
             "rules",
             "corrections",
         ],
+    }
+
+
+def lifecycle_repair_schema() -> dict:
+    claim = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": ["string", "null"]},
+            "text": {"type": "string"},
+            "subject": {"type": "string"},
+            "predicate": {"type": "string"},
+            "slot_id": {"type": ["string", "null"]},
+            "object_value": {"type": ["string", "null"]},
+            "claim_kind": {
+                "type": "string",
+                "enum": [
+                    "preference",
+                    "fact",
+                    "event",
+                    "relationship",
+                    "constraint",
+                    "task_state",
+                    "other",
+                ],
+            },
+            "polarity": {
+                "type": "string",
+                "enum": ["affirmative", "negative", "uncertain"],
+            },
+            "source_event_ids": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string"},
+            },
+            "valid_from_ms": {"type": ["integer", "null"]},
+            "valid_to_ms": {"type": ["integer", "null"]},
+            "confidence": {"type": ["number", "null"]},
+        },
+        "required": [
+            "id",
+            "text",
+            "subject",
+            "predicate",
+            "slot_id",
+            "object_value",
+            "claim_kind",
+            "polarity",
+            "source_event_ids",
+            "valid_from_ms",
+            "valid_to_ms",
+            "confidence",
+        ],
+    }
+    correction = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "id": {"type": ["string", "null"]},
+            "operation": {
+                "type": "string",
+                "enum": [
+                    "retract",
+                    "replace",
+                    "tombstone",
+                    "restore",
+                    "forget",
+                    "mark_stale",
+                ],
+            },
+            "target_type": {"type": "string", "enum": ["claim", "span"]},
+            "target_ids": {"type": "array", "items": {"type": "string"}},
+            "target_subject": {"type": ["string", "null"]},
+            "target_predicate": {"type": ["string", "null"]},
+            "target_slot_id": {"type": ["string", "null"]},
+            "new_value": {"type": ["string", "null"]},
+            "source_event_ids": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string"},
+            },
+            "effective_at_ms": {"type": ["integer", "null"]},
+            "reason": {"type": ["string", "null"]},
+        },
+        "required": [
+            "id",
+            "operation",
+            "target_type",
+            "target_ids",
+            "target_subject",
+            "target_predicate",
+            "target_slot_id",
+            "new_value",
+            "source_event_ids",
+            "effective_at_ms",
+            "reason",
+        ],
+    }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "claims": {"type": "array", "items": claim},
+            "corrections": {"type": "array", "items": correction},
+        },
+        "required": ["claims", "corrections"],
+    }
+
+
+def lifecycle_repair_verifier_schema() -> dict:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "decisions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "candidate_id": {"type": "string"},
+                        "accepted": {"type": "boolean"},
+                    },
+                    "required": ["candidate_id", "accepted"],
+                },
+            }
+        },
+        "required": ["decisions"],
     }
 
 

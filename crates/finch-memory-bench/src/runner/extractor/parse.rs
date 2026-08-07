@@ -64,6 +64,14 @@ pub(crate) fn extractor_request(case: &BenchCase) -> Value {
     })
 }
 
+pub(crate) fn extractor_catalog_at_ms(case: &BenchCase) -> Option<i64> {
+    case.events
+        .iter()
+        .filter_map(|event| event.event_time_ms)
+        .max()
+        .or(case.question_time_ms)
+}
+
 pub(crate) fn identity_extractor_request(case: &BenchCase, state_response: &Value) -> Value {
     let claim_endpoints = state_response["claims"]
         .as_array()

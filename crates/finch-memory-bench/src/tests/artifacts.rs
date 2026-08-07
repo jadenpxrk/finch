@@ -45,6 +45,8 @@ fn failed_retrieve_preserves_published_artifacts_and_stage_status() {
             state_selector_command: None,
             extractor_command: Some("false".to_string()),
             extractor_cache_dir: None,
+            lifecycle_repair: false,
+            lifecycle_repair_command: None,
             limit: None,
         },
         &run_dir,
@@ -91,6 +93,8 @@ fn oracle_write_policies_are_rejected() {
         state_selector_command: None,
         extractor_command: None,
         extractor_cache_dir: None,
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     };
     assert!(validate_write_policy(&config).is_err());
@@ -165,6 +169,8 @@ fn memora_runner_writes_staged_artifacts() {
             state_selector_command: None,
             extractor_command: None,
             extractor_cache_dir: None,
+            lifecycle_repair: false,
+            lifecycle_repair_command: None,
             limit: None,
         },
         &run_dir,

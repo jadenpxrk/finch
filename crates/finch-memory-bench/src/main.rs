@@ -35,6 +35,8 @@ fn run() -> ZResult<()> {
     let mut rerank_command = None;
     let mut state_selector_command = None;
     let mut extractor_command = None;
+    let mut lifecycle_repair = false;
+    let mut lifecycle_repair_command = None;
     let mut work_dir = PathBuf::from("target/finch-memory-bench-work");
     let mut write_policy = None;
     let mut budgets = vec![512, 1024, 2048, 4096, 8192, 16384];
@@ -74,6 +76,11 @@ fn run() -> ZResult<()> {
             "--extractor-command" => {
                 extractor_command = Some(next_value(&mut args, "--extractor-command")?)
             }
+            "--lifecycle-repair" => lifecycle_repair = true,
+            "--lifecycle-repair-command" => {
+                lifecycle_repair_command =
+                    Some(next_value(&mut args, "--lifecycle-repair-command")?)
+            }
             "--embedding-cache" => {
                 embedding_cache_path =
                     Some(PathBuf::from(next_value(&mut args, "--embedding-cache")?))
@@ -105,10 +112,12 @@ fn run() -> ZResult<()> {
             || write_policy.is_some()
             || rerank_command.is_some()
             || state_selector_command.is_some()
-            || extractor_command.is_some())
+            || extractor_command.is_some()
+            || lifecycle_repair
+            || lifecycle_repair_command.is_some())
     {
         return Err(Status::invalid_argument(
-            "--embedding-cache, --write-policy, --rerank-command, --state-selector-command, and --extractor-command must be set during prepare or run",
+            "--embedding-cache, --write-policy, --rerank-command, --state-selector-command, --extractor-command, --lifecycle-repair, and --lifecycle-repair-command must be set during prepare or run",
         ));
     }
 
@@ -185,6 +194,8 @@ fn run() -> ZResult<()> {
         state_selector_command,
         extractor_command,
         extractor_cache_dir,
+        lifecycle_repair,
+        lifecycle_repair_command,
         limit,
     };
     match (command.as_str(), run_dir) {
@@ -238,6 +249,10 @@ Options:
                        gold, task IDs, question IDs, or MEME-specific shortcuts
   --extractor-command CMD optional command to extract claims/corrections/rules from visible
                        events only; no gold, task labels, IDs, or deterministic MEME helpers
+  --lifecycle-repair    enable the selective lifecycle-repair extraction phase; replays cached
+                       repair responses and fails on a cache miss without a repair command
+  --lifecycle-repair-command CMD optional command that repairs uncovered lifecycle evidence for
+                       waiting on_change triggers; enables the repair phase
   --limit N             run only the first N cases; never a MEME headline substitute
       --reader-command CMD  command that reads a reader JSON request on stdin and writes JSON on stdout
       --answer-mode MODE    answer only one packed-context mode, e.g. vector; predeclare for scoring

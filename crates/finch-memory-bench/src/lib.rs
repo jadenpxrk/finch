@@ -22,6 +22,9 @@ const READER_PROMPT_VERSION: &str = "reader-v6-selective-negative-authority";
 const JUDGE_PROMPT_VERSION: &str = "judge-v1";
 const RERANK_PROMPT_VERSION: &str = "rerank-v1";
 const EXTRACTOR_PROMPT_VERSION: &str = "extractor-v29-state-records";
+const LIFECYCLE_REPAIR_PROMPT_VERSION: &str = "lifecycle-repair-v1-uncovered-triggers";
+const LIFECYCLE_REPAIR_VERIFIER_PROMPT_VERSION: &str =
+    "lifecycle-repair-verifier-v1-exact-slot-grounding";
 const IDENTITY_EXTRACTOR_PROMPT_VERSION: &str = "identity-extractor-v1-evidence-aliases";
 const SLOT_BINDER_PROMPT_VERSION: &str = "slot-binder-v2-identity-context";
 const STATE_SELECTOR_PROMPT_VERSION: &str = "state-selector-v4-output-role";
@@ -74,6 +77,8 @@ pub struct BenchmarkRunConfig {
     pub state_selector_command: Option<String>,
     pub extractor_command: Option<String>,
     pub extractor_cache_dir: Option<PathBuf>,
+    pub lifecycle_repair: bool,
+    pub lifecycle_repair_command: Option<String>,
     pub limit: Option<usize>,
 }
 

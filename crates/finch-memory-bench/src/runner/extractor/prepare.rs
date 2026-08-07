@@ -36,6 +36,11 @@ pub(crate) fn prepare_extractor(
         Some(command),
         "extractor cache miss; pass --extractor-command to fill cache",
     )?;
+    if let Some(repair) = prepare_lifecycle_repair(store, case, config, &response)? {
+        merge_lifecycle_repair_response(&mut response, &repair)?;
+        cache_hit &= repair.cache_hit;
+        latency_ms += repair.latency_ms;
+    }
     if response["supports_identity_extraction"].as_bool() == Some(true) {
         let identity_request = identity_extractor_request(case, &response);
         let identity_request_hash = value_hash(&identity_request);
@@ -57,12 +62,7 @@ pub(crate) fn prepare_extractor(
         cache_hit &= identity_cache_hit;
         latency_ms += identity_latency_ms;
     }
-    let catalog_at_ms = case
-        .events
-        .iter()
-        .filter_map(|event| event.event_time_ms)
-        .max()
-        .or(case.question_time_ms);
+    let catalog_at_ms = extractor_catalog_at_ms(case);
     let known_slots =
         store.canonical_slot_binding_contexts(&scope_for_case(case), usize::MAX, catalog_at_ms)?;
     if response["supports_slot_binding"].as_bool() == Some(true) {

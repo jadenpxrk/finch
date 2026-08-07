@@ -396,6 +396,8 @@ fn report_renders_longmemeval_judgment_by_mode() {
         state_selector_command: None,
         extractor_command: None,
         extractor_cache_dir: None,
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     };
     let metrics = json!({
@@ -441,6 +443,8 @@ fn report_renders_memora_judgment_by_mode() {
         state_selector_command: None,
         extractor_command: None,
         extractor_cache_dir: None,
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     };
     let metrics = json!({

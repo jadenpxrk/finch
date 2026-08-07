@@ -4,6 +4,7 @@ mod apply;
 mod bindings;
 mod parse;
 mod prepare;
+mod repair;
 
 #[cfg(test)]
 pub(crate) use apply::apply_prepared_extractor;
@@ -11,6 +12,7 @@ pub(crate) use apply::apply_prepared_extractor_with_embeddings;
 pub(crate) use bindings::*;
 pub(crate) use parse::*;
 pub(crate) use prepare::*;
+pub(crate) use repair::*;
 
 #[cfg(test)]
 pub(crate) fn apply_extractor(

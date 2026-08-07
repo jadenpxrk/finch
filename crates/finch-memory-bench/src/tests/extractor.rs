@@ -290,6 +290,8 @@ fn state_and_identity_extraction_use_independent_cached_phases() {
         state_selector_command: None,
         extractor_command: Some(command.to_string()),
         extractor_cache_dir: Some(cache_dir.clone()),
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     };
 
@@ -653,6 +655,8 @@ fn extractor_deletion_binds_persisted_slot_and_tombstones_repeated_claim() {
         state_selector_command: None,
         extractor_command: None,
         extractor_cache_dir: None,
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     })
     .unwrap();
@@ -757,6 +761,8 @@ fn extractor_structured_deletion_binds_a_same_batch_grounded_slot() {
         state_selector_command: None,
         extractor_command: None,
         extractor_cache_dir: None,
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     })
     .unwrap();
@@ -1028,6 +1034,8 @@ fn extractor_command_writes_audited_claims_without_question_labels() {
                 state_selector_command: None,
                 extractor_command: Some(r#"cat >/dev/null; printf '{"claims":[{"id":"claim:extracted/alpha","text":"Extracted project Codex alpha","subject":"user","predicate":"remembered_project","object_value":"Codex alpha","claim_kind":"fact","polarity":"affirmative","source_event_ids":["1:0"],"confidence":1.0},{"text":"Duplicate project Codex alpha","subject":"user","predicate":"remembered_project","object_value":"Codex alpha","claim_kind":"fact","polarity":"affirmative","source_event_ids":["1:0"],"confidence":1.0},{"text":"Duplicate project Codex alpha","subject":"user","predicate":"remembered_project","object_value":"Codex alpha","claim_kind":"fact","polarity":"affirmative","source_event_ids":["1:0"],"confidence":1.0},{"id":"claim-user-offers-discount-for-multiple-jars-and-referrals-when-orders-include-seasonal-bundles-and-repeat-customers-after-launch","text":"Extracted project Codex long id","subject":"user","predicate":"remembered_project","object_value":"Codex long id","claim_kind":"fact","polarity":"affirmative","source_event_ids":["1:0"],"confidence":1.0},{"id":"claim_unanchored","text":"Unanchored project Codex beta","subject":"user","predicate":"remembered_project","object_value":"Codex beta","claim_kind":"fact","polarity":"affirmative","source_event_ids":["made-up-event"],"confidence":1.0}],"rules":[],"corrections":[{"id":"correction:external/id","operation":"forget","target_type":"claim","target_ids":["claim:extracted/alpha"],"target_selector":null,"new_value":null,"source_event_ids":["1:0"],"effective_at_ms":1750000000000}]}'"#.to_string()),
                 extractor_cache_dir: None,
+                lifecycle_repair: false,
+                lifecycle_repair_command: None,
                 limit: None,
             },
             &run_dir,
@@ -1101,6 +1109,8 @@ fn extractor_cache_is_shared_for_identical_visible_events() {
         state_selector_command: None,
         extractor_command: Some(r#"cat >/dev/null; printf '{"claims":[{"id":"claim_project","text":"Project Codex alpha is active.","subject":"project","predicate":"status","object_value":"active","claim_kind":"fact","polarity":"affirmative","source_event_ids":["event_1"],"confidence":1.0}],"rules":[],"corrections":[]}'"#.to_string()),
         extractor_cache_dir: Some(cache_dir),
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     };
     let embeddings = EmbeddingLookup::load(&config).unwrap();
@@ -1174,6 +1184,8 @@ fn memory_stream_replays_checkpoints_once_and_preserves_dependency_state() {
         state_selector_command: None,
         extractor_command: Some(command.to_string()),
         extractor_cache_dir: Some(cache_dir),
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     };
     let before_event = BenchEvent {
@@ -1300,6 +1312,8 @@ json.dump(response, sys.stdout, ensure_ascii=False)
         state_selector_command: None,
         extractor_command: Some(format!("python3 {}", script.display())),
         extractor_cache_dir: Some(root.join("cache")),
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     };
     let event_rule = BenchEvent {
@@ -1412,6 +1426,8 @@ fn memory_stream_extracts_ordered_bounded_event_batches() {
         state_selector_command: None,
         extractor_command: Some(command.to_string()),
         extractor_cache_dir: Some(cache_dir.clone()),
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     };
     let mut events = vec![BenchEvent {
@@ -1612,6 +1628,8 @@ fn state_selector_uses_only_question_and_scoped_slot_catalog() {
         ),
         extractor_command: None,
         extractor_cache_dir: Some(root.join("cache")),
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
         limit: None,
     };
 
@@ -1693,4 +1711,589 @@ fn structured_supporting_slots_do_not_become_answer_targets() {
 
     assert_eq!(targets, vec![answer_target]);
     assert_eq!(coverage, vec![dependency]);
+}
+
+fn lifecycle_repair_event(event_id: &str, actor: &str, text: &str, at_ms: i64) -> BenchEvent {
+    BenchEvent {
+        event_id: event_id.to_string(),
+        session_id: format!("sesión_{event_id}"),
+        actor: actor.to_string(),
+        text: text.to_string(),
+        event_time_ms: Some(at_ms),
+        metadata: json!({}),
+    }
+}
+
+fn lifecycle_repair_case(
+    checkpoint_sequence: usize,
+    question_time_ms: i64,
+    events: Vec<BenchEvent>,
+) -> BenchCase {
+    BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: "secret_case_id".to_string(),
+        memory_stream_id: "lifecycle-repair-stream".to_string(),
+        checkpoint_sequence,
+        task_type: "secret_task_type".to_string(),
+        question: "secret_question_text".to_string(),
+        answer: Some("secret_answer_text".to_string()),
+        question_time_ms: Some(question_time_ms),
+        events,
+        gold_event_ids: vec!["secret_gold_event".to_string()],
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: json!({"secret_metadata": true}),
+    }
+}
+
+fn lifecycle_repair_config(
+    root: &Path,
+    extractor_command: Option<String>,
+    lifecycle_repair: bool,
+    lifecycle_repair_command: Option<String>,
+) -> BenchmarkRunConfig {
+    BenchmarkRunConfig {
+        benchmark: BenchmarkKind::Memora,
+        input_path: root.join("unused"),
+        work_dir: root.join("work"),
+        output_path: root.join("unused.jsonl"),
+        budgets: vec![512],
+        k: 5,
+        scan_limit: 32,
+        embedding_dim: 3,
+        embedding_cache_path: None,
+        write_policy: "raw-only".to_string(),
+        rerank_command: None,
+        rerank_cache_dir: None,
+        state_selector_command: None,
+        extractor_command,
+        extractor_cache_dir: Some(root.join("cache")),
+        lifecycle_repair,
+        lifecycle_repair_command,
+        limit: None,
+    }
+}
+
+/// Seeds a dependency rule whose trigger slot still carries only the value asserted with the rule.
+fn seed_dependency_rule(
+    store: &MemoryStore,
+    embeddings: &EmbeddingLookup,
+    rule: Value,
+    target_claim: Value,
+) -> BenchCase {
+    let case = lifecycle_repair_case(
+        0,
+        10,
+        vec![lifecycle_repair_event(
+            "evento_regla",
+            "user",
+            "복약은 사용자의 건강 상태에 따라 달라집니다.",
+            10,
+        )],
+    );
+    let ingest = ingest_case(store, &case, embeddings).unwrap();
+    apply_prepared_extractor(
+        store,
+        &case,
+        &ingest,
+        PreparedExtractor {
+            response: json!({
+                "claims": [
+                    {"id":"salud","text":"El estado de salud es recuperación.","subject":"usuario","predicate":"estado de salud","object_value":"recuperación","claim_kind":"fact","polarity":"affirmative","source_event_ids":["evento_regla"],"valid_from_ms":10,"confidence":1.0},
+                    target_claim
+                ],
+                "rules": [rule],
+                "corrections": [],
+                "entities": [],
+                "slot_aliases": []
+            }),
+            cache_hit: false,
+            latency_ms: 0,
+            cache_key: "lifecycle_repair_seed".to_string(),
+            request_hash: 11,
+        },
+    )
+    .unwrap();
+    case
+}
+
+fn seed_waiting_on_change_rule(store: &MemoryStore, embeddings: &EmbeddingLookup) -> BenchCase {
+    seed_dependency_rule(
+        store,
+        embeddings,
+        json!({"id":"medicacion_depende_salud","trigger_claim_id":"salud","trigger_subject":"usuario","trigger_predicate":"estado de salud","target_claim_id":"medicacion","target_subject":"usuario","target_predicate":"medicación","target_match":"exact_slot","activation":"on_change","action":"mark_unsupported","value_template":null,"value":null,"source_event_ids":["evento_regla"],"valid_from_ms":10,"confidence":1.0}),
+        json!({"id":"medicacion","text":"La medicación actual es Almeda.","subject":"usuario","predicate":"medicación","object_value":"Almeda","claim_kind":"fact","polarity":"affirmative","source_event_ids":["evento_regla"],"valid_from_ms":10,"confidence":1.0}),
+    )
+}
+
+fn lifecycle_repair_update_case() -> BenchCase {
+    lifecycle_repair_case(
+        1,
+        30,
+        vec![
+            lifecycle_repair_event(
+                "evento_cubierto",
+                "user",
+                "La reunión semanal se movió al martes.",
+                20,
+            ),
+            lifecycle_repair_event(
+                "evento_no_cubierto",
+                "user",
+                "건강 상태가 완치로 바뀌었습니다.",
+                30,
+            ),
+        ],
+    )
+}
+
+const LIFECYCLE_REPAIR_PRIMARY_RESPONSE: &str = r#"{"claims":[{"id":"estado","text":"La reunión semanal es el martes.","activation":"active","subject":"equipo","predicate":"día de reunión","object_value":"martes","claim_kind":"fact","polarity":"affirmative","derived":false,"source_event_ids":["evento_cubierto"],"valid_from_ms":20,"valid_to_ms":null,"confidence":1.0}],"rules":[],"corrections":[]}"#;
+
+#[test]
+fn lifecycle_repair_is_skipped_without_explicit_configuration() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("lifecycle_repair_unconfigured");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let config = lifecycle_repair_config(
+        &root,
+        Some(format!(
+            "cat >/dev/null; printf '%s' '{LIFECYCLE_REPAIR_PRIMARY_RESPONSE}'"
+        )),
+        false,
+        None,
+    );
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    seed_waiting_on_change_rule(&store, &embeddings);
+    let case = lifecycle_repair_update_case();
+    ingest_case(&store, &case, &embeddings).unwrap();
+
+    let prepared = prepare_extractor(&store, &case, &config).unwrap().unwrap();
+
+    assert_eq!(prepared.response["claims"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        prepared.cache_key,
+        format!(
+            "{}_{}_events_{:016x}",
+            EXTRACTOR_PROMPT_VERSION, case.benchmark, prepared.request_hash
+        )
+    );
+    assert!(fs::read_dir(root.join("cache"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .all(|entry| !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(LIFECYCLE_REPAIR_PROMPT_VERSION)));
+    assert!(
+        lifecycle_repair_request(&store, &case, &prepared.response)
+            .unwrap()
+            .is_some(),
+        "the structural repair trigger holds; only configuration suppressed the call"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn lifecycle_repair_needs_both_uncovered_evidence_and_a_waiting_trigger() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("lifecycle_repair_trigger_conditions");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let config = lifecycle_repair_config(&root, None, true, None);
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    let case = lifecycle_repair_update_case();
+    let primary_response: Value = serde_json::from_str(LIFECYCLE_REPAIR_PRIMARY_RESPONSE).unwrap();
+
+    assert!(
+        lifecycle_repair_request(&store, &case, &primary_response)
+            .unwrap()
+            .is_none(),
+        "uncovered evidence without any rule must not request repair"
+    );
+
+    seed_waiting_on_change_rule(&store, &embeddings);
+    ingest_case(&store, &case, &embeddings).unwrap();
+    let mut covered_response = primary_response.clone();
+    covered_response["claims"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": "salud_cubierta",
+            "text": "건강 상태가 완치로 바뀌었습니다.",
+            "subject": "usuario",
+            "predicate": "estado de salud",
+            "object_value": "완치",
+            "source_event_ids": ["evento_no_cubierto"],
+            "valid_from_ms": 30
+        }));
+    assert!(
+        lifecycle_repair_request(&store, &case, &covered_response)
+            .unwrap()
+            .is_none(),
+        "a primary response covering every user event must not request repair"
+    );
+
+    let request = lifecycle_repair_request(&store, &case, &primary_response)
+        .unwrap()
+        .expect("waiting trigger plus uncovered user event requests repair");
+    assert_eq!(request["phase"], "repair_lifecycle_state");
+    assert_eq!(request["events"].as_array().unwrap().len(), 1);
+    assert_eq!(request["events"][0]["event_id"], "evento_no_cubierto");
+    let waiting = request["waiting_trigger_slots"].as_array().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0]["subject"], "usuario");
+    assert_eq!(waiting[0]["predicate"], "estado de salud");
+    assert_eq!(waiting[0]["current_value"], "recuperación");
+    let serialized = request.to_string();
+    for forbidden in [
+        "secret_case_id",
+        "secret_task_type",
+        "secret_question_text",
+        "secret_answer_text",
+        "secret_gold_event",
+        "secret_metadata",
+        "eval_questions",
+        "entity_values",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "repair request leaked {forbidden}"
+        );
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn lifecycle_repair_ignores_assistant_events_and_continuous_projection_rules() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("lifecycle_repair_continuous_projection");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let config = lifecycle_repair_config(&root, None, true, None);
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    seed_dependency_rule(
+        &store,
+        &embeddings,
+        json!({"id":"cuidado_sigue_salud","trigger_claim_id":"salud","trigger_subject":"usuario","trigger_predicate":"estado de salud","target_claim_id":"cuidado","target_subject":"usuario","target_predicate":"programa de cuidado","target_match":"exact_slot","activation":"continuous_projection","action":"derive_value","value_template":"programa {value}","value":null,"source_event_ids":["evento_regla"],"valid_from_ms":10,"confidence":1.0}),
+        json!({"id":"cuidado","text":"El programa de cuidado es programa recuperación.","subject":"usuario","predicate":"programa de cuidado","object_value":"programa recuperación","claim_kind":"fact","polarity":"affirmative","source_event_ids":["evento_regla"],"valid_from_ms":10,"confidence":1.0}),
+    );
+    let case = lifecycle_repair_update_case();
+    ingest_case(&store, &case, &embeddings).unwrap();
+    let primary_response: Value = serde_json::from_str(LIFECYCLE_REPAIR_PRIMARY_RESPONSE).unwrap();
+
+    assert!(!store
+        .scan_rules(&scope_for_case(&case), 10, Some(30))
+        .unwrap()
+        .is_empty());
+    assert!(waiting_trigger_slots(&store, &case).unwrap().is_empty());
+    assert!(lifecycle_repair_request(&store, &case, &primary_response)
+        .unwrap()
+        .is_none());
+
+    let mut assistant_case = case.clone();
+    assistant_case.events = assistant_case
+        .events
+        .into_iter()
+        .map(|mut event| {
+            event.actor = "assistant".to_string();
+            event
+        })
+        .collect();
+    assert!(
+        uncovered_visible_user_events(&assistant_case, &primary_response).is_empty(),
+        "assistant events are not user evidence"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn lifecycle_repair_namespaces_records_and_rejects_forbidden_output() {
+    let repair = |response: Value| PreparedLifecycleRepair {
+        request: json!({
+            "events": [{"event_id": "evento_no_cubierto"}],
+            "waiting_trigger_slots": [{"slot_id": "slot_salud"}]
+        }),
+        response,
+        cache_hit: false,
+        latency_ms: 0,
+        request_hash: 0x0123_4567_89ab_cdef,
+    };
+    let mut primary = json!({
+        "claims": [{"id": "estado", "text": "La reunión semanal es el martes."}],
+        "corrections": []
+    });
+
+    assert_eq!(
+        merge_lifecycle_repair_response(
+            &mut primary,
+            &repair(json!({
+                "claims": [{
+                    "id": "estado",
+                    "text": "건강 상태가 완치로 바뀌었습니다.",
+                    "subject": "usuario",
+                    "predicate": "estado de salud",
+                    "slot_id": "slot_salud",
+                    "object_value": "완치",
+                    "source_event_ids": ["evento_no_cubierto"]
+                }],
+                "corrections": [{
+                    "id": "estado",
+                    "operation": "mark_stale",
+                    "target_type": "claim",
+                    "target_ids": ["estado", "otro"],
+                    "target_slot_id": "slot_desconocido",
+                    "source_event_ids": ["evento_no_cubierto"]
+                }]
+            })),
+        )
+        .unwrap(),
+        2
+    );
+
+    let claims = primary["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), 2);
+    assert_eq!(claims[0]["id"], "estado");
+    let repair_claim_id = claims[1]["id"].as_str().unwrap().to_string();
+    assert!(repair_claim_id.starts_with("repair_0123456789abcdef_"));
+    assert_ne!(repair_claim_id, "estado");
+    assert_eq!(claims[1]["slot_id"], "slot_salud");
+    let correction = &primary["corrections"][0];
+    assert_ne!(correction["id"].as_str().unwrap(), "estado");
+    assert_eq!(correction["target_ids"][0], Value::String(repair_claim_id));
+    assert_eq!(correction["target_ids"].as_array().unwrap().len(), 1);
+    assert!(correction["target_slot_id"].is_null());
+
+    for forbidden in [
+        json!({"claims": [], "corrections": [], "rules": [{"id": "r"}]}),
+        json!({"claims": [], "corrections": [], "entities": [{"id": "e", "entity_type": "t", "canonical_name": "n"}]}),
+        json!({"claims": [], "corrections": [], "answer": "no"}),
+    ] {
+        assert!(merge_lifecycle_repair_response(&mut primary, &repair(forbidden)).is_err());
+    }
+}
+
+#[test]
+fn lifecycle_repair_recovers_an_uncovered_trigger_change_before_slot_binding() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("lifecycle_repair_uncovered_trigger");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let script = root.join("extractor.py");
+    fs::write(
+        &script,
+        r#"import json
+import sys
+
+request = json.load(sys.stdin)
+phase = request.get("phase")
+if phase == "repair_lifecycle_state":
+    slot = request["waiting_trigger_slots"][0]
+    event = request["events"][0]
+    response = {
+        "claims": [{
+            "id": "estado",
+            "text": event["text"],
+            "subject": slot["subject"],
+            "predicate": slot["predicate"],
+            "slot_id": slot["slot_id"],
+            "object_value": "완치",
+            "claim_kind": "fact",
+            "polarity": "affirmative",
+            "source_event_ids": [event["event_id"]],
+            "valid_from_ms": event["event_time_ms"],
+            "valid_to_ms": None,
+            "confidence": 1.0
+        }, {
+            "id": "estado",
+            "text": "Estado inventado.",
+            "subject": slot["subject"],
+            "predicate": slot["predicate"],
+            "slot_id": slot["slot_id"],
+            "object_value": "inventado",
+            "claim_kind": "fact",
+            "polarity": "affirmative",
+            "source_event_ids": ["evento_cubierto"],
+            "valid_from_ms": event["event_time_ms"],
+            "valid_to_ms": None,
+            "confidence": 1.0
+        }, {
+            "id": "atributo_incorrecto",
+            "text": "El sistema de diseño cambió.",
+            "subject": slot["subject"],
+            "predicate": slot["predicate"],
+            "slot_id": slot["slot_id"],
+            "object_value": "sistema de diseño",
+            "claim_kind": "fact",
+            "polarity": "affirmative",
+            "source_event_ids": [event["event_id"]],
+            "valid_from_ms": event["event_time_ms"],
+            "valid_to_ms": None,
+            "confidence": 1.0
+        }],
+        "corrections": []
+    }
+elif phase == "verify_lifecycle_repair":
+    response = {
+        "decisions": [
+            {
+                "candidate_id": candidate["candidate_id"],
+                "accepted": candidate["candidate_id"] == "claim:0"
+            }
+            for candidate in request["candidates"]
+        ]
+    }
+elif phase == "bind_slots":
+    response = {"bindings": []}
+elif phase == "extract_records":
+    response = {
+        "supports_slot_binding": True,
+        "claims": [{
+            "id": "estado",
+            "text": "La reunión semanal es el martes.",
+            "activation": "active",
+            "subject": "equipo",
+            "predicate": "día de reunión",
+            "object_value": "martes",
+            "claim_kind": "fact",
+            "polarity": "affirmative",
+            "derived": False,
+            "source_event_ids": ["evento_cubierto"],
+            "valid_from_ms": 20,
+            "valid_to_ms": None,
+            "confidence": 1.0
+        }],
+        "rules": [],
+        "corrections": []
+    }
+else:
+    raise SystemExit(9)
+json.dump(response, sys.stdout, ensure_ascii=False)
+"#,
+    )
+    .unwrap();
+    let command = format!("python3 {}", script.display());
+    let config = lifecycle_repair_config(&root, Some(command.clone()), false, Some(command));
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    seed_waiting_on_change_rule(&store, &embeddings);
+    let case = lifecycle_repair_update_case();
+    let ingest = ingest_case(&store, &case, &embeddings).unwrap();
+    assert!(
+        !store
+            .scan_state_records(&scope_for_case(&case), 32, Some(20))
+            .unwrap()
+            .iter()
+            .any(|record| record.state_kind == StateRecordKind::Unsupported),
+        "the dependent slot is supported until the trigger changes"
+    );
+
+    let prepared = prepare_extractor(&store, &case, &config).unwrap().unwrap();
+
+    let merged_claims = prepared.response["claims"].as_array().unwrap();
+    assert_eq!(merged_claims.len(), 2);
+    assert_eq!(merged_claims[0]["id"], "estado");
+    assert!(merged_claims[1]["id"]
+        .as_str()
+        .unwrap()
+        .starts_with("repair_"));
+    assert_eq!(merged_claims[1]["object_value"], "완치");
+
+    let cached = fs::read_dir(root.join("cache"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                serde_json::from_str::<Value>(&fs::read_to_string(entry.path()).unwrap()).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let repair_entries = cached
+        .iter()
+        .filter(|(name, _)| name.starts_with(LIFECYCLE_REPAIR_PROMPT_VERSION))
+        .collect::<Vec<_>>();
+    assert_eq!(repair_entries.len(), 1);
+    let repair_request = &repair_entries[0].1["request"];
+    assert_eq!(repair_request["events"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        repair_request["events"][0]["event_id"],
+        "evento_no_cubierto"
+    );
+    let binding_request = cached
+        .iter()
+        .find(|(name, _)| name.starts_with(SLOT_BINDER_PROMPT_VERSION))
+        .map(|(_, cached)| cached["request"].clone())
+        .expect("slot binding runs after the repair merge");
+    assert!(
+        binding_request["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate["predicate"] == "estado de salud"),
+        "repair claims must reach slot binding: {binding_request}"
+    );
+
+    let rows = apply_prepared_extractor(&store, &case, &ingest, prepared).unwrap();
+
+    let claim_ids = rows
+        .iter()
+        .filter(|row| row["generated_record_type"] == "claim")
+        .map(|row| row["generated_record_id"].as_str().unwrap().to_string())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(claim_ids.len(), 2, "rows: {rows:?}");
+    assert!(!rows.iter().any(|row| {
+        row["external_record_id"]
+            .as_str()
+            .is_some_and(|id| id.contains("atributo_incorrecto"))
+    }));
+    assert!(rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "derived_claim"));
+    let scope = scope_for_case(&case);
+    let current = store.scan_current_claims(&scope, 32, Some(30)).unwrap();
+    let recovered = current
+        .iter()
+        .find(|claim| claim.object_value.as_deref() == Some("완치"))
+        .expect("repair claim reached durable state");
+    assert_eq!(recovered.predicate.as_deref(), Some("estado de salud"));
+    let states = store.scan_state_records(&scope, 32, Some(30)).unwrap();
+    assert!(
+        states.iter().any(|record| {
+            record.state_kind == StateRecordKind::Unsupported
+                && record.predicate.as_deref() == Some("medicación")
+        }),
+        "dependent slot must lose support after the recovered trigger change: {states:?}"
+    );
+    assert!(
+        waiting_trigger_slots(&store, &case).unwrap().is_empty(),
+        "a recovered trigger claim closes the repair trigger"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn lifecycle_repair_cache_only_run_reports_a_precise_cache_miss() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("lifecycle_repair_cache_only");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let config = lifecycle_repair_config(
+        &root,
+        Some(format!(
+            "cat >/dev/null; printf '%s' '{LIFECYCLE_REPAIR_PRIMARY_RESPONSE}'"
+        )),
+        true,
+        None,
+    );
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    seed_waiting_on_change_rule(&store, &embeddings);
+    let case = lifecycle_repair_update_case();
+    ingest_case(&store, &case, &embeddings).unwrap();
+
+    let Err(err) = prepare_extractor(&store, &case, &config) else {
+        panic!("configured repair without a cached response must fail");
+    };
+
+    assert!(
+        err.to_string().contains("lifecycle repair cache miss"),
+        "unexpected error: {err}"
+    );
+    let _ = fs::remove_dir_all(root);
 }

@@ -91,17 +91,17 @@ shape memory behavior.
 
 Overall and lifecycle standing result:
 
-- Overall `271/694 = 0.3905`
-- Cascade `49/164`
-- Absence `13/130`
-- Deletion `48/100`
+- Overall `296/694 = 0.4265`
+- Cascade `44/164`
+- Absence `28/130`
+- Deletion `63/100`
 - Aggregation `4/100`
 - Tracking `59/100`
 - Exact Recall `98/100`
-- Source: `target/bench-runs/meme-filler32k-no-evidence-targets-cache-only-20260717`
-- Export: `target/bench-runs/meme-official-filler32k-no-evidence-targets-vector-20260717`
-- Judge: `target/bench-runs/meme-official-filler32k-no-evidence-targets-vector-judge-20260717`
-- Summary: `target/bench-runs/meme-official-filler32k-no-evidence-targets-vector-judge-20260717/summary.json`
+- Source: `target/bench-runs/meme-filler32k-lifecycle-repair-supported-v11-20260806`
+- Export: `target/bench-runs/meme-official-filler32k-lifecycle-repair-supported-v11-vector-20260806`
+- Judge: `target/bench-runs/meme-official-filler32k-lifecycle-repair-supported-v11-vector-judge-20260806`
+- Summary: `target/bench-runs/meme-official-filler32k-lifecycle-repair-supported-v11-vector-judge-20260806/summary.json`
 
 Cascade-best checkpoint:
 
@@ -112,12 +112,10 @@ Cascade-best checkpoint:
 - Source: `target/bench-runs/meme-filler32k-read-time-conditional-closure-full-20260717`
 - Judge: `target/bench-runs/meme-official-filler32k-read-time-conditional-closure-vector-judge-20260717`
 
-Explicit no-evidence targets improved the prior checkpoint by two overall, six
-on Absence, and two on Deletion, while losing two each on Cascade, Aggregation,
-and Tracking. Keep both references: `271/694` is the standing overall/lifecycle
-result, while `269/694` remains the Cascade-best checkpoint. The historical
-`265/694` stale-admission run remains rejected because Cascade regressed to
-`39/164`.
+Also preserve the fresh 291 control: Cascade `46/164`, Absence `23/130`, and
+Deletion `61/100`. The v11 lifecycle-repair result improves overall, Absence,
+and Deletion but loses two Cascade passes versus that control. The historical
+`269/694` result remains the Cascade-best checkpoint at `51/164`.
 
 ## Architecture Target
 
