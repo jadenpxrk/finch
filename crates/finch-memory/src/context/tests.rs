@@ -1,9 +1,9 @@
 use super::*;
 use crate::retrieval::SpanSearchHit;
 use crate::types::{
-    ArtifactKind, ArtifactRecord, ClaimKind, ClaimPolarity, ClaimRecord, MemoryScope, MemoryStatus,
-    ProfileRecord, SlotHistoryRecord, SlotHistoryVersion, SourceType, SpanRecord, StateRecordKind,
-    Visibility,
+    ActorKind, ArtifactKind, ArtifactRecord, ClaimKind, ClaimPolarity, ClaimRecord, MemoryScope,
+    MemoryStatus, ProfileRecord, SlotHistoryRecord, SlotHistoryVersion, SourceType, SpanRecord,
+    StateRecordKind, Visibility,
 };
 
 fn hit(id: &str, score: f32, text: &str) -> SpanSearchHit {
@@ -40,6 +40,27 @@ fn hit_at(id: &str, score: f32, text: &str, valid_from_ms: i64) -> SpanSearchHit
             provenance: Vec::new(),
         },
     }
+}
+
+#[test]
+fn raw_memory_renders_structured_source_actor() {
+    let mut evidence = hit("span_assistant", 1.0, "El proyecto sigue activo.");
+    evidence.span.provenance = vec![crate::ProvenanceRef {
+        source_type: SourceType::Episode,
+        source_id: evidence.span.source_id.clone(),
+        span_id: Some(evidence.span.id.clone()),
+        actor: Some(ActorKind::Assistant),
+    }];
+
+    let compiled = build_context(
+        &[evidence],
+        ContextOptions {
+            token_budget: 128,
+            include_provenance: true,
+        },
+    );
+
+    assert!(compiled.body.contains("source_actor: assistant"));
 }
 
 fn claim(

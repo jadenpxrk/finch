@@ -294,6 +294,18 @@ pub enum ActorKind {
     External,
 }
 
+impl ActorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+            Self::System => "system",
+            Self::External => "external",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactKind {
@@ -389,6 +401,8 @@ pub struct ProvenanceRef {
     pub source_type: SourceType,
     pub source_id: MemoryId,
     pub span_id: Option<MemoryId>,
+    #[serde(default)]
+    pub actor: Option<ActorKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

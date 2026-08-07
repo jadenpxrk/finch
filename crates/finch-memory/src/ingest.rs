@@ -217,6 +217,7 @@ pub fn ingest_episode(
     let spans = chunk_text(
         SourceType::Episode,
         &id,
+        Some(episode.actor),
         &input.scope,
         episode.visibility,
         &episode.policy_tags,
@@ -237,6 +238,7 @@ pub fn chunk_artifact_text(
     chunk_text(
         SourceType::Artifact,
         &artifact.id,
+        None,
         &artifact.scope,
         artifact.visibility,
         &artifact.policy_tags,
@@ -252,6 +254,7 @@ pub fn chunk_episode(episode: &EpisodeRecord, chunk_options: &ChunkOptions) -> V
     chunk_text(
         SourceType::Episode,
         &episode.id,
+        Some(episode.actor),
         &episode.scope,
         episode.visibility,
         &episode.policy_tags,
@@ -457,6 +460,7 @@ pub fn create_edge(input: EdgeInput) -> EdgeRecord {
 fn chunk_text(
     source_type: SourceType,
     source_id: &str,
+    source_actor: Option<ActorKind>,
     scope: &MemoryScope,
     visibility: Visibility,
     policy_tags: &[String],
@@ -527,6 +531,7 @@ fn chunk_text(
                 source_type,
                 source_id: source_id.to_string(),
                 span_id: None,
+                actor: source_actor,
             }],
         });
         if char_end == total_chars {
@@ -587,6 +592,7 @@ mod tests {
         assert_eq!(first.spans[1].text, "cde");
         assert_eq!(first.spans[2].text, "ef");
         assert_eq!(first.spans[0].valid_from_ms, Some(100));
+        assert_eq!(first.spans[0].provenance[0].actor, Some(ActorKind::User));
         assert_eq!(
             chunk_episode(&first.episode, &options),
             first.spans,

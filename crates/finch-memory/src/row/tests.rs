@@ -107,10 +107,24 @@ fn span_from_doc_round_trips_scalar_fields() {
         created_at_ms: 3,
         valid_from_ms: Some(3),
         valid_to_ms: None,
-        provenance: Vec::new(),
+        provenance: vec![ProvenanceRef {
+            source_type: SourceType::Episode,
+            source_id: "ep_1".to_string(),
+            span_id: Some("span_1".to_string()),
+            actor: Some(ActorKind::Assistant),
+        }],
     };
     let doc = span_doc(&record, Some(&[0.0, 1.0, 0.0])).unwrap();
     assert_eq!(span_from_doc(&doc).unwrap(), record);
+}
+
+#[test]
+fn provenance_without_actor_remains_readable() {
+    let provenance: ProvenanceRef =
+        serde_json::from_str(r#"{"source_type":"episode","source_id":"ep_legacy","span_id":null}"#)
+            .unwrap();
+
+    assert_eq!(provenance.actor, None);
 }
 
 #[test]

@@ -359,11 +359,18 @@ pub(super) fn render_span_text(
 ) -> String {
     let span = &hit.span;
     if include_provenance {
+        let source_actor = span
+            .provenance
+            .iter()
+            .find_map(|source| source.actor)
+            .map(|actor| format!("source_actor: {}\n", actor.as_str()))
+            .unwrap_or_default();
         format!(
-            "### Memory {}\nsource_type: {:?}\nsource_id: {}\nspan_index: {}\nscore: {:.4}\nvalid_from_ms: {:?}\nvalid_to_ms: {:?}\n\n{}\n",
+            "### Memory {}\nsource_type: {:?}\nsource_id: {}\n{}span_index: {}\nscore: {:.4}\nvalid_from_ms: {:?}\nvalid_to_ms: {:?}\n\n{}\n",
             span.id,
             span.source_type,
             span.source_id,
+            source_actor,
             span.span_index,
             hit.score,
             span.valid_from_ms,
