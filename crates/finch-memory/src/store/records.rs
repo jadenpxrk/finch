@@ -11,12 +11,15 @@ impl MemoryStore {
                 &record.source_episode_ids,
             )?;
         }
+        let mut record = record.clone();
+        record.source_sequence_no =
+            self.source_sequence_no_for_episode_ids(&record.scope, &record.source_episode_ids)?;
         let registry = self.canonical_registry_for_names_at(
             &record.scope,
             record.subject.iter().map(String::as_str),
             record.valid_from_ms.or(Some(record.observed_at_ms)),
         )?;
-        let record = canonicalize_claim(record, &registry);
+        let record = canonicalize_claim(&record, &registry);
         insert_one(
             &self.claims,
             claim_doc(&record, embedding).map_err(json_error)?,
@@ -64,7 +67,9 @@ impl MemoryStore {
         input: ManualClaimInput,
         embedding: Option<&[f32]>,
     ) -> ZResult<ClaimRecord> {
-        let claim = create_manual_claim(input);
+        let mut claim = create_manual_claim(input);
+        claim.source_sequence_no =
+            self.source_sequence_no_for_episode_ids(&claim.scope, &claim.source_episode_ids)?;
         let registry = self.canonical_registry_for_names_at(
             &claim.scope,
             claim.subject.iter().map(String::as_str),

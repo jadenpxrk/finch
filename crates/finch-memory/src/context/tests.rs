@@ -87,6 +87,7 @@ fn claim(
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: Vec::new(),
         source_episode_ids: Vec::new(),
+        source_sequence_no: None,
         asserted_by: "extractor".to_string(),
         extractor_version: None,
         confidence: Some(1.0),

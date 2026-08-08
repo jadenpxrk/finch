@@ -215,6 +215,7 @@ const RULE_OUTPUT_FIELDS: &[&str] = &[
     "value",
     "source_span_ids_json",
     "source_eps_json",
+    "source_sequence_no",
     "valid_from_ms",
     "valid_to_ms",
     "confidence",
@@ -319,6 +320,7 @@ const CORRECTION_OUTPUT_FIELDS: &[&str] = &[
     "cascade_policy",
     "source_spans_json",
     "source_eps_json",
+    "source_sequence_no",
     "metadata_json",
 ];
 
@@ -390,6 +392,7 @@ const CLAIM_OUTPUT_FIELDS: &[&str] = &[
     "polarity",
     "source_spans_json",
     "source_eps_json",
+    "source_sequence_no",
     "asserted_by",
     "extractor_version",
     "confidence",
@@ -509,6 +512,7 @@ const STATE_RECORD_OUTPUT_FIELDS: &[&str] = &[
     "rule_ids_json",
     "source_spans_json",
     "source_eps_json",
+    "source_sequence_no",
     "observed_at_ms",
     "valid_from_ms",
     "valid_to_ms",
@@ -830,7 +834,9 @@ impl MemoryStore {
                 "non-user corrections require source evidence",
             ));
         }
-        let record = self.resolve_existing_correction_target(record)?;
+        let mut record = self.resolve_existing_correction_target(record)?;
+        record.source_sequence_no =
+            self.source_sequence_no_for_episode_ids(&record.scope, &record.source_episode_ids)?;
         insert_one(
             &self.corrections,
             correction_doc(&record).map_err(json_error)?,

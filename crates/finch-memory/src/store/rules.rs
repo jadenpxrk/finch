@@ -16,6 +16,9 @@ impl MemoryStore {
             &record.source_span_ids,
             &record.source_episode_ids,
         )?;
+        let mut record = record.clone();
+        record.source_sequence_no =
+            self.source_sequence_no_for_episode_ids(&record.scope, &record.source_episode_ids)?;
         let registry = self.canonical_registry_for_names_at(
             &record.scope,
             [
@@ -26,7 +29,7 @@ impl MemoryStore {
             .flatten(),
             record.valid_from_ms,
         )?;
-        let record = canonicalize_rule(record, &registry);
+        let record = canonicalize_rule(&record, &registry);
         let at_ms = record.valid_from_ms;
         let record = self.bind_rule_endpoints(record, at_ms)?;
         insert_one(&self.rules, rule_doc(&record).map_err(json_error)?)?;
@@ -143,7 +146,7 @@ impl MemoryStore {
         let target_slot_id = matches!(input.target_match, RuleTargetMatch::ExactSlot)
             .then(|| input.target_slot_id.clone())
             .flatten();
-        let record = RuleRecord {
+        let mut record = RuleRecord {
             id,
             scope: input.scope,
             status: input.status,
@@ -170,10 +173,13 @@ impl MemoryStore {
             value: input.value,
             source_span_ids: input.source_span_ids,
             source_episode_ids: input.source_episode_ids,
+            source_sequence_no: None,
             valid_from_ms: input.valid_from_ms,
             valid_to_ms: input.valid_to_ms,
             confidence: input.confidence,
         };
+        record.source_sequence_no =
+            self.source_sequence_no_for_episode_ids(&record.scope, &record.source_episode_ids)?;
         let registry = self.canonical_registry_for_names_at(
             &record.scope,
             [
@@ -815,7 +821,12 @@ impl MemoryStore {
                         continue;
                     }
                     let target_supported_at = claim.valid_from_ms.unwrap_or(claim.observed_at_ms);
-                    if target_supported_at >= trigger_change_at {
+                    if !temporal_position_is_after(
+                        trigger_change_at,
+                        trigger.source_sequence_no,
+                        target_supported_at,
+                        claim.source_sequence_no,
+                    ) {
                         continue;
                     }
                     if target_is_generic && specific_target_slots.contains(&slot) {
@@ -948,20 +959,41 @@ impl MemoryStore {
         if matches!(rule.activation, RuleActivation::ContinuousProjection) {
             return Ok((true, None));
         }
-        if trigger_time == rule_time {
+        if !temporal_position_is_after(
+            trigger_time,
+            trigger.source_sequence_no,
+            rule_time,
+            rule.source_sequence_no,
+        ) {
             return Ok((false, None));
         }
-        let prior_at_ms = Some(trigger_time.saturating_sub(1));
+        let sequence_aware_change = trigger.source_sequence_no.is_some();
+        let prior_at_ms = Some(if sequence_aware_change {
+            trigger_time
+        } else {
+            trigger_time.saturating_sub(1)
+        });
         let slot_ids = [rule.trigger_slot_id.clone(), trigger.slot_id.clone()]
             .into_iter()
             .flatten()
             .collect::<HashSet<_>>();
-        let mut prior_candidates = self.scan_current_claims_for_slot_ids(
-            &trigger.scope,
-            &slot_ids,
-            usize::MAX,
-            prior_at_ms,
-        )?;
+        let mut prior_candidates = if sequence_aware_change && !slot_ids.is_empty() {
+            self.scan_claim_versions_for_slot_ids(
+                &trigger.scope,
+                &slot_ids,
+                usize::MAX,
+                prior_at_ms,
+            )?
+        } else if sequence_aware_change {
+            self.scan_claims(&trigger.scope, usize::MAX, prior_at_ms)?
+        } else {
+            self.scan_current_claims_for_slot_ids(
+                &trigger.scope,
+                &slot_ids,
+                usize::MAX,
+                prior_at_ms,
+            )?
+        };
         if !prior_candidates
             .iter()
             .any(|claim| rule_trigger_matches_claim(rule, claim))
@@ -997,7 +1029,22 @@ impl MemoryStore {
         }
         let prior = prior_candidates
             .into_iter()
-            .find(|claim| rule_trigger_matches_claim(rule, claim));
+            .filter(|claim| rule_trigger_matches_claim(rule, claim))
+            .filter(|claim| {
+                temporal_position_is_after(
+                    trigger_time,
+                    trigger.source_sequence_no,
+                    claim.valid_from_ms.unwrap_or(claim.observed_at_ms),
+                    claim.source_sequence_no,
+                )
+            })
+            .reduce(|current, candidate| {
+                if claim_is_newer(&candidate, &current) {
+                    candidate
+                } else {
+                    current
+                }
+            });
         let Some(prior) = prior else {
             return Ok((false, None));
         };
@@ -1198,6 +1245,12 @@ impl MemoryStore {
                 };
                 let trigger_time = trigger.valid_from_ms.unwrap_or(trigger.observed_at_ms);
                 let rule_time = rule.valid_from_ms.unwrap_or(i64::MIN);
+                let trigger_after_rule = temporal_position_is_after(
+                    trigger_time,
+                    trigger.source_sequence_no,
+                    rule_time,
+                    rule.source_sequence_no,
+                );
                 let target = claims
                     .iter()
                     .find(|claim| rule_target_matches_claim(rule, claim));
@@ -1238,14 +1291,18 @@ impl MemoryStore {
                             (trigger.status, trigger.polarity),
                             (MemoryStatus::Active, ClaimPolarity::Affirmative)
                         ) {
-                            rule_time
+                            (rule_time, rule.source_sequence_no)
                         } else {
-                            trigger_time
+                            (trigger_time, trigger.source_sequence_no)
                         };
                         let independently_reasserted = target.is_some_and(|claim| {
-                            independently_supports_slot_after(claim, restoration_boundary)
+                            independently_supports_slot_after(
+                                claim,
+                                restoration_boundary.0,
+                                restoration_boundary.1,
+                            )
                         });
-                        if !independently_reasserted && trigger_time > rule_time {
+                        if !independently_reasserted && trigger_after_rule {
                             materialize_rule_application(
                                 &trigger,
                                 rule,
@@ -1279,10 +1336,14 @@ impl MemoryStore {
                             let stale_target = target.is_some_and(|claim| {
                                 matches!(claim.status, MemoryStatus::Active)
                                     && matches!(claim.polarity, ClaimPolarity::Affirmative)
-                                    && claim.valid_from_ms.unwrap_or(claim.observed_at_ms)
-                                        < trigger_time
+                                    && temporal_position_is_after(
+                                        trigger_time,
+                                        trigger.source_sequence_no,
+                                        claim.valid_from_ms.unwrap_or(claim.observed_at_ms),
+                                        claim.source_sequence_no,
+                                    )
                             });
-                            if stale_target && trigger_time > rule_time {
+                            if stale_target && trigger_after_rule {
                                 existing_materialized
                             } else {
                                 outcomes.insert(
@@ -1385,14 +1446,24 @@ impl MemoryStore {
                     });
                 let dependency_boundary = missing_rules
                     .iter()
-                    .filter_map(|rule| rule.valid_from_ms)
+                    .filter_map(|rule| {
+                        rule.valid_from_ms
+                            .map(|at_ms| (at_ms, rule.source_sequence_no))
+                    })
                     .max()
-                    .or_else(|| current_target.map(claim_effective_from_ms));
+                    .or_else(|| {
+                        current_target
+                            .map(|claim| (claim_effective_from_ms(claim), claim.source_sequence_no))
+                    });
                 let Some(dependency_boundary) = dependency_boundary else {
                     continue;
                 };
                 if current_target.is_some_and(|claim| {
-                    independently_supports_slot_after(claim, dependency_boundary)
+                    independently_supports_slot_after(
+                        claim,
+                        dependency_boundary.0,
+                        dependency_boundary.1,
+                    )
                 }) {
                     continue;
                 }
@@ -1400,7 +1471,8 @@ impl MemoryStore {
                     &target_slot_id,
                     &missing_rules,
                     current_target,
-                    dependency_boundary,
+                    dependency_boundary.0,
+                    dependency_boundary.1,
                 ) else {
                     continue;
                 };
@@ -1486,13 +1558,22 @@ fn claim_effective_from_ms(claim: &ClaimRecord) -> i64 {
     claim.valid_from_ms.unwrap_or(claim.observed_at_ms)
 }
 
-fn independently_supports_slot_after(claim: &ClaimRecord, boundary_ms: i64) -> bool {
+fn independently_supports_slot_after(
+    claim: &ClaimRecord,
+    boundary_ms: i64,
+    boundary_sequence_no: Option<i64>,
+) -> bool {
     !matches!(claim.claim_kind, ClaimKind::Relationship | ClaimKind::Event)
         && matches!(claim.status, MemoryStatus::Active)
         && matches!(claim.polarity, ClaimPolarity::Affirmative)
         && claim.object_value.is_some()
         && claim.asserted_by != "extractor_derived"
-        && claim_effective_from_ms(claim) > boundary_ms
+        && temporal_position_is_after(
+            claim_effective_from_ms(claim),
+            claim.source_sequence_no,
+            boundary_ms,
+            boundary_sequence_no,
+        )
 }
 
 fn materialize_missing_trigger_state(
@@ -1500,6 +1581,7 @@ fn materialize_missing_trigger_state(
     rules: &[&RuleRecord],
     current_target: Option<&ClaimRecord>,
     dependency_boundary: i64,
+    dependency_sequence_no: Option<i64>,
 ) -> Option<ClaimRecord> {
     let representative = rules
         .iter()
@@ -1537,6 +1619,7 @@ fn materialize_missing_trigger_state(
             target_slot_id,
             &rule_ids.join("\u{1f}"),
             &dependency_boundary.to_string(),
+            &dependency_sequence_no.unwrap_or(i64::MIN).to_string(),
         ])
     );
     Some(ClaimRecord {
@@ -1568,6 +1651,7 @@ fn materialize_missing_trigger_state(
         polarity: ClaimPolarity::Uncertain,
         source_span_ids,
         source_episode_ids,
+        source_sequence_no: dependency_sequence_no,
         asserted_by: "dependency_resolution".to_string(),
         extractor_version: None,
         confidence: representative.confidence,

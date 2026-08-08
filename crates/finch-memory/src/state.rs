@@ -570,6 +570,22 @@ impl MemoryStore {
         Ok(requested.is_subset(&found))
     }
 
+    pub(crate) fn source_sequence_no_for_episode_ids(
+        &self,
+        scope: &MemoryScope,
+        episode_ids: &[MemoryId],
+    ) -> ZResult<Option<i64>> {
+        if episode_ids.is_empty() {
+            return Ok(None);
+        }
+        let episode_docs = self.episodes.fetch(episode_ids.to_vec())?;
+        Ok(episode_docs
+            .values()
+            .filter(|doc| doc_matches_scope(doc, scope))
+            .filter_map(|doc| doc.fields.get("sequence_no").and_then(Value::as_i64))
+            .max())
+    }
+
     fn apply_state_mutation_batch_inner(
         &self,
         batch: StateMutationBatch,
@@ -618,7 +634,9 @@ impl MemoryStore {
         self.upsert_entity_aliases(&entities, batch.transaction_time_ms)?;
 
         let mut claims = Vec::with_capacity(batch.claims.len());
-        for claim in batch.claims {
+        for mut claim in batch.claims {
+            claim.source_sequence_no =
+                self.source_sequence_no_for_episode_ids(&batch.scope, &claim.source_episode_ids)?;
             let registry = self.canonical_registry_for_names_at(
                 &batch.scope,
                 claim.subject.as_deref().into_iter(),
@@ -721,12 +739,15 @@ impl MemoryStore {
 
         let mut corrections = Vec::with_capacity(batch.corrections.len());
         for correction in &batch.corrections {
+            let mut correction = correction.clone();
+            correction.source_sequence_no = self
+                .source_sequence_no_for_episode_ids(&batch.scope, &correction.source_episode_ids)?;
             let registry = self.canonical_registry_for_names_at(
                 &batch.scope,
                 correction.target_subject_key.as_deref().into_iter(),
                 Some(correction.effective_at_ms),
             )?;
-            corrections.push(canonicalize_correction(correction, &registry));
+            corrections.push(canonicalize_correction(&correction, &registry));
         }
         let correction_docs = corrections
             .iter()

@@ -311,6 +311,7 @@ pub fn add_correction(input: CorrectionInput, created_at_ms: i64) -> CorrectionR
         cascade_policy: input.cascade_policy,
         source_span_ids: Vec::new(),
         source_episode_ids: Vec::new(),
+        source_sequence_no: None,
         metadata_json: input.metadata_json,
     }
 }
@@ -351,6 +352,7 @@ pub fn create_manual_claim(input: ManualClaimInput) -> ClaimRecord {
         polarity: input.polarity,
         source_span_ids: input.source_span_ids,
         source_episode_ids: input.source_episode_ids,
+        source_sequence_no: None,
         asserted_by: input.asserted_by,
         extractor_version: None,
         confidence: input.confidence,

@@ -586,6 +586,7 @@ mod tests {
             cascade_policy: None,
             source_span_ids: Vec::new(),
             source_episode_ids: Vec::new(),
+            source_sequence_no: None,
             metadata_json: None,
         }
     }

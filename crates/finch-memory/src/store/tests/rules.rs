@@ -167,6 +167,225 @@ fn memory_store_resolver_applies_derive_rule_on_changed_trigger() {
     let _ = std::fs::remove_dir_all(&store.path);
 }
 
+fn ingest_sequenced_rule_evidence(
+    store: &MemoryStore,
+    id: &str,
+    text: &str,
+    sequence_no: i64,
+    at_ms: i64,
+) -> crate::ingest::IngestedEpisode {
+    store
+        .ingest_episode(
+            crate::ingest::EpisodeInput {
+                id: Some(id.to_string()),
+                scope: scope(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                source_kind: SourceKind::UserMessage,
+                actor: ActorKind::User,
+                sequence_no,
+                event_time_ms: Some(at_ms),
+                valid_from_ms: Some(at_ms),
+                valid_to_ms: None,
+                raw_text: text.to_string(),
+                blob_ref: None,
+                mime_type: Some("text/plain".to_string()),
+                causal_parent_ids: Vec::new(),
+                metadata_json: None,
+            },
+            at_ms,
+            &crate::ingest::ChunkOptions::default(),
+        )
+        .unwrap()
+}
+
+#[test]
+fn on_change_rule_uses_episode_sequence_when_timestamps_are_equal() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("rule_equal_timestamp_sequence");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let at_ms = 100;
+    let prior_evidence =
+        ingest_sequenced_rule_evidence(&store, "episode_prior", "La responsable es Ana.", 0, at_ms);
+    let rule_evidence = ingest_sequenced_rule_evidence(
+        &store,
+        "episode_rule",
+        "Cuando cambie la responsable, la revisora seguirá ese valor.",
+        1,
+        at_ms,
+    );
+    let changed_evidence = ingest_sequenced_rule_evidence(
+        &store,
+        "episode_changed",
+        "La responsable es Bea.",
+        2,
+        at_ms,
+    );
+
+    let mut prior = make_claim(
+        &scope(),
+        "claim_prior_owner",
+        "proyecto",
+        "responsable",
+        Some("Ana"),
+        at_ms,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    prior.source_span_ids = vec![prior_evidence.spans[0].id.clone()];
+    prior.source_episode_ids = vec![prior_evidence.episode.id.clone()];
+    store.append_claim(&prior, None).unwrap();
+
+    let mut rule = make_derived_rule_inputs();
+    rule.id = Some("rule_responsable_revisora".to_string());
+    rule.trigger_subject_key = "proyecto".to_string();
+    rule.trigger_predicate_key = "responsable".to_string();
+    rule.target_subject_key = "proyecto".to_string();
+    rule.target_predicate_key = "revisora".to_string();
+    rule.trigger_subject = Some("proyecto".to_string());
+    rule.trigger_predicate = Some("responsable".to_string());
+    rule.target_subject = Some("proyecto".to_string());
+    rule.target_predicate = Some("revisora".to_string());
+    rule.activation = RuleActivation::OnChange;
+    rule.valid_from_ms = Some(at_ms);
+    rule.source_span_ids = vec![rule_evidence.spans[0].id.clone()];
+    rule.source_episode_ids = vec![rule_evidence.episode.id.clone()];
+    let stored_rule = store.add_rule(rule).unwrap();
+    assert_eq!(stored_rule.source_sequence_no, Some(1));
+
+    let mut changed = make_claim(
+        &scope(),
+        "claim_changed_owner",
+        "proyecto",
+        "responsable",
+        Some("Bea"),
+        at_ms,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    changed.source_span_ids = vec![changed_evidence.spans[0].id.clone()];
+    changed.source_episode_ids = vec![changed_evidence.episode.id.clone()];
+    store.append_claim(&changed, None).unwrap();
+
+    let current = store
+        .scan_current_claims(&scope(), usize::MAX, Some(at_ms))
+        .unwrap();
+    let reviewer = current
+        .iter()
+        .find(|claim| claim.predicate.as_deref() == Some("revisora"))
+        .unwrap();
+    assert_eq!(reviewer.object_value.as_deref(), Some("Bea"));
+    assert_eq!(reviewer.source_sequence_no, Some(2));
+    let owner = current
+        .iter()
+        .find(|claim| claim.predicate.as_deref() == Some("responsable"))
+        .unwrap();
+    assert_eq!(owner.object_value.as_deref(), Some("Bea"));
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn unsupported_rule_uses_episode_sequence_when_timestamps_are_equal() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("unsupported_equal_timestamp_sequence");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let at_ms = 200;
+    let prior_evidence = ingest_sequenced_rule_evidence(
+        &store,
+        "episode_initial",
+        "担当者は葵で、連絡先は凛です。",
+        0,
+        at_ms,
+    );
+    let rule_evidence = ingest_sequenced_rule_evidence(
+        &store,
+        "episode_dependency",
+        "担当者が変わった場合、連絡先は再確認が必要です。",
+        1,
+        at_ms,
+    );
+    let changed_evidence = ingest_sequenced_rule_evidence(
+        &store,
+        "episode_update",
+        "担当者は海になりました。",
+        2,
+        at_ms,
+    );
+
+    let mut owner = make_claim(
+        &scope(),
+        "claim_initial_owner",
+        "案件",
+        "担当者",
+        Some("葵"),
+        at_ms,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    owner.source_span_ids = vec![prior_evidence.spans[0].id.clone()];
+    owner.source_episode_ids = vec![prior_evidence.episode.id.clone()];
+    let mut contact = make_claim(
+        &scope(),
+        "claim_initial_contact",
+        "案件",
+        "連絡先",
+        Some("凛"),
+        at_ms,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    contact.source_span_ids = vec![prior_evidence.spans[0].id.clone()];
+    contact.source_episode_ids = vec![prior_evidence.episode.id.clone()];
+    store.append_claim(&owner, None).unwrap();
+    store.append_claim(&contact, None).unwrap();
+
+    let mut rule = make_derived_rule_inputs();
+    rule.id = Some("rule_owner_contact".to_string());
+    rule.trigger_subject_key = "案件".to_string();
+    rule.trigger_predicate_key = "担当者".to_string();
+    rule.target_subject_key = "案件".to_string();
+    rule.target_predicate_key = "連絡先".to_string();
+    rule.trigger_subject = Some("案件".to_string());
+    rule.trigger_predicate = Some("担当者".to_string());
+    rule.target_subject = Some("案件".to_string());
+    rule.target_predicate = Some("連絡先".to_string());
+    rule.activation = RuleActivation::OnChange;
+    rule.action = RuleAction::MarkUnsupported;
+    rule.value_template = None;
+    rule.valid_from_ms = Some(at_ms);
+    rule.source_span_ids = vec![rule_evidence.spans[0].id.clone()];
+    rule.source_episode_ids = vec![rule_evidence.episode.id.clone()];
+    store.add_rule(rule).unwrap();
+
+    let mut changed = make_claim(
+        &scope(),
+        "claim_changed_owner",
+        "案件",
+        "担当者",
+        Some("海"),
+        at_ms,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    changed.source_span_ids = vec![changed_evidence.spans[0].id.clone()];
+    changed.source_episode_ids = vec![changed_evidence.episode.id.clone()];
+    store.append_claim(&changed, None).unwrap();
+
+    let current = store
+        .scan_current_claims(&scope(), usize::MAX, Some(at_ms))
+        .unwrap();
+    let contact = current
+        .iter()
+        .find(|claim| claim.predicate.as_deref() == Some("連絡先"))
+        .unwrap();
+    assert_eq!(contact.polarity, ClaimPolarity::Uncertain);
+    assert_eq!(contact.object_value, None);
+    assert_eq!(contact.source_sequence_no, Some(2));
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
 #[test]
 fn on_change_rule_requires_a_proven_value_transition() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();

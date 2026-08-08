@@ -533,6 +533,21 @@ impl MemoryStore {
         limit: usize,
         at_ms: Option<i64>,
     ) -> ZResult<Vec<ClaimRecord>> {
+        let claims = self.scan_claim_versions_for_slot_ids(scope, slot_ids, limit, at_ms)?;
+        let corrections = self.scan_claim_corrections_for_claims(scope, &claims, at_ms)?;
+        Ok(resolve_current_claims(
+            apply_corrections_to_claims(claims, &corrections, at_ms),
+            limit,
+        ))
+    }
+
+    pub(crate) fn scan_claim_versions_for_slot_ids(
+        &self,
+        scope: &MemoryScope,
+        slot_ids: &HashSet<MemoryId>,
+        limit: usize,
+        at_ms: Option<i64>,
+    ) -> ZResult<Vec<ClaimRecord>> {
         if slot_ids.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -574,12 +589,7 @@ impl MemoryStore {
                 }
             }
         }
-        let claims = by_id.into_values().collect::<Vec<_>>();
-        let corrections = self.scan_claim_corrections_for_claims(scope, &claims, at_ms)?;
-        Ok(resolve_current_claims(
-            apply_corrections_to_claims(claims, &corrections, at_ms),
-            limit,
-        ))
+        Ok(by_id.into_values().collect())
     }
 
     pub(crate) fn scan_current_claims_for_subjects(

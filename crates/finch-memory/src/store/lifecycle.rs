@@ -55,13 +55,18 @@ pub(super) fn apply_corrections_to_claims(
     ordered.sort_by(|a, b| {
         a.effective_at_ms
             .cmp(&b.effective_at_ms)
+            .then_with(|| match (a.source_sequence_no, b.source_sequence_no) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                _ => std::cmp::Ordering::Equal,
+            })
             .then_with(|| a.id.cmp(&b.id))
     });
 
     let mut states = HashMap::<String, MemoryStatus>::new();
     let mut correction_ids = HashMap::<String, Vec<MemoryId>>::new();
     let mut correction_effective_at = HashMap::<String, i64>::new();
-    let mut correction_sources = HashMap::<String, (Vec<MemoryId>, Vec<MemoryId>)>::new();
+    let mut correction_sources =
+        HashMap::<String, (Vec<MemoryId>, Vec<MemoryId>, Option<i64>)>::new();
     for correction in ordered {
         match correction.operation {
             CorrectionOperation::Restore => {
@@ -79,6 +84,7 @@ pub(super) fn apply_corrections_to_claims(
                             (
                                 correction.source_span_ids.clone(),
                                 correction.source_episode_ids.clone(),
+                                correction.source_sequence_no,
                             ),
                         );
                     }
@@ -121,6 +127,7 @@ pub(super) fn apply_corrections_to_claims(
                             (
                                 correction.source_span_ids.clone(),
                                 correction.source_episode_ids.clone(),
+                                correction.source_sequence_no,
                             ),
                         );
                     }
@@ -142,12 +149,17 @@ pub(super) fn apply_corrections_to_claims(
                 claim.valid_from_ms = Some(*effective_at_ms);
                 claim.observed_at_ms = claim.observed_at_ms.max(*effective_at_ms);
             }
-            if let Some((span_ids, episode_ids)) = correction_sources.get(&claim.id) {
+            if let Some((span_ids, episode_ids, source_sequence_no)) =
+                correction_sources.get(&claim.id)
+            {
                 if !span_ids.is_empty() {
                     claim.source_span_ids = span_ids.clone();
                 }
                 if !episode_ids.is_empty() {
                     claim.source_episode_ids = episode_ids.clone();
+                }
+                if source_sequence_no.is_some() {
+                    claim.source_sequence_no = *source_sequence_no;
                 }
             }
             if let Some(ids) = correction_ids.get(&claim.id) {
@@ -192,6 +204,7 @@ pub(super) fn replacement_claim_from_correction(
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: correction.source_span_ids.clone(),
         source_episode_ids: correction.source_episode_ids.clone(),
+        source_sequence_no: correction.source_sequence_no,
         asserted_by: "correction_replace".to_string(),
         extractor_version: None,
         confidence: target.confidence,
@@ -266,6 +279,7 @@ pub(super) fn materialize_rule_application(
         polarity,
         source_span_ids,
         source_episode_ids,
+        source_sequence_no: trigger.source_sequence_no,
         asserted_by: "extractor_derived".to_string(),
         extractor_version: None,
         confidence: rule.confidence.or(trigger.confidence),
@@ -343,7 +357,12 @@ pub(super) fn rule_trigger_interval(
     let rule_from_ms = rule.valid_from_ms.unwrap_or(i64::MIN);
     let active = match rule.activation {
         RuleActivation::ContinuousProjection => trigger_from_ms >= rule_from_ms,
-        RuleActivation::OnChange => trigger_from_ms > rule_from_ms,
+        RuleActivation::OnChange => temporal_position_is_after(
+            trigger_from_ms,
+            trigger.source_sequence_no,
+            rule_from_ms,
+            rule.source_sequence_no,
+        ),
     };
     if !active {
         return None;
@@ -586,20 +605,40 @@ pub(super) fn claim_slot_lifecycle_key(claim: &ClaimRecord) -> String {
 pub(super) fn claim_is_newer(candidate: &ClaimRecord, current: &ClaimRecord) -> bool {
     let candidate_time = candidate.valid_from_ms.unwrap_or(candidate.observed_at_ms);
     let current_time = current.valid_from_ms.unwrap_or(current.observed_at_ms);
-    candidate_time > current_time
-        || (candidate_time == current_time && candidate.observed_at_ms > current.observed_at_ms)
-        || (candidate_time == current_time
-            && candidate.observed_at_ms == current.observed_at_ms
+    if candidate_time != current_time {
+        return candidate_time > current_time;
+    }
+    if let (Some(candidate_sequence), Some(current_sequence)) =
+        (candidate.source_sequence_no, current.source_sequence_no)
+    {
+        if candidate_sequence != current_sequence {
+            return candidate_sequence > current_sequence;
+        }
+    }
+    candidate.observed_at_ms > current.observed_at_ms
+        || (candidate.observed_at_ms == current.observed_at_ms
             && claim_lifecycle_priority(candidate) > claim_lifecycle_priority(current))
-        || (candidate_time == current_time
-            && candidate.observed_at_ms == current.observed_at_ms
+        || (candidate.observed_at_ms == current.observed_at_ms
             && claim_lifecycle_priority(candidate) == claim_lifecycle_priority(current)
             && candidate.confidence.unwrap_or(0.0) > current.confidence.unwrap_or(0.0))
-        || (candidate_time == current_time
-            && candidate.observed_at_ms == current.observed_at_ms
+        || (candidate.observed_at_ms == current.observed_at_ms
             && claim_lifecycle_priority(candidate) == claim_lifecycle_priority(current)
             && candidate.confidence.unwrap_or(0.0) == current.confidence.unwrap_or(0.0)
             && candidate.id > current.id)
+}
+
+pub(super) fn temporal_position_is_after(
+    candidate_ms: i64,
+    candidate_sequence: Option<i64>,
+    boundary_ms: i64,
+    boundary_sequence: Option<i64>,
+) -> bool {
+    candidate_ms > boundary_ms
+        || (candidate_ms == boundary_ms
+            && matches!(
+                (candidate_sequence, boundary_sequence),
+                (Some(candidate), Some(boundary)) if candidate > boundary
+            ))
 }
 
 fn claim_lifecycle_priority(claim: &ClaimRecord) -> u8 {

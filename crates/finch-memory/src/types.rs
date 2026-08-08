@@ -197,6 +197,8 @@ pub struct RuleRecord {
     pub value: Option<String>,
     pub source_span_ids: Vec<MemoryId>,
     pub source_episode_ids: Vec<MemoryId>,
+    #[serde(default)]
+    pub source_sequence_no: Option<i64>,
     pub valid_from_ms: Option<i64>,
     pub valid_to_ms: Option<i64>,
     pub confidence: Option<f32>,
@@ -503,6 +505,8 @@ pub struct CorrectionRecord {
     pub cascade_policy: Option<String>,
     pub source_span_ids: Vec<MemoryId>,
     pub source_episode_ids: Vec<MemoryId>,
+    #[serde(default)]
+    pub source_sequence_no: Option<i64>,
     pub metadata_json: Option<String>,
 }
 
@@ -543,6 +547,8 @@ pub struct ClaimRecord {
     pub polarity: ClaimPolarity,
     pub source_span_ids: Vec<MemoryId>,
     pub source_episode_ids: Vec<MemoryId>,
+    #[serde(default)]
+    pub source_sequence_no: Option<i64>,
     pub asserted_by: String,
     pub extractor_version: Option<String>,
     pub confidence: Option<f32>,
@@ -669,6 +675,8 @@ pub struct StateRecord {
     pub rule_ids: Vec<MemoryId>,
     pub source_span_ids: Vec<MemoryId>,
     pub source_episode_ids: Vec<MemoryId>,
+    #[serde(default)]
+    pub source_sequence_no: Option<i64>,
     pub observed_at_ms: i64,
     pub valid_from_ms: Option<i64>,
     pub valid_to_ms: Option<i64>,

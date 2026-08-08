@@ -392,6 +392,7 @@ fn preserved_unknown_mapping_fails_closed_only_after_a_real_change() {
                 polarity: ClaimPolarity::Affirmative,
                 source_span_ids: vec![span_id.to_string()],
                 source_episode_ids: vec![episode_id.to_string()],
+                source_sequence_no: None,
                 asserted_by: "user".to_string(),
                 extractor_version: None,
                 confidence: Some(1.0),

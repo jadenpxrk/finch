@@ -39,6 +39,7 @@ pub fn state_record_doc(record: &StateRecord) -> Result<Doc, serde_json::Error> 
         .set("rule_ids_json", json_string(&record.rule_ids)?)
         .set("source_spans_json", json_string(&record.source_span_ids)?)
         .set("source_eps_json", json_string(&record.source_episode_ids)?)
+        .set("source_sequence_no", opt_i64(record.source_sequence_no))
         .set("observed_at_ms", Value::I64(record.observed_at_ms))
         .set("valid_from_ms", opt_i64(record.valid_from_ms))
         .set("valid_to_ms", opt_i64(record.valid_to_ms))
@@ -80,6 +81,7 @@ pub fn state_record_from_doc(doc: &Doc) -> ZResult<StateRecord> {
         rule_ids: json_vec(doc, "rule_ids_json")?,
         source_span_ids: json_vec(doc, "source_spans_json")?,
         source_episode_ids: json_vec(doc, "source_eps_json")?,
+        source_sequence_no: optional_i64(doc, "source_sequence_no")?,
         observed_at_ms: required_i64(doc, "observed_at_ms")?,
         valid_from_ms: optional_i64(doc, "valid_from_ms")?,
         valid_to_ms: optional_i64(doc, "valid_to_ms")?,
@@ -455,6 +457,7 @@ pub fn correction_doc(record: &CorrectionRecord) -> Result<Doc, serde_json::Erro
         .set("cascade_policy", opt_string(&record.cascade_policy))
         .set("source_spans_json", json_string(&record.source_span_ids)?)
         .set("source_eps_json", json_string(&record.source_episode_ids)?)
+        .set("source_sequence_no", opt_i64(record.source_sequence_no))
         .set("metadata_json", opt_string(&record.metadata_json)))
 }
 
@@ -491,6 +494,7 @@ pub fn claim_doc(
         .set("polarity", Value::String(enum_name(record.polarity)?))
         .set("source_spans_json", json_string(&record.source_span_ids)?)
         .set("source_eps_json", json_string(&record.source_episode_ids)?)
+        .set("source_sequence_no", opt_i64(record.source_sequence_no))
         .set("asserted_by", Value::String(record.asserted_by.clone()))
         .set("extractor_version", opt_string(&record.extractor_version))
         .set("confidence", opt_f32(record.confidence))
@@ -528,6 +532,7 @@ pub fn claim_from_doc(doc: &Doc) -> ZResult<ClaimRecord> {
         polarity: parse_enum::<ClaimPolarity>("polarity", &polarity)?,
         source_span_ids: json_vec(doc, "source_spans_json")?,
         source_episode_ids: json_vec(doc, "source_eps_json")?,
+        source_sequence_no: optional_i64(doc, "source_sequence_no")?,
         asserted_by: required_string(doc, "asserted_by")?,
         extractor_version: optional_string(doc, "extractor_version")?,
         confidence: optional_f32(doc, "confidence")?,
@@ -600,6 +605,7 @@ pub fn rule_doc(record: &RuleRecord) -> Result<Doc, serde_json::Error> {
             json_string(&record.source_span_ids)?,
         )
         .set("source_eps_json", json_string(&record.source_episode_ids)?)
+        .set("source_sequence_no", opt_i64(record.source_sequence_no))
         .set("valid_from_ms", opt_i64(record.valid_from_ms))
         .set("valid_to_ms", opt_i64(record.valid_to_ms))
         .set("confidence", opt_f32(record.confidence)))
@@ -648,6 +654,7 @@ pub fn rule_from_doc(doc: &Doc) -> ZResult<RuleRecord> {
         value: optional_string(doc, "value")?,
         source_span_ids: json_vec(doc, "source_span_ids_json")?,
         source_episode_ids: json_vec(doc, "source_eps_json")?,
+        source_sequence_no: optional_i64(doc, "source_sequence_no")?,
         valid_from_ms: optional_i64(doc, "valid_from_ms")?,
         valid_to_ms: optional_i64(doc, "valid_to_ms")?,
         confidence: optional_f32(doc, "confidence")?,
@@ -945,6 +952,7 @@ pub fn correction_from_doc(doc: &Doc) -> ZResult<CorrectionRecord> {
         cascade_policy: optional_string(doc, "cascade_policy")?,
         source_span_ids: json_vec(doc, "source_spans_json")?,
         source_episode_ids: json_vec(doc, "source_eps_json")?,
+        source_sequence_no: optional_i64(doc, "source_sequence_no")?,
         metadata_json: optional_string(doc, "metadata_json")?,
     })
 }

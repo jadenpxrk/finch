@@ -144,6 +144,7 @@ pub fn correction_schema() -> CollectionSchema {
         .with_field(string_field("cascade_policy"))
         .with_field(string_field("source_spans_json"))
         .with_field(string_field("source_eps_json"))
+        .with_field(i64_field("source_sequence_no"))
         .with_field(string_field("metadata_json"))
 }
 
@@ -171,6 +172,7 @@ pub fn claim_schema(embedding_dim: usize) -> CollectionSchema {
         .with_field(string_field("polarity"))
         .with_field(string_field("source_spans_json"))
         .with_field(string_field("source_eps_json"))
+        .with_field(i64_field("source_sequence_no"))
         .with_field(string_field("asserted_by"))
         .with_field(string_field("extractor_version"))
         .with_field(f32_field("confidence"))
@@ -278,6 +280,7 @@ pub fn rule_schema() -> CollectionSchema {
         .with_field(string_field("value"))
         .with_field(string_field("source_span_ids_json"))
         .with_field(string_field("source_eps_json"))
+        .with_field(i64_field("source_sequence_no"))
         .with_field(i64_field("valid_from_ms"))
         .with_field(i64_field("valid_to_ms"))
         .with_field(f32_field("confidence"))
@@ -302,6 +305,7 @@ pub fn state_record_schema() -> CollectionSchema {
         .with_field(string_field("rule_ids_json"))
         .with_field(string_field("source_spans_json"))
         .with_field(string_field("source_eps_json"))
+        .with_field(i64_field("source_sequence_no"))
         .with_field(i64_field("observed_at_ms"))
         .with_field(i64_field("valid_from_ms"))
         .with_field(i64_field("valid_to_ms"))

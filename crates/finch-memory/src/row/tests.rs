@@ -183,6 +183,7 @@ fn correction_doc_validates_against_schema() {
         cascade_policy: None,
         source_span_ids: vec!["span_1".to_string()],
         source_episode_ids: vec!["ep_1".to_string()],
+        source_sequence_no: Some(2),
         metadata_json: None,
     };
     let doc = correction_doc(&record).unwrap();
@@ -208,6 +209,7 @@ fn claim_doc_validates_and_round_trips() {
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: vec!["span_1".to_string()],
         source_episode_ids: vec!["ep_1".to_string()],
+        source_sequence_no: Some(2),
         asserted_by: "user".to_string(),
         extractor_version: None,
         confidence: Some(1.0),
@@ -244,6 +246,7 @@ fn state_record_doc_validates_and_round_trips() {
         rule_ids: vec!["rule_1".to_string()],
         source_span_ids: vec!["span_1".to_string()],
         source_episode_ids: vec!["ep_1".to_string()],
+        source_sequence_no: Some(2),
         observed_at_ms: 10,
         valid_from_ms: Some(10),
         valid_to_ms: None,
@@ -321,6 +324,7 @@ fn rule_doc_validates_and_round_trips_binding_status() {
         value: None,
         source_span_ids: vec!["span_rule".to_string()],
         source_episode_ids: vec!["episode_rule".to_string()],
+        source_sequence_no: Some(1),
         valid_from_ms: Some(10),
         valid_to_ms: None,
         confidence: Some(1.0),

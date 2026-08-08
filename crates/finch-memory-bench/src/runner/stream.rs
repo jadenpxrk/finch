@@ -155,9 +155,20 @@ pub(crate) fn run_bench_stream_outputs(
 
         let ingest_started = Instant::now();
         let session_cases = delta_session_cases(representative, &ingest);
+        let source_sequence_by_event_id = representative
+            .events
+            .iter()
+            .enumerate()
+            .map(|(sequence_no, event)| (event.event_id.clone(), sequence_no))
+            .collect::<HashMap<_, _>>();
         let mut extraction_rows = Vec::new();
         for session_case in &session_cases {
-            let session_ingest = ingest_case(&store, session_case, embeddings)?;
+            let session_ingest = ingest_case_with_source_sequences(
+                &store,
+                session_case,
+                embeddings,
+                &source_sequence_by_event_id,
+            )?;
             ingest
                 .span_ids_by_event_id
                 .extend(session_ingest.span_ids_by_event_id);
@@ -702,18 +713,38 @@ pub(crate) fn local_task_type(case: &BenchCase) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn ingest_case(
     store: &MemoryStore,
     case: &BenchCase,
     embeddings: &EmbeddingLookup,
 ) -> ZResult<IngestCaseOutput> {
+    let source_sequence_by_event_id = case
+        .events
+        .iter()
+        .enumerate()
+        .map(|(sequence_no, event)| (event.event_id.clone(), sequence_no))
+        .collect::<HashMap<_, _>>();
+    ingest_case_with_source_sequences(store, case, embeddings, &source_sequence_by_event_id)
+}
+
+fn ingest_case_with_source_sequences(
+    store: &MemoryStore,
+    case: &BenchCase,
+    embeddings: &EmbeddingLookup,
+    source_sequence_by_event_id: &HashMap<String, usize>,
+) -> ZResult<IngestCaseOutput> {
     let mut span_ids_by_event_id = BTreeMap::new();
     let mut ingested_records = Vec::new();
     for (i, event) in case.events.iter().enumerate() {
-        let input = episode_input_for_event(case, event, i);
+        let sequence_no = source_sequence_by_event_id
+            .get(&event.event_id)
+            .copied()
+            .unwrap_or(i);
+        let input = episode_input_for_event(case, event, sequence_no);
         let ingested = ingest_episode(
             input,
-            event.event_time_ms.unwrap_or(i as i64),
+            event.event_time_ms.unwrap_or(sequence_no as i64),
             &ChunkOptions::default(),
         );
         let mut span_embeddings = Vec::with_capacity(ingested.spans.len());
