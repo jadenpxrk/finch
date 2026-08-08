@@ -65,6 +65,52 @@ fn memory_store_persists_active_records() {
 }
 
 #[test]
+fn memory_store_preserves_episode_actor_in_retrieved_provenance() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("retrieved_actor_provenance");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    store
+        .ingest_episode(
+            EpisodeInput {
+                id: Some("ep_assistant".to_string()),
+                scope: scope(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                source_kind: SourceKind::AssistantMessage,
+                actor: ActorKind::Assistant,
+                sequence_no: 1,
+                event_time_ms: Some(10),
+                valid_from_ms: None,
+                valid_to_ms: None,
+                raw_text: "El proyecto sigue activo.".to_string(),
+                blob_ref: None,
+                mime_type: Some("text/plain".to_string()),
+                causal_parent_ids: Vec::new(),
+                metadata_json: None,
+            },
+            11,
+            &ChunkOptions::default(),
+        )
+        .unwrap();
+
+    let hits = store
+        .keyword_search_spans(&scope(), "proyecto", 1, 10, Some(20))
+        .unwrap();
+
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].span.provenance[0].actor, Some(ActorKind::Assistant));
+    let context = crate::build_context(
+        &hits,
+        crate::ContextOptions {
+            token_budget: 128,
+            include_provenance: true,
+        },
+    );
+    assert!(context.body.contains("source_actor: assistant"));
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
 fn memory_store_ingests_artifact_text_as_keyword_searchable_spans() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("artifact_text");
