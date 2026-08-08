@@ -283,6 +283,12 @@ impl MemoryStore {
                 corrections.insert(correction.id.clone(), correction);
             }
         }
-        Ok(corrections.into_values().collect())
+        let mut corrections = corrections.into_values().collect::<Vec<_>>();
+        corrections.sort_by(|a, b| {
+            a.effective_at_ms
+                .cmp(&b.effective_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(corrections)
     }
 }

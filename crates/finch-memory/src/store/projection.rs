@@ -1134,7 +1134,8 @@ impl MemoryStore {
         if slot_ids.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let slot_ids = slot_ids.iter().cloned().collect::<Vec<_>>();
+        let mut slot_ids = slot_ids.iter().cloned().collect::<Vec<_>>();
+        slot_ids.sort_unstable();
         let mut by_id = HashMap::<MemoryId, StateRecord>::new();
         for chunk in slot_ids.chunks(MAX_CONTAINS_FILTER_VALUES) {
             let query = VectorQuery::new("", Vec::new(), limit)
@@ -1181,7 +1182,8 @@ impl MemoryStore {
         if subject_entity_ids.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let subject_entity_ids = subject_entity_ids.iter().cloned().collect::<Vec<_>>();
+        let mut subject_entity_ids = subject_entity_ids.iter().cloned().collect::<Vec<_>>();
+        subject_entity_ids.sort_unstable();
         let mut by_id = HashMap::<MemoryId, StateRecord>::new();
         for chunk in subject_entity_ids.chunks(MAX_CONTAINS_FILTER_VALUES) {
             let query = VectorQuery::new("", Vec::new(), limit)
@@ -1227,7 +1229,8 @@ impl MemoryStore {
         if slot_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let slot_ids = slot_ids.iter().cloned().collect::<Vec<_>>();
+        let mut slot_ids = slot_ids.iter().cloned().collect::<Vec<_>>();
+        slot_ids.sort_unstable();
         let mut by_id = HashMap::<MemoryId, StateRecord>::new();
         for chunk in slot_ids.chunks(MAX_CONTAINS_FILTER_VALUES) {
             let query = VectorQuery::new("", Vec::new(), usize::MAX)
@@ -1263,7 +1266,13 @@ impl MemoryStore {
                 }
             }
         }
-        Ok(by_id.into_values().collect())
+        let mut records = by_id.into_values().collect::<Vec<_>>();
+        records.sort_by(|a, b| {
+            a.observed_at_ms
+                .cmp(&b.observed_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(records)
     }
 
     pub(super) fn current_state_records_for_slot_ids(
@@ -1275,7 +1284,8 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
         let mut by_id = HashMap::new();
-        let slot_ids = slot_ids.iter().cloned().collect::<Vec<_>>();
+        let mut slot_ids = slot_ids.iter().cloned().collect::<Vec<_>>();
+        slot_ids.sort_unstable();
         for chunk in slot_ids.chunks(MAX_CONTAINS_FILTER_VALUES) {
             let filter = format!(
                 "{} AND ({})",
@@ -1308,7 +1318,9 @@ impl MemoryStore {
                 }
             }
         }
-        Ok(by_id.into_values().collect())
+        let mut records = by_id.into_values().collect::<Vec<_>>();
+        records.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(records)
     }
 
     pub fn scan_dependency_traces(
@@ -1384,7 +1396,8 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
         let mut by_id = HashMap::new();
-        let slot_ids = slot_ids.iter().cloned().collect::<Vec<_>>();
+        let mut slot_ids = slot_ids.iter().cloned().collect::<Vec<_>>();
+        slot_ids.sort_unstable();
         for chunk in slot_ids.chunks(MAX_CONTAINS_FILTER_VALUES) {
             let filter = format!(
                 "{} AND ({})",
@@ -1417,7 +1430,14 @@ impl MemoryStore {
                 }
             }
         }
-        Ok(by_id.into_values().collect())
+        let mut records = by_id.into_values().collect::<Vec<_>>();
+        records.sort_by(|a, b| {
+            a.hop
+                .cmp(&b.hop)
+                .then_with(|| a.observed_at_ms.cmp(&b.observed_at_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(records)
     }
 
     pub fn scan_slots(

@@ -143,6 +143,7 @@ impl MemoryStore {
                         && alias.valid_to_ms.map_or(true, |to| at < to)
                 })
         });
+        aliases.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(aliases)
     }
 
@@ -167,6 +168,7 @@ impl MemoryStore {
         entities.retain(|entity| {
             matches!(entity.status, MemoryStatus::Active) && entity.scope.matches_filter(scope)
         });
+        entities.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(entities)
     }
 
@@ -255,6 +257,7 @@ impl MemoryStore {
         }
         let mut records = by_id.into_values().collect::<Vec<_>>();
         records.retain(|record| record.superseded_at_ms.is_none());
+        records.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(records)
     }
 
@@ -293,7 +296,9 @@ impl MemoryStore {
                 by_id.insert(entity.id.clone(), entity);
             }
         }
-        Ok(by_id.into_values().collect())
+        let mut entities = by_id.into_values().collect::<Vec<_>>();
+        entities.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(entities)
     }
 
     pub fn expand_edges_one_hop(

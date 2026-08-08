@@ -38,7 +38,13 @@ pub(super) fn current_scalar_lifecycle_claims(claims: &[ClaimRecord]) -> Vec<Cla
             })
             .or_insert_with(|| claim.clone());
     }
-    by_slot.into_values().collect()
+    let mut current = by_slot.into_values().collect::<Vec<_>>();
+    current.sort_by(|a, b| {
+        claim_slot_lifecycle_key(a)
+            .cmp(&claim_slot_lifecycle_key(b))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    current
 }
 
 pub(super) fn slot_records_from_projection(

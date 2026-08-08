@@ -351,7 +351,13 @@ impl MemoryStore {
                 corrections.insert(correction.id.clone(), correction);
             }
         }
-        Ok(corrections.into_values().collect())
+        let mut corrections = corrections.into_values().collect::<Vec<_>>();
+        corrections.sort_by(|a, b| {
+            a.effective_at_ms
+                .cmp(&b.effective_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(corrections)
     }
 
     pub fn scan_context_corrections(
@@ -531,7 +537,8 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
         let mut by_id = HashMap::<MemoryId, ClaimRecord>::new();
-        let slot_ids = slot_ids.iter().cloned().collect::<Vec<_>>();
+        let mut slot_ids = slot_ids.iter().cloned().collect::<Vec<_>>();
+        slot_ids.sort_unstable();
         for chunk in slot_ids.chunks(MAX_CONTAINS_FILTER_VALUES) {
             let filter = format!(
                 "{} AND ({})",
@@ -585,7 +592,7 @@ impl MemoryStore {
         if subjects.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let clauses = subjects
+        let mut clauses = subjects
             .iter()
             .map(|(entity_id, subject_key)| match entity_id {
                 Some(entity_id) => {
@@ -594,6 +601,7 @@ impl MemoryStore {
                 None => format!("subject_key = '{}'", sql_escape(subject_key)),
             })
             .collect::<Vec<_>>();
+        clauses.sort_unstable();
         let mut by_id = HashMap::<MemoryId, ClaimRecord>::new();
         for chunk in clauses.chunks(MAX_CONTAINS_FILTER_VALUES) {
             let query = VectorQuery::new("", Vec::new(), limit)
@@ -672,7 +680,9 @@ impl MemoryStore {
                 by_id.insert(claim.id.clone(), claim);
             }
         }
-        Ok(by_id.into_values().collect())
+        let mut claims = by_id.into_values().collect::<Vec<_>>();
+        claims.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(claims)
     }
 
     pub(super) fn current_claims_for_rule_targets(
