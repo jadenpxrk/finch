@@ -253,9 +253,12 @@ pub(crate) fn apply_slot_binding_response(
     reject_unproven_unanchored_rule_bindings(extractor_response, binding_request, &mut resolved);
     reject_unproven_same_slot_rule_bindings(extractor_response, binding_request, &mut resolved);
 
+    // Only record kinds the response actually carries are touched, so binding never adds a field
+    // the extractor did not emit.
     let mut applied = 0;
-    for (index, claim) in extractor_response["claims"]
-        .as_array_mut()
+    for (index, claim) in extractor_response
+        .get_mut("claims")
+        .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
         .enumerate()
@@ -265,8 +268,9 @@ pub(crate) fn apply_slot_binding_response(
             applied += 1;
         }
     }
-    for (index, rule) in extractor_response["rules"]
-        .as_array_mut()
+    for (index, rule) in extractor_response
+        .get_mut("rules")
+        .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
         .enumerate()
@@ -280,8 +284,9 @@ pub(crate) fn apply_slot_binding_response(
             applied += 1;
         }
     }
-    for (index, correction) in extractor_response["corrections"]
-        .as_array_mut()
+    for (index, correction) in extractor_response
+        .get_mut("corrections")
+        .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
         .enumerate()
@@ -314,8 +319,9 @@ pub(crate) fn apply_slot_binding_response(
             ambiguous_claim_ids.insert(claim_id.to_string());
         }
     }
-    for (index, rule) in extractor_response["rules"]
-        .as_array_mut()
+    for (index, rule) in extractor_response
+        .get_mut("rules")
+        .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
         .enumerate()

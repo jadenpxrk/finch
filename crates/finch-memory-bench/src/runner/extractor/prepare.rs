@@ -37,8 +37,8 @@ pub(crate) fn prepare_extractor(
         "extractor cache miss; pass --extractor-command to fill cache",
     )?;
     let primary_response = response.clone();
-    if let Some(repair) = prepare_lifecycle_repair(store, case, config, &response)? {
-        merge_lifecycle_repair_response(&mut response, &repair)?;
+    let lifecycle_repair = prepare_lifecycle_repair(store, case, config, &response)?;
+    if let Some(repair) = lifecycle_repair.as_ref() {
         cache_hit &= repair.cache_hit;
         latency_ms += repair.latency_ms;
     }
@@ -95,6 +95,11 @@ pub(crate) fn prepare_extractor(
         }
     }
     drop_dependency_rule_repair_self_loops(&mut response);
+    if let Some(repair) = lifecycle_repair.as_ref() {
+        // Repair candidates were bound against a narrower, event-authorized catalog. Merge them
+        // after the ordinary binder so its wider catalog cannot move those trusted bindings.
+        merge_lifecycle_repair_response(&mut response, repair)?;
+    }
     Ok(Some(PreparedExtractor {
         response,
         cache_hit,

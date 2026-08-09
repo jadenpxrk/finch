@@ -77,7 +77,7 @@ fn extraction_and_slot_binding_keep_record_discovery_separate() {
         }],
         "corrections": []
     });
-    let binding = slot_binding_request(&response, &[slot]).unwrap();
+    let binding = slot_binding_request(&response, &[slot.clone()]).unwrap();
     assert_eq!(binding["phase"], "bind_slots");
     assert_eq!(binding["known_slots"][0]["slot_id"], "slot_responsable");
     assert_eq!(binding["known_slots"][0]["subject"], "proyecto");
@@ -92,6 +92,30 @@ fn extraction_and_slot_binding_keep_record_discovery_separate() {
         "slot_revisor"
     );
     assert!(binding["candidates"][0].get("object_value").is_none());
+    let mut response_with_prefilled_slot = response.clone();
+    response_with_prefilled_slot["claims"][0]["slot_id"] = json!("slot_fabricated");
+    let prefilled_binding = slot_binding_request(&response_with_prefilled_slot, &[slot.clone()])
+        .expect("an extractor-supplied slot identity still requires canonical binding");
+    assert!(prefilled_binding["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|candidate| candidate["candidate_id"] == "claim:0"));
+    assert_eq!(
+        apply_slot_binding_response(
+            &mut response_with_prefilled_slot,
+            &prefilled_binding,
+            &json!({
+                "bindings": [{"candidate_id": "claim:0", "slot_id": "slot_responsable"}]
+            }),
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        response_with_prefilled_slot["claims"][0]["slot_id"], "slot_responsable",
+        "an untrusted extractor slot cannot bypass canonical binding"
+    );
     let mut response_with_unknown_slot = response.clone();
     assert_eq!(
         apply_slot_binding_response(
@@ -1864,6 +1888,9 @@ fn lifecycle_repair_config(
 }
 
 /// Seeds a dependency rule whose trigger slot still carries only the value asserted with the rule.
+///
+/// The seeding event states the trigger slot in two languages, so the stored catalog carries an
+/// evidence-backed alias surface for the same canonical slot.
 fn seed_dependency_rule(
     store: &MemoryStore,
     embeddings: &EmbeddingLookup,
@@ -1876,7 +1903,7 @@ fn seed_dependency_rule(
         vec![lifecycle_repair_event(
             "evento_regla",
             "user",
-            "복약은 사용자의 건강 상태에 따라 달라집니다.",
+            "복약은 사용자의 건강 상태에 따라 달라집니다. El estado de salud es recuperación.",
             10,
         )],
     );
@@ -1894,7 +1921,7 @@ fn seed_dependency_rule(
                 "rules": [rule],
                 "corrections": [],
                 "entities": [],
-                "slot_aliases": []
+                "slot_aliases": [{"id":"alias_salud","alias_subject":"사용자","alias_predicate":"건강 상태","source_claim_id":"salud","target_claim_id":"salud","source_event_ids":["evento_regla"],"valid_from_ms":10}]
             }),
             cache_hit: false,
             latency_ms: 0,
@@ -1974,7 +2001,7 @@ fn lifecycle_repair_is_skipped_without_explicit_configuration() {
             .to_string_lossy()
             .starts_with(LIFECYCLE_REPAIR_PROMPT_VERSION)));
     assert!(
-        lifecycle_repair_request(&store, &case, &prepared.response)
+        lifecycle_repair_plan(&store, &case, &prepared.response)
             .unwrap()
             .is_some(),
         "the structural repair trigger holds; only configuration suppressed the call"
@@ -1993,7 +2020,7 @@ fn lifecycle_repair_needs_both_uncovered_evidence_and_a_repairable_trigger() {
     let primary_response: Value = serde_json::from_str(LIFECYCLE_REPAIR_PRIMARY_RESPONSE).unwrap();
 
     assert!(
-        lifecycle_repair_request(&store, &case, &primary_response)
+        lifecycle_repair_plan(&store, &case, &primary_response)
             .unwrap()
             .is_none(),
         "uncovered evidence without any rule must not request repair"
@@ -2015,46 +2042,123 @@ fn lifecycle_repair_needs_both_uncovered_evidence_and_a_repairable_trigger() {
             "valid_from_ms": 30
         }));
     assert!(
-        lifecycle_repair_request(&store, &case, &covered_response)
+        lifecycle_repair_plan(&store, &case, &covered_response)
             .unwrap()
             .is_none(),
         "a primary response covering every user event must not request repair"
     );
 
-    let request = lifecycle_repair_request(&store, &case, &primary_response)
+    let plan = lifecycle_repair_plan(&store, &case, &primary_response)
         .unwrap()
         .expect("a repairable trigger plus an uncovered event requests repair");
-    assert_eq!(request["phase"], "repair_lifecycle_state");
-    assert_eq!(request["events"].as_array().unwrap().len(), 1);
-    assert_eq!(request["events"][0]["event_id"], "evento_no_cubierto");
-    let repairable = request["repairable_trigger_slots"].as_array().unwrap();
+    assert_eq!(plan.request["phase"], "repair_lifecycle_state");
+    assert_eq!(plan.request["events"].as_array().unwrap().len(), 1);
+    assert_eq!(plan.request["events"][0]["event_id"], "evento_no_cubierto");
+    let repairable = plan.authority["repairable_trigger_slots"]
+        .as_array()
+        .unwrap();
     assert_eq!(repairable.len(), 1);
     assert_eq!(repairable[0]["subject"], "usuario");
     assert_eq!(repairable[0]["predicate"], "estado de salud");
     assert_eq!(repairable[0]["current_value"], "recuperación");
-    let candidates = request["event_slot_candidates"].as_array().unwrap();
+    let candidates = plan.authority["event_slot_candidates"].as_array().unwrap();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0]["event_id"], "evento_no_cubierto");
     assert_eq!(
         candidates[0]["slot_ids"].as_array().unwrap(),
         &vec![repairable[0]["slot_id"].clone()]
     );
-    let serialized = request.to_string();
+    for (label, document) in [
+        ("repair request", &plan.request),
+        ("repair authority", &plan.authority),
+    ] {
+        let serialized = document.to_string();
+        for forbidden in [
+            "secret_case_id",
+            "secret_task_type",
+            "secret_question_text",
+            "secret_answer_text",
+            "secret_gold_event",
+            "secret_metadata",
+            "eval_questions",
+            "entity_values",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "{label} leaked {forbidden}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Repair extraction reports source surfaces; canonical slot identity stays on the Finch side.
+#[test]
+fn lifecycle_repair_extraction_never_exposes_a_selectable_slot_catalog() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("lifecycle_repair_surface_only_request");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let config = lifecycle_repair_config(&root, None, true, None);
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    seed_waiting_on_change_rule(&store, &embeddings);
+    let case = lifecycle_repair_update_case();
+    ingest_case(&store, &case, &embeddings).unwrap();
+    let primary_response: Value = serde_json::from_str(LIFECYCLE_REPAIR_PRIMARY_RESPONSE).unwrap();
+
+    let plan = lifecycle_repair_plan(&store, &case, &primary_response)
+        .unwrap()
+        .expect("a fully uncovered multilingual event requests repair");
+
+    assert_eq!(
+        plan.request
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["phase", "events", "response_schema"]),
+        "the repair model sees visible events and an output shape, nothing else"
+    );
+    let serialized = plan.request.to_string();
     for forbidden in [
-        "secret_case_id",
-        "secret_task_type",
-        "secret_question_text",
-        "secret_answer_text",
-        "secret_gold_event",
-        "secret_metadata",
-        "eval_questions",
-        "entity_values",
+        "slot_id",
+        "target_slot_id",
+        "repairable_trigger_slots",
+        "event_slot_candidates",
     ] {
         assert!(
             !serialized.contains(forbidden),
-            "repair request leaked {forbidden}"
+            "repair request exposed {forbidden}: {serialized}"
         );
     }
+    let authorized = plan.authority["event_slot_candidates"][0]["slot_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|slot_id| slot_id.as_str().unwrap().to_string())
+        .collect::<BTreeSet<_>>();
+    assert!(!authorized.is_empty());
+    for slot_id in &authorized {
+        assert!(
+            !serialized.contains(slot_id.as_str()),
+            "repair request exposed canonical slot {slot_id}"
+        );
+    }
+    assert_eq!(
+        plan.known_slots
+            .iter()
+            .map(|context| context.slot_id.clone())
+            .collect::<BTreeSet<_>>(),
+        authorized,
+        "binding candidates are limited to the authorized repairable trigger slots"
+    );
+    assert!(
+        plan.known_slots.iter().any(|context| context
+            .slot_aliases
+            .iter()
+            .any(|alias| alias.predicate == "건강 상태" && alias.subject == "사용자")),
+        "the restricted catalog keeps the canonical slot's evidence-backed alias surfaces"
+    );
     let _ = fs::remove_dir_all(root);
 }
 
@@ -2083,7 +2187,7 @@ fn lifecycle_repair_ignores_continuous_projection_rules() {
         repairable_trigger_slots(&store, &case).unwrap().is_empty(),
         "a continuous-projection rule reprojects its target without a repair pass"
     );
-    assert!(lifecycle_repair_request(&store, &case, &primary_response)
+    assert!(lifecycle_repair_plan(&store, &case, &primary_response)
         .unwrap()
         .is_none());
     let _ = fs::remove_dir_all(root);
@@ -2112,30 +2216,40 @@ fn lifecycle_repair_admits_every_state_bearing_actor_and_no_assistant_only_event
         for event in &mut case.events {
             event.actor = actor.to_string();
         }
-        let request = lifecycle_repair_request(&store, &case, &primary_response).unwrap();
+        let plan = lifecycle_repair_plan(&store, &case, &primary_response).unwrap();
         let state_bearing = matches!(
             finch_memory::shared_state_evidence_role([actor_kind(actor)]),
             finch_memory::SharedStateEvidenceRole::StateBearing
         );
         assert_eq!(
-            request.is_some(),
+            plan.is_some(),
             state_bearing,
             "{actor} events must follow the typed shared-state source authority"
         );
-        let Some(request) = request else { continue };
-        let cited = request["event_slot_candidates"]
+        let Some(plan) = plan else { continue };
+        let cited = plan.authority["event_slot_candidates"]
             .as_array()
             .unwrap()
             .iter()
             .map(|candidate| candidate["event_id"].as_str().unwrap())
             .collect::<BTreeSet<_>>();
         assert_eq!(cited, BTreeSet::from(["evento_no_cubierto"]));
+        assert_eq!(
+            plan.request["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["event_id"].as_str().unwrap())
+                .collect::<BTreeSet<_>>(),
+            cited,
+            "only authorized events reach the repair model"
+        );
     }
     let _ = fs::remove_dir_all(root);
 }
 
-/// A repair request that authorizes one event for one slot and offers a second slot to no event.
-fn lifecycle_repair_authorized_request() -> Value {
+/// A repair authority that authorizes one event for one slot and offers a second slot to no event.
+fn lifecycle_repair_authority() -> Value {
     json!({
         "events": [{"event_id": "evento_no_cubierto"}, {"event_id": "evento_cubierto"}],
         "repairable_trigger_slots": [
@@ -2149,7 +2263,7 @@ fn lifecycle_repair_authorized_request() -> Value {
 #[test]
 fn lifecycle_repair_namespaces_records_and_rejects_forbidden_output() {
     let repair = |response: Value| PreparedLifecycleRepair {
-        request: lifecycle_repair_authorized_request(),
+        authority: lifecycle_repair_authority(),
         response,
         cache_hit: false,
         latency_ms: 0,
@@ -2213,10 +2327,10 @@ fn lifecycle_repair_namespaces_records_and_rejects_forbidden_output() {
     }
 }
 
-/// The structured frontier, not the prompt, decides which event may repair which slot.
+/// The structured frontier, not the binder, decides which event may repair which slot.
 #[test]
 fn lifecycle_repair_drops_records_outside_the_authorized_event_slot_frontier() {
-    let request = lifecycle_repair_authorized_request();
+    let authority = lifecycle_repair_authority();
     let authorized_claim = json!({
         "id": "autorizado",
         "text": "건강 상태가 완치로 바뀌었습니다.",
@@ -2243,7 +2357,7 @@ fn lifecycle_repair_drops_records_outside_the_authorized_event_slot_frontier() {
         ]
     });
 
-    let verification = lifecycle_repair_verification_request(&request, &unauthorized);
+    let verification = lifecycle_repair_verification_request(&authority, &unauthorized);
     assert!(
         verification["candidates"].as_array().unwrap().is_empty(),
         "an unauthorized pair must never reach the verifier: {verification}"
@@ -2254,7 +2368,7 @@ fn lifecycle_repair_drops_records_outside_the_authorized_event_slot_frontier() {
         merge_lifecycle_repair_response(
             &mut primary,
             &PreparedLifecycleRepair {
-                request: request.clone(),
+                authority: authority.clone(),
                 response: unauthorized,
                 cache_hit: false,
                 latency_ms: 0,
@@ -2278,7 +2392,7 @@ fn lifecycle_repair_drops_records_outside_the_authorized_event_slot_frontier() {
         merge_lifecycle_repair_response(
             &mut primary,
             &PreparedLifecycleRepair {
-                request: request.clone(),
+                authority: authority.clone(),
                 response: orphan_correction,
                 cache_hit: false,
                 latency_ms: 0,
@@ -2289,9 +2403,9 @@ fn lifecycle_repair_drops_records_outside_the_authorized_event_slot_frontier() {
         0
     );
 
-    // The same records become candidates once the request authorizes their pair.
+    // The same records become candidates once binding lands them on an authorized pair.
     let verification = lifecycle_repair_verification_request(
-        &request,
+        &authority,
         &json!({"claims": [authorized_claim], "corrections": []}),
     );
     let candidates = verification["candidates"].as_array().unwrap();
@@ -2352,10 +2466,10 @@ fn lifecycle_repair_partial_coverage_fails_closed_on_ambiguous_subject_surfaces(
     );
 }
 
-/// A supplied slot without prior direct state has nothing for a transition to supersede.
+/// An authorized slot without prior direct state has nothing for a transition to supersede.
 #[test]
 fn lifecycle_repair_verifier_still_requires_prior_slot_state() {
-    let request = json!({
+    let authority = json!({
         "events": [{"event_id": "evento_no_cubierto"}],
         "repairable_trigger_slots": [{"slot_id": "slot_vacío", "current_value": null, "current_state_text": ""}],
         "event_slot_candidates": [{"event_id": "evento_no_cubierto", "slot_ids": ["slot_vacío"]}]
@@ -2373,12 +2487,260 @@ fn lifecycle_repair_verifier_still_requires_prior_slot_state() {
         "corrections": []
     });
 
-    let verification = lifecycle_repair_verification_request(&request, &response);
+    let verification = lifecycle_repair_verification_request(&authority, &response);
     assert!(verification["candidates"].as_array().unwrap().is_empty());
 }
 
+/// Canonical slot identity comes from the binder, never from the repair payload.
 #[test]
-fn lifecycle_repair_recovers_an_uncovered_trigger_change_before_slot_binding() {
+fn lifecycle_repair_clears_payload_slot_identity_before_binding() {
+    let authority = lifecycle_repair_authority();
+    let known_slots = vec![repair_binding_context(
+        "slot_salud",
+        "usuario",
+        "estado de salud",
+    )];
+    let mut response = json!({
+        "claims": [{
+            "id": "fabricado",
+            "text": "건강 상태가 완치로 바뀌었습니다.",
+            "subject": "사용자",
+            "predicate": "건강 상태",
+            "slot_id": "slot_inventado",
+            "object_value": "완치",
+            "source_event_ids": ["evento_no_cubierto"]
+        }],
+        "corrections": [{
+            "id": "ajena",
+            "operation": "mark_stale",
+            "target_type": "claim",
+            "target_ids": [],
+            "target_subject": "사용자",
+            "target_predicate": "건강 상태",
+            "target_slot_id": "slot_ajeno",
+            "source_event_ids": ["evento_no_cubierto"]
+        }]
+    });
+
+    clear_repair_slot_references(&mut response);
+
+    assert!(response["claims"][0].get("slot_id").is_none());
+    assert!(response["corrections"][0].get("target_slot_id").is_none());
+    assert!(
+        lifecycle_repair_verification_request(&authority, &response)["candidates"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "an unbound candidate can never reach the verifier"
+    );
+    let mut primary = json!({"claims": [], "corrections": []});
+    assert_eq!(
+        merge_lifecycle_repair_response(
+            &mut primary,
+            &PreparedLifecycleRepair {
+                authority: authority.clone(),
+                response: response.clone(),
+                cache_hit: false,
+                latency_ms: 0,
+                request_hash: 3,
+            },
+        )
+        .unwrap(),
+        0,
+        "a fabricated slot cannot bypass binding: {primary}"
+    );
+
+    // The same surfaces reach the verifier once the shared binder resolves them.
+    let binding_request = slot_binding_request(&response, &known_slots)
+        .expect("surface candidates and a restricted catalog request binding");
+    assert!(
+        binding_request["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|candidate| candidate.get("slot_id").is_none()),
+        "the binder sees surfaces only: {binding_request}"
+    );
+    assert_eq!(
+        apply_slot_binding_response(
+            &mut response,
+            &binding_request,
+            &json!({"bindings": [
+                {"candidate_id": "claim:0", "slot_id": "slot_salud"},
+                {"candidate_id": "correction:0:target", "slot_id": "slot_salud"}
+            ]}),
+        )
+        .unwrap(),
+        2
+    );
+    let candidates = lifecycle_repair_verification_request(&authority, &response);
+    assert_eq!(
+        candidates["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|candidate| candidate["candidate_id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["claim:0", "correction:0"])
+    );
+}
+
+/// Unmatched and ambiguous binder answers leave a candidate unbound, and unbound records are dropped.
+#[test]
+fn lifecycle_repair_drops_unbound_and_ambiguous_candidates() {
+    let authority = lifecycle_repair_authority();
+    let known_slots = vec![repair_binding_context(
+        "slot_salud",
+        "usuario",
+        "estado de salud",
+    )];
+    let surface_claim = |id: &str, predicate: &str| {
+        json!({
+            "id": id,
+            "text": "상태가 바뀌었습니다.",
+            "subject": "사용자",
+            "predicate": predicate,
+            "object_value": "완치",
+            "source_event_ids": ["evento_no_cubierto"]
+        })
+    };
+    let mut response = json!({
+        "claims": [surface_claim("ambigua", "건강 상태"), surface_claim("desconocida", "다른 속성")],
+        "corrections": []
+    });
+    let binding_request = slot_binding_request(&response, &known_slots).unwrap();
+
+    assert_eq!(
+        apply_slot_binding_response(
+            &mut response,
+            &binding_request,
+            &json!({"bindings": [
+                {"candidate_id": "claim:0", "slot_id": null},
+                {"candidate_id": "claim:1", "slot_id": "slot_fuera_del_catálogo"}
+            ]}),
+        )
+        .unwrap(),
+        0
+    );
+
+    assert!(
+        lifecycle_repair_verification_request(&authority, &response)["candidates"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let mut primary = json!({"claims": [], "corrections": []});
+    assert_eq!(
+        merge_lifecycle_repair_response(
+            &mut primary,
+            &PreparedLifecycleRepair {
+                authority,
+                response,
+                cache_hit: false,
+                latency_ms: 0,
+                request_hash: 4,
+            },
+        )
+        .unwrap(),
+        0,
+        "ambiguous and unmatched candidates produce no repair record: {primary}"
+    );
+}
+
+/// A partially covered event keeps its own subset even when another event widens the catalog.
+#[test]
+fn lifecycle_repair_rejects_a_partially_covered_event_bound_outside_its_subset() {
+    let authority = json!({
+        "events": [{"event_id": "evento_parcial"}, {"event_id": "evento_no_cubierto"}],
+        "repairable_trigger_slots": [
+            {"slot_id": "slot_salud", "current_value": "recuperación", "current_state_text": "El estado de salud es recuperación."},
+            {"slot_id": "slot_herramienta", "current_value": "Tablero", "current_state_text": "La herramienta principal es Tablero."}
+        ],
+        "event_slot_candidates": [
+            {"event_id": "evento_parcial", "slot_ids": ["slot_salud"]},
+            {"event_id": "evento_no_cubierto", "slot_ids": ["slot_salud", "slot_herramienta"]}
+        ]
+    });
+    let bound_claim = |event_id: &str, slot_id: &str| {
+        json!({
+            "claims": [{
+                "id": "herramienta",
+                "text": "주요 도구가 바뀌었습니다.",
+                "subject": "equipo",
+                "predicate": "herramienta principal",
+                "slot_id": slot_id,
+                "object_value": "Panel",
+                "source_event_ids": [event_id]
+            }],
+            "corrections": []
+        })
+    };
+
+    assert!(
+        lifecycle_repair_verification_request(
+            &authority,
+            &bound_claim("evento_parcial", "slot_herramienta")
+        )["candidates"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "a partially covered event may not reach a slot outside its own subset"
+    );
+    let mut primary = json!({"claims": [], "corrections": []});
+    assert_eq!(
+        merge_lifecycle_repair_response(
+            &mut primary,
+            &PreparedLifecycleRepair {
+                authority: authority.clone(),
+                response: bound_claim("evento_parcial", "slot_herramienta"),
+                cache_hit: false,
+                latency_ms: 0,
+                request_hash: 5,
+            },
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        lifecycle_repair_verification_request(
+            &authority,
+            &bound_claim("evento_no_cubierto", "slot_herramienta")
+        )["candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "the same binding stands for the event the frontier authorized"
+    );
+}
+
+/// A canonical binding context for one repairable trigger slot.
+fn repair_binding_context(
+    slot_id: &str,
+    subject: &str,
+    predicate: &str,
+) -> CanonicalSlotBindingContext {
+    CanonicalSlotBindingContext {
+        slot_id: slot_id.to_string(),
+        subject: subject.to_string(),
+        predicate: predicate.to_string(),
+        subject_entity_id: None,
+        entity_type: None,
+        canonical_entity_name: None,
+        entity_aliases: Vec::new(),
+        slot_aliases: vec![SlotSurfaceAlias {
+            subject: "사용자".to_string(),
+            predicate: "건강 상태".to_string(),
+        }],
+        temporal_state: Vec::new(),
+        dependency_trigger_slot_ids: Vec::new(),
+        dependency_target_slot_ids: Vec::new(),
+    }
+}
+
+/// A recovered source-surface change reaches its canonical slot only through the shared binder.
+#[test]
+fn lifecycle_repair_binds_a_multilingual_source_surface_change_to_its_canonical_slot() {
     let _guard = BENCH_TEST_MUTEX.lock().unwrap();
     let root = temp_dir("lifecycle_repair_uncovered_trigger");
     let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
@@ -2391,49 +2753,30 @@ import sys
 request = json.load(sys.stdin)
 phase = request.get("phase")
 if phase == "repair_lifecycle_state":
-    slot = request["repairable_trigger_slots"][0]
+    assert "repairable_trigger_slots" not in request, request
+    assert "event_slot_candidates" not in request, request
     event = request["events"][0]
-    response = {
-        "claims": [{
-            "id": "estado",
+    def surface(record_id, subject, predicate, value, event_ids):
+        return {
+            "id": record_id,
             "text": event["text"],
-            "subject": slot["subject"],
-            "predicate": slot["predicate"],
-            "slot_id": slot["slot_id"],
-            "object_value": "완치",
+            "subject": subject,
+            "predicate": predicate,
+            "object_value": value,
             "claim_kind": "fact",
             "polarity": "affirmative",
-            "source_event_ids": [event["event_id"]],
+            "source_event_ids": event_ids,
             "valid_from_ms": event["event_time_ms"],
             "valid_to_ms": None,
             "confidence": 1.0
-        }, {
-            "id": "estado",
-            "text": "Estado inventado.",
-            "subject": slot["subject"],
-            "predicate": slot["predicate"],
-            "slot_id": slot["slot_id"],
-            "object_value": "inventado",
-            "claim_kind": "fact",
-            "polarity": "affirmative",
-            "source_event_ids": ["evento_cubierto"],
-            "valid_from_ms": event["event_time_ms"],
-            "valid_to_ms": None,
-            "confidence": 1.0
-        }, {
-            "id": "atributo_incorrecto",
-            "text": "El sistema de diseño cambió.",
-            "subject": slot["subject"],
-            "predicate": slot["predicate"],
-            "slot_id": slot["slot_id"],
-            "object_value": "sistema de diseño",
-            "claim_kind": "fact",
-            "polarity": "affirmative",
-            "source_event_ids": [event["event_id"]],
-            "valid_from_ms": event["event_time_ms"],
-            "valid_to_ms": None,
-            "confidence": 1.0
-        }],
+        }
+    response = {
+        "claims": [
+            surface("estado", "사용자", "건강 상태", "완치", [event["event_id"]]),
+            surface("estado", "사용자", "건강 상태", "inventado", ["evento_cubierto"]),
+            surface("atributo_incorrecto", "사용자", "건강 상태", "sistema de diseño", [event["event_id"]]),
+            surface("fuera_del_catálogo", "equipo", "día de reunión", "miércoles", [event["event_id"]])
+        ],
         "corrections": []
     }
 elif phase == "verify_lifecycle_repair":
@@ -2447,7 +2790,20 @@ elif phase == "verify_lifecycle_repair":
         ]
     }
 elif phase == "bind_slots":
-    response = {"bindings": []}
+    bindings = []
+    for candidate in request["candidates"]:
+        surface = (candidate["subject"], candidate["predicate"])
+        bound = None
+        for slot in request["known_slots"]:
+            surfaces = [(slot["subject"], slot["predicate"])]
+            surfaces.extend(
+                (alias["subject"], alias["predicate"]) for alias in slot["slot_aliases"]
+            )
+            if surface in surfaces:
+                bound = slot["slot_id"]
+                break
+        bindings.append({"candidate_id": candidate["candidate_id"], "slot_id": bound})
+    response = {"bindings": bindings}
 elif phase == "extract_records":
     response = {
         "supports_slot_binding": True,
@@ -2481,6 +2837,7 @@ json.dump(response, sys.stdout, ensure_ascii=False)
     seed_waiting_on_change_rule(&store, &embeddings);
     let case = lifecycle_repair_update_case();
     let ingest = ingest_case(&store, &case, &embeddings).unwrap();
+    let health_slot = repairable_slot_id(&store, &case, "estado de salud");
     assert!(
         !store
             .scan_state_records(&scope_for_case(&case), 32, Some(20))
@@ -2523,8 +2880,53 @@ json.dump(response, sys.stdout, ensure_ascii=False)
         "evento_no_cubierto"
     );
     assert!(
-        merged_claims[1]["slot_id"].is_string(),
+        !repair_request.to_string().contains(health_slot.as_str()),
+        "the repair model never saw the canonical slot it repaired"
+    );
+    let binder_entries = cached
+        .iter()
+        .filter(|(name, _)| name.starts_with(LIFECYCLE_REPAIR_BINDER_PROMPT_VERSION))
+        .collect::<Vec<_>>();
+    assert_eq!(binder_entries.len(), 1);
+    let binding_request = &binder_entries[0].1["request"];
+    assert_eq!(binding_request["phase"], "bind_slots");
+    assert_eq!(
+        binding_request["known_slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|slot| slot["slot_id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([health_slot.as_str()]),
+        "repair binding sees only the repairable trigger slots this pass authorized"
+    );
+    assert!(
+        binding_request["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|candidate| candidate.get("slot_id").is_none()),
+        "repair candidates reach the binder as source surfaces: {binding_request}"
+    );
+    assert_eq!(
+        merged_claims[1]["slot_id"].as_str(),
+        Some(health_slot.as_str()),
         "the repaired claim keeps its catalog-proven slot binding"
+    );
+    let general_binder_entries = cached
+        .iter()
+        .filter(|(name, _)| name.starts_with(SLOT_BINDER_PROMPT_VERSION))
+        .collect::<Vec<_>>();
+    assert_eq!(general_binder_entries.len(), 1);
+    assert_eq!(
+        general_binder_entries[0].1["request"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|candidate| candidate["candidate_id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["claim:0"]),
+        "the wider catalog cannot move a record the repair pass already bound"
     );
 
     let rows = apply_prepared_extractor(&store, &case, &ingest, prepared).unwrap();
@@ -2549,6 +2951,11 @@ json.dump(response, sys.stdout, ensure_ascii=False)
         .iter()
         .find(|claim| claim.object_value.as_deref() == Some("완치"))
         .expect("repair claim reached durable state");
+    assert_eq!(
+        recovered.slot_id.as_deref(),
+        Some(health_slot.as_str()),
+        "the recovered Korean surface landed on the canonical slot the Spanish state already holds"
+    );
     assert_eq!(recovered.predicate.as_deref(), Some("estado de salud"));
     let states = store.scan_state_records(&scope, 32, Some(30)).unwrap();
     assert!(
@@ -2645,9 +3052,9 @@ fn seed_on_change_trigger(
     .unwrap();
 }
 
-/// The slot IDs a repair request authorizes for one event.
-fn authorized_slot_ids(request: &Value, event_id: &str) -> BTreeSet<String> {
-    request["event_slot_candidates"]
+/// The slot IDs a repair pass authorizes for one event.
+fn authorized_slot_ids(authority: &Value, event_id: &str) -> BTreeSet<String> {
+    authority["event_slot_candidates"]
         .as_array()
         .unwrap()
         .iter()
@@ -2719,11 +3126,11 @@ fn lifecycle_repair_keeps_a_trigger_repairable_after_an_earlier_transition() {
     );
 
     let primary_response: Value = serde_json::from_str(LIFECYCLE_REPAIR_PRIMARY_RESPONSE).unwrap();
-    let request = lifecycle_repair_request(&store, &case, &primary_response)
+    let plan = lifecycle_repair_plan(&store, &case, &primary_response)
         .unwrap()
         .expect("a second omitted transition on the same trigger stays repairable");
     assert_eq!(
-        authorized_slot_ids(&request, "evento_no_cubierto"),
+        authorized_slot_ids(&plan.authority, "evento_no_cubierto"),
         BTreeSet::from([repairable[0].slot_id.clone()])
     );
     let _ = fs::remove_dir_all(root);
@@ -2774,13 +3181,21 @@ fn lifecycle_repair_offers_a_partially_captured_event_only_uncovered_same_subjec
         "rules": [],
         "corrections": []
     });
-    let request = lifecycle_repair_request(&store, &case, &partial)
+    let plan = lifecycle_repair_plan(&store, &case, &partial)
         .unwrap()
         .expect("a partially captured event may still repair its own subject");
     assert_eq!(
-        authorized_slot_ids(&request, "evento_parcial"),
+        authorized_slot_ids(&plan.authority, "evento_parcial"),
         BTreeSet::from([health_slot.clone()]),
         "an unrelated subject's trigger slot must stay out of the frontier"
+    );
+    assert_eq!(
+        plan.known_slots
+            .iter()
+            .map(|context| context.slot_id.clone())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([health_slot.clone()]),
+        "binding cannot even offer a slot this event may not repair"
     );
 
     // Coverage by canonicalized subject and predicate closes that slot for this event.
@@ -2789,7 +3204,7 @@ fn lifecycle_repair_offers_a_partially_captured_event_only_uncovered_same_subjec
         "id":"salud","text":"건강 상태가 완치로 바뀌었습니다.","subject":" Usuario ","predicate":"Estado  de Salud","object_value":"완치","source_event_ids":["evento_parcial"],"valid_from_ms":30
     }));
     assert!(
-        lifecycle_repair_request(&store, &case, &covered)
+        lifecycle_repair_plan(&store, &case, &covered)
             .unwrap()
             .is_none(),
         "a slot the event already covered must not be repaired again"
@@ -2800,7 +3215,7 @@ fn lifecycle_repair_offers_a_partially_captured_event_only_uncovered_same_subjec
     bound["claims"].as_array_mut().unwrap().push(json!({
         "id":"salud","text":"건강 상태가 완치로 바뀌었습니다.","subject":"사용자","predicate":"건강 상태","slot_id":health_slot,"object_value":"완치","source_event_ids":["evento_parcial"],"valid_from_ms":30
     }));
-    assert!(lifecycle_repair_request(&store, &case, &bound)
+    assert!(lifecycle_repair_plan(&store, &case, &bound)
         .unwrap()
         .is_none());
 
@@ -2810,11 +3225,11 @@ fn lifecycle_repair_offers_a_partially_captured_event_only_uncovered_same_subjec
         "rules": [],
         "corrections": [{"id":"retirada","operation":"retract","target_type":"claim","target_ids":[],"target_subject":"equipo","target_predicate":"acceso","source_event_ids":["evento_parcial"],"effective_at_ms":30}]
     });
-    let request = lifecycle_repair_request(&store, &case, &corrected)
+    let plan = lifecycle_repair_plan(&store, &case, &corrected)
         .unwrap()
         .expect("a correction's subject opens that subject's uncovered trigger slots");
     assert_eq!(
-        authorized_slot_ids(&request, "evento_parcial"),
+        authorized_slot_ids(&plan.authority, "evento_parcial"),
         BTreeSet::from([tool_slot])
     );
     let _ = fs::remove_dir_all(root);
@@ -2869,11 +3284,11 @@ fn lifecycle_repair_treats_primary_entities_aliases_and_rules_as_no_lifecycle_co
         "entities": [{"id":"entidad","entity_type":"person","canonical_name":"사용자","aliases":["usuario"],"source_event_ids":["evento_solo_identidad"]}],
         "slot_aliases": [{"id":"alias","alias_subject":"사용자","alias_predicate":"건강 상태","source_event_ids":["evento_solo_identidad"]}]
     });
-    let request = lifecycle_repair_request(&store, &case, &identity_only)
+    let plan = lifecycle_repair_plan(&store, &case, &identity_only)
         .unwrap()
         .expect("entities, aliases, and rules do not capture a state change");
     assert_eq!(
-        authorized_slot_ids(&request, "evento_solo_identidad"),
+        authorized_slot_ids(&plan.authority, "evento_solo_identidad"),
         every_slot
     );
     let _ = fs::remove_dir_all(root);

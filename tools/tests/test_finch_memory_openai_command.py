@@ -56,37 +56,64 @@ def lifecycle_repair_request() -> dict:
                 "event_time_ms": 30,
             }
         ],
-        "repairable_trigger_slots": [
-            {
-                "slot_id": "slot_responsable",
-                "subject": "almacén",
-                "predicate": "persona responsable",
-                "current_value": "Ana",
-                "current_state_text": "La persona responsable del almacén es Ana.",
-            }
-        ],
-        "event_slot_candidates": [
-            {"event_id": "evento_parcial", "slot_ids": ["slot_responsable"]}
-        ],
     }
 
 
 class LifecycleRepairPrompt(unittest.TestCase):
-    def test_repair_prompt_carries_the_allowed_event_slot_pairs(self):
+    def test_repair_prompt_carries_the_visible_events_only(self):
         prompt = command.user_prompt("extractor", lifecycle_repair_request())
         self.assertIn("evento_parcial", prompt)
-        self.assertIn("slot_responsable", prompt)
-        self.assertIn("Allowed event_id to slot_id pairs", prompt)
-        self.assertIn("Repairable dependency trigger slots", prompt)
+        self.assertIn("倉庫の担当責任者は山田に変わりました。", prompt)
+        self.assertNotIn("slot_id", prompt)
+        self.assertNotIn("Allowed event_id to slot_id pairs", prompt)
+        self.assertNotIn("Repairable dependency trigger slots", prompt)
 
-    def test_repair_system_prompt_describes_partial_capture_and_pair_scope(self):
+    def test_repair_system_prompt_describes_partial_capture_and_source_surfaces(self):
         system = command.system_prompt("extractor", lifecycle_repair_request())
-        self.assertIn("event_slot_candidates", system)
         self.assertIn("only in part", system)
+        self.assertIn("surfaces the event itself uses", system)
+        self.assertIn("Do not emit slot identifiers", system)
+        self.assertNotIn("event_slot_candidates", system)
 
     def test_repair_schema_stays_claims_and_corrections_only(self):
         schema = command.schema_for("extractor", lifecycle_repair_request())
         self.assertEqual(sorted(schema["properties"]), ["claims", "corrections"])
+
+    def test_repair_schema_has_no_model_selectable_slot_identity(self):
+        schema = command.schema_for("extractor", lifecycle_repair_request())
+        claim = schema["properties"]["claims"]["items"]
+        correction = schema["properties"]["corrections"]["items"]
+        self.assertNotIn("slot_id", claim["properties"])
+        self.assertNotIn("target_slot_id", correction["properties"])
+        for surface in ("subject", "predicate"):
+            self.assertEqual(claim["properties"][surface], {"type": "string"})
+            self.assertIn(surface, claim["required"])
+        for surface in ("target_subject", "target_predicate"):
+            self.assertEqual(correction["properties"][surface], {"type": "string"})
+            self.assertIn(surface, correction["required"])
+
+    def test_binding_phase_is_the_only_slot_selecting_extractor_phase(self):
+        binder = {
+            "phase": "bind_slots",
+            "candidates": [
+                {
+                    "candidate_id": "claim:0",
+                    "endpoint_kind": "claim",
+                    "subject": "倉庫",
+                    "predicate": "担当責任者",
+                }
+            ],
+            "known_slots": [
+                {
+                    "slot_id": "slot_responsable",
+                    "subject": "almacén",
+                    "predicate": "persona responsable",
+                }
+            ],
+        }
+        schema = command.schema_for("extractor", binder)
+        self.assertEqual(sorted(schema["properties"]), ["bindings"])
+        self.assertIn("slot_responsable", command.user_prompt("extractor", binder))
 
     def test_verifier_prompt_names_the_exact_repair_slot(self):
         request = {

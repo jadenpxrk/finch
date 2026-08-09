@@ -22,9 +22,11 @@ const READER_PROMPT_VERSION: &str = "reader-v7-uniform-official-prompt";
 const JUDGE_PROMPT_VERSION: &str = "judge-v1";
 const RERANK_PROMPT_VERSION: &str = "rerank-v1";
 const EXTRACTOR_PROMPT_VERSION: &str = "extractor-v29-state-records";
-const LIFECYCLE_REPAIR_PROMPT_VERSION: &str = "lifecycle-repair-v2-event-slot-frontier";
+const LIFECYCLE_REPAIR_PROMPT_VERSION: &str = "lifecycle-repair-v3-source-surface-candidates";
+const LIFECYCLE_REPAIR_BINDER_PROMPT_VERSION: &str =
+    "lifecycle-repair-slot-binder-v1-repairable-trigger-slots";
 const LIFECYCLE_REPAIR_VERIFIER_PROMPT_VERSION: &str =
-    "lifecycle-repair-verifier-v2-authorized-pair-grounding";
+    "lifecycle-repair-verifier-v3-bound-slot-grounding";
 const DEPENDENCY_RULE_REPAIR_PROMPT_VERSION: &str =
     "dependency-rule-repair-v1-rule-uncovered-evidence";
 const DEPENDENCY_RULE_REPAIR_VERIFIER_PROMPT_VERSION: &str =

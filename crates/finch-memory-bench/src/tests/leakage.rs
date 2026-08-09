@@ -525,21 +525,35 @@ fn every_behavior_request_family_hides_hidden_scoring_fields() {
     assert!(!captured["slots"].as_array().unwrap().is_empty());
     assert_request_hides_scoring_fields("state selector", &captured);
 
-    let repair = lifecycle_repair_request(&store, &case, &primary)
+    let repair = lifecycle_repair_plan(&store, &case, &primary)
         .unwrap()
         .expect("an uncovered user event plus a waiting trigger requests lifecycle repair");
-    assert_eq!(repair["phase"], "repair_lifecycle_state");
-    assert_request_hides_scoring_fields("lifecycle repair", &repair);
+    assert_eq!(repair.request["phase"], "repair_lifecycle_state");
+    assert_request_hides_scoring_fields("lifecycle repair", &repair.request);
+    assert_request_hides_scoring_fields("lifecycle repair authority", &repair.authority);
 
-    let repairable_slot_id = repair["repairable_trigger_slots"][0]["slot_id"]
+    let repairable_slot_id = repair.authority["repairable_trigger_slots"][0]["slot_id"]
         .as_str()
         .expect("repairable trigger slot id")
         .to_string();
+    let repair_binding = slot_binding_request(
+        &json!({
+            "claims": [{"id":"responsable_nuevo","subject":"倉庫","predicate":"担当責任者","object_value":"山田","source_event_ids":["evento_no_cubierto"]}],
+            "corrections": []
+        }),
+        &repair.known_slots,
+    )
+    .expect("repair surfaces and a restricted catalog request binding");
+    assert_eq!(repair_binding["phase"], "bind_slots");
+    assert_request_hides_scoring_fields("lifecycle repair slot binder", &repair_binding);
+
+    // Records reach the verifier only after the binder assigned the canonical slot.
     let repair_response = json!({
-        "claims": [{"id":"responsable_nuevo","text":"倉庫の担当責任者は山田です。","subject":"almacén","predicate":"persona responsable","slot_id":repairable_slot_id,"object_value":"山田","source_event_ids":["evento_no_cubierto"],"valid_from_ms":30,"confidence":1.0}],
+        "claims": [{"id":"responsable_nuevo","text":"倉庫の担当責任者は山田です。","subject":"倉庫","predicate":"担当責任者","slot_id":repairable_slot_id,"object_value":"山田","source_event_ids":["evento_no_cubierto"],"valid_from_ms":30,"confidence":1.0}],
         "corrections": []
     });
-    let repair_verification = lifecycle_repair_verification_request(&repair, &repair_response);
+    let repair_verification =
+        lifecycle_repair_verification_request(&repair.authority, &repair_response);
     assert_eq!(repair_verification["phase"], "verify_lifecycle_repair");
     assert!(!repair_verification["candidates"]
         .as_array()

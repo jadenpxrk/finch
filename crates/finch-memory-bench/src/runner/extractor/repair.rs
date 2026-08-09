@@ -4,11 +4,22 @@ pub(crate) const LIFECYCLE_REPAIR_PHASE: &str = "repair_lifecycle_state";
 const LIFECYCLE_REPAIR_VERIFIER_PHASE: &str = "verify_lifecycle_repair";
 
 pub(crate) struct PreparedLifecycleRepair {
-    pub(crate) request: Value,
+    /// Event/slot authority for this pass. Held by Finch and never sent to a model.
+    pub(crate) authority: Value,
     pub(crate) response: Value,
     pub(crate) cache_hit: bool,
     pub(crate) latency_ms: u128,
     pub(crate) request_hash: u64,
+}
+
+/// One lifecycle-repair pass: what a model may see, and the canonical authority it may not.
+pub(crate) struct LifecycleRepairPlan {
+    /// Source-surface repair request. Carries visible events only, never canonical slot identity.
+    pub(crate) request: Value,
+    /// The events, repairable trigger slots, and event-slot pairs this pass may bind.
+    pub(crate) authority: Value,
+    /// Canonical binding contexts restricted to the repairable trigger slots this pass authorized.
+    pub(crate) known_slots: Vec<CanonicalSlotBindingContext>,
 }
 
 /// One state-bearing event and the repairable trigger slots that event is allowed to repair.
@@ -24,7 +35,9 @@ pub(crate) fn lifecycle_repair_is_configured(config: &BenchmarkRunConfig) -> boo
 /// Runs the bounded lifecycle-repair phase for one extraction unit.
 ///
 /// The phase only runs when it is explicitly configured and when at least one state-bearing event
-/// may still repair a trigger slot of an active `on_change` dependency rule.
+/// may still repair a trigger slot of an active `on_change` dependency rule. The repair model only
+/// reports source surfaces; canonical identity is decided afterwards by the shared slot binder,
+/// and the authorized event-slot subset is enforced on the bound result.
 pub(crate) fn prepare_lifecycle_repair(
     store: &MemoryStore,
     case: &BenchCase,
@@ -37,30 +50,40 @@ pub(crate) fn prepare_lifecycle_repair(
     let cache_dir = config.extractor_cache_dir.as_ref().ok_or_else(|| {
         Status::invalid_argument("lifecycle repair cache directory is not configured")
     })?;
-    let Some(request) = lifecycle_repair_request(store, case, primary_response)? else {
+    let Some(plan) = lifecycle_repair_plan(store, case, primary_response)? else {
         return Ok(None);
     };
     fs::create_dir_all(cache_dir).map_err(Status::from)?;
-    let request_hash = value_hash(&request);
+    let request_hash = value_hash(&plan.request);
     let cache_key = format!(
         "{}_{}_repair_{:016x}",
         LIFECYCLE_REPAIR_PROMPT_VERSION, case.benchmark, request_hash
     );
-    let (response, mut cache_hit, mut latency_ms) = read_or_run_cached_command(
+    let (mut response, mut cache_hit, mut latency_ms) = read_or_run_cached_command(
         cache_dir,
         &cache_key,
         "lifecycle-repair",
         LIFECYCLE_REPAIR_PROMPT_VERSION,
-        &request,
+        &plan.request,
         config.lifecycle_repair_command.as_deref(),
         "lifecycle repair cache miss; pass --lifecycle-repair-command to fill cache",
     )?;
+    clear_repair_slot_references(&mut response);
+    let (binding_cache_hit, binding_latency_ms) = bind_lifecycle_repair_candidates(
+        cache_dir,
+        config,
+        case,
+        &plan.known_slots,
+        &mut response,
+    )?;
+    cache_hit &= binding_cache_hit;
+    latency_ms += binding_latency_ms;
     let (response, verifier_cache_hit, verifier_latency_ms) =
-        verify_lifecycle_repair_response(cache_dir, config, &request, &response)?;
+        verify_lifecycle_repair_response(cache_dir, config, &plan.authority, &response)?;
     cache_hit &= verifier_cache_hit;
     latency_ms += verifier_latency_ms;
     Ok(Some(PreparedLifecycleRepair {
-        request,
+        authority: plan.authority,
         response,
         cache_hit,
         latency_ms,
@@ -68,14 +91,71 @@ pub(crate) fn prepare_lifecycle_repair(
     }))
 }
 
+/// Drops every slot identity a repair payload carries before canonical binding runs.
+///
+/// Repair extraction reports source surfaces only, so a `slot_id` or `target_slot_id` in the
+/// payload was never authorized by Finch. Stale cache entries and hand-written or external
+/// responses are cleared here too, so the binder is the only writer of canonical slot identity.
+pub(crate) fn clear_repair_slot_references(repair_response: &mut Value) {
+    let Some(response) = repair_response.as_object_mut() else {
+        return;
+    };
+    for field in ["claims", "corrections"] {
+        for record in response
+            .get_mut(field)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let Some(record) = record.as_object_mut() else {
+                continue;
+            };
+            record.remove("slot_id");
+            record.remove("target_slot_id");
+        }
+    }
+}
+
+/// Binds repair surface candidates to canonical slots through the shared slot binder.
+///
+/// The catalog is restricted to the repairable trigger slots this pass authorized, so a candidate
+/// can only reach a slot some later transition may actually repair. Candidates the binder leaves
+/// unmatched or ambiguous stay unbound, and every downstream stage drops them.
+fn bind_lifecycle_repair_candidates(
+    cache_dir: &Path,
+    config: &BenchmarkRunConfig,
+    case: &BenchCase,
+    known_slots: &[CanonicalSlotBindingContext],
+    repair_response: &mut Value,
+) -> ZResult<(bool, u128)> {
+    let Some(binding_request) = slot_binding_request(repair_response, known_slots) else {
+        return Ok((true, 0));
+    };
+    let request_hash = value_hash(&binding_request);
+    let cache_key = format!(
+        "{}_{}_repair_slots_{:016x}",
+        LIFECYCLE_REPAIR_BINDER_PROMPT_VERSION, case.benchmark, request_hash
+    );
+    let (binding_response, cache_hit, latency_ms) = read_or_run_cached_command(
+        cache_dir,
+        &cache_key,
+        "lifecycle-repair-slot-binder",
+        LIFECYCLE_REPAIR_BINDER_PROMPT_VERSION,
+        &binding_request,
+        config.lifecycle_repair_command.as_deref(),
+        "lifecycle repair slot binding cache miss; pass --lifecycle-repair-command to fill cache",
+    )?;
+    apply_slot_binding_response(repair_response, &binding_request, &binding_response)?;
+    Ok((cache_hit, latency_ms))
+}
+
 fn verify_lifecycle_repair_response(
     cache_dir: &Path,
     config: &BenchmarkRunConfig,
-    repair_request: &Value,
+    authority: &Value,
     repair_response: &Value,
 ) -> ZResult<(Value, bool, u128)> {
-    let verification_request =
-        lifecycle_repair_verification_request(repair_request, repair_response);
+    let verification_request = lifecycle_repair_verification_request(authority, repair_response);
     let Some(candidates) = verification_request["candidates"].as_array() else {
         return Ok((json!({"claims": [], "corrections": []}), true, 0));
     };
@@ -116,27 +196,28 @@ fn verify_lifecycle_repair_response(
     Ok((filtered, cache_hit, latency_ms))
 }
 
-/// Builds the verifier request from records that already cite an authorized event-slot pair.
+/// Builds the verifier request from bound records that cite an authorized event-slot pair.
 ///
-/// A record that names an unauthorized pair, an unknown slot, or a slot without prior state never
-/// becomes a candidate, so no verifier decision can accept it.
+/// A record that never bound, that bound outside the citing event's authorized subset, or that
+/// bound to a slot without prior state never becomes a candidate, so no verifier decision can
+/// accept it.
 pub(crate) fn lifecycle_repair_verification_request(
-    repair_request: &Value,
+    authority: &Value,
     repair_response: &Value,
 ) -> Value {
-    let events = repair_request["events"]
+    let events = authority["events"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|event| event["event_id"].as_str().map(|event_id| (event_id, event)))
         .collect::<HashMap<_, _>>();
-    let slots = repair_request["repairable_trigger_slots"]
+    let slots = authority["repairable_trigger_slots"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|slot| slot["slot_id"].as_str().map(|slot_id| (slot_id, slot)))
         .collect::<HashMap<_, _>>();
-    let authorized_pairs = authorized_event_slot_pairs(repair_request);
+    let authorized_pairs = authorized_event_slot_pairs(authority);
     let claim_slots = repair_response["claims"]
         .as_array()
         .into_iter()
@@ -236,12 +317,16 @@ fn accepted_lifecycle_repair_candidates(
     Ok(accepted)
 }
 
-/// Builds the repair request, or `None` when no event may repair a trigger slot.
-pub(crate) fn lifecycle_repair_request(
+/// Builds the repair pass, or `None` when no event may bind a repairable trigger slot.
+///
+/// The model-facing request carries visible events and a source-surface schema only. The canonical
+/// slot catalog stays on the Finch side: the authorized event-slot subsets travel in `authority`,
+/// and the binding catalog is the core canonical slot context of those same slots.
+pub(crate) fn lifecycle_repair_plan(
     store: &MemoryStore,
     case: &BenchCase,
     primary_response: &Value,
-) -> ZResult<Option<Value>> {
+) -> ZResult<Option<LifecycleRepairPlan>> {
     let repairable = repairable_trigger_slots(store, case)?;
     if repairable.is_empty() {
         return Ok(None);
@@ -252,11 +337,25 @@ pub(crate) fn lifecycle_repair_request(
     }
     let offered = frontier
         .iter()
-        .flat_map(|entry| entry.slot_ids.iter())
+        .flat_map(|entry| entry.slot_ids.iter().cloned())
         .collect::<BTreeSet<_>>();
-    Ok(Some(json!({
-        "phase": LIFECYCLE_REPAIR_PHASE,
-        "events": frontier.iter().map(|entry| {
+    let known_slots = store
+        .canonical_slot_binding_contexts(
+            &scope_for_case(case),
+            usize::MAX,
+            extractor_catalog_at_ms(case),
+        )?
+        .into_iter()
+        .filter(|context| offered.contains(&context.slot_id))
+        .collect::<Vec<_>>();
+    // Without a canonical binding context no surface candidate can ever bind, so the pass would
+    // spend a repair call on records every downstream stage would then drop.
+    if known_slots.is_empty() {
+        return Ok(None);
+    }
+    let events = frontier
+        .iter()
+        .map(|entry| {
             json!({
                 "event_id": &entry.event.event_id,
                 "session_id": &entry.event.session_id,
@@ -264,7 +363,41 @@ pub(crate) fn lifecycle_repair_request(
                 "text": &entry.event.text,
                 "event_time_ms": entry.event.event_time_ms,
             })
-        }).collect::<Vec<_>>(),
+        })
+        .collect::<Vec<_>>();
+    let request = json!({
+        "phase": LIFECYCLE_REPAIR_PHASE,
+        "events": events,
+        "response_schema": {
+            "claims": [{
+                "id": "optional",
+                "text": "claim text",
+                "subject": "subject surface exactly as the event states it",
+                "predicate": "relation or attribute surface exactly as the event states it",
+                "object_value": "new value the event states",
+                "claim_kind": "optional preference|fact|event|relationship|constraint|task_state|other",
+                "polarity": "optional affirmative|negative|uncertain",
+                "source_event_ids": ["event id from this request"],
+                "valid_from_ms": "optional integer",
+                "valid_to_ms": "optional integer",
+                "confidence": "optional number"
+            }],
+            "corrections": [{
+                "id": "optional",
+                "operation": "retract|replace|tombstone|restore|forget|mark_stale",
+                "target_type": "claim|span",
+                "target_ids": ["optional ids from this response"],
+                "target_subject": "changed subject surface exactly as the event states it",
+                "target_predicate": "changed relation or attribute surface exactly as the event states it",
+                "new_value": "replacement value for replace, otherwise null",
+                "source_event_ids": ["event id from this request"],
+                "effective_at_ms": "optional integer",
+                "reason": "optional string"
+            }]
+        }
+    });
+    let authority = json!({
+        "events": events,
         "repairable_trigger_slots": repairable
             .iter()
             .filter(|slot| offered.contains(&slot.slot_id))
@@ -286,36 +419,12 @@ pub(crate) fn lifecycle_repair_request(
                 "slot_ids": &entry.slot_ids,
             })
         }).collect::<Vec<_>>(),
-        "response_schema": {
-            "claims": [{
-                "id": "optional",
-                "text": "claim text",
-                "subject": "stable entity or object",
-                "predicate": "stable relation or attribute",
-                "slot_id": "exact slot_id allowed for the cited event by event_slot_candidates",
-                "object_value": "current value",
-                "claim_kind": "optional preference|fact|event|relationship|constraint|task_state|other",
-                "polarity": "optional affirmative|negative|uncertain",
-                "source_event_ids": ["event id allowed for that slot_id by event_slot_candidates"],
-                "valid_from_ms": "optional integer",
-                "valid_to_ms": "optional integer",
-                "confidence": "optional number"
-            }],
-            "corrections": [{
-                "id": "optional",
-                "operation": "retract|replace|tombstone|restore|forget|mark_stale",
-                "target_type": "claim|span",
-                "target_ids": ["optional ids from this response"],
-                "target_subject": "structured target subject",
-                "target_predicate": "structured target predicate",
-                "target_slot_id": "exact slot_id allowed for the cited event by event_slot_candidates",
-                "new_value": "replacement value for replace, otherwise null",
-                "source_event_ids": ["event id allowed for that slot_id by event_slot_candidates"],
-                "effective_at_ms": "optional integer",
-                "reason": "optional string"
-            }]
-        }
-    })))
+    });
+    Ok(Some(LifecycleRepairPlan {
+        request,
+        authority,
+        known_slots,
+    }))
 }
 
 /// Trigger slots of active `on_change` rules that a later transition can still repair.
@@ -330,13 +439,14 @@ pub(crate) fn repairable_trigger_slots(
     )
 }
 
-/// The event-to-slot pairs a repair pass may propose.
+/// The event-to-slot pairs a repair pass may bind.
 ///
 /// Only state-bearing events are eligible; assistant-only events stay advisory raw evidence.
 /// Primary lifecycle coverage comes from claims and corrections, so an event whose only primary
-/// records are entities, aliases, or rules is still fully uncovered and may reach every repairable
+/// records are entities, aliases, or rules is still fully uncovered and may bind any repairable
 /// slot. A partially captured event stays on the canonical subjects it already asserted and never
-/// revisits a slot it already covered.
+/// revisits a slot it already covered. The frontier authorizes binding results; it is never shown
+/// to the repair model.
 fn lifecycle_repair_frontier<'a>(
     case: &'a BenchCase,
     primary_response: &Value,
@@ -490,9 +600,9 @@ fn record_slot_reference(record: &Value) -> Option<&str> {
         .or_else(|| record["target_slot_id"].as_str())
 }
 
-/// The exact supplied slot a repair record binds to.
+/// The exact canonical slot a bound repair record lands on.
 ///
-/// A correction may reach its slot through the repair claims it targets, which is the only
+/// A correction may reach its slot through the bound repair claims it targets, which is the only
 /// indirection the repair contract allows.
 fn repair_record_slot_id<'a>(
     record: &'a Value,
@@ -508,7 +618,7 @@ fn repair_record_slot_id<'a>(
     })
 }
 
-/// Whether a supplied slot still carries the prior state a proposed transition supersedes.
+/// Whether an authorized slot still carries the prior state a proposed transition supersedes.
 fn slot_has_prior_state(slot: &Value) -> bool {
     ["current_value", "current_state_text"]
         .into_iter()
@@ -519,9 +629,9 @@ fn slot_has_prior_state(slot: &Value) -> bool {
         })
 }
 
-/// The event-slot pairs the request authorized, read back from the request itself.
-fn authorized_event_slot_pairs(request: &Value) -> HashSet<(&str, &str)> {
-    request["event_slot_candidates"]
+/// The event-slot pairs this pass authorized, read back from its own authority.
+fn authorized_event_slot_pairs(authority: &Value) -> HashSet<(&str, &str)> {
+    authority["event_slot_candidates"]
         .as_array()
         .into_iter()
         .flatten()
@@ -539,9 +649,9 @@ fn authorized_event_slot_pairs(request: &Value) -> HashSet<(&str, &str)> {
         .collect()
 }
 
-/// The events a record cites that the request authorized to repair `slot_id`.
+/// The events a record cites that this pass authorized to repair `slot_id`.
 ///
-/// An empty result means the record proposed an unauthorized event-slot combination.
+/// An empty result means the record bound to a slot outside the citing events' authorized subset.
 fn authorized_source_event_ids<'a>(
     record: &'a Value,
     slot_id: &str,
@@ -560,7 +670,8 @@ fn authorized_source_event_ids<'a>(
 
 /// Merges accepted repair claims/corrections into the primary response, returning the merged count.
 ///
-/// Records that do not cite an authorized event-slot pair are dropped rather than rebound.
+/// A record that never bound, or whose bound slot lies outside the authorized subset of every
+/// event it cites, is dropped rather than rebound.
 pub(crate) fn merge_lifecycle_repair_response(
     primary_response: &mut Value,
     repair: &PreparedLifecycleRepair,
@@ -587,7 +698,7 @@ pub(crate) fn merge_lifecycle_repair_response(
         }
     }
 
-    let authorized_pairs = authorized_event_slot_pairs(&repair.request);
+    let authorized_pairs = authorized_event_slot_pairs(&repair.authority);
     let namespace = format!("repair_{:016x}_", repair.request_hash);
     let mut used_identities = primary_record_identities(primary_response);
 
