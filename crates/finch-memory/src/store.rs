@@ -32,11 +32,11 @@ use crate::types::{
     CanonicalSlotRecord, ClaimKind, ClaimPolarity, ClaimRecord, CorrectionOperation,
     CorrectionRecord, CorrectionTargetMatch, DependencyTraceRecord, EdgeRecord, EntityAliasRecord,
     EntityRecord, EpisodeRecord, MemoryId, MemoryScope, MemoryStatus, ProfileRecord,
-    ResolvedRuleApplication, RuleAction, RuleActivation, RuleBindingStatus, RuleInput, RuleRecord,
-    RuleResolutionOutcome, RuleResolutionStatus, RuleTargetMatch, SetStateRecord, SlotAliasInput,
-    SlotAliasRecord, SlotHistoryRecord, SlotHistoryVersion, SlotSurfaceAlias, SlotTemporalState,
-    SpanRecord, StateReadRole, StateReadSelection, StateReadView, StateRecord, StateRecordKind,
-    Visibility,
+    RepairableTriggerSlot, ResolvedRuleApplication, RuleAction, RuleActivation, RuleBindingStatus,
+    RuleInput, RuleRecord, RuleResolutionOutcome, RuleResolutionStatus, RuleTargetMatch,
+    SetStateRecord, SlotAliasInput, SlotAliasRecord, SlotHistoryRecord, SlotHistoryVersion,
+    SlotSurfaceAlias, SlotTemporalState, SpanRecord, StateReadRole, StateReadSelection,
+    StateReadView, StateRecord, StateRecordKind, Visibility,
 };
 use finch_db::Collection;
 use finch_types::{CollectionOptions, Doc, Status, Value, VectorQuery, ZResult};

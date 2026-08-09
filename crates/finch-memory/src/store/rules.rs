@@ -356,6 +356,86 @@ impl MemoryStore {
         Ok(rules)
     }
 
+    /// Canonical trigger slots whose transitions an active `on_change` rule still propagates.
+    ///
+    /// `on_change` rules apply to every proven transition, so a slot stays listed after it has
+    /// already changed: only the comparison baseline moves. A slot is listed when its rule is
+    /// active at `at_ms`, the rule names a canonical trigger slot, that slot exists, and the slot
+    /// carries directly asserted current state that supplies a value or state text to compare a
+    /// later transition against. Results are deduplicated and ordered by slot ID.
+    pub fn repairable_trigger_slots(
+        &self,
+        scope: &MemoryScope,
+        limit: usize,
+        at_ms: Option<i64>,
+    ) -> ZResult<Vec<RepairableTriggerSlot>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let trigger_slot_ids = self
+            .scan_rules(scope, usize::MAX, at_ms)?
+            .into_iter()
+            .filter(|rule| matches!(rule.activation, RuleActivation::OnChange))
+            .filter_map(|rule| rule.trigger_slot_id)
+            .collect::<HashSet<_>>();
+        if trigger_slot_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let slots = self
+            .scan_slots(scope, usize::MAX, at_ms)?
+            .into_iter()
+            .filter(|slot| trigger_slot_ids.contains(&slot.slot_key))
+            .map(|slot| (slot.slot_key.clone(), slot))
+            .collect::<HashMap<_, _>>();
+        let mut current = HashMap::<MemoryId, ClaimRecord>::new();
+        for claim in
+            self.scan_current_claims_for_slot_ids(scope, &trigger_slot_ids, usize::MAX, at_ms)?
+        {
+            let Some(slot_id) = claim.slot_id.clone() else {
+                continue;
+            };
+            if !matches!(claim.status, MemoryStatus::Active)
+                || !matches!(claim.polarity, ClaimPolarity::Affirmative)
+                || !crate::is_direct_state_claim(&claim)
+                || (claim.object_value.is_none() && claim.claim_text.trim().is_empty())
+            {
+                continue;
+            }
+            current
+                .entry(slot_id)
+                .and_modify(|held| {
+                    if (claim_effective_from_ms(&claim), &claim.id)
+                        > (claim_effective_from_ms(held), &held.id)
+                    {
+                        *held = claim.clone();
+                    }
+                })
+                .or_insert(claim);
+        }
+
+        let mut repairable = current
+            .into_iter()
+            .filter_map(|(slot_id, claim)| {
+                let slot = slots.get(&slot_id)?;
+                Some(RepairableTriggerSlot {
+                    slot_id,
+                    subject_key: slot.subject_key.clone(),
+                    predicate_key: slot.predicate_key.clone(),
+                    subject_entity_id: slot.subject_entity_id.clone(),
+                    subject: slot.subject.clone(),
+                    predicate: slot.predicate.clone(),
+                    current_value: claim.object_value,
+                    current_state_text: claim.claim_text,
+                    current_valid_from_ms: claim.valid_from_ms,
+                    current_observed_at_ms: claim.observed_at_ms,
+                })
+            })
+            .collect::<Vec<_>>();
+        repairable.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
+        repairable.truncate(limit);
+        Ok(repairable)
+    }
+
     pub fn rules_for_trigger_slot(
         &self,
         scope: &MemoryScope,
@@ -1567,7 +1647,7 @@ fn independently_supports_slot_after(
         && matches!(claim.status, MemoryStatus::Active)
         && matches!(claim.polarity, ClaimPolarity::Affirmative)
         && claim.object_value.is_some()
-        && claim.asserted_by != "extractor_derived"
+        && crate::is_direct_state_claim(claim)
         && temporal_position_is_after(
             claim_effective_from_ms(claim),
             claim.source_sequence_no,

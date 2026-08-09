@@ -393,3 +393,324 @@ fn answer_contexts_uses_parallel_worker_path_and_preserves_input_order() {
     assert_eq!(answers[1]["answer"], "question one");
     let _ = fs::remove_dir_all(root);
 }
+
+const CACHE_IDENTITY_PURPOSE: &str = "reader";
+const CACHE_IDENTITY_PROMPT_VERSION: &str = "cache-identity-test-v1";
+const CACHE_IDENTITY_MISS_MESSAGE: &str = "reader cache miss; pass --reader-command to fill cache";
+
+/// Product-general multilingual request; no benchmark entity, answer, or question ID.
+fn cache_identity_request() -> Value {
+    json!({
+        "question": "¿Quién es el responsable del inventario?",
+        "context": "### Memory span_1\n倉庫の担当者は山田です。\n",
+    })
+}
+
+/// Deterministic local stub. No network and no paid call.
+fn cache_identity_command(answer: &str) -> String {
+    format!("cat >/dev/null; printf '%s' '{{\"answer\":\"{answer}\"}}'")
+}
+
+fn read_or_run_cache_identity(
+    cache_dir: &Path,
+    cache_key: &str,
+    request: &Value,
+    command: Option<&str>,
+) -> ZResult<(Value, bool, u128)> {
+    read_or_run_cached_command(
+        cache_dir,
+        cache_key,
+        CACHE_IDENTITY_PURPOSE,
+        CACHE_IDENTITY_PROMPT_VERSION,
+        request,
+        command,
+        CACHE_IDENTITY_MISS_MESSAGE,
+    )
+}
+
+#[test]
+fn valid_cache_replays_without_running_the_command() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("cache_identity_valid");
+    let cache_dir = root.join("caches/llm");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let request = cache_identity_request();
+
+    let (filled, cache_hit, _) = read_or_run_cache_identity(
+        &cache_dir,
+        "cache_identity_valid",
+        &request,
+        Some(&cache_identity_command("respuesta")),
+    )
+    .unwrap();
+    assert!(!cache_hit);
+    assert_eq!(filled["answer"], "respuesta");
+
+    let (replayed, cache_hit, _) =
+        read_or_run_cache_identity(&cache_dir, "cache_identity_valid", &request, None).unwrap();
+    assert!(cache_hit, "an unmodified cache document must still hit");
+    assert_eq!(replayed["answer"], "respuesta");
+
+    let document = read_json(&cache_dir.join("cache_identity_valid.json")).unwrap();
+    assert_eq!(document["cache_key"], "cache_identity_valid");
+    assert_eq!(document["purpose"], CACHE_IDENTITY_PURPOSE);
+    assert_eq!(document["prompt_version"], CACHE_IDENTITY_PROMPT_VERSION);
+    assert_eq!(
+        document["request_hash"],
+        Value::String(format!("{:016x}", value_hash(&request)))
+    );
+    assert_eq!(document["request"], request);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn tampered_cache_identity_cannot_return_a_response() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("cache_identity_tampered");
+    let cache_dir = root.join("caches/llm");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let request = cache_identity_request();
+    let cache_key = "cache_identity_tampered";
+    let path = cache_dir.join(format!("{cache_key}.json"));
+
+    read_or_run_cache_identity(
+        &cache_dir,
+        cache_key,
+        &request,
+        Some(&cache_identity_command("respuesta")),
+    )
+    .unwrap();
+    let valid = read_json(&path).unwrap();
+
+    for (field, tampered) in [
+        ("cache_key", json!("otra_clave")),
+        ("purpose", json!("judge")),
+        ("prompt_version", json!("otra-version-v9")),
+        ("request_hash", json!("0000000000000000")),
+        ("request", json!({"question": "otra pregunta"})),
+    ] {
+        let mut document = valid.clone();
+        document[field] = tampered;
+        document["response"] = json!({"answer": "respuesta_ajena"});
+        write_json(&path, &document).unwrap();
+
+        let err = read_or_run_cache_identity(&cache_dir, cache_key, &request, None).unwrap_err();
+        assert_eq!(
+            err.code(),
+            finch_types::StatusCode::InvalidArgument,
+            "tampered {field} must fail with invalid argument"
+        );
+        assert!(
+            err.message().contains("cache identity mismatch"),
+            "tampered {field} produced {err}"
+        );
+        assert!(
+            !err.message().contains("respuesta_ajena"),
+            "tampered {field} leaked the cached response"
+        );
+        assert!(
+            path.exists(),
+            "tampered {field} must not delete the cache file"
+        );
+    }
+
+    // Missing identity fields are rejected the same way as wrong ones.
+    for field in [
+        "cache_key",
+        "purpose",
+        "prompt_version",
+        "request_hash",
+        "request",
+    ] {
+        let mut document = valid.clone();
+        document.as_object_mut().unwrap().remove(field);
+        write_json(&path, &document).unwrap();
+        let err = read_or_run_cache_identity(&cache_dir, cache_key, &request, None).unwrap_err();
+        assert!(
+            err.message().contains("cache identity mismatch"),
+            "missing {field} produced {err}"
+        );
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn tampered_cache_is_regenerated_when_a_command_is_available() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("cache_identity_regenerate");
+    let cache_dir = root.join("caches/llm");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let request = cache_identity_request();
+    let cache_key = "cache_identity_regenerate";
+    let path = cache_dir.join(format!("{cache_key}.json"));
+
+    read_or_run_cache_identity(
+        &cache_dir,
+        cache_key,
+        &request,
+        Some(&cache_identity_command("respuesta")),
+    )
+    .unwrap();
+    let mut stale = read_json(&path).unwrap();
+    stale["request"] = json!({"question": "otra pregunta"});
+    stale["response"] = json!({"answer": "respuesta_ajena"});
+    write_json(&path, &stale).unwrap();
+
+    let (regenerated, cache_hit, _) = read_or_run_cache_identity(
+        &cache_dir,
+        cache_key,
+        &request,
+        Some(&cache_identity_command("respuesta_nueva")),
+    )
+    .unwrap();
+    assert!(
+        !cache_hit,
+        "a mismatched document must be treated as a miss"
+    );
+    assert_eq!(regenerated["answer"], "respuesta_nueva");
+
+    let rewritten = read_json(&path).unwrap();
+    assert_eq!(rewritten["request"], request);
+    assert_eq!(
+        rewritten["request_hash"],
+        Value::String(format!("{:016x}", value_hash(&request)))
+    );
+    assert_eq!(rewritten["response"]["answer"], "respuesta_nueva");
+
+    let (replayed, cache_hit, _) =
+        read_or_run_cache_identity(&cache_dir, cache_key, &request, None).unwrap();
+    assert!(cache_hit);
+    assert_eq!(replayed["answer"], "respuesta_nueva");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn cached_error_rows_stay_a_plain_cache_miss() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("cache_identity_error_row");
+    let cache_dir = root.join("caches/llm");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let request = cache_identity_request();
+    let cache_key = "cache_identity_error_row";
+    let path = cache_dir.join(format!("{cache_key}.json"));
+
+    read_or_run_cache_identity(
+        &cache_dir,
+        cache_key,
+        &request,
+        Some(&cache_identity_command("respuesta")),
+    )
+    .unwrap();
+    let mut document = read_json(&path).unwrap();
+    document["error"] = json!("command failed");
+    write_json(&path, &document).unwrap();
+
+    let err = read_or_run_cache_identity(&cache_dir, cache_key, &request, None).unwrap_err();
+    assert_eq!(err.message(), CACHE_IDENTITY_MISS_MESSAGE);
+
+    let (rerun, cache_hit, _) = read_or_run_cache_identity(
+        &cache_dir,
+        cache_key,
+        &request,
+        Some(&cache_identity_command("respuesta_nueva")),
+    )
+    .unwrap();
+    assert!(!cache_hit);
+    assert_eq!(rerun["answer"], "respuesta_nueva");
+    let _ = fs::remove_dir_all(root);
+}
+
+/// The cache namespace of the removed selective official-reader prompt fork. Answers cached under
+/// it were produced by a different prompt protocol and must never replay as uniform answers.
+const REMOVED_SELECTIVE_READER_PROMPT_VERSION: &str = "reader-v6-selective-negative-authority";
+
+/// Product-shaped multilingual packed context. No benchmark entity, answer, or question ID.
+fn uniform_reader_context() -> BenchPackedContextRow {
+    let support = AnswerSupportContract {
+        state: finch_memory::AnswerSupportState::Supported,
+        source_claim_ids: Vec::new(),
+        source_span_ids: vec!["span_1".to_string()],
+        slots: Vec::new(),
+    };
+    BenchPackedContextRow {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: "caso_uniforme".to_string(),
+        mode: "hybrid".to_string(),
+        budget_tokens: 256,
+        question: "¿Quién revisa ahora el inventario?".to_string(),
+        question_time_ms: Some(30),
+        context: CompiledMemoryContext {
+            body: "### Memory span_1\n倉庫の担当責任者は山田です。".to_string(),
+            estimated_tokens: 8,
+            budget: 256,
+            included: vec![finch_memory::ContextItem {
+                id: "span_1".to_string(),
+                kind: "span".to_string(),
+                estimated_tokens: 8,
+                slot_ids: Vec::new(),
+                source_text: Some("倉庫の担当責任者は山田です。".to_string()),
+            }],
+            truncated: false,
+            support: support.clone(),
+            rule_outcomes: Vec::new(),
+        },
+        support,
+    }
+}
+
+#[test]
+fn reader_cache_keys_leave_the_removed_selective_prompt_namespace() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("reader_prompt_namespace");
+    let cache_dir = root.join("caches/llm");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let context = uniform_reader_context();
+    let request = reader_request(&context);
+    let request_hash = value_hash(&request);
+    let cache_key = reader_cache_key(&context, request_hash);
+
+    assert_ne!(
+        READER_PROMPT_VERSION, REMOVED_SELECTIVE_READER_PROMPT_VERSION,
+        "the uniform prompt needs its own cache protocol version"
+    );
+    assert!(cache_key.starts_with(READER_PROMPT_VERSION));
+    assert!(!cache_key.starts_with(REMOVED_SELECTIVE_READER_PROMPT_VERSION));
+
+    // An answer the removed fork cached lives under a different key, so it is a plain miss.
+    let selective_key = cache_key.replacen(
+        READER_PROMPT_VERSION,
+        REMOVED_SELECTIVE_READER_PROMPT_VERSION,
+        1,
+    );
+    assert_ne!(selective_key, cache_key);
+    let selective_document = json!({
+        "cache_key": selective_key,
+        "purpose": "reader",
+        "prompt_version": REMOVED_SELECTIVE_READER_PROMPT_VERSION,
+        "request_hash": format!("{request_hash:016x}"),
+        "request": request,
+        "response": {"answer": "respuesta del protocolo retirado"},
+    });
+    write_json(
+        &cache_dir.join(format!("{selective_key}.json")),
+        &selective_document,
+    )
+    .unwrap();
+    let err = read_or_run_reader(&cache_dir, &cache_key, &request, None).unwrap_err();
+    assert_eq!(
+        err.message(),
+        "reader cache miss; pass --reader-command to fill cache"
+    );
+
+    // Renaming that document into the uniform namespace still fails the cache identity check.
+    let mut renamed = selective_document;
+    renamed["cache_key"] = json!(cache_key);
+    write_json(&cache_dir.join(format!("{cache_key}.json")), &renamed).unwrap();
+    let err = read_or_run_reader(&cache_dir, &cache_key, &request, None).unwrap_err();
+    assert!(
+        err.message().contains("cache identity mismatch"),
+        "unexpected error: {err}"
+    );
+    assert!(!err.message().contains("respuesta del protocolo retirado"));
+    let _ = fs::remove_dir_all(root);
+}

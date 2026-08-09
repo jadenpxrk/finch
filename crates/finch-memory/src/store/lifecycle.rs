@@ -280,7 +280,7 @@ pub(super) fn materialize_rule_application(
         source_span_ids,
         source_episode_ids,
         source_sequence_no: trigger.source_sequence_no,
-        asserted_by: "extractor_derived".to_string(),
+        asserted_by: crate::DERIVED_STATE_ASSERTED_BY.to_string(),
         extractor_version: None,
         confidence: rule.confidence.or(trigger.confidence),
         observed_at_ms,

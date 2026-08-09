@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) const LIFECYCLE_REPAIR_PHASE: &str = "repair_lifecycle_state";
+const LIFECYCLE_REPAIR_VERIFIER_PHASE: &str = "verify_lifecycle_repair";
 
 pub(crate) struct PreparedLifecycleRepair {
     pub(crate) request: Value,
@@ -10,15 +11,20 @@ pub(crate) struct PreparedLifecycleRepair {
     pub(crate) request_hash: u64,
 }
 
+/// One state-bearing event and the repairable trigger slots that event is allowed to repair.
+struct EventRepairFrontier<'a> {
+    event: &'a BenchEvent,
+    slot_ids: Vec<String>,
+}
+
 pub(crate) fn lifecycle_repair_is_configured(config: &BenchmarkRunConfig) -> bool {
     config.lifecycle_repair || config.lifecycle_repair_command.is_some()
 }
 
-/// Runs the selective lifecycle-repair phase for one extraction unit.
+/// Runs the bounded lifecycle-repair phase for one extraction unit.
 ///
-/// The phase only runs when it is explicitly configured, when the primary response left visible
-/// user events completely uncovered, and when the case scope has an active `on_change` dependency
-/// rule whose trigger slot is still waiting for post-rule evidence.
+/// The phase only runs when it is explicitly configured and when at least one state-bearing event
+/// may still repair a trigger slot of an active `on_change` dependency rule.
 pub(crate) fn prepare_lifecycle_repair(
     store: &MemoryStore,
     case: &BenchCase,
@@ -110,19 +116,27 @@ fn verify_lifecycle_repair_response(
     Ok((filtered, cache_hit, latency_ms))
 }
 
-fn lifecycle_repair_verification_request(repair_request: &Value, repair_response: &Value) -> Value {
+/// Builds the verifier request from records that already cite an authorized event-slot pair.
+///
+/// A record that names an unauthorized pair, an unknown slot, or a slot without prior state never
+/// becomes a candidate, so no verifier decision can accept it.
+pub(crate) fn lifecycle_repair_verification_request(
+    repair_request: &Value,
+    repair_response: &Value,
+) -> Value {
     let events = repair_request["events"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|event| event["event_id"].as_str().map(|event_id| (event_id, event)))
         .collect::<HashMap<_, _>>();
-    let slots = repair_request["waiting_trigger_slots"]
+    let slots = repair_request["repairable_trigger_slots"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|slot| slot["slot_id"].as_str().map(|slot_id| (slot_id, slot)))
         .collect::<HashMap<_, _>>();
+    let authorized_pairs = authorized_event_slot_pairs(repair_request);
     let claim_slots = repair_response["claims"]
         .as_array()
         .into_iter()
@@ -138,46 +152,40 @@ fn lifecycle_repair_verification_request(repair_request: &Value, repair_response
             .flatten()
             .enumerate()
         {
-            let slot_id = if field == "claims" {
-                record["slot_id"].as_str()
-            } else {
-                record["target_slot_id"].as_str().or_else(|| {
-                    record["target_ids"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .find_map(|target_id| claim_slots.get(target_id).copied())
-                })
-            };
-            let Some(slot) = slot_id.and_then(|slot_id| slots.get(slot_id).copied()) else {
+            let Some(slot_id) = repair_record_slot_id(record, &claim_slots) else {
                 continue;
             };
-            if slot["current_value"].is_null() && slot["current_state_text"].is_null() {
+            let Some(slot) = slots.get(slot_id).copied() else {
+                continue;
+            };
+            if !slot_has_prior_state(slot) {
                 continue;
             }
-            let evidence_events = record["source_event_ids"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .filter_map(|event_id| events.get(event_id).copied())
+            let source_event_ids = authorized_source_event_ids(record, slot_id, &authorized_pairs);
+            if source_event_ids.is_empty() {
+                continue;
+            }
+            let evidence_events = source_event_ids
+                .iter()
+                .filter_map(|event_id| events.get(*event_id).copied())
                 .cloned()
                 .collect::<Vec<_>>();
             if evidence_events.is_empty() {
                 continue;
             }
+            let mut authorized_record = record.clone();
+            authorized_record["source_event_ids"] = source_event_id_array(source_event_ids);
             candidates.push(json!({
                 "candidate_id": format!("{}:{index}", &field[..field.len() - 1]),
                 "record_type": &field[..field.len() - 1],
-                "record": record,
-                "waiting_slot": slot,
+                "record": authorized_record,
+                "repair_slot": slot,
                 "evidence_events": evidence_events,
             }));
         }
     }
     json!({
-        "phase": "verify_lifecycle_repair",
+        "phase": LIFECYCLE_REPAIR_VERIFIER_PHASE,
         "candidates": candidates,
         "response_schema": {
             "decisions": [{
@@ -228,43 +236,67 @@ fn accepted_lifecycle_repair_candidates(
     Ok(accepted)
 }
 
-/// Builds the repair request, or `None` when the structural trigger does not hold.
+/// Builds the repair request, or `None` when no event may repair a trigger slot.
 pub(crate) fn lifecycle_repair_request(
     store: &MemoryStore,
     case: &BenchCase,
     primary_response: &Value,
 ) -> ZResult<Option<Value>> {
-    let uncovered = uncovered_visible_user_events(case, primary_response);
-    if uncovered.is_empty() {
+    let repairable = repairable_trigger_slots(store, case)?;
+    if repairable.is_empty() {
         return Ok(None);
     }
-    let waiting = waiting_trigger_slots(store, case)?;
-    if waiting.is_empty() {
+    let frontier = lifecycle_repair_frontier(case, primary_response, &repairable);
+    if frontier.is_empty() {
         return Ok(None);
     }
+    let offered = frontier
+        .iter()
+        .flat_map(|entry| entry.slot_ids.iter())
+        .collect::<BTreeSet<_>>();
     Ok(Some(json!({
         "phase": LIFECYCLE_REPAIR_PHASE,
-        "events": uncovered.iter().map(|event| {
+        "events": frontier.iter().map(|entry| {
             json!({
-                "event_id": &event.event_id,
-                "session_id": &event.session_id,
-                "actor": &event.actor,
-                "text": &event.text,
-                "event_time_ms": event.event_time_ms,
+                "event_id": &entry.event.event_id,
+                "session_id": &entry.event.session_id,
+                "actor": &entry.event.actor,
+                "text": &entry.event.text,
+                "event_time_ms": entry.event.event_time_ms,
             })
         }).collect::<Vec<_>>(),
-        "waiting_trigger_slots": waiting,
+        "repairable_trigger_slots": repairable
+            .iter()
+            .filter(|slot| offered.contains(&slot.slot_id))
+            .map(|slot| {
+                json!({
+                    "slot_id": &slot.slot_id,
+                    "subject": slot.subject.clone().unwrap_or_else(|| slot.subject_key.clone()),
+                    "predicate": slot.predicate.clone().unwrap_or_else(|| slot.predicate_key.clone()),
+                    "current_value": &slot.current_value,
+                    "current_state_text": &slot.current_state_text,
+                    "current_valid_from_ms": slot.current_valid_from_ms,
+                    "current_observed_at_ms": slot.current_observed_at_ms,
+                })
+            })
+            .collect::<Vec<_>>(),
+        "event_slot_candidates": frontier.iter().map(|entry| {
+            json!({
+                "event_id": &entry.event.event_id,
+                "slot_ids": &entry.slot_ids,
+            })
+        }).collect::<Vec<_>>(),
         "response_schema": {
             "claims": [{
                 "id": "optional",
                 "text": "claim text",
                 "subject": "stable entity or object",
                 "predicate": "stable relation or attribute",
-                "slot_id": "exact slot_id from waiting_trigger_slots, or null",
+                "slot_id": "exact slot_id allowed for the cited event by event_slot_candidates",
                 "object_value": "current value",
                 "claim_kind": "optional preference|fact|event|relationship|constraint|task_state|other",
                 "polarity": "optional affirmative|negative|uncertain",
-                "source_event_ids": ["event id from this request"],
+                "source_event_ids": ["event id allowed for that slot_id by event_slot_candidates"],
                 "valid_from_ms": "optional integer",
                 "valid_to_ms": "optional integer",
                 "confidence": "optional number"
@@ -276,9 +308,9 @@ pub(crate) fn lifecycle_repair_request(
                 "target_ids": ["optional ids from this response"],
                 "target_subject": "structured target subject",
                 "target_predicate": "structured target predicate",
-                "target_slot_id": "exact slot_id from waiting_trigger_slots, or null",
+                "target_slot_id": "exact slot_id allowed for the cited event by event_slot_candidates",
                 "new_value": "replacement value for replace, otherwise null",
-                "source_event_ids": ["event id from this request"],
+                "source_event_ids": ["event id allowed for that slot_id by event_slot_candidates"],
                 "effective_at_ms": "optional integer",
                 "reason": "optional string"
             }]
@@ -286,94 +318,249 @@ pub(crate) fn lifecycle_repair_request(
     })))
 }
 
-/// Visible user events whose IDs no primary record cites.
-pub(crate) fn uncovered_visible_user_events<'a>(
+/// Trigger slots of active `on_change` rules that a later transition can still repair.
+pub(crate) fn repairable_trigger_slots(
+    store: &MemoryStore,
+    case: &BenchCase,
+) -> ZResult<Vec<finch_memory::RepairableTriggerSlot>> {
+    store.repairable_trigger_slots(
+        &scope_for_case(case),
+        usize::MAX,
+        extractor_catalog_at_ms(case),
+    )
+}
+
+/// The event-to-slot pairs a repair pass may propose.
+///
+/// Only state-bearing events are eligible; assistant-only events stay advisory raw evidence.
+/// Primary lifecycle coverage comes from claims and corrections, so an event whose only primary
+/// records are entities, aliases, or rules is still fully uncovered and may reach every repairable
+/// slot. A partially captured event stays on the canonical subjects it already asserted and never
+/// revisits a slot it already covered.
+fn lifecycle_repair_frontier<'a>(
     case: &'a BenchCase,
     primary_response: &Value,
-) -> Vec<&'a BenchEvent> {
-    let covered = ["claims", "rules", "corrections", "entities", "slot_aliases"]
+    repairable: &[finch_memory::RepairableTriggerSlot],
+) -> Vec<EventRepairFrontier<'a>> {
+    let mut primary_state_records = HashMap::<&str, Vec<&Value>>::new();
+    for record in ["claims", "corrections"]
         .into_iter()
         .flat_map(|field| primary_response[field].as_array().into_iter().flatten())
-        .flat_map(|record| record["source_event_ids"].as_array().into_iter().flatten())
-        .filter_map(Value::as_str)
-        .collect::<HashSet<_>>();
+    {
+        for event_id in record["source_event_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            primary_state_records
+                .entry(event_id)
+                .or_default()
+                .push(record);
+        }
+    }
+
     case.events
         .iter()
-        .filter(|event| matches!(actor_kind(&event.actor), ActorKind::User))
-        .filter(|event| !covered.contains(event.event_id.as_str()))
+        .filter(|event| {
+            matches!(
+                finch_memory::shared_state_evidence_role([actor_kind(&event.actor)]),
+                finch_memory::SharedStateEvidenceRole::StateBearing
+            )
+        })
+        .filter_map(|event| {
+            let slot_ids = match primary_state_records.get(event.event_id.as_str()) {
+                None => repairable
+                    .iter()
+                    .map(|slot| slot.slot_id.clone())
+                    .collect::<Vec<_>>(),
+                Some(records) => uncovered_same_subject_slot_ids(records, repairable),
+            };
+            (!slot_ids.is_empty()).then_some(EventRepairFrontier { event, slot_ids })
+        })
         .collect()
 }
 
-/// Trigger slots of active `on_change` rules that have not received a trigger claim newer than the
-/// rule itself. Continuous-projection rules never wait.
-pub(crate) fn waiting_trigger_slots(store: &MemoryStore, case: &BenchCase) -> ZResult<Vec<Value>> {
-    let scope = scope_for_case(case);
-    let at_ms = extractor_catalog_at_ms(case);
-    let rules = store
-        .scan_rules(&scope, usize::MAX, at_ms)?
+/// Repairable slots a partially captured event may still repair.
+///
+/// A slot qualifies when it shares a structured canonical subject with one of the event's primary
+/// records and no primary record from that event already covers it. Coverage is recognized by
+/// exact slot ID first and by canonicalized subject and predicate as the pre-binding fallback.
+pub(crate) fn uncovered_same_subject_slot_ids(
+    records: &[&Value],
+    repairable: &[finch_memory::RepairableTriggerSlot],
+) -> Vec<String> {
+    let ambiguous_subject_keys = repairable
+        .iter()
+        .fold(
+            HashMap::<&str, HashSet<String>>::new(),
+            |mut by_key, slot| {
+                let identity = slot
+                    .subject_entity_id
+                    .as_deref()
+                    .map(|entity_id| format!("entity\u{1f}{entity_id}"))
+                    .unwrap_or_else(|| subject_identity(&slot.subject_key));
+                by_key
+                    .entry(slot.subject_key.as_str())
+                    .or_default()
+                    .insert(identity);
+                by_key
+            },
+        )
         .into_iter()
-        .filter(|rule| matches!(rule.activation, finch_memory::RuleActivation::OnChange))
-        .collect::<Vec<_>>();
-    if rules.is_empty() {
-        return Ok(Vec::new());
-    }
-    let slots = store
-        .scan_slots(&scope, usize::MAX, at_ms)?
-        .into_iter()
-        .map(|slot| (slot.slot_key.clone(), slot))
-        .collect::<HashMap<_, _>>();
-    let mut current_claims = HashMap::new();
-    for claim in store.scan_current_claims(&scope, usize::MAX, at_ms)? {
-        let Some(slot_id) = claim.slot_id.clone() else {
+        .filter_map(|(subject_key, identities)| (identities.len() > 1).then_some(subject_key))
+        .collect::<HashSet<_>>();
+    let mut subjects = HashSet::new();
+    let mut covered_slot_ids = HashSet::new();
+    let mut covered_slot_keys = HashSet::new();
+    for record in records {
+        if let Some(slot_id) = record_slot_reference(record) {
+            covered_slot_ids.insert(slot_id);
+            if let Some(slot) = repairable.iter().find(|slot| slot.slot_id == slot_id) {
+                if let Some(entity_id) = &slot.subject_entity_id {
+                    subjects.insert(format!("entity\u{1f}{entity_id}"));
+                } else if !ambiguous_subject_keys.contains(slot.subject_key.as_str()) {
+                    subjects.insert(subject_identity(&slot.subject_key));
+                }
+                continue;
+            }
+        }
+        let Some(subject_key) = record_subject(record)
+            .map(canonical_slot_part)
+            .filter(|key| !key.is_empty())
+        else {
             continue;
         };
-        current_claims
-            .entry(slot_id)
-            .and_modify(|current: &mut finch_memory::ClaimRecord| {
-                if (claim_state_time_ms(&claim), &claim.id)
-                    > (claim_state_time_ms(current), &current.id)
-                {
-                    *current = claim.clone();
-                }
-            })
-            .or_insert(claim);
+        if ambiguous_subject_keys.contains(subject_key.as_str()) {
+            continue;
+        }
+        subjects.insert(subject_identity(&subject_key));
+        if let Some(predicate_key) = record_predicate(record)
+            .map(canonical_slot_part)
+            .filter(|key| !key.is_empty())
+        {
+            covered_slot_keys.insert((subject_key, predicate_key));
+        }
     }
 
-    let mut waiting = BTreeMap::<String, Value>::new();
-    for rule in &rules {
-        let Some(slot_id) = rule.trigger_slot_id.as_deref() else {
-            continue;
-        };
-        if waiting.contains_key(slot_id) {
-            continue;
-        }
-        let Some(slot) = slots.get(slot_id) else {
-            continue;
-        };
-        let current = current_claims.get(slot_id);
-        let has_post_rule_evidence = current.is_some_and(|claim| {
-            claim_state_time_ms(claim) > rule.valid_from_ms.unwrap_or(i64::MIN)
-        });
-        if has_post_rule_evidence {
-            continue;
-        }
-        waiting.insert(
-            slot_id.to_string(),
-            json!({
-                "slot_id": slot_id,
-                "subject": slot.subject.clone().unwrap_or_else(|| slot.subject_key.clone()),
-                "predicate": slot.predicate.clone().unwrap_or_else(|| slot.predicate_key.clone()),
-                "current_value": current.and_then(|claim| claim.object_value.clone()),
-                "current_state_text": current.map(|claim| claim.claim_text.clone()),
-                "current_valid_from_ms": current.and_then(|claim| claim.valid_from_ms),
-                "current_observed_at_ms": current.map(|claim| claim.observed_at_ms),
-            }),
-        );
-    }
-    Ok(waiting.into_values().collect())
+    repairable
+        .iter()
+        .filter(|slot| !covered_slot_ids.contains(slot.slot_id.as_str()))
+        .filter(|slot| {
+            !covered_slot_keys.contains(&(slot.subject_key.clone(), slot.predicate_key.clone()))
+        })
+        .filter(|slot| {
+            slot_subject_identities(slot)
+                .iter()
+                .any(|identity| subjects.contains(identity))
+        })
+        .map(|slot| slot.slot_id.clone())
+        .collect()
+}
+
+/// Structured canonical subject identities of a repairable slot.
+fn slot_subject_identities(slot: &finch_memory::RepairableTriggerSlot) -> Vec<String> {
+    slot.subject_entity_id
+        .iter()
+        .map(|entity_id| format!("entity\u{1f}{entity_id}"))
+        .chain((!slot.subject_key.is_empty()).then(|| subject_identity(&slot.subject_key)))
+        .collect()
+}
+
+fn subject_identity(subject_key: &str) -> String {
+    format!("subject\u{1f}{subject_key}")
+}
+
+/// Claims and corrections name the same slot endpoint under record-type-specific keys.
+fn record_subject(record: &Value) -> Option<&str> {
+    record["subject"]
+        .as_str()
+        .or_else(|| record["target_subject"].as_str())
+}
+
+fn record_predicate(record: &Value) -> Option<&str> {
+    record["predicate"]
+        .as_str()
+        .or_else(|| record["target_predicate"].as_str())
+}
+
+fn record_slot_reference(record: &Value) -> Option<&str> {
+    record["slot_id"]
+        .as_str()
+        .or_else(|| record["target_slot_id"].as_str())
+}
+
+/// The exact supplied slot a repair record binds to.
+///
+/// A correction may reach its slot through the repair claims it targets, which is the only
+/// indirection the repair contract allows.
+fn repair_record_slot_id<'a>(
+    record: &'a Value,
+    claim_slots: &HashMap<&str, &'a str>,
+) -> Option<&'a str> {
+    record_slot_reference(record).or_else(|| {
+        record["target_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find_map(|target_id| claim_slots.get(target_id).copied())
+    })
+}
+
+/// Whether a supplied slot still carries the prior state a proposed transition supersedes.
+fn slot_has_prior_state(slot: &Value) -> bool {
+    ["current_value", "current_state_text"]
+        .into_iter()
+        .any(|field| {
+            slot[field]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty())
+        })
+}
+
+/// The event-slot pairs the request authorized, read back from the request itself.
+fn authorized_event_slot_pairs(request: &Value) -> HashSet<(&str, &str)> {
+    request["event_slot_candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|candidate| {
+            let event_id = candidate["event_id"].as_str()?;
+            let slot_ids = candidate["slot_ids"].as_array()?;
+            Some(
+                slot_ids
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(move |slot_id| (event_id, slot_id)),
+            )
+        })
+        .flatten()
+        .collect()
+}
+
+/// The events a record cites that the request authorized to repair `slot_id`.
+///
+/// An empty result means the record proposed an unauthorized event-slot combination.
+fn authorized_source_event_ids<'a>(
+    record: &'a Value,
+    slot_id: &str,
+    authorized_pairs: &HashSet<(&str, &str)>,
+) -> Vec<&'a str> {
+    let mut seen = HashSet::new();
+    record["source_event_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|event_id| authorized_pairs.contains(&(*event_id, slot_id)))
+        .filter(|event_id| seen.insert(*event_id))
+        .collect()
 }
 
 /// Merges accepted repair claims/corrections into the primary response, returning the merged count.
+///
+/// Records that do not cite an authorized event-slot pair are dropped rather than rebound.
 pub(crate) fn merge_lifecycle_repair_response(
     primary_response: &mut Value,
     repair: &PreparedLifecycleRepair,
@@ -400,22 +587,12 @@ pub(crate) fn merge_lifecycle_repair_response(
         }
     }
 
-    let waiting_slot_ids = repair.request["waiting_trigger_slots"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|slot| slot["slot_id"].as_str())
-        .collect::<HashSet<_>>();
-    let repair_event_ids = repair.request["events"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|event| event["event_id"].as_str())
-        .collect::<HashSet<_>>();
+    let authorized_pairs = authorized_event_slot_pairs(&repair.request);
     let namespace = format!("repair_{:016x}_", repair.request_hash);
     let mut used_identities = primary_record_identities(primary_response);
 
-    let mut repair_claim_ids = HashMap::<String, String>::new();
+    let mut repair_claim_ids = HashMap::<&str, String>::new();
+    let mut merged_claim_slots = HashMap::<&str, &str>::new();
     let mut merged_claims = Vec::new();
     for (index, claim) in repair
         .response
@@ -425,20 +602,23 @@ pub(crate) fn merge_lifecycle_repair_response(
         .flatten()
         .enumerate()
     {
-        let mut claim = claim.clone();
-        let external_id = claim["id"].as_str().map(str::to_string);
-        let namespaced_id = namespaced_repair_id(
-            &namespace,
-            index,
-            external_id.as_deref(),
-            &mut used_identities,
-        );
-        if let Some(external_id) = external_id.filter(|id| !id.trim().is_empty()) {
-            repair_claim_ids.insert(external_id, namespaced_id.clone());
+        let Some(slot_id) = claim["slot_id"].as_str() else {
+            continue;
+        };
+        let source_event_ids = authorized_source_event_ids(claim, slot_id, &authorized_pairs);
+        if source_event_ids.is_empty() {
+            continue;
         }
+        let external_id = claim["id"].as_str().filter(|id| !id.trim().is_empty());
+        let namespaced_id =
+            namespaced_repair_id(&namespace, index, external_id, &mut used_identities);
+        if let Some(external_id) = external_id {
+            repair_claim_ids.insert(external_id, namespaced_id.clone());
+            merged_claim_slots.insert(external_id, slot_id);
+        }
+        let mut claim = claim.clone();
         claim["id"] = Value::String(namespaced_id);
-        retain_repair_source_event_ids(&mut claim, &repair_event_ids);
-        retain_known_slot_reference(&mut claim, "slot_id", &waiting_slot_ids);
+        claim["source_event_ids"] = source_event_id_array(source_event_ids);
         merged_claims.push(claim);
     }
 
@@ -451,14 +631,20 @@ pub(crate) fn merge_lifecycle_repair_response(
         .flatten()
         .enumerate()
     {
+        let Some(slot_id) = repair_record_slot_id(correction, &merged_claim_slots) else {
+            continue;
+        };
+        let source_event_ids = authorized_source_event_ids(correction, slot_id, &authorized_pairs);
+        if source_event_ids.is_empty() {
+            continue;
+        }
         let mut correction = correction.clone();
-        let namespaced_id = namespaced_repair_id(
+        correction["id"] = Value::String(namespaced_repair_id(
             &namespace,
             index,
             correction["id"].as_str(),
             &mut used_identities,
-        );
-        correction["id"] = Value::String(namespaced_id);
+        ));
         if let Some(target_ids) = correction["target_ids"].as_array() {
             let namespaced_targets = target_ids
                 .iter()
@@ -468,8 +654,7 @@ pub(crate) fn merge_lifecycle_repair_response(
                 .collect::<Vec<_>>();
             correction["target_ids"] = Value::Array(namespaced_targets);
         }
-        retain_repair_source_event_ids(&mut correction, &repair_event_ids);
-        retain_known_slot_reference(&mut correction, "target_slot_id", &waiting_slot_ids);
+        correction["source_event_ids"] = source_event_id_array(source_event_ids);
         merged_corrections.push(correction);
     }
 
@@ -477,6 +662,15 @@ pub(crate) fn merge_lifecycle_repair_response(
     extend_response_records(primary_response, "claims", merged_claims);
     extend_response_records(primary_response, "corrections", merged_corrections);
     Ok(merged)
+}
+
+fn source_event_id_array(event_ids: Vec<&str>) -> Value {
+    Value::Array(
+        event_ids
+            .into_iter()
+            .map(|event_id| Value::String(event_id.to_string()))
+            .collect(),
+    )
 }
 
 fn primary_record_identities(primary_response: &Value) -> HashSet<String> {
@@ -514,15 +708,6 @@ pub(super) fn namespaced_repair_id(
     candidate
 }
 
-fn retain_known_slot_reference(record: &mut Value, field: &str, known_slot_ids: &HashSet<&str>) {
-    let bound = record[field]
-        .as_str()
-        .is_some_and(|slot_id| known_slot_ids.contains(slot_id));
-    if !bound && !record[field].is_null() {
-        record[field] = Value::Null;
-    }
-}
-
 pub(super) fn retain_repair_source_event_ids(record: &mut Value, repair_event_ids: &HashSet<&str>) {
     let source_event_ids = record["source_event_ids"]
         .as_array()
@@ -549,8 +734,4 @@ pub(super) fn extend_response_records(
     if let Some(existing) = primary_response[field].as_array_mut() {
         existing.extend(records);
     }
-}
-
-fn claim_state_time_ms(claim: &finch_memory::ClaimRecord) -> i64 {
-    claim.valid_from_ms.unwrap_or(claim.observed_at_ms)
 }

@@ -652,7 +652,7 @@ fn display_i64(value: Option<i64>) -> String {
 pub(super) fn is_active_set_claim(claim: &ClaimRecord) -> bool {
     matches!(claim.status, MemoryStatus::Active)
         && matches!(claim.polarity, ClaimPolarity::Affirmative)
-        && claim.asserted_by != "extractor_derived"
+        && crate::is_direct_state_claim(claim)
         && matches!(claim.claim_kind, ClaimKind::Relationship | ClaimKind::Event)
 }
 
@@ -709,7 +709,7 @@ pub(super) fn claim_context_kind(claim: &ClaimRecord) -> &'static str {
     {
         return "state_unsupported";
     }
-    if claim.asserted_by == "extractor_derived" {
+    if !crate::is_direct_state_claim(claim) {
         return "state_derived";
     }
     match claim.claim_kind {

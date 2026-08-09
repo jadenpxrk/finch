@@ -800,7 +800,7 @@ fn answer_ready_context_emits_one_resolved_target_with_its_raw_proof() {
 }
 
 #[test]
-fn resolved_unsupported_target_does_not_render_a_stale_current_value() {
+fn resolved_unsupported_current_target_fails_closed_without_raw_history() {
     let mut unsupported = claim(
         "claim_contacto_sin_apoyo",
         "cuenta",
@@ -837,16 +837,17 @@ fn resolved_unsupported_target_does_not_render_a_stale_current_value() {
         },
     };
 
+    let evidence = hit_at(
+        "span_cambio",
+        1.0,
+        "El proveedor cambió; el contacto anterior requiere confirmación.",
+        30,
+    );
     let compiled = build_answer_ready_state_context(
         &[],
         &projection,
         &[],
-        &[hit_at(
-            "span_cambio",
-            1.0,
-            "El proveedor cambió; el contacto anterior requiere confirmación.",
-            30,
-        )],
+        std::slice::from_ref(&evidence),
         ContextOptions::default(),
     );
 
@@ -856,5 +857,23 @@ fn resolved_unsupported_target_does_not_render_a_stale_current_value() {
     assert!(!compiled
         .body
         .contains("### UnsupportedState claim_contacto_sin_apoyo"));
-    assert!(compiled.body.contains("### Memory span_cambio"));
+    assert!(!compiled.body.contains("### Memory span_cambio"));
+    assert_eq!(compiled.included.len(), 1);
+    assert_eq!(compiled.included[0].kind, "state_resolved");
+    assert_eq!(
+        compiled.support.state,
+        crate::AnswerSupportState::Unsupported
+    );
+
+    let mut timeline_projection = projection;
+    timeline_projection.support.slots[0].view = crate::StateReadView::Timeline;
+    let timeline = build_answer_ready_state_context(
+        &[],
+        &timeline_projection,
+        &[],
+        &[evidence],
+        ContextOptions::default(),
+    );
+    assert!(timeline.body.contains("read_view: timeline"));
+    assert!(timeline.body.contains("### Memory span_cambio"));
 }

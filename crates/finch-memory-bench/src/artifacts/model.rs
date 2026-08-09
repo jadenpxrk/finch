@@ -202,6 +202,74 @@ pub(crate) fn read_or_run_judge(
     )
 }
 
+/// Outcome of inspecting one cache document against the call that wants to replay it.
+enum CachedRow {
+    /// The document belongs to this call and carries a response.
+    Hit { response: Value, latency_ms: u128 },
+    /// The document belongs to this call but records a failed run.
+    ErrorRow,
+    /// The document does not identify this call; its response must never be replayed.
+    IdentityMismatch(String),
+}
+
+/// Verifies that a cache document was written by exactly this call before it may be replayed.
+///
+/// The file name alone does not bind a cached response to a request, so every identity field
+/// written by the cache write path is re-checked here, including the full stored request.
+fn classify_cached_row(
+    cache: &Value,
+    cache_key: &str,
+    purpose: &str,
+    prompt_version: &str,
+    request: &Value,
+) -> ZResult<CachedRow> {
+    let request_hash = format!("{:016x}", value_hash(request));
+    for (field, expected) in [
+        ("cache_key", cache_key),
+        ("purpose", purpose),
+        ("prompt_version", prompt_version),
+        ("request_hash", request_hash.as_str()),
+    ] {
+        match string_field(cache, field) {
+            Some(found) if found == expected => {}
+            Some(found) => {
+                return Ok(CachedRow::IdentityMismatch(format!(
+                    "cached {field} {found:?} does not match {expected:?}"
+                )))
+            }
+            None => {
+                return Ok(CachedRow::IdentityMismatch(format!(
+                    "cached document has no {field}"
+                )))
+            }
+        }
+    }
+    match cache.get("request") {
+        Some(cached_request) if cached_request == request => {}
+        Some(_) => {
+            return Ok(CachedRow::IdentityMismatch(
+                "cached request differs from the current request".to_string(),
+            ))
+        }
+        None => {
+            return Ok(CachedRow::IdentityMismatch(
+                "cached document has no request".to_string(),
+            ))
+        }
+    }
+    if string_field(cache, "error").is_some() {
+        return Ok(CachedRow::ErrorRow);
+    }
+    let response = cache
+        .get("response")
+        .cloned()
+        .ok_or_else(|| Status::internal(format!("{purpose} cache missing response")))?;
+    Ok(CachedRow::Hit {
+        response,
+        latency_ms: cache.get("latency_ms").and_then(Value::as_u64).unwrap_or(0) as u128,
+    })
+}
+
 pub(crate) fn read_or_run_cached_command(
     cache_dir: &Path,
     cache_key: &str,
@@ -214,13 +282,22 @@ pub(crate) fn read_or_run_cached_command(
     let path = cache_dir.join(format!("{cache_key}.json"));
     if path.exists() {
         let cache = read_json(&path)?;
-        if string_field(&cache, "error").is_none() {
-            let latency_ms = cache.get("latency_ms").and_then(Value::as_u64).unwrap_or(0) as u128;
-            let response = cache
-                .get("response")
-                .cloned()
-                .ok_or_else(|| Status::internal(format!("{purpose} cache missing response")))?;
-            return Ok((response, true, latency_ms));
+        match classify_cached_row(&cache, cache_key, purpose, prompt_version, request)? {
+            CachedRow::Hit {
+                response,
+                latency_ms,
+            } => return Ok((response, true, latency_ms)),
+            CachedRow::ErrorRow => {}
+            CachedRow::IdentityMismatch(reason) if command.is_none() => {
+                return Err(Status::invalid_argument(format!(
+                    "{purpose} cache identity mismatch at {}: {reason}; \
+                     the cached response was not used. Rerun with the command that fills this \
+                     cache to regenerate it, or remove the file yourself",
+                    path.display()
+                )))
+            }
+            // A mismatched document is treated as a miss so the write path below overwrites it.
+            CachedRow::IdentityMismatch(_) => {}
         }
     }
 

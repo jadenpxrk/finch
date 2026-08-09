@@ -747,6 +747,26 @@ pub struct SlotSurfaceAlias {
     pub predicate: String,
 }
 
+/// A canonical slot an active `on_change` rule watches, plus the directly asserted state a later
+/// transition would supersede.
+///
+/// `on_change` rules apply to every proven transition, so a slot stays repairable after it has
+/// already changed once. The current state is the comparison baseline a proposed transition must
+/// differ from, so a slot without directly asserted state is not repairable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairableTriggerSlot {
+    pub slot_id: MemoryId,
+    pub subject_key: String,
+    pub predicate_key: String,
+    pub subject_entity_id: Option<MemoryId>,
+    pub subject: Option<String>,
+    pub predicate: Option<String>,
+    pub current_value: Option<String>,
+    pub current_state_text: String,
+    pub current_valid_from_ms: Option<i64>,
+    pub current_observed_at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlotTemporalState {
     pub state_kind: StateRecordKind,

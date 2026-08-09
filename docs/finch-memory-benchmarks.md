@@ -528,12 +528,11 @@ responses are cached under `caches/llm/` and can be replayed without
 `--judge-command`.
 
 For OpenAI-compatible legacy answer scoring, use the checked-in command
-wrapper. It calls the Responses API and asks for strict JSON output. Non-MEME
-diagnostic runs read the model from `FINCH_MEMORY_OPENAI_MODEL` and default to
-`gpt-5.4-mini`; these are not MEME headline numbers. MEME reader requests
-default to the official answer model protocol,
-`gpt-4.1-mini`, unless `--model` or `FINCH_MEMORY_MEME_ANSWER_MODEL` explicitly
-overrides it.
+wrapper. It calls the Responses API and asks for strict JSON output. It selects
+the model from `--model`, otherwise from `FINCH_MEMORY_OPENAI_MODEL`, and has no
+benchmark-name branch; these are not MEME headline numbers. The mandated MEME
+answer model is owned by `tools/finch_memory_meme_answer_official.py`, which
+reads `--model` or `FINCH_MEMORY_MEME_ANSWER_MODEL` and requires `gpt-4.1-mini`.
 
 `.env` is ignored by git and may contain:
 

@@ -22,33 +22,6 @@ Context:
 {context}
 
 Question: {question}"""
-NEGATIVE_STATE_ANSWER_PROMPT = """Answer the user's question based ONLY on the context provided below.
-If the information is not in the context, say you don't have that information.
-Answer with ONLY the value. Do not explain or add context.
-
-The answer-target state listed below is authoritative for each listed slot. Its
-packed values are in the matching ResolvedAnswerState entry. Read each slot on
-its own support_state; never merge the listed slots into one state:
-- supported with read_view current: answer from that slot's current_value, or
-  from its members when the entry has members and no current_value.
-- supported with read_view set: answer from that slot's members.
-- supported with read_view timeline: answer from that slot's packed history.
-- unsupported, deleted, or no_evidence: that slot has no current value. Say you
-  don't have that information, and do not answer it from an older value, a raw
-  memory span, another slot, or your own inference.
-Raw memory and other state may supply additional, directly stated details for
-supported or unlisted slots. They never override a listed current value or a
-listed unsupported, deleted, or no_evidence disposition. When no answer-target
-slot is listed, answer from the context.
-
-Answer-target state:
-{support}
-
-Context:
-{context}
-
-Question: {question}"""
-NEGATIVE_SUPPORT_STATES = frozenset({"unsupported", "deleted", "no_evidence"})
 
 
 def main() -> int:
@@ -83,39 +56,11 @@ def main() -> int:
 
 
 def build_prompt(request: dict[str, Any]) -> str:
-    contract = request.get("support_contract")
-    slots = contract.get("slots") if isinstance(contract, dict) else None
-    has_negative_target = any(
-        isinstance(slot, dict) and slot.get("state") in NEGATIVE_SUPPORT_STATES
-        for slot in slots or []
+    """Render the one official unified prompt. No branch may select another prompt."""
+    return UNIFIED_ANSWER_PROMPT.format(
+        context=request.get("context", ""),
+        question=request.get("question", ""),
     )
-    values = {
-        "context": request.get("context", ""),
-        "question": request.get("question", ""),
-    }
-    if has_negative_target:
-        return NEGATIVE_STATE_ANSWER_PROMPT.format(
-            support=render_support_contract(contract),
-            **values,
-        )
-    return UNIFIED_ANSWER_PROMPT.format(**values)
-
-
-def render_support_contract(contract: Any) -> str:
-    """Render the packed per-slot answer-target states verbatim, no aggregate."""
-    slots = contract.get("slots") if isinstance(contract, dict) else None
-    lines = [
-        "- slot_id: {}; slot: {} / {}; read_view: {}; support_state: {}".format(
-            slot.get("slot_id", ""),
-            slot.get("subject") or "",
-            slot.get("predicate") or "",
-            slot.get("view", ""),
-            slot.get("state", ""),
-        )
-        for slot in slots or []
-        if isinstance(slot, dict)
-    ]
-    return "\n".join(lines) if lines else "- none"
 
 
 def chat_completion(key: str, model: str, prompt: str) -> dict[str, Any]:

@@ -346,6 +346,11 @@ fn build_query_state_context_with_raw_reserve_for_target_slots(
         .iter()
         .flat_map(|slot| slot.dependency_rule_ids.iter().map(String::as_str))
         .collect::<HashSet<_>>();
+    let fail_closed_current_read = !resolved_answer_slots.is_empty()
+        && resolved_answer_slots.iter().all(|slot| {
+            matches!(slot.read_view, crate::StateReadView::Current)
+                && !matches!(slot.support_state, crate::AnswerSupportState::Supported)
+        });
 
     for (order, slot) in resolved_answer_slots.iter().enumerate() {
         support_span_ids.extend(slot.source_span_ids.iter().cloned());
@@ -585,6 +590,10 @@ fn build_query_state_context_with_raw_reserve_for_target_slots(
         .partition(|item| item.kind == "state_resolved");
     items.extend(target_items);
     let has_resolved_targets = !resolved_answer_slots.is_empty();
+    if fail_closed_current_read {
+        let raw_start = items.len();
+        return build_rendered_context_with_raw_reserve(items, options.token_budget, raw_start, 0);
+    }
     if !has_resolved_targets {
         items.append(&mut coverage_items);
     }

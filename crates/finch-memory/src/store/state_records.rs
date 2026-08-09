@@ -372,7 +372,7 @@ pub(super) fn claim_state_record_kind(claim: &ClaimRecord) -> StateRecordKind {
     {
         return StateRecordKind::Unsupported;
     }
-    if claim.asserted_by == "extractor_derived" {
+    if !crate::is_direct_state_claim(claim) {
         return StateRecordKind::Derived;
     }
     if matches!(claim.claim_kind, ClaimKind::Constraint) {
@@ -1103,7 +1103,7 @@ pub(super) fn claim_from_state_record(record: StateRecord) -> ClaimRecord {
         _ => ClaimPolarity::Affirmative,
     };
     let asserted_by = match record.state_kind {
-        StateRecordKind::Derived => "extractor_derived",
+        StateRecordKind::Derived => crate::DERIVED_STATE_ASSERTED_BY,
         _ => "state_projection",
     };
     ClaimRecord {
@@ -1336,7 +1336,7 @@ fn set_state_is_newer_than_claim(state: &SetStateRecord, claim: &ClaimRecord) ->
 pub(super) fn is_projectable_set_member(claim: &ClaimRecord) -> bool {
     matches!(claim.status, MemoryStatus::Active)
         && matches!(claim.polarity, ClaimPolarity::Affirmative)
-        && claim.asserted_by != "extractor_derived"
+        && crate::is_direct_state_claim(claim)
         && matches!(claim.claim_kind, ClaimKind::Relationship | ClaimKind::Event)
         && claim.object_value.is_some()
 }

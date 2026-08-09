@@ -18,13 +18,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const READER_PROMPT_VERSION: &str = "reader-v6-selective-negative-authority";
+const READER_PROMPT_VERSION: &str = "reader-v7-uniform-official-prompt";
 const JUDGE_PROMPT_VERSION: &str = "judge-v1";
 const RERANK_PROMPT_VERSION: &str = "rerank-v1";
 const EXTRACTOR_PROMPT_VERSION: &str = "extractor-v29-state-records";
-const LIFECYCLE_REPAIR_PROMPT_VERSION: &str = "lifecycle-repair-v1-uncovered-triggers";
+const LIFECYCLE_REPAIR_PROMPT_VERSION: &str = "lifecycle-repair-v2-event-slot-frontier";
 const LIFECYCLE_REPAIR_VERIFIER_PROMPT_VERSION: &str =
-    "lifecycle-repair-verifier-v1-exact-slot-grounding";
+    "lifecycle-repair-verifier-v2-authorized-pair-grounding";
 const DEPENDENCY_RULE_REPAIR_PROMPT_VERSION: &str =
     "dependency-rule-repair-v1-rule-uncovered-evidence";
 const DEPENDENCY_RULE_REPAIR_VERIFIER_PROMPT_VERSION: &str =

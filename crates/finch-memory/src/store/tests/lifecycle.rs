@@ -1508,11 +1508,38 @@ fn expired_answer_target_projects_no_evidence_until_direct_reassertion() {
     assert!(context.body.starts_with("### ResolvedAnswerState"));
     assert!(context.body.contains("support_state: no_evidence"));
     assert!(context.body.contains("current_value: null"));
-    assert!(context.body.contains("配送の承認者は愛子でした。"));
-    assert!(
-        context.body.find("support_state: no_evidence").unwrap()
-            < context.body.find("配送の承認者は愛子でした。").unwrap()
+    assert!(!context.body.contains("配送の承認者は愛子でした。"));
+
+    let historical = store
+        .project_answer_ready_state_for_selections(
+            "expired-target-history",
+            &scope,
+            "配送 承認者",
+            std::slice::from_ref(&historical_hit),
+            &[StateReadSelection {
+                slot_id: slot_id.clone(),
+                view: StateReadView::Timeline,
+                role: StateReadRole::AnswerTarget,
+            }],
+            20,
+            0,
+            Some(30),
+        )
+        .unwrap();
+    let historical_context = build_answer_ready_state_context(
+        &[],
+        &historical,
+        &[],
+        std::slice::from_ref(&historical_hit),
+        ContextOptions {
+            token_budget: 512,
+            include_provenance: true,
+        },
     );
+    assert!(historical_context.body.contains("read_view: timeline"));
+    assert!(historical_context
+        .body
+        .contains("配送の承認者は愛子でした。"));
 
     store
         .append_claim(

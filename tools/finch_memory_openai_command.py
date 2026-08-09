@@ -12,7 +12,6 @@ import urllib.request
 
 
 DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"
-DEFAULT_MEME_ANSWER_MODEL = "gpt-4.1-mini"
 
 
 def main() -> int:
@@ -24,7 +23,7 @@ def main() -> int:
     parser.add_argument("--model", default=None)
     args = parser.parse_args()
     request = json.load(sys.stdin)
-    model = selected_model(args.purpose, args.model, request)
+    model = selected_model(args.model)
     if model.startswith("gpt-5.4-nano"):
         if os.getenv("FINCH_MEMORY_ALLOW_NANO") != "1":
             print("gpt-5.4-nano requires FINCH_MEMORY_ALLOW_NANO=1", file=sys.stderr)
@@ -133,11 +132,10 @@ def aggregate_usage(raws: list[dict]) -> dict:
     return usage
 
 
-def selected_model(purpose: str, explicit_model: str | None, request: dict) -> str:
+def selected_model(explicit_model: str | None) -> str:
+    """Explicit --model, else the generic Finch model. No purpose or request branch."""
     if explicit_model:
         return explicit_model
-    if purpose == "reader" and request.get("benchmark") == "meme":
-        return os.getenv("FINCH_MEMORY_MEME_ANSWER_MODEL", DEFAULT_MEME_ANSWER_MODEL)
     return os.getenv("FINCH_MEMORY_OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
 
 
@@ -239,19 +237,20 @@ def system_prompt(purpose: str, request: dict | None = None) -> str:
         if request.get("phase") == "repair_lifecycle_state":
             return (
                 "Recover missed state changes from the supplied events only. "
-                "The supplied events carry no extracted record yet, and the supplied slots are existing state slots whose dependency rules are still waiting for a trigger change. "
-                "Emit a claim only when a supplied event states a new or updated value for one of the supplied slots. "
-                "Emit a correction only when a supplied event explicitly removes, replaces, restores, or invalidates one of those slots. "
+                "A prior extraction pass captured each supplied event either not at all or only in part, and the supplied slots are existing state slots whose dependency rules propagate every proven transition. "
+                "event_slot_candidates lists which slot_id values each event_id may change; a pair that is absent from that list is out of scope. "
+                "Emit a claim only when a supplied event states a new or updated value for a slot that event is paired with. "
+                "Emit a correction only when a supplied event explicitly removes, replaces, restores, or invalidates a slot that event is paired with. "
                 "Reuse the supplied slot's exact slot_id, subject, and predicate so the record lands on that existing slot. "
                 "Match meaning across languages, scripts, and naming variants using the supplied slot descriptors; never translate a value, guess, or use world knowledge. "
                 "Ground every record in the supplied events and cite the event_id it came from. "
                 "Do not emit entities, aliases, dependency rules, answers, or evaluation fields. "
-                "Return empty arrays when no supplied event changes a supplied slot. "
+                "Return empty arrays when no supplied event changes a slot it is paired with. "
                 "Return only JSON matching the schema."
             )
         if request.get("phase") == "verify_lifecycle_repair":
             return (
-                "Verify proposed lifecycle records against their supplied evidence and exact waiting slot. "
+                "Verify proposed lifecycle records against their supplied evidence and exact repair slot. "
                 "Accept only when the evidence event explicitly states a change, removal, restoration, or replacement for that exact attribute or relation. "
                 "Reject candidates that merely concern the same subject, organization, domain, or a related but different attribute. "
                 "Reject candidates that change the state mode, such as planned versus actual, membership versus feature, or component versus provider. "
@@ -412,15 +411,19 @@ def user_prompt(purpose: str, request: dict) -> str:
             return "\n\n".join(
                 [
                     "Events:\n" + "\n\n---\n\n".join(rendered_events(request)),
-                    "Waiting dependency trigger slots:\n"
+                    "Repairable dependency trigger slots:\n"
                     + json.dumps(
-                        request.get("waiting_trigger_slots", []), ensure_ascii=False
+                        request.get("repairable_trigger_slots", []), ensure_ascii=False
+                    ),
+                    "Allowed event_id to slot_id pairs:\n"
+                    + json.dumps(
+                        request.get("event_slot_candidates", []), ensure_ascii=False
                     ),
                     (
-                        "Return a claim only for a supplied slot whose value one of these events changes, "
-                        "with slot_id copied exactly from that slot and source_event_ids naming the events that state it. "
-                        "Return a correction only when an event explicitly deletes, replaces, restores, or invalidates a supplied slot. "
-                        "Use empty arrays when these events do not change any supplied slot."
+                        "Return a claim only for a slot whose value one of its paired events changes, "
+                        "with slot_id copied exactly from that slot and source_event_ids naming only events paired with it. "
+                        "Return a correction only when a paired event explicitly deletes, replaces, restores, or invalidates that slot. "
+                        "Use empty arrays when no paired event changes its slot."
                     ),
                 ]
             )
@@ -431,7 +434,7 @@ def user_prompt(purpose: str, request: dict) -> str:
                     + json.dumps(request.get("candidates", []), ensure_ascii=False),
                     (
                         "For each candidate_id, set accepted=true only when its evidence_events explicitly "
-                        "change the exact waiting_slot attribute represented by the proposed record. "
+                        "change the exact repair_slot attribute represented by the proposed record. "
                         "A shared subject or related topic is insufficient."
                     ),
                 ]

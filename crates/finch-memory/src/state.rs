@@ -85,6 +85,17 @@ pub fn shared_state_evidence_role(
     SharedStateEvidenceRole::AdvisoryOnly
 }
 
+/// `asserted_by` marker for state a dependency rule projected instead of evidence asserting it.
+pub const DERIVED_STATE_ASSERTED_BY: &str = "extractor_derived";
+
+/// Whether a claim carries directly asserted state rather than rule-derived projection output.
+///
+/// Derived state restates whatever a rule projected from another slot, so it cannot prove a
+/// transition or act as the baseline one is compared against.
+pub fn is_direct_state_claim(claim: &ClaimRecord) -> bool {
+    claim.asserted_by != DERIVED_STATE_ASSERTED_BY
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnswerSupportState {

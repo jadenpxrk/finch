@@ -1746,6 +1746,159 @@ fn derived_state_uses_the_trigger_rule_interval_intersection() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `on_change` rules apply to every proven transition, so their trigger slots stay repairable
+/// after one has already fired. Only directly asserted state can be the comparison baseline.
+#[test]
+fn repairable_trigger_slots_track_every_transition_of_directly_asserted_state() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("state_protocol_repairable_triggers");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let claim = |id: &str, subject: &str, predicate: &str, value: &str, at_ms: i64| {
+        make_claim(
+            &scope,
+            id,
+            subject,
+            predicate,
+            Some(value),
+            at_ms,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        )
+    };
+    store
+        .apply_state_mutation_batch(mutation(
+            &scope,
+            100,
+            vec![
+                claim("claim_responsable", "proyecto", "responsable", "Ana", 10),
+                claim("claim_revisor", "proyecto", "revisor", "Morgan", 5),
+                claim("claim_turno", "equipo", "turno", "mañana", 10),
+                claim("claim_calendario", "equipo", "calendario", "estable", 5),
+                claim("claim_aviso", "equipo", "aviso", "activo", 5),
+                make_claim(
+                    &scope,
+                    "claim_disponibilidad_incierta",
+                    "perfil",
+                    "disponibilidad",
+                    None,
+                    10,
+                    ClaimKind::Fact,
+                    ClaimPolarity::Uncertain,
+                ),
+                claim("claim_agenda", "perfil", "agenda", "pendiente", 5),
+            ],
+            Vec::new(),
+            vec![
+                exact_rule(
+                    &scope,
+                    "rule_responsable_revisor",
+                    "proyecto",
+                    "responsable",
+                    "revisor",
+                    RuleAction::MarkUnsupported,
+                ),
+                exact_rule(
+                    &scope,
+                    "rule_turno_calendario",
+                    "equipo",
+                    "turno",
+                    "calendario",
+                    RuleAction::DeriveValue,
+                ),
+                exact_rule(
+                    &scope,
+                    "rule_calendario_aviso",
+                    "equipo",
+                    "calendario",
+                    "aviso",
+                    RuleAction::MarkUnsupported,
+                ),
+                exact_rule(
+                    &scope,
+                    "rule_disponibilidad_agenda",
+                    "perfil",
+                    "disponibilidad",
+                    "agenda",
+                    RuleAction::MarkUnsupported,
+                ),
+            ],
+            Vec::new(),
+        ))
+        .unwrap();
+
+    let repairable = store
+        .repairable_trigger_slots(&scope, usize::MAX, Some(50))
+        .unwrap();
+    assert_eq!(
+        repairable
+            .iter()
+            .map(|slot| (slot.predicate.as_deref(), slot.current_value.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![(Some("responsable"), Some("Ana"))],
+        "a continuous-projection trigger and a derived-only trigger are not repairable: {repairable:?}"
+    );
+    // The excluded derived-only slot really is a live `on_change` trigger.
+    let derived_trigger = store
+        .scan_slots(&scope, usize::MAX, Some(50))
+        .unwrap()
+        .into_iter()
+        .find(|slot| slot.predicate_key == "calendario")
+        .expect("the derive rule projects a canonical target slot");
+    assert!(store
+        .scan_rules(&scope, usize::MAX, Some(50))
+        .unwrap()
+        .iter()
+        .any(|rule| matches!(rule.activation, RuleActivation::OnChange)
+            && rule.trigger_slot_id.as_deref() == Some(derived_trigger.slot_key.as_str())));
+    assert!(store
+        .scan_current_claims_for_slot_ids(
+            &scope,
+            &HashSet::from([derived_trigger.slot_key.clone()]),
+            usize::MAX,
+            Some(50),
+        )
+        .unwrap()
+        .iter()
+        .all(|claim| !crate::is_direct_state_claim(claim)));
+
+    // A proven transition moves the baseline instead of closing the trigger.
+    store
+        .apply_state_mutation_batch(mutation(
+            &scope,
+            200,
+            vec![claim(
+                "claim_responsable_2",
+                "proyecto",
+                "responsable",
+                "Béa",
+                20,
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ))
+        .unwrap();
+    let repairable = store
+        .repairable_trigger_slots(&scope, usize::MAX, Some(50))
+        .unwrap();
+    assert_eq!(repairable.len(), 1);
+    assert_eq!(repairable[0].current_value.as_deref(), Some("Béa"));
+    assert_eq!(repairable[0].predicate_key, "responsable");
+
+    // Limits and scope-time filtering still bound the scan.
+    assert!(store
+        .repairable_trigger_slots(&scope, 0, Some(50))
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .repairable_trigger_slots(&scope, usize::MAX, Some(-1))
+        .unwrap()
+        .is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn derive_dependency_becomes_unsupported_when_its_trigger_is_deleted() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();

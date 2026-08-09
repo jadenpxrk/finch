@@ -1983,7 +1983,7 @@ fn lifecycle_repair_is_skipped_without_explicit_configuration() {
 }
 
 #[test]
-fn lifecycle_repair_needs_both_uncovered_evidence_and_a_waiting_trigger() {
+fn lifecycle_repair_needs_both_uncovered_evidence_and_a_repairable_trigger() {
     let _guard = BENCH_TEST_MUTEX.lock().unwrap();
     let root = temp_dir("lifecycle_repair_trigger_conditions");
     let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
@@ -2023,15 +2023,22 @@ fn lifecycle_repair_needs_both_uncovered_evidence_and_a_waiting_trigger() {
 
     let request = lifecycle_repair_request(&store, &case, &primary_response)
         .unwrap()
-        .expect("waiting trigger plus uncovered user event requests repair");
+        .expect("a repairable trigger plus an uncovered event requests repair");
     assert_eq!(request["phase"], "repair_lifecycle_state");
     assert_eq!(request["events"].as_array().unwrap().len(), 1);
     assert_eq!(request["events"][0]["event_id"], "evento_no_cubierto");
-    let waiting = request["waiting_trigger_slots"].as_array().unwrap();
-    assert_eq!(waiting.len(), 1);
-    assert_eq!(waiting[0]["subject"], "usuario");
-    assert_eq!(waiting[0]["predicate"], "estado de salud");
-    assert_eq!(waiting[0]["current_value"], "recuperación");
+    let repairable = request["repairable_trigger_slots"].as_array().unwrap();
+    assert_eq!(repairable.len(), 1);
+    assert_eq!(repairable[0]["subject"], "usuario");
+    assert_eq!(repairable[0]["predicate"], "estado de salud");
+    assert_eq!(repairable[0]["current_value"], "recuperación");
+    let candidates = request["event_slot_candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0]["event_id"], "evento_no_cubierto");
+    assert_eq!(
+        candidates[0]["slot_ids"].as_array().unwrap(),
+        &vec![repairable[0]["slot_id"].clone()]
+    );
     let serialized = request.to_string();
     for forbidden in [
         "secret_case_id",
@@ -2052,7 +2059,7 @@ fn lifecycle_repair_needs_both_uncovered_evidence_and_a_waiting_trigger() {
 }
 
 #[test]
-fn lifecycle_repair_ignores_assistant_events_and_continuous_projection_rules() {
+fn lifecycle_repair_ignores_continuous_projection_rules() {
     let _guard = BENCH_TEST_MUTEX.lock().unwrap();
     let root = temp_dir("lifecycle_repair_continuous_projection");
     let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
@@ -2072,34 +2079,77 @@ fn lifecycle_repair_ignores_assistant_events_and_continuous_projection_rules() {
         .scan_rules(&scope_for_case(&case), 10, Some(30))
         .unwrap()
         .is_empty());
-    assert!(waiting_trigger_slots(&store, &case).unwrap().is_empty());
+    assert!(
+        repairable_trigger_slots(&store, &case).unwrap().is_empty(),
+        "a continuous-projection rule reprojects its target without a repair pass"
+    );
     assert!(lifecycle_repair_request(&store, &case, &primary_response)
         .unwrap()
         .is_none());
-
-    let mut assistant_case = case.clone();
-    assistant_case.events = assistant_case
-        .events
-        .into_iter()
-        .map(|mut event| {
-            event.actor = "assistant".to_string();
-            event
-        })
-        .collect();
-    assert!(
-        uncovered_visible_user_events(&assistant_case, &primary_response).is_empty(),
-        "assistant events are not user evidence"
-    );
     let _ = fs::remove_dir_all(root);
+}
+
+/// Event eligibility follows the typed shared-state source authority, not a benchmark actor list.
+#[test]
+fn lifecycle_repair_admits_every_state_bearing_actor_and_no_assistant_only_event() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("lifecycle_repair_source_authority");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let config = lifecycle_repair_config(&root, None, true, None);
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    seed_waiting_on_change_rule(&store, &embeddings);
+    let primary_response: Value = serde_json::from_str(LIFECYCLE_REPAIR_PRIMARY_RESPONSE).unwrap();
+
+    for actor in [
+        "user",
+        "tool",
+        "system",
+        "external",
+        "assistant",
+        "ai_agent",
+    ] {
+        let mut case = lifecycle_repair_update_case();
+        for event in &mut case.events {
+            event.actor = actor.to_string();
+        }
+        let request = lifecycle_repair_request(&store, &case, &primary_response).unwrap();
+        let state_bearing = matches!(
+            finch_memory::shared_state_evidence_role([actor_kind(actor)]),
+            finch_memory::SharedStateEvidenceRole::StateBearing
+        );
+        assert_eq!(
+            request.is_some(),
+            state_bearing,
+            "{actor} events must follow the typed shared-state source authority"
+        );
+        let Some(request) = request else { continue };
+        let cited = request["event_slot_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|candidate| candidate["event_id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(cited, BTreeSet::from(["evento_no_cubierto"]));
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A repair request that authorizes one event for one slot and offers a second slot to no event.
+fn lifecycle_repair_authorized_request() -> Value {
+    json!({
+        "events": [{"event_id": "evento_no_cubierto"}, {"event_id": "evento_cubierto"}],
+        "repairable_trigger_slots": [
+            {"slot_id": "slot_salud", "current_value": "recuperación", "current_state_text": "El estado de salud es recuperación."},
+            {"slot_id": "slot_ajeno", "current_value": "martes", "current_state_text": "La reunión semanal es el martes."}
+        ],
+        "event_slot_candidates": [{"event_id": "evento_no_cubierto", "slot_ids": ["slot_salud"]}]
+    })
 }
 
 #[test]
 fn lifecycle_repair_namespaces_records_and_rejects_forbidden_output() {
     let repair = |response: Value| PreparedLifecycleRepair {
-        request: json!({
-            "events": [{"event_id": "evento_no_cubierto"}],
-            "waiting_trigger_slots": [{"slot_id": "slot_salud"}]
-        }),
+        request: lifecycle_repair_authorized_request(),
         response,
         cache_hit: false,
         latency_ms: 0,
@@ -2121,14 +2171,14 @@ fn lifecycle_repair_namespaces_records_and_rejects_forbidden_output() {
                     "predicate": "estado de salud",
                     "slot_id": "slot_salud",
                     "object_value": "완치",
-                    "source_event_ids": ["evento_no_cubierto"]
+                    "source_event_ids": ["evento_no_cubierto", "evento_cubierto"]
                 }],
                 "corrections": [{
                     "id": "estado",
                     "operation": "mark_stale",
                     "target_type": "claim",
                     "target_ids": ["estado", "otro"],
-                    "target_slot_id": "slot_desconocido",
+                    "target_slot_id": null,
                     "source_event_ids": ["evento_no_cubierto"]
                 }]
             })),
@@ -2144,11 +2194,15 @@ fn lifecycle_repair_namespaces_records_and_rejects_forbidden_output() {
     assert!(repair_claim_id.starts_with("repair_0123456789abcdef_"));
     assert_ne!(repair_claim_id, "estado");
     assert_eq!(claims[1]["slot_id"], "slot_salud");
+    assert_eq!(
+        claims[1]["source_event_ids"].as_array().unwrap(),
+        &vec![Value::String("evento_no_cubierto".to_string())],
+        "an event the request never paired with this slot is dropped from the record"
+    );
     let correction = &primary["corrections"][0];
     assert_ne!(correction["id"].as_str().unwrap(), "estado");
     assert_eq!(correction["target_ids"][0], Value::String(repair_claim_id));
     assert_eq!(correction["target_ids"].as_array().unwrap().len(), 1);
-    assert!(correction["target_slot_id"].is_null());
 
     for forbidden in [
         json!({"claims": [], "corrections": [], "rules": [{"id": "r"}]}),
@@ -2157,6 +2211,170 @@ fn lifecycle_repair_namespaces_records_and_rejects_forbidden_output() {
     ] {
         assert!(merge_lifecycle_repair_response(&mut primary, &repair(forbidden)).is_err());
     }
+}
+
+/// The structured frontier, not the prompt, decides which event may repair which slot.
+#[test]
+fn lifecycle_repair_drops_records_outside_the_authorized_event_slot_frontier() {
+    let request = lifecycle_repair_authorized_request();
+    let authorized_claim = json!({
+        "id": "autorizado",
+        "text": "건강 상태가 완치로 바뀌었습니다.",
+        "subject": "usuario",
+        "predicate": "estado de salud",
+        "slot_id": "slot_salud",
+        "object_value": "완치",
+        "source_event_ids": ["evento_no_cubierto", "evento_cubierto"]
+    });
+    let unauthorized = json!({
+        "claims": [
+            // An offered slot that this event was never paired with.
+            {"id": "otro_sujeto", "text": "다른 슬롯.", "subject": "equipo", "predicate": "día de reunión", "slot_id": "slot_ajeno", "object_value": "miércoles", "source_event_ids": ["evento_no_cubierto"]},
+            // An authorized slot cited by an event that may not repair it.
+            {"id": "otro_evento", "text": "다른 이벤트.", "subject": "usuario", "predicate": "estado de salud", "slot_id": "slot_salud", "object_value": "완치", "source_event_ids": ["evento_cubierto"]},
+            // A slot that was never supplied at all.
+            {"id": "slot_inventado", "text": "존재하지 않는 슬롯.", "subject": "usuario", "predicate": "estado de salud", "slot_id": "slot_desconocido", "object_value": "완치", "source_event_ids": ["evento_no_cubierto"]},
+            // No exact slot to land on.
+            {"id": "sin_slot", "text": "슬롯 없음.", "subject": "usuario", "predicate": "estado de salud", "slot_id": null, "object_value": "완치", "source_event_ids": ["evento_no_cubierto"]}
+        ],
+        "corrections": [
+            {"id": "correccion_ajena", "operation": "mark_stale", "target_type": "claim", "target_ids": [], "target_slot_id": "slot_ajeno", "source_event_ids": ["evento_no_cubierto"]},
+            {"id": "correccion_evento", "operation": "mark_stale", "target_type": "claim", "target_ids": [], "target_slot_id": "slot_salud", "source_event_ids": ["evento_cubierto"]}
+        ]
+    });
+
+    let verification = lifecycle_repair_verification_request(&request, &unauthorized);
+    assert!(
+        verification["candidates"].as_array().unwrap().is_empty(),
+        "an unauthorized pair must never reach the verifier: {verification}"
+    );
+
+    let mut primary = json!({"claims": [], "corrections": []});
+    assert_eq!(
+        merge_lifecycle_repair_response(
+            &mut primary,
+            &PreparedLifecycleRepair {
+                request: request.clone(),
+                response: unauthorized,
+                cache_hit: false,
+                latency_ms: 0,
+                request_hash: 1,
+            },
+        )
+        .unwrap(),
+        0,
+        "unauthorized combinations are dropped, not rebound: {primary}"
+    );
+    assert!(primary["claims"].as_array().unwrap().is_empty());
+    assert!(primary["corrections"].as_array().unwrap().is_empty());
+
+    // A correction that reaches its slot through a dropped repair claim is dropped with it.
+    let orphan_correction = json!({
+        "claims": [{"id": "otro_evento", "text": "다른 이벤트.", "subject": "usuario", "predicate": "estado de salud", "slot_id": "slot_salud", "object_value": "완치", "source_event_ids": ["evento_cubierto"]}],
+        "corrections": [{"id": "huérfana", "operation": "retract", "target_type": "claim", "target_ids": ["otro_evento"], "target_slot_id": null, "source_event_ids": ["evento_no_cubierto"]}]
+    });
+    let mut primary = json!({"claims": [], "corrections": []});
+    assert_eq!(
+        merge_lifecycle_repair_response(
+            &mut primary,
+            &PreparedLifecycleRepair {
+                request: request.clone(),
+                response: orphan_correction,
+                cache_hit: false,
+                latency_ms: 0,
+                request_hash: 2,
+            },
+        )
+        .unwrap(),
+        0
+    );
+
+    // The same records become candidates once the request authorizes their pair.
+    let verification = lifecycle_repair_verification_request(
+        &request,
+        &json!({"claims": [authorized_claim], "corrections": []}),
+    );
+    let candidates = verification["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0]["candidate_id"], "claim:0");
+    assert_eq!(candidates[0]["repair_slot"]["slot_id"], "slot_salud");
+    assert_eq!(
+        candidates[0]["record"]["source_event_ids"],
+        json!(["evento_no_cubierto"]),
+        "the verifier must not see provenance for an unauthorized event-slot pair"
+    );
+    assert_eq!(
+        candidates[0]["evidence_events"][0]["event_id"],
+        "evento_no_cubierto"
+    );
+}
+
+/// Exact canonical identity wins over an ambiguous surface shared by multiple entities.
+#[test]
+fn lifecycle_repair_partial_coverage_fails_closed_on_ambiguous_subject_surfaces() {
+    let slot =
+        |slot_id: &str, entity_id: &str, predicate: &str| finch_memory::RepairableTriggerSlot {
+            slot_id: slot_id.to_string(),
+            subject_key: "servicio compartido".to_string(),
+            predicate_key: predicate.to_string(),
+            subject_entity_id: Some(entity_id.to_string()),
+            subject: Some("Servicio compartido".to_string()),
+            predicate: Some(predicate.to_string()),
+            current_value: Some("activo".to_string()),
+            current_state_text: format!("Servicio compartido / {predicate}: activo"),
+            current_valid_from_ms: Some(10),
+            current_observed_at_ms: 10,
+        };
+    let repairable = vec![
+        slot("slot_a_estado", "entidad_a", "estado"),
+        slot("slot_a_dueño", "entidad_a", "dueño"),
+        slot("slot_b_nivel", "entidad_b", "nivel"),
+    ];
+
+    let exact = json!({
+        "slot_id": "slot_a_estado",
+        "subject": "Servicio compartido",
+        "predicate": "estado"
+    });
+    assert_eq!(
+        uncovered_same_subject_slot_ids(&[&exact], &repairable),
+        vec!["slot_a_dueño".to_string()],
+        "an exact entity-bound record may open sibling slots only on that entity"
+    );
+
+    let surface_only = json!({
+        "subject": "Servicio compartido",
+        "predicate": "estado"
+    });
+    assert!(
+        uncovered_same_subject_slot_ids(&[&surface_only], &repairable).is_empty(),
+        "a shared surface without canonical identity must not choose either entity"
+    );
+}
+
+/// A supplied slot without prior direct state has nothing for a transition to supersede.
+#[test]
+fn lifecycle_repair_verifier_still_requires_prior_slot_state() {
+    let request = json!({
+        "events": [{"event_id": "evento_no_cubierto"}],
+        "repairable_trigger_slots": [{"slot_id": "slot_vacío", "current_value": null, "current_state_text": ""}],
+        "event_slot_candidates": [{"event_id": "evento_no_cubierto", "slot_ids": ["slot_vacío"]}]
+    });
+    let response = json!({
+        "claims": [{
+            "id": "sin_estado_previo",
+            "text": "건강 상태가 완치로 바뀌었습니다.",
+            "subject": "usuario",
+            "predicate": "estado de salud",
+            "slot_id": "slot_vacío",
+            "object_value": "완치",
+            "source_event_ids": ["evento_no_cubierto"]
+        }],
+        "corrections": []
+    });
+
+    let verification = lifecycle_repair_verification_request(&request, &response);
+    assert!(verification["candidates"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -2173,7 +2391,7 @@ import sys
 request = json.load(sys.stdin)
 phase = request.get("phase")
 if phase == "repair_lifecycle_state":
-    slot = request["waiting_trigger_slots"][0]
+    slot = request["repairable_trigger_slots"][0]
     event = request["events"][0]
     response = {
         "claims": [{
@@ -2340,9 +2558,14 @@ json.dump(response, sys.stdout, ensure_ascii=False)
         }),
         "dependent slot must lose support after the recovered trigger change: {states:?}"
     );
-    assert!(
-        waiting_trigger_slots(&store, &case).unwrap().is_empty(),
-        "a recovered trigger claim closes the repair trigger"
+    let repairable = repairable_trigger_slots(&store, &case).unwrap();
+    assert_eq!(
+        repairable
+            .iter()
+            .map(|slot| slot.current_value.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some("완치")],
+        "a recovered trigger change moves the comparison baseline instead of closing the trigger"
     );
     let _ = fs::remove_dir_all(root);
 }
@@ -2372,6 +2595,286 @@ fn lifecycle_repair_cache_only_run_reports_a_precise_cache_miss() {
     assert!(
         err.to_string().contains("lifecycle repair cache miss"),
         "unexpected error: {err}"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Seeds an active `on_change` rule whose trigger slot carries directly asserted current state.
+fn seed_on_change_trigger(
+    store: &MemoryStore,
+    embeddings: &EmbeddingLookup,
+    event_id: &str,
+    subject: &str,
+    trigger: (&str, &str),
+    target: (&str, &str),
+) {
+    let case = lifecycle_repair_case(
+        0,
+        10,
+        vec![lifecycle_repair_event(
+            event_id,
+            "user",
+            "依存関係のある設定を記録します。",
+            10,
+        )],
+    );
+    let ingest = ingest_case(store, &case, embeddings).unwrap();
+    let (trigger_predicate, trigger_value) = trigger;
+    let (target_predicate, target_value) = target;
+    apply_prepared_extractor(
+        store,
+        &case,
+        &ingest,
+        PreparedExtractor {
+            response: json!({
+                "claims": [
+                    {"id": format!("disparador_{event_id}"), "text": format!("{subject} / {trigger_predicate}: {trigger_value}"), "subject": subject, "predicate": trigger_predicate, "object_value": trigger_value, "claim_kind": "fact", "polarity": "affirmative", "source_event_ids": [event_id], "valid_from_ms": 10, "confidence": 1.0},
+                    {"id": format!("dependiente_{event_id}"), "text": format!("{subject} / {target_predicate}: {target_value}"), "subject": subject, "predicate": target_predicate, "object_value": target_value, "claim_kind": "fact", "polarity": "affirmative", "source_event_ids": [event_id], "valid_from_ms": 10, "confidence": 1.0}
+                ],
+                "rules": [{"id": format!("regla_{event_id}"), "trigger_claim_id": format!("disparador_{event_id}"), "trigger_subject": subject, "trigger_predicate": trigger_predicate, "target_claim_id": format!("dependiente_{event_id}"), "target_subject": subject, "target_predicate": target_predicate, "target_match": "exact_slot", "activation": "on_change", "action": "mark_unsupported", "value_template": null, "value": null, "source_event_ids": [event_id], "valid_from_ms": 10, "confidence": 1.0}],
+                "corrections": [],
+                "entities": [],
+                "slot_aliases": []
+            }),
+            cache_hit: false,
+            latency_ms: 0,
+            cache_key: format!("seed_{event_id}"),
+            request_hash: 21,
+        },
+    )
+    .unwrap();
+}
+
+/// The slot IDs a repair request authorizes for one event.
+fn authorized_slot_ids(request: &Value, event_id: &str) -> BTreeSet<String> {
+    request["event_slot_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|candidate| candidate["event_id"] == event_id)
+        .flat_map(|candidate| candidate["slot_ids"].as_array().unwrap())
+        .map(|slot_id| slot_id.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The repairable trigger slot whose predicate matches, as the seeded catalog exposes it.
+fn repairable_slot_id(store: &MemoryStore, case: &BenchCase, predicate: &str) -> String {
+    repairable_trigger_slots(store, case)
+        .unwrap()
+        .into_iter()
+        .find(|slot| slot.predicate.as_deref() == Some(predicate))
+        .unwrap_or_else(|| panic!("no repairable trigger slot for {predicate}"))
+        .slot_id
+}
+
+/// `on_change` rules apply to every proven transition, so one repaired change cannot be the last.
+#[test]
+fn lifecycle_repair_keeps_a_trigger_repairable_after_an_earlier_transition() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("lifecycle_repair_repeated_transition");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let config = lifecycle_repair_config(&root, None, true, None);
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    seed_waiting_on_change_rule(&store, &embeddings);
+
+    // A first transition lands after the rule, exactly as primary extraction would record it.
+    let first_change = lifecycle_repair_case(
+        1,
+        20,
+        vec![lifecycle_repair_event(
+            "evento_primera_transición",
+            "user",
+            "건강 상태가 회복으로 바뀌었습니다.",
+            20,
+        )],
+    );
+    let ingest = ingest_case(&store, &first_change, &embeddings).unwrap();
+    apply_prepared_extractor(
+        &store,
+        &first_change,
+        &ingest,
+        PreparedExtractor {
+            response: json!({
+                "claims": [{"id":"salud_primera","text":"건강 상태가 회복으로 바뀌었습니다.","subject":"usuario","predicate":"estado de salud","object_value":"회복","claim_kind":"fact","polarity":"affirmative","source_event_ids":["evento_primera_transición"],"valid_from_ms":20,"confidence":1.0}],
+                "rules": [],
+                "corrections": [],
+                "entities": [],
+                "slot_aliases": []
+            }),
+            cache_hit: false,
+            latency_ms: 0,
+            cache_key: "lifecycle_repair_first_transition".to_string(),
+            request_hash: 31,
+        },
+    )
+    .unwrap();
+
+    let case = lifecycle_repair_update_case();
+    let repairable = repairable_trigger_slots(&store, &case).unwrap();
+    assert_eq!(repairable.len(), 1);
+    assert_eq!(
+        repairable[0].current_value.as_deref(),
+        Some("회복"),
+        "the comparison baseline moves to the newest directly asserted state"
+    );
+
+    let primary_response: Value = serde_json::from_str(LIFECYCLE_REPAIR_PRIMARY_RESPONSE).unwrap();
+    let request = lifecycle_repair_request(&store, &case, &primary_response)
+        .unwrap()
+        .expect("a second omitted transition on the same trigger stays repairable");
+    assert_eq!(
+        authorized_slot_ids(&request, "evento_no_cubierto"),
+        BTreeSet::from([repairable[0].slot_id.clone()])
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A multi-fact event that primary extraction captured only in part keeps a bounded frontier.
+#[test]
+fn lifecycle_repair_offers_a_partially_captured_event_only_uncovered_same_subject_slots() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("lifecycle_repair_partial_coverage");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let config = lifecycle_repair_config(&root, None, true, None);
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    seed_on_change_trigger(
+        &store,
+        &embeddings,
+        "evento_regla_persona",
+        "usuario",
+        ("estado de salud", "recuperación"),
+        ("medicación", "Almeda"),
+    );
+    seed_on_change_trigger(
+        &store,
+        &embeddings,
+        "evento_regla_equipo",
+        "equipo",
+        ("herramienta principal", "Tablero"),
+        ("acceso", "completo"),
+    );
+
+    let case = lifecycle_repair_case(
+        2,
+        30,
+        vec![lifecycle_repair_event(
+            "evento_parcial",
+            "user",
+            "회의는 화요일로 옮겼고 건강 상태는 완치로 바뀌었습니다.",
+            30,
+        )],
+    );
+    let health_slot = repairable_slot_id(&store, &case, "estado de salud");
+    let tool_slot = repairable_slot_id(&store, &case, "herramienta principal");
+    assert_ne!(health_slot, tool_slot);
+
+    // Primary extraction captured one fact of the event and omitted the trigger change.
+    let partial = json!({
+        "claims": [{"id":"reunión","text":"회의는 화요일입니다.","subject":"usuario","predicate":"día de reunión","object_value":"martes","claim_kind":"fact","polarity":"affirmative","source_event_ids":["evento_parcial"],"valid_from_ms":30,"confidence":1.0}],
+        "rules": [],
+        "corrections": []
+    });
+    let request = lifecycle_repair_request(&store, &case, &partial)
+        .unwrap()
+        .expect("a partially captured event may still repair its own subject");
+    assert_eq!(
+        authorized_slot_ids(&request, "evento_parcial"),
+        BTreeSet::from([health_slot.clone()]),
+        "an unrelated subject's trigger slot must stay out of the frontier"
+    );
+
+    // Coverage by canonicalized subject and predicate closes that slot for this event.
+    let mut covered = partial.clone();
+    covered["claims"].as_array_mut().unwrap().push(json!({
+        "id":"salud","text":"건강 상태가 완치로 바뀌었습니다.","subject":" Usuario ","predicate":"Estado  de Salud","object_value":"완치","source_event_ids":["evento_parcial"],"valid_from_ms":30
+    }));
+    assert!(
+        lifecycle_repair_request(&store, &case, &covered)
+            .unwrap()
+            .is_none(),
+        "a slot the event already covered must not be repaired again"
+    );
+
+    // Coverage by exact slot ID closes it even when the surface endpoint differs.
+    let mut bound = partial.clone();
+    bound["claims"].as_array_mut().unwrap().push(json!({
+        "id":"salud","text":"건강 상태가 완치로 바뀌었습니다.","subject":"사용자","predicate":"건강 상태","slot_id":health_slot,"object_value":"완치","source_event_ids":["evento_parcial"],"valid_from_ms":30
+    }));
+    assert!(lifecycle_repair_request(&store, &case, &bound)
+        .unwrap()
+        .is_none());
+
+    // A correction is lifecycle coverage too, and it carries its own subject.
+    let corrected = json!({
+        "claims": [],
+        "rules": [],
+        "corrections": [{"id":"retirada","operation":"retract","target_type":"claim","target_ids":[],"target_subject":"equipo","target_predicate":"acceso","source_event_ids":["evento_parcial"],"effective_at_ms":30}]
+    });
+    let request = lifecycle_repair_request(&store, &case, &corrected)
+        .unwrap()
+        .expect("a correction's subject opens that subject's uncovered trigger slots");
+    assert_eq!(
+        authorized_slot_ids(&request, "evento_parcial"),
+        BTreeSet::from([tool_slot])
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Only claims and corrections prove that an event's state changes were captured.
+#[test]
+fn lifecycle_repair_treats_primary_entities_aliases_and_rules_as_no_lifecycle_coverage() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("lifecycle_repair_non_state_coverage");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let config = lifecycle_repair_config(&root, None, true, None);
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    seed_on_change_trigger(
+        &store,
+        &embeddings,
+        "evento_regla_persona",
+        "usuario",
+        ("estado de salud", "recuperación"),
+        ("medicación", "Almeda"),
+    );
+    seed_on_change_trigger(
+        &store,
+        &embeddings,
+        "evento_regla_equipo",
+        "equipo",
+        ("herramienta principal", "Tablero"),
+        ("acceso", "completo"),
+    );
+
+    let case = lifecycle_repair_case(
+        2,
+        30,
+        vec![lifecycle_repair_event(
+            "evento_solo_identidad",
+            "user",
+            "健康状態が完治に変わりました。",
+            30,
+        )],
+    );
+    let every_slot = repairable_trigger_slots(&store, &case)
+        .unwrap()
+        .into_iter()
+        .map(|slot| slot.slot_id)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(every_slot.len(), 2);
+
+    let identity_only = json!({
+        "claims": [],
+        "rules": [{"id":"regla","trigger_subject":"usuario","trigger_predicate":"estado de salud","target_subject":"usuario","target_predicate":"medicación","activation":"on_change","action":"mark_unsupported","source_event_ids":["evento_solo_identidad"]}],
+        "corrections": [],
+        "entities": [{"id":"entidad","entity_type":"person","canonical_name":"사용자","aliases":["usuario"],"source_event_ids":["evento_solo_identidad"]}],
+        "slot_aliases": [{"id":"alias","alias_subject":"사용자","alias_predicate":"건강 상태","source_event_ids":["evento_solo_identidad"]}]
+    });
+    let request = lifecycle_repair_request(&store, &case, &identity_only)
+        .unwrap()
+        .expect("entities, aliases, and rules do not capture a state change");
+    assert_eq!(
+        authorized_slot_ids(&request, "evento_solo_identidad"),
+        every_slot
     );
     let _ = fs::remove_dir_all(root);
 }
