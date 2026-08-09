@@ -509,6 +509,26 @@ fn every_behavior_request_family_hides_hidden_scoring_fields() {
     assert_eq!(binding["phase"], "bind_slots");
     assert_request_hides_scoring_fields("slot binder", &binding);
 
+    // An explicit deletion whose source surfaces no catalog slot proves needs target resolution.
+    let unbound_correction = json!({
+        "claims": [],
+        "corrections": [{
+            "id": "borrado_responsable",
+            "operation": "tombstone",
+            "target_type": "claim",
+            "target_ids": [],
+            "target_subject": "倉庫",
+            "target_predicate": "担当責任者",
+            "source_event_ids": ["evento_no_cubierto"],
+            "effective_at_ms": 30
+        }]
+    });
+    let correction_targets =
+        correction_target_resolution_request(&case, &known_slots, &unbound_correction)
+            .expect("an unbound destructive correction and an existing catalog request resolution");
+    assert_eq!(correction_targets["phase"], "resolve_correction_targets");
+    assert_request_hides_scoring_fields("correction target resolver", &correction_targets);
+
     let hits = store
         .keyword_search_spans(&scope_for_case(&case), &case.question, 5, 32, None)
         .unwrap();
@@ -547,19 +567,63 @@ fn every_behavior_request_family_hides_hidden_scoring_fields() {
     assert_eq!(repair_binding["phase"], "bind_slots");
     assert_request_hides_scoring_fields("lifecycle repair slot binder", &repair_binding);
 
-    // Records reach the verifier only after the binder assigned the canonical slot.
+    // Records become candidates only after the binder assigned the canonical slot.
     let repair_response = json!({
         "claims": [{"id":"responsable_nuevo","text":"倉庫の担当責任者は山田です。","subject":"倉庫","predicate":"担当責任者","slot_id":repairable_slot_id,"object_value":"山田","source_event_ids":["evento_no_cubierto"],"valid_from_ms":30,"confidence":1.0}],
         "corrections": []
     });
     let repair_verification =
         lifecycle_repair_verification_request(&repair.authority, &repair_response);
-    assert_eq!(repair_verification["phase"], "verify_lifecycle_repair");
-    assert!(!repair_verification["candidates"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    assert_request_hides_scoring_fields("lifecycle repair verifier", &repair_verification);
+    let repair_candidates = repair_verification["candidates"].as_array().unwrap();
+    assert!(!repair_candidates.is_empty());
+
+    // The second gate sees only first-gate accepts, their bound state, and visible evidence.
+    let visible_event_ids = case
+        .events
+        .iter()
+        .map(|event| event.event_id.as_str())
+        .collect::<HashSet<_>>();
+    let accepted = repair_candidates
+        .iter()
+        .filter_map(|candidate| candidate["candidate_id"].as_str().map(str::to_string))
+        .collect::<HashSet<_>>();
+    let repair_confirmation =
+        lifecycle_repair_slot_confirmation_request(&repair_verification, &accepted)
+            .expect("accepted candidates request slot confirmation");
+    assert_eq!(
+        repair_confirmation["phase"],
+        "confirm_lifecycle_repair_slot"
+    );
+    assert_request_hides_scoring_fields("lifecycle repair slot confirmation", &repair_confirmation);
+    let candidates = repair_confirmation["candidates"].as_array().unwrap();
+    for candidate in candidates {
+        assert_eq!(
+            candidate
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "candidate_id",
+                "record_type",
+                "repair_slot",
+                "record",
+                "evidence_events"
+            ]),
+            "only accepted candidates, their bound state, and evidence reach the decision"
+        );
+        assert_eq!(
+            candidate["repair_slot"]["slot_id"].as_str(),
+            Some(repairable_slot_id.as_str())
+        );
+        for event in candidate["evidence_events"].as_array().unwrap() {
+            assert!(
+                visible_event_ids.contains(event["event_id"].as_str().unwrap()),
+                "a decision may only see events visible in this case: {event}"
+            );
+        }
+    }
 
     let dependency_repair = dependency_rule_repair_request(&store, &case, &dependency_primary)
         .unwrap()

@@ -2357,10 +2357,10 @@ fn lifecycle_repair_drops_records_outside_the_authorized_event_slot_frontier() {
         ]
     });
 
-    let verification = lifecycle_repair_verification_request(&authority, &unauthorized);
+    let candidates = lifecycle_repair_slot_candidates(&authority, &unauthorized);
     assert!(
-        verification["candidates"].as_array().unwrap().is_empty(),
-        "an unauthorized pair must never reach the verifier: {verification}"
+        candidates.is_empty(),
+        "an unauthorized pair must never become a candidate: {candidates:?}"
     );
 
     let mut primary = json!({"claims": [], "corrections": []});
@@ -2404,18 +2404,17 @@ fn lifecycle_repair_drops_records_outside_the_authorized_event_slot_frontier() {
     );
 
     // The same records become candidates once binding lands them on an authorized pair.
-    let verification = lifecycle_repair_verification_request(
+    let candidates = lifecycle_repair_slot_candidates(
         &authority,
         &json!({"claims": [authorized_claim], "corrections": []}),
     );
-    let candidates = verification["candidates"].as_array().unwrap();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0]["candidate_id"], "claim:0");
     assert_eq!(candidates[0]["repair_slot"]["slot_id"], "slot_salud");
     assert_eq!(
         candidates[0]["record"]["source_event_ids"],
         json!(["evento_no_cubierto"]),
-        "the verifier must not see provenance for an unauthorized event-slot pair"
+        "the decision must not see provenance for an unauthorized event-slot pair"
     );
     assert_eq!(
         candidates[0]["evidence_events"][0]["event_id"],
@@ -2468,7 +2467,7 @@ fn lifecycle_repair_partial_coverage_fails_closed_on_ambiguous_subject_surfaces(
 
 /// An authorized slot without prior direct state has nothing for a transition to supersede.
 #[test]
-fn lifecycle_repair_verifier_still_requires_prior_slot_state() {
+fn lifecycle_repair_candidates_still_require_prior_slot_state() {
     let authority = json!({
         "events": [{"event_id": "evento_no_cubierto"}],
         "repairable_trigger_slots": [{"slot_id": "slot_vacío", "current_value": null, "current_state_text": ""}],
@@ -2487,8 +2486,7 @@ fn lifecycle_repair_verifier_still_requires_prior_slot_state() {
         "corrections": []
     });
 
-    let verification = lifecycle_repair_verification_request(&authority, &response);
-    assert!(verification["candidates"].as_array().unwrap().is_empty());
+    assert!(lifecycle_repair_slot_candidates(&authority, &response).is_empty());
 }
 
 /// Canonical slot identity comes from the binder, never from the repair payload.
@@ -2527,11 +2525,8 @@ fn lifecycle_repair_clears_payload_slot_identity_before_binding() {
     assert!(response["claims"][0].get("slot_id").is_none());
     assert!(response["corrections"][0].get("target_slot_id").is_none());
     assert!(
-        lifecycle_repair_verification_request(&authority, &response)["candidates"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "an unbound candidate can never reach the verifier"
+        lifecycle_repair_slot_candidates(&authority, &response).is_empty(),
+        "an unbound record can never become a candidate"
     );
     let mut primary = json!({"claims": [], "corrections": []});
     assert_eq!(
@@ -2550,7 +2545,7 @@ fn lifecycle_repair_clears_payload_slot_identity_before_binding() {
         "a fabricated slot cannot bypass binding: {primary}"
     );
 
-    // The same surfaces reach the verifier once the shared binder resolves them.
+    // The same surfaces become candidates once the shared binder resolves them.
     let binding_request = slot_binding_request(&response, &known_slots)
         .expect("surface candidates and a restricted catalog request binding");
     assert!(
@@ -2573,15 +2568,12 @@ fn lifecycle_repair_clears_payload_slot_identity_before_binding() {
         .unwrap(),
         2
     );
-    let candidates = lifecycle_repair_verification_request(&authority, &response);
     assert_eq!(
-        candidates["candidates"]
-            .as_array()
-            .unwrap()
+        lifecycle_repair_slot_candidates(&authority, &response)
             .iter()
-            .map(|candidate| candidate["candidate_id"].as_str().unwrap())
+            .map(|candidate| candidate["candidate_id"].as_str().unwrap().to_string())
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from(["claim:0", "correction:0"])
+        BTreeSet::from(["claim:0".to_string(), "correction:0".to_string()])
     );
 }
 
@@ -2623,12 +2615,7 @@ fn lifecycle_repair_drops_unbound_and_ambiguous_candidates() {
         0
     );
 
-    assert!(
-        lifecycle_repair_verification_request(&authority, &response)["candidates"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(lifecycle_repair_slot_candidates(&authority, &response).is_empty());
     let mut primary = json!({"claims": [], "corrections": []});
     assert_eq!(
         merge_lifecycle_repair_response(
@@ -2677,13 +2664,11 @@ fn lifecycle_repair_rejects_a_partially_covered_event_bound_outside_its_subset()
     };
 
     assert!(
-        lifecycle_repair_verification_request(
+        lifecycle_repair_slot_candidates(
             &authority,
             &bound_claim("evento_parcial", "slot_herramienta")
-        )["candidates"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
+        )
+        .is_empty(),
         "a partially covered event may not reach a slot outside its own subset"
     );
     let mut primary = json!({"claims": [], "corrections": []});
@@ -2702,13 +2687,11 @@ fn lifecycle_repair_rejects_a_partially_covered_event_bound_outside_its_subset()
         0
     );
     assert_eq!(
-        lifecycle_repair_verification_request(
+        lifecycle_repair_slot_candidates(
             &authority,
             &bound_claim("evento_no_cubierto", "slot_herramienta")
-        )["candidates"]
-            .as_array()
-            .unwrap()
-            .len(),
+        )
+        .len(),
         1,
         "the same binding stands for the event the frontier authorized"
     );
@@ -2780,15 +2763,33 @@ if phase == "repair_lifecycle_state":
         "corrections": []
     }
 elif phase == "verify_lifecycle_repair":
-    response = {
-        "decisions": [
-            {
-                "candidate_id": candidate["candidate_id"],
-                "accepted": candidate["candidate_id"] == "claim:0"
-            }
-            for candidate in request["candidates"]
-        ]
-    }
+    # Exercise recovery: the first gate misses the true transition and over-accepts the other.
+    response = {"decisions": [
+        {
+            "candidate_id": candidate["candidate_id"],
+            "accepted": candidate["record"]["object_value"] == "sistema de diseño"
+        }
+        for candidate in request["candidates"]
+    ]}
+elif phase == "recover_lifecycle_repair_grounding":
+    response = {"decisions": []}
+    for candidate in request["candidates"]:
+        accepted = candidate["record"]["object_value"] == "완치"
+        response["decisions"].append({
+            "candidate_id": candidate["candidate_id"],
+            "relationship": "same_attribute" if accepted else "unrelated_or_ambiguous",
+            "stored_attribute_quote": candidate["repair_slot"]["current_state_text"] if accepted else "",
+            "evidence_attribute_quote": candidate["evidence_events"][0]["text"] if accepted else ""
+        })
+elif phase == "confirm_lifecycle_repair_slot":
+    # The slot-centered gate keeps only the value actually stated for the stored attribute.
+    response = {"decisions": [
+        {
+            "candidate_id": candidate["candidate_id"],
+            "accepted": candidate["record"]["object_value"] == "완치"
+        }
+        for candidate in request["candidates"]
+    ]}
 elif phase == "bind_slots":
     bindings = []
     for candidate in request["candidates"]:
@@ -2928,6 +2929,52 @@ json.dump(response, sys.stdout, ensure_ascii=False)
         BTreeSet::from(["claim:0"]),
         "the wider catalog cannot move a record the repair pass already bound"
     );
+    let confirmation_entries = cached
+        .iter()
+        .filter(|(name, _)| name.starts_with(LIFECYCLE_REPAIR_SLOT_CONFIRMER_PROMPT_VERSION))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        confirmation_entries.len(),
+        1,
+        "one slot-centered pass settles the first-gate accepts: {confirmation_entries:?}"
+    );
+    let confirmation_request = &confirmation_entries[0].1["request"];
+    assert_eq!(
+        confirmation_request["phase"],
+        "confirm_lifecycle_repair_slot"
+    );
+    let candidates = confirmation_request["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2, "{confirmation_request}");
+    for candidate in candidates {
+        assert_eq!(
+            candidate["repair_slot"]["slot_id"].as_str(),
+            Some(health_slot.as_str()),
+            "the decision reasons from the stored slot each candidate bound to"
+        );
+    }
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate["candidate_id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["claim:0", "claim:2"]),
+        "an unbound record and an unauthorized event never produce a decision"
+    );
+    let recovery_entries = cached
+        .iter()
+        .filter(|(name, _)| name.starts_with(LIFECYCLE_REPAIR_GROUNDED_RECOVERY_PROMPT_VERSION))
+        .collect::<Vec<_>>();
+    assert_eq!(recovery_entries.len(), 1);
+    assert_eq!(
+        recovery_entries[0].1["request"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|candidate| candidate["candidate_id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["claim:0"]),
+        "recovery sees only the true transition the first gate missed"
+    );
 
     let rows = apply_prepared_extractor(&store, &case, &ingest, prepared).unwrap();
 
@@ -2975,6 +3022,557 @@ json.dump(response, sys.stdout, ensure_ascii=False)
         "a recovered trigger change moves the comparison baseline instead of closing the trigger"
     );
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn lifecycle_repair_grounded_recovery_uses_only_first_gate_rejects_and_exact_excerpts() {
+    let authority = json!({
+        "events": [{
+            "event_id": "evento_no_cubierto",
+            "text": "健康状態が回復に変わりました。"
+        }],
+        "repairable_trigger_slots": [{
+            "slot_id": "slot_salud",
+            "current_value": "en tratamiento",
+            "current_state_text": "El estado de salud es en tratamiento."
+        }],
+        "event_slot_candidates": [{
+            "event_id": "evento_no_cubierto",
+            "slot_ids": ["slot_salud"]
+        }]
+    });
+    let response = json!({
+        "claims": [
+            {
+                "id": "aceptada",
+                "subject": "usuario",
+                "predicate": "estado de salud",
+                "slot_id": "slot_salud",
+                "object_value": "estable",
+                "source_event_ids": ["evento_no_cubierto"]
+            },
+            {
+                "id": "recuperable",
+                "subject": "利用者",
+                "predicate": "健康状態",
+                "slot_id": "slot_salud",
+                "object_value": "回復",
+                "source_event_ids": ["evento_no_cubierto"]
+            }
+        ],
+        "corrections": []
+    });
+    let verification = lifecycle_repair_verification_request(&authority, &response);
+    let recovery = lifecycle_repair_grounded_recovery_request(
+        &verification,
+        &HashSet::from(["claim:0".to_string()]),
+    )
+    .unwrap();
+    assert_eq!(recovery["phase"], "recover_lifecycle_repair_grounding");
+    assert_eq!(recovery["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(recovery["candidates"][0]["candidate_id"], "claim:1");
+
+    let grounded = json!({"decisions": [{
+        "candidate_id": "claim:1",
+        "relationship": "same_attribute",
+        "stored_attribute_quote": "estado de salud",
+        "evidence_attribute_quote": "健康状態"
+    }]});
+    assert_eq!(
+        grounded_lifecycle_repair_recoveries(&recovery, &grounded).unwrap(),
+        HashSet::from(["claim:1".to_string()])
+    );
+
+    for ungrounded in [
+        json!({"decisions": [{
+            "candidate_id": "claim:1", "relationship": "same_attribute",
+            "stored_attribute_quote": "situación médica",
+            "evidence_attribute_quote": "健康状態"
+        }]}),
+        json!({"decisions": [{
+            "candidate_id": "claim:1", "relationship": "same_attribute",
+            "stored_attribute_quote": "estado de salud",
+            "evidence_attribute_quote": "病状"
+        }]}),
+    ] {
+        assert!(
+            grounded_lifecycle_repair_recoveries(&recovery, &ungrounded)
+                .unwrap()
+                .is_empty(),
+            "invented excerpts must not recover a candidate: {ungrounded}"
+        );
+    }
+}
+
+#[test]
+fn lifecycle_repair_grounded_recovery_fails_closed_on_unusable_decisions() {
+    let verification = json!({
+        "candidates": [{
+            "candidate_id": "claim:0",
+            "repair_slot": {"current_state_text": "El estado es activo."},
+            "evidence_events": [{"text": "状態が停止に変わりました。"}]
+        }]
+    });
+    let recovery =
+        lifecycle_repair_grounded_recovery_request(&verification, &HashSet::new()).unwrap();
+    for unusable in [
+        json!({}),
+        json!({"decisions": [{"candidate_id": "claim:7", "relationship": "unrelated_or_ambiguous"}]}),
+        json!({"decisions": [
+            {"candidate_id": "claim:0", "relationship": "unrelated_or_ambiguous"},
+            {"candidate_id": "claim:0", "relationship": "unrelated_or_ambiguous"}
+        ]}),
+        json!({"decisions": [{"candidate_id": "claim:0", "relationship": "otro"}]}),
+        json!({"decisions": [{
+            "candidate_id": "claim:0", "relationship": "same_attribute",
+            "stored_attribute_quote": "", "evidence_attribute_quote": "状態"
+        }]}),
+    ] {
+        assert!(
+            grounded_lifecycle_repair_recoveries(&recovery, &unusable).is_err(),
+            "unusable decisions must fail closed: {unusable}"
+        );
+    }
+}
+
+/// The slot-centered gate sees only candidates accepted by the candidate-centered gate.
+#[test]
+fn lifecycle_repair_slot_confirmation_reviews_only_first_gate_accepts() {
+    let bound_claim = |id: &str, predicate: &str, value: &str| {
+        json!({
+            "id": id,
+            "text": "상태가 바뀌었습니다.",
+            "subject": "사용자",
+            "predicate": predicate,
+            "slot_id": "slot_salud",
+            "object_value": value,
+            "source_event_ids": ["evento_no_cubierto"]
+        })
+    };
+    let verification = lifecycle_repair_verification_request(
+        &lifecycle_repair_authority(),
+        &json!({
+            "claims": [
+                bound_claim("verdadero", "건강 상태", "완치"),
+                bound_claim("no_relacionado", "구독 등급", "프리미엄")
+            ],
+            "corrections": []
+        }),
+    );
+    assert_eq!(verification["candidates"].as_array().unwrap().len(), 2);
+
+    let confirmation = lifecycle_repair_slot_confirmation_request(
+        &verification,
+        &HashSet::from(["claim:0".to_string()]),
+    )
+    .unwrap();
+
+    assert_eq!(confirmation["phase"], "confirm_lifecycle_repair_slot");
+    let requested = confirmation["candidates"].as_array().unwrap();
+    assert_eq!(
+        requested.len(),
+        1,
+        "the second gate excludes a first-gate rejection: {confirmation}"
+    );
+    assert_eq!(
+        requested[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            "candidate_id",
+            "record_type",
+            "repair_slot",
+            "record",
+            "evidence_events"
+        ]),
+        "the slot-centered request carries nothing beyond the candidate and its own slot"
+    );
+    assert_eq!(requested[0]["candidate_id"], "claim:0");
+    assert_eq!(requested[0]["record_type"], "claim");
+    assert_eq!(requested[0]["record"]["id"], "verdadero");
+    assert_eq!(requested[0]["repair_slot"]["slot_id"], "slot_salud");
+    assert_eq!(
+        requested[0]["repair_slot"]["current_value"], "recuperación",
+        "the decision reads the state the slot currently holds"
+    );
+    assert_eq!(
+        requested[0]["evidence_events"][0]["event_id"],
+        "evento_no_cubierto"
+    );
+    let serialized = confirmation.to_string();
+    for withheld in ["no_relacionado", "구독 등급", "slot_ajeno"] {
+        assert!(
+            !serialized.contains(withheld),
+            "another candidate and an unoffered slot stay out of the request: {serialized}"
+        );
+    }
+
+    assert!(
+        lifecycle_repair_slot_confirmation_request(&verification, &HashSet::new()).is_none(),
+        "no first-gate accept means no second model call"
+    );
+}
+
+/// The slot-centered decision fails closed on every unusable answer.
+#[test]
+fn lifecycle_repair_slot_confirmation_fails_closed_on_unusable_decisions() {
+    let verification = lifecycle_repair_verification_request(
+        &lifecycle_repair_authority(),
+        &json!({
+            "claims": [{
+                "id": "verdadero",
+                "text": "건강 상태가 완치로 바뀌었습니다.",
+                "subject": "사용자",
+                "predicate": "건강 상태",
+                "slot_id": "slot_salud",
+                "object_value": "완치",
+                "source_event_ids": ["evento_no_cubierto"]
+            }],
+            "corrections": []
+        }),
+    );
+    let confirmation = lifecycle_repair_slot_confirmation_request(
+        &verification,
+        &HashSet::from(["claim:0".to_string()]),
+    )
+    .unwrap();
+
+    for unusable in [
+        json!({}),
+        json!({"decisions": {"claim:0": true}}),
+        json!({"decisions": [{"accepted": true}]}),
+        json!({"decisions": [{"candidate_id": "claim:7", "accepted": true}]}),
+        json!({"decisions": [
+            {"candidate_id": "claim:0", "accepted": true},
+            {"candidate_id": "claim:0", "accepted": false}
+        ]}),
+        json!({"decisions": [{"candidate_id": "claim:0", "accepted": "sí"}]}),
+    ] {
+        assert!(
+            confirmed_lifecycle_repair_slot_candidates(&confirmation, &unusable).is_err(),
+            "an unusable confirmation answer must not confirm anything: {unusable}"
+        );
+    }
+    assert!(
+        confirmed_lifecycle_repair_slot_candidates(&confirmation, &json!({"decisions": []}))
+            .unwrap()
+            .is_empty(),
+        "a candidate the answer never decided is never confirmed"
+    );
+    assert_eq!(
+        confirmed_lifecycle_repair_slot_candidates(
+            &confirmation,
+            &json!({"decisions": [{"candidate_id": "claim:0", "accepted": true}]})
+        )
+        .unwrap(),
+        HashSet::from(["claim:0".to_string()])
+    );
+}
+
+/// A same-entity transition bound to an unrelated stored slot is dropped by its own decision.
+///
+/// Both records state a change, which is the reading that let an unrelated property reach a stored
+/// slot. The slot-centered decision, taken from the stored attribute outward, drops it.
+#[test]
+fn lifecycle_repair_slot_confirmation_rejects_an_unrelated_same_entity_transition() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("lifecycle_repair_slot_confirmation");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let script = root.join("extractor.py");
+    fs::write(
+        &script,
+        r##"import json
+import sys
+
+request = json.load(sys.stdin)
+phase = request.get("phase")
+if phase == "extract_records":
+    response = {
+        "supports_slot_binding": True,
+        "claims": [{
+            "id": "estado",
+            "text": "La reunión semanal es el martes.",
+            "activation": "active",
+            "subject": "equipo",
+            "predicate": "día de reunión",
+            "object_value": "martes",
+            "claim_kind": "fact",
+            "polarity": "affirmative",
+            "derived": False,
+            "source_event_ids": ["evento_cubierto"],
+            "valid_from_ms": 20,
+            "valid_to_ms": None,
+            "confidence": 1.0
+        }],
+        "rules": [],
+        "corrections": []
+    }
+elif phase == "repair_lifecycle_state":
+    event = request["events"][0]
+    def surface(record_id, predicate, value):
+        return {
+            "id": record_id,
+            "text": event["text"],
+            "subject": "사용자",
+            "predicate": predicate,
+            "object_value": value,
+            "claim_kind": "fact",
+            "polarity": "affirmative",
+            "source_event_ids": [event["event_id"]],
+            "valid_from_ms": event["event_time_ms"],
+            "valid_to_ms": None,
+            "confidence": 1.0
+        }
+    response = {
+        "claims": [
+            surface("salud", "건강 상태", "완치"),
+            surface("suscripción", "구독 등급", "프리미엄")
+        ],
+        "corrections": []
+    }
+elif phase == "bind_slots":
+    bindings = []
+    for candidate in request["candidates"]:
+        endpoint = (candidate["subject"], candidate["predicate"])
+        bound = None
+        for slot in request["known_slots"]:
+            surfaces = [(slot["subject"], slot["predicate"])]
+            surfaces.extend(
+                (alias["subject"], alias["predicate"]) for alias in slot["slot_aliases"]
+            )
+            # The unrelated attribute is deliberately over-bound onto the stored health slot.
+            over_bound = (
+                candidate["predicate"] == "구독 등급"
+                and slot["predicate"] == "estado de salud"
+            )
+            if endpoint in surfaces or over_bound:
+                bound = slot["slot_id"]
+                break
+        bindings.append({"candidate_id": candidate["candidate_id"], "slot_id": bound})
+    response = {"bindings": bindings}
+elif phase == "verify_lifecycle_repair":
+    # Exercise the second gate by allowing both bound candidates through the first gate.
+    response = {"decisions": [
+        {"candidate_id": candidate["candidate_id"], "accepted": True}
+        for candidate in request["candidates"]
+    ]}
+elif phase == "confirm_lifecycle_repair_slot":
+    # Stands in for the model: the stored slot holds one attribute, named per source language.
+    stored_attribute = {"estado de salud", "건강 상태"}
+    response = {"decisions": []}
+    for candidate in request["candidates"]:
+        assert candidate["repair_slot"]["current_value"], candidate
+        response["decisions"].append({
+            "candidate_id": candidate["candidate_id"],
+            "accepted": candidate["record"]["predicate"] in stored_attribute
+        })
+else:
+    raise SystemExit(9)
+json.dump(response, sys.stdout, ensure_ascii=False)
+"##,
+    )
+    .unwrap();
+    let command = format!("python3 {}", script.display());
+    let config = lifecycle_repair_config(&root, Some(command.clone()), true, Some(command));
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    seed_waiting_on_change_rule(&store, &embeddings);
+    let case = lifecycle_repair_case(
+        1,
+        30,
+        vec![
+            lifecycle_repair_event(
+                "evento_cubierto",
+                "user",
+                "La reunión semanal se movió al martes.",
+                20,
+            ),
+            lifecycle_repair_event(
+                "evento_no_cubierto",
+                "user",
+                "건강 상태가 완치로 바뀌었고 구독 등급도 프리미엄으로 바뀌었습니다.",
+                30,
+            ),
+        ],
+    );
+    let ingest = ingest_case(&store, &case, &embeddings).unwrap();
+    let health_slot = repairable_slot_id(&store, &case, "estado de salud");
+
+    let prepared = prepare_extractor(&store, &case, &config).unwrap().unwrap();
+
+    let merged_claims = prepared.response["claims"].as_array().unwrap();
+    assert_eq!(
+        merged_claims
+            .iter()
+            .map(|claim| claim["object_value"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>(),
+        vec!["martes", "완치"],
+        "only the transition that changes the stored slot survives: {merged_claims:?}"
+    );
+    assert_eq!(
+        merged_claims[1]["slot_id"].as_str(),
+        Some(health_slot.as_str())
+    );
+
+    let confirmation_requests =
+        cached_requests(&root, LIFECYCLE_REPAIR_SLOT_CONFIRMER_PROMPT_VERSION);
+    assert_eq!(
+        confirmation_requests.len(),
+        1,
+        "one slot-centered pass reviews both first-gate accepts: {confirmation_requests:?}"
+    );
+    let confirmation_request = &confirmation_requests[0];
+    assert_eq!(
+        confirmation_request["phase"],
+        "confirm_lifecycle_repair_slot"
+    );
+    let candidates = confirmation_request["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2, "{confirmation_request}");
+    for candidate in candidates {
+        assert_eq!(
+            candidate["repair_slot"]["slot_id"].as_str(),
+            Some(health_slot.as_str())
+        );
+        assert_eq!(candidate["repair_slot"]["current_value"], "recuperación");
+        assert_eq!(
+            candidate["evidence_events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["event_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["evento_no_cubierto"],
+            "a decision sees only the visible events its candidate cites"
+        );
+    }
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate["candidate_id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["claim:0", "claim:1"])
+    );
+
+    apply_prepared_extractor(&store, &case, &ingest, prepared).unwrap();
+
+    let scope = scope_for_case(&case);
+    let current = store.scan_current_claims(&scope, 32, Some(30)).unwrap();
+    assert!(
+        current.iter().any(|claim| {
+            claim.slot_id.as_deref() == Some(health_slot.as_str())
+                && claim.object_value.as_deref() == Some("완치")
+        }),
+        "the true multilingual same-slot transition still reaches durable state: {current:?}"
+    );
+    assert!(
+        !current
+            .iter()
+            .any(|claim| claim.object_value.as_deref() == Some("프리미엄")),
+        "the unrelated transition never mutated the stored slot: {current:?}"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A pass that produced no candidate ends without spending a slot-confirmation call.
+#[test]
+fn lifecycle_repair_skips_slot_confirmation_without_candidates() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("lifecycle_repair_no_candidates");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let script = root.join("extractor.py");
+    fs::write(
+        &script,
+        format!(
+            r##"import json
+import sys
+
+request = json.load(sys.stdin)
+phase = request.get("phase")
+if phase == "extract_records":
+    response = json.loads(r'{LIFECYCLE_REPAIR_PRIMARY_RESPONSE}')
+    response["supports_slot_binding"] = True
+elif phase == "repair_lifecycle_state":
+    event = request["events"][0]
+    response = {{"claims": [{{
+        "id": "otro_atributo",
+        "text": event["text"],
+        "subject": "사용자",
+        "predicate": "다른 속성",
+        "object_value": "완치",
+        "claim_kind": "fact",
+        "polarity": "affirmative",
+        "source_event_ids": [event["event_id"]],
+        "valid_from_ms": event["event_time_ms"],
+        "valid_to_ms": None,
+        "confidence": 1.0
+    }}], "corrections": []}}
+elif phase == "bind_slots":
+    bindings = []
+    for candidate in request["candidates"]:
+        endpoint = (candidate["subject"], candidate["predicate"])
+        bound = None
+        for slot in request["known_slots"]:
+            surfaces = [(slot["subject"], slot["predicate"])]
+            surfaces.extend(
+                (alias["subject"], alias["predicate"]) for alias in slot["slot_aliases"]
+            )
+            if endpoint in surfaces:
+                bound = slot["slot_id"]
+                break
+        bindings.append({{"candidate_id": candidate["candidate_id"], "slot_id": bound}})
+    response = {{"bindings": bindings}}
+elif phase == "confirm_lifecycle_repair_slot":
+    raise SystemExit("a pass without candidates must not ask for a decision")
+else:
+    raise SystemExit(9)
+json.dump(response, sys.stdout, ensure_ascii=False)
+"##
+        ),
+    )
+    .unwrap();
+    let command = format!("python3 {}", script.display());
+    let config = lifecycle_repair_config(&root, Some(command.clone()), true, Some(command));
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    seed_waiting_on_change_rule(&store, &embeddings);
+    let case = lifecycle_repair_update_case();
+    ingest_case(&store, &case, &embeddings).unwrap();
+
+    let prepared = prepare_extractor(&store, &case, &config).unwrap().unwrap();
+
+    assert_eq!(
+        prepared.response["claims"].as_array().unwrap().len(),
+        1,
+        "an unbound repair record never merges: {}",
+        prepared.response
+    );
+    assert!(
+        cached_requests(&root, LIFECYCLE_REPAIR_SLOT_CONFIRMER_PROMPT_VERSION).is_empty(),
+        "no slot-centered request is made when the pass produced no candidate"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+/// The cached requests written by the phase with this prompt version, in candidate order.
+fn cached_requests(root: &Path, prompt_version: &str) -> Vec<Value> {
+    let mut requests = fs::read_dir(root.join("cache"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(prompt_version)
+        })
+        .map(|entry| {
+            let mut cached =
+                serde_json::from_str::<Value>(&fs::read_to_string(entry.path()).unwrap()).unwrap();
+            cached["request"].take()
+        })
+        .collect::<Vec<_>>();
+    requests.sort_by_key(|request| request["candidates"][0]["candidate_id"].to_string());
+    requests
 }
 
 #[test]
@@ -3565,4 +4163,539 @@ json.dump(response, sys.stdout, ensure_ascii=False)
             && record.predicate.as_deref() == Some("설정")
     }));
     let _ = fs::remove_dir_all(root);
+}
+
+fn correction_target_event(event_id: &str, actor: &str, text: &str, at_ms: i64) -> BenchEvent {
+    BenchEvent {
+        event_id: event_id.to_string(),
+        session_id: format!("sesión_{event_id}"),
+        actor: actor.to_string(),
+        text: text.to_string(),
+        event_time_ms: Some(at_ms),
+        metadata: json!({"secret_metadata_key": "secret_metadata_value"}),
+    }
+}
+
+/// Invented multilingual product case whose hidden scoring fields carry recognizable values.
+fn correction_target_case(events: Vec<BenchEvent>) -> BenchCase {
+    BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: "secret_case_id".to_string(),
+        memory_stream_id: "correction-target-stream".to_string(),
+        checkpoint_sequence: 1,
+        task_type: "secret_task_type".to_string(),
+        question: "secret_question_text".to_string(),
+        answer: Some("secret_answer_text".to_string()),
+        question_time_ms: Some(50),
+        events,
+        gold_event_ids: vec!["secret_gold_event".to_string()],
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: json!({"secret_metadata_key": "secret_metadata_value"}),
+    }
+}
+
+fn correction_target_slot(
+    slot_id: &str,
+    subject: &str,
+    predicate: &str,
+) -> CanonicalSlotBindingContext {
+    CanonicalSlotBindingContext {
+        slot_id: slot_id.to_string(),
+        subject: subject.to_string(),
+        predicate: predicate.to_string(),
+        subject_entity_id: None,
+        entity_type: None,
+        canonical_entity_name: None,
+        entity_aliases: Vec::new(),
+        slot_aliases: Vec::new(),
+        temporal_state: vec![SlotTemporalState {
+            state_kind: StateRecordKind::Current,
+            state_text: format!("{subject} {predicate}"),
+            observed_at_ms: 10,
+            valid_from_ms: Some(10),
+            valid_to_ms: None,
+        }],
+        dependency_trigger_slot_ids: Vec::new(),
+        dependency_target_slot_ids: Vec::new(),
+    }
+}
+
+/// One unbound destructive correction whose source surfaces no catalog slot proves.
+fn correction_target_fixture() -> (BenchCase, Vec<CanonicalSlotBindingContext>, Value) {
+    let case = correction_target_case(vec![correction_target_event(
+        "evento_borrado",
+        "user",
+        "勤務先の記録は削除してください。",
+        40,
+    )]);
+    let slots = vec![correction_target_slot(
+        "slot_empleador",
+        "usuaria",
+        "empleador",
+    )];
+    let response = json!({
+        "claims": [],
+        "rules": [],
+        "corrections": [{
+            "id": "borrado_empleo",
+            "operation": "tombstone",
+            "target_type": "claim",
+            "target_ids": [],
+            "target_selector": null,
+            "target_subject": "ユーザー",
+            "target_predicate": "勤務先",
+            "new_value": null,
+            "source_event_ids": ["evento_borrado"],
+            "effective_at_ms": 40,
+            "reason": "ユーザーが削除を要求"
+        }]
+    });
+    (case, slots, response)
+}
+
+#[test]
+fn correction_target_resolution_admits_only_unbound_grounded_destructive_corrections() {
+    let case = correction_target_case(vec![
+        correction_target_event(
+            "evento_borrado",
+            "user",
+            "勤務先の記録は削除してください。",
+            40,
+        ),
+        correction_target_event("evento_reunión", "user", "La reunión sigue el martes.", 30),
+        correction_target_event(
+            "evento_asistente",
+            "assistant",
+            "¿Desea borrar el empleador?",
+            35,
+        ),
+    ]);
+    let slots = vec![
+        correction_target_slot("slot_empleador", "usuaria", "empleador"),
+        correction_target_slot("slot_reunión", "equipo", "día de reunión"),
+    ];
+    let response = json!({
+        "claims": [
+            {
+                "id": "reunión",
+                "text": "La reunión del equipo es el martes.",
+                "subject": "equipo",
+                "predicate": "día de reunión",
+                "object_value": "martes",
+                "source_event_ids": ["evento_reunión"]
+            },
+            {
+                "id": "contacto",
+                "text": "팀 연락처는 미정입니다.",
+                "subject": "팀",
+                "predicate": "연락처",
+                "object_value": "미정",
+                "source_event_ids": ["evento_borrado"]
+            },
+            {
+                "id": "presupuesto",
+                "text": "승인되면 팀 예산은 확정됩니다.",
+                "activation": "conditional",
+                "subject": "팀",
+                "predicate": "예산",
+                "object_value": "확정",
+                "source_event_ids": ["evento_borrado"]
+            }
+        ],
+        "rules": [],
+        "corrections": [
+            {"operation":"tombstone","target_type":"claim","target_ids":[],"target_subject":"ユーザー","target_predicate":"勤務先","target_slot_id":"slot_empleador","source_event_ids":["evento_borrado"]},
+            {"operation":"assert","target_type":"claim","target_ids":[],"target_subject":"ユーザー","target_predicate":"勤務先","source_event_ids":["evento_borrado"]},
+            {"operation":"tombstone","target_type":"claim","target_ids":[],"target_subject":"ユーザー","target_predicate":"勤務先","new_value":null,"source_event_ids":["evento_borrado"],"reason":"ユーザーが削除を要求"},
+            {"operation":"retract","target_type":"claim","target_ids":[],"target_subject":"ユーザー","target_predicate":"勤務先","source_event_ids":["evento_desconocido"]},
+            {"operation":"retract","target_type":"claim","target_ids":[],"target_subject":"ユーザー","target_predicate":null,"source_event_ids":["evento_borrado"]},
+            {"operation":"forget","target_type":"claim","target_ids":[],"target_subject":"equipo","target_predicate":"día de reunión","source_event_ids":["evento_reunión"]},
+            {"operation":"retract","target_type":"claim","target_ids":["reunión"],"target_subject":"ユーザー","target_predicate":"勤務先","source_event_ids":["evento_borrado"]},
+            {"operation":"tombstone","target_type":"claim","target_ids":[],"target_subject":"ユーザー","target_predicate":"勤務先","source_event_ids":["evento_asistente"]},
+            {"operation":"forget","target_type":"claim","target_ids":[],"target_subject":"팀","target_predicate":"연락처","source_event_ids":["evento_borrado"]},
+            {"operation":"retract","target_type":"claim","target_ids":[],"target_subject":"팀","target_predicate":"예산","source_event_ids":["evento_borrado"]},
+            {"operation":"retract","target_type":"claim","target_ids":[],"target_subject":"ユーザー","target_predicate":"勤務先","source_event_ids":["evento_borrado","evento_desconocido"]}
+        ]
+    });
+
+    let request = correction_target_resolution_request(&case, &slots, &response)
+        .expect("an unbound destructive correction with drifted surfaces needs resolution");
+
+    assert_eq!(request["phase"], "resolve_correction_targets");
+    let candidates = request["candidates"].as_array().unwrap();
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate["candidate_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["correction:2", "correction:9"],
+        "only unbound, source-grounded destructive corrections may enter: {request}"
+    );
+    assert_eq!(
+        candidates[1]["correction"]["target_predicate"], "예산",
+        "a conditional claim is dropped before core, so its endpoint is still unresolved"
+    );
+    let candidate = &candidates[0];
+    assert_eq!(
+        candidate["evidence_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["event_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["evento_borrado"],
+        "a candidate carries only the visible events it cites"
+    );
+    assert_eq!(
+        candidate["slot_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|slot| slot["slot_id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["slot_empleador", "slot_reunión"])
+    );
+    assert_eq!(candidate["correction"]["operation"], "tombstone");
+    assert_eq!(candidate["correction"]["target_subject"], "ユーザー");
+    assert_eq!(candidate["correction"]["reason"], "ユーザーが削除を要求");
+    assert!(
+        candidate["correction"].get("new_value").is_none(),
+        "an absent value never enters the request: {candidate}"
+    );
+    assert!(candidate["correction"].get("target_selector").is_none());
+    assert!(candidate["correction"].get("source_event_ids").is_none());
+
+    let serialized = request.to_string();
+    for hidden in [
+        "secret_case_id",
+        "secret_task_type",
+        "secret_question_text",
+        "secret_answer_text",
+        "secret_gold_event",
+        "secret_metadata_key",
+        "secret_metadata_value",
+        "evento_reunión",
+        "evento_asistente",
+    ] {
+        assert!(!serialized.contains(hidden), "request leaked {hidden}");
+    }
+    for scoring_field in ["confidence", "object_value", "score", "benchmark"] {
+        assert!(
+            !serialized.contains(scoring_field),
+            "request carries {scoring_field}"
+        );
+    }
+
+    assert!(
+        correction_target_resolution_request(&case, &[], &response).is_none(),
+        "without an existing catalog there is nothing to resolve against"
+    );
+}
+
+#[test]
+fn correction_target_resolution_fails_closed_on_unusable_resolver_output() {
+    let (case, slots, response) = correction_target_fixture();
+    let request = correction_target_resolution_request(&case, &slots, &response).unwrap();
+
+    for unusable in [
+        json!({}),
+        json!({"resolutions": "slot_empleador"}),
+        json!({"resolutions": [{"candidate_id": "correction:0", "slot_id": null}]}),
+        json!({"resolutions": [{"candidate_id": "correction:0"}]}),
+        json!({"resolutions": [{"candidate_id": "correction:0", "slot_id": 7}]}),
+        json!({"resolutions": [{"candidate_id": "correction:9", "slot_id": "slot_empleador"}]}),
+        json!({"resolutions": [{"candidate_id": "correction:0", "slot_id": "slot_inventado"}]}),
+        json!({"resolutions": [
+            {"candidate_id": "correction:0", "slot_id": "slot_empleador"},
+            {"candidate_id": "correction:0", "slot_id": "slot_empleador"}
+        ]}),
+    ] {
+        let mut unchanged = response.clone();
+        assert_eq!(
+            apply_correction_target_resolution_response(&mut unchanged, &request, &unusable),
+            0,
+            "unusable output was applied: {unusable}"
+        );
+        assert_eq!(
+            unchanged, response,
+            "unusable output changed the response: {unusable}"
+        );
+        assert!(unchanged["corrections"][0].get("target_slot_id").is_none());
+    }
+
+    let mut resolved = response.clone();
+    assert_eq!(
+        apply_correction_target_resolution_response(
+            &mut resolved,
+            &request,
+            &json!({"resolutions": [{"candidate_id": "correction:0", "slot_id": "slot_empleador"}]}),
+        ),
+        1
+    );
+    assert_eq!(
+        resolved["corrections"][0]["target_slot_id"],
+        "slot_empleador"
+    );
+}
+
+#[test]
+fn correction_target_resolution_cannot_reach_another_candidates_slot_or_rewrite_a_record() {
+    let request = json!({
+        "phase": "resolve_correction_targets",
+        "candidates": [
+            {
+                "candidate_id": "correction:0",
+                "correction": {"operation":"tombstone","target_subject":"ユーザー","target_predicate":"勤務先"},
+                "evidence_events": [{"event_id":"evento_borrado","actor":"user","text":"勤務先の記録は削除してください。"}],
+                "slot_candidates": [{"slot_id":"slot_empleador","subject":"usuaria","predicate":"empleador"}]
+            },
+            {
+                "candidate_id": "correction:1",
+                "correction": {"operation":"forget","target_subject":"팀","target_predicate":"연락처"},
+                "evidence_events": [{"event_id":"evento_contacto","actor":"user","text":"팀 연락처는 잊어 주세요."}],
+                "slot_candidates": [{"slot_id":"slot_contacto","subject":"equipo","predicate":"contacto"}]
+            }
+        ]
+    });
+    let response = json!({
+        "claims": [],
+        "rules": [],
+        "corrections": [
+            {"id":"borrado_empleo","operation":"tombstone","target_type":"claim","target_ids":[],"target_selector":"empleador anterior","target_subject":"ユーザー","target_predicate":"勤務先","new_value":null,"source_event_ids":["evento_borrado"],"effective_at_ms":40,"reason":"ユーザーが削除を要求"},
+            {"id":"olvido_contacto","operation":"forget","target_type":"claim","target_ids":[],"target_selector":null,"target_subject":"팀","target_predicate":"연락처","new_value":null,"source_event_ids":["evento_contacto"],"effective_at_ms":45,"reason":null}
+        ]
+    });
+
+    let mut crossed = response.clone();
+    assert_eq!(
+        apply_correction_target_resolution_response(
+            &mut crossed,
+            &request,
+            &json!({"resolutions": [
+                {"candidate_id": "correction:0", "slot_id": "slot_contacto"},
+                {"candidate_id": "correction:1", "slot_id": "slot_empleador"}
+            ]}),
+        ),
+        0,
+        "a candidate may only use a slot from its own catalog"
+    );
+    assert_eq!(crossed, response);
+
+    let mut resolved = response.clone();
+    assert_eq!(
+        apply_correction_target_resolution_response(
+            &mut resolved,
+            &request,
+            &json!({"resolutions": [
+                {"candidate_id": "correction:0", "slot_id": "slot_empleador"},
+                {"candidate_id": "correction:1", "slot_id": "slot_contacto"}
+            ]}),
+        ),
+        2
+    );
+    assert_eq!(
+        resolved["corrections"][0]["target_slot_id"],
+        "slot_empleador"
+    );
+    assert_eq!(
+        resolved["corrections"][1]["target_slot_id"],
+        "slot_contacto"
+    );
+    for (index, correction) in resolved["corrections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let mut stripped = correction.clone();
+        stripped.as_object_mut().unwrap().remove("target_slot_id");
+        assert_eq!(
+            stripped, response["corrections"][index],
+            "the resolver may only assign a target slot"
+        );
+    }
+    assert_eq!(resolved["claims"], response["claims"]);
+    assert_eq!(resolved["rules"], response["rules"]);
+}
+
+struct CorrectionTargetRun {
+    resolved_target_slot_id: Option<String>,
+    employer_slot_id: String,
+    cache_names: Vec<String>,
+    rows: Vec<Value>,
+    current_claims: Vec<finch_memory::ClaimRecord>,
+}
+
+/// Extracts one Japanese deletion of a Spanish employer slot, with a resolver that binds or not.
+fn run_correction_target_extraction(name: &str, resolver_binds: bool) -> CorrectionTargetRun {
+    let root = temp_dir(name);
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let script = root.join("extractor.py");
+    let resolved_slot = if resolver_binds {
+        r#"next(s for s in candidate["slot_candidates"] if s["predicate"] == "empleador")["slot_id"]"#
+    } else {
+        "None"
+    };
+    fs::write(
+        &script,
+        format!(
+            r#"import json
+import sys
+
+request = json.load(sys.stdin)
+phase = request.get("phase")
+if phase == "extract_records":
+    response = {{
+        "supports_slot_binding": True,
+        "claims": [],
+        "rules": [],
+        "corrections": [{{
+            "id": "borrado_empleo",
+            "operation": "tombstone",
+            "target_type": "claim",
+            "target_ids": [],
+            "target_selector": None,
+            "target_subject": "ユーザー",
+            "target_predicate": "勤務先",
+            "new_value": None,
+            "source_event_ids": ["evento_borrado"],
+            "effective_at_ms": 40,
+            "reason": None
+        }}]
+    }}
+elif phase == "bind_slots":
+    response = {{"bindings": [
+        {{"candidate_id": candidate["candidate_id"], "slot_id": None}}
+        for candidate in request["candidates"]
+    ]}}
+elif phase == "resolve_correction_targets":
+    assert len(request["candidates"]) == 1, request
+    candidate = request["candidates"][0]
+    assert candidate["correction"]["operation"] == "tombstone", request
+    assert [e["event_id"] for e in candidate["evidence_events"]] == ["evento_borrado"], request
+    response = {{"resolutions": [
+        {{"candidate_id": candidate["candidate_id"], "slot_id": {resolved_slot}}}
+    ]}}
+else:
+    raise SystemExit(9)
+json.dump(response, sys.stdout, ensure_ascii=False)
+"#
+        ),
+    )
+    .unwrap();
+    let config = lifecycle_repair_config(
+        &root,
+        Some(format!("python3 {}", script.display())),
+        false,
+        None,
+    );
+    let embeddings = EmbeddingLookup::load(&config).unwrap();
+    let case = correction_target_case(vec![correction_target_event(
+        "evento_borrado",
+        "user",
+        "勤務先の記録は削除してください。",
+        40,
+    )]);
+    let scope = scope_for_case(&case);
+    store
+        .add_manual_claim(
+            ManualClaimInput {
+                id: Some("empleador_previo".to_string()),
+                scope: scope.clone(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                claim_text: "La empleadora de la usuaria es Compañía Aurora.".to_string(),
+                subject: Some("usuaria".to_string()),
+                predicate: Some("empleador".to_string()),
+                object_value: Some("Compañía Aurora".to_string()),
+                claim_kind: ClaimKind::Fact,
+                polarity: ClaimPolarity::Affirmative,
+                source_span_ids: Vec::new(),
+                source_episode_ids: Vec::new(),
+                asserted_by: "user".to_string(),
+                confidence: Some(1.0),
+                observed_at_ms: 10,
+                valid_from_ms: Some(10),
+                valid_to_ms: None,
+            },
+            None,
+        )
+        .unwrap();
+    let employer_slot_id = store
+        .scan_slots(&scope, 32, Some(50))
+        .unwrap()
+        .into_iter()
+        .find(|slot| slot.predicate_key == "empleador")
+        .expect("the seeded claim created a canonical employer slot")
+        .slot_key;
+
+    let ingest = ingest_case(&store, &case, &embeddings).unwrap();
+    let prepared = prepare_extractor(&store, &case, &config).unwrap().unwrap();
+    let resolved_target_slot_id = prepared.response["corrections"][0]["target_slot_id"]
+        .as_str()
+        .map(str::to_string);
+    let cache_names = fs::read_dir(root.join("cache"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let rows = apply_prepared_extractor(&store, &case, &ingest, prepared).unwrap();
+    let current_claims = store.scan_current_claims(&scope, 32, Some(50)).unwrap();
+    let _ = fs::remove_dir_all(root);
+    CorrectionTargetRun {
+        resolved_target_slot_id,
+        employer_slot_id,
+        cache_names,
+        rows,
+        current_claims,
+    }
+}
+
+/// An explicit deletion survives source field-name drift only through the resolver's supplied slot.
+#[test]
+fn correction_target_resolver_recovers_a_drifted_multilingual_destructive_correction() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+
+    let recovered = run_correction_target_extraction("correction_target_resolved", true);
+    assert_eq!(
+        recovered.resolved_target_slot_id.as_deref(),
+        Some(recovered.employer_slot_id.as_str()),
+        "the Japanese deletion surface reached the Spanish canonical slot"
+    );
+    assert!(
+        recovered
+            .cache_names
+            .iter()
+            .any(|name| name.starts_with(CORRECTION_TARGET_RESOLVER_PROMPT_VERSION)),
+        "the phase is accounted for in the extractor cache: {:?}",
+        recovered.cache_names
+    );
+    assert!(recovered
+        .cache_names
+        .iter()
+        .any(|name| name.starts_with(SLOT_BINDER_PROMPT_VERSION)));
+    assert!(recovered
+        .rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "correction"));
+    assert!(!recovered
+        .rows
+        .iter()
+        .any(|row| row["generated_record_type"] == "dropped_correction"));
+    assert_eq!(recovered.current_claims.len(), 1);
+    assert_eq!(recovered.current_claims[0].status, MemoryStatus::Tombstoned);
+
+    let unresolved = run_correction_target_extraction("correction_target_null", false);
+    assert!(
+        unresolved.resolved_target_slot_id.is_none(),
+        "a null decision leaves the correction where ordinary binding left it"
+    );
+    assert!(unresolved.rows.iter().any(|row| {
+        row["generated_record_type"] == "dropped_correction"
+            && row["drop_reason"] == "unresolved_existing_target"
+    }));
+    assert_eq!(unresolved.current_claims.len(), 1);
+    assert_eq!(unresolved.current_claims[0].status, MemoryStatus::Active);
 }

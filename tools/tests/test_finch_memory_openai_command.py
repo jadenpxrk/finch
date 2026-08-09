@@ -92,7 +92,7 @@ class LifecycleRepairPrompt(unittest.TestCase):
             self.assertEqual(correction["properties"][surface], {"type": "string"})
             self.assertIn(surface, correction["required"])
 
-    def test_binding_phase_is_the_only_slot_selecting_extractor_phase(self):
+    def test_binding_phase_selects_slots_for_extracted_claims_and_rules(self):
         binder = {
             "phase": "bind_slots",
             "candidates": [
@@ -115,21 +115,184 @@ class LifecycleRepairPrompt(unittest.TestCase):
         self.assertEqual(sorted(schema["properties"]), ["bindings"])
         self.assertIn("slot_responsable", command.user_prompt("extractor", binder))
 
-    def test_verifier_prompt_names_the_exact_repair_slot(self):
-        request = {
-            "phase": "verify_lifecycle_repair",
-            "candidates": [
-                {
-                    "candidate_id": "claim:0",
-                    "record_type": "claim",
-                    "record": {"slot_id": "slot_responsable"},
-                    "repair_slot": {"slot_id": "slot_responsable"},
-                    "evidence_events": [{"event_id": "evento_parcial"}],
-                }
+
+def slot_confirmation_request() -> dict:
+    """Invented multilingual product request. No benchmark values or task labels."""
+    return {
+        "phase": "confirm_lifecycle_repair_slot",
+        "candidates": [
+            {
+                "candidate_id": "claim:0",
+                "record_type": "claim",
+                "repair_slot": {
+                    "slot_id": "slot_responsable",
+                    "subject": "almacén",
+                    "predicate": "persona responsable",
+                    "current_value": "Suárez",
+                    "current_state_text": "La persona responsable del almacén es Suárez.",
+                },
+                "record": {
+                    "subject": "倉庫",
+                    "predicate": "担当責任者",
+                    "object_value": "山田",
+                },
+                "evidence_events": [
+                    {
+                        "event_id": "evento_parcial",
+                        "session_id": "sesión_1",
+                        "actor": "user",
+                        "text": "倉庫の担当責任者は山田に変わりました。",
+                        "event_time_ms": 30,
+                    }
+                ],
+            }
+        ],
+    }
+
+
+class LifecycleRepairSlotConfirmationPrompt(unittest.TestCase):
+    def test_schema_exposes_one_accept_decision_per_candidate(self):
+        schema = command.schema_for("extractor", slot_confirmation_request())
+        self.assertEqual(sorted(schema["properties"]), ["decisions"])
+        decision = schema["properties"]["decisions"]["items"]
+        self.assertEqual(sorted(decision["properties"]), ["accepted", "candidate_id"])
+        self.assertEqual(sorted(decision["required"]), ["accepted", "candidate_id"])
+        self.assertFalse(decision["additionalProperties"])
+        self.assertEqual(decision["properties"]["accepted"]["type"], "boolean")
+
+    def test_prompt_carries_the_bound_slot_state_and_its_own_evidence(self):
+        prompt = command.user_prompt("extractor", slot_confirmation_request())
+        system_prompt = command.system_prompt("extractor", slot_confirmation_request())
+        self.assertIn("claim:0", prompt)
+        self.assertIn("repair_slot", prompt)
+        self.assertIn("current_state_text", prompt)
+        self.assertIn("La persona responsable del almacén es Suárez.", prompt)
+        self.assertIn("倉庫の担当責任者は山田に変わりました。", prompt)
+        self.assertIn("own repair_slot", prompt)
+        self.assertIn("current_state_text", system_prompt)
+        self.assertIn("authoritative slot description", system_prompt)
+
+    def test_system_prompt_reasons_from_the_stored_slot_outward(self):
+        system = command.system_prompt("extractor", slot_confirmation_request())
+        self.assertIn("stored slot outward", system)
+        self.assertIn("same stored attribute or relation", system)
+        self.assertIn("different attribute", system)
+        self.assertIn("Return one decision for every supplied candidate", system)
+
+    def test_candidate_verification_and_slot_confirmation_are_distinct_gates(self):
+        candidate_request = dict(slot_confirmation_request())
+        candidate_request["phase"] = "verify_lifecycle_repair"
+        self.assertEqual(
+            command.schema_for("extractor", candidate_request),
+            command.schema_for("extractor", slot_confirmation_request()),
+        )
+        candidate_system = command.system_prompt("extractor", candidate_request)
+        slot_system = command.system_prompt("extractor", slot_confirmation_request())
+        self.assertIn("exact repair slot", candidate_system)
+        self.assertIn("stored slot outward", slot_system)
+        self.assertNotEqual(candidate_system, slot_system)
+
+    def test_grounded_recovery_requires_exact_quote_fields(self):
+        request = dict(slot_confirmation_request())
+        request["phase"] = "recover_lifecycle_repair_grounding"
+        schema = command.schema_for("extractor", request)
+        decision = schema["properties"]["decisions"]["items"]
+        self.assertEqual(
+            sorted(decision["required"]),
+            [
+                "candidate_id",
+                "evidence_attribute_quote",
+                "relationship",
+                "stored_attribute_quote",
             ],
-        }
-        self.assertIn("repair_slot", command.user_prompt("extractor", request))
-        self.assertIn("repair slot", command.system_prompt("extractor", request))
+        )
+        self.assertEqual(
+            decision["properties"]["relationship"]["enum"],
+            ["same_attribute", "cause_or_input", "unrelated_or_ambiguous"],
+        )
+        prompt = command.user_prompt("extractor", request)
+        system = command.system_prompt("extractor", request)
+        self.assertIn("current_state_text", prompt)
+        self.assertIn("exact", system)
+        self.assertIn("different languages or scripts", system)
+
+
+def correction_target_request() -> dict:
+    """Invented multilingual product request. No benchmark values or task labels."""
+    return {
+        "phase": "resolve_correction_targets",
+        "candidates": [
+            {
+                "candidate_id": "correction:0",
+                "correction": {
+                    "operation": "tombstone",
+                    "target_subject": "ユーザー",
+                    "target_predicate": "勤務先",
+                },
+                "evidence_events": [
+                    {
+                        "event_id": "evento_borrado",
+                        "session_id": "sesión_2",
+                        "actor": "user",
+                        "text": "勤務先の記録は削除してください。",
+                        "event_time_ms": 40,
+                    }
+                ],
+                "slot_candidates": [
+                    {
+                        "slot_id": "slot_empleador",
+                        "subject": "usuaria",
+                        "predicate": "empleador",
+                        "entity_aliases": [],
+                        "slot_aliases": [],
+                        "temporal_state": [],
+                    }
+                ],
+            }
+        ],
+    }
+
+
+class CorrectionTargetResolverPrompt(unittest.TestCase):
+    def test_schema_exposes_only_a_candidate_id_and_a_supplied_slot_id(self):
+        schema = command.schema_for("extractor", correction_target_request())
+        self.assertEqual(sorted(schema["properties"]), ["resolutions"])
+        resolution = schema["properties"]["resolutions"]["items"]
+        self.assertEqual(sorted(resolution["properties"]), ["candidate_id", "slot_id"])
+        self.assertEqual(sorted(resolution["required"]), ["candidate_id", "slot_id"])
+        self.assertFalse(resolution["additionalProperties"])
+        for rewrite_field in (
+            "operation",
+            "target_subject",
+            "target_predicate",
+            "target_selector",
+            "new_value",
+            "reason",
+            "source_event_ids",
+        ):
+            self.assertNotIn(rewrite_field, resolution["properties"])
+
+    def test_schema_leaves_catalog_enforcement_to_finch(self):
+        schema = command.schema_for("extractor", correction_target_request())
+        resolution = schema["properties"]["resolutions"]["items"]
+        self.assertNotIn("enum", resolution["properties"]["candidate_id"])
+        self.assertNotIn("enum", resolution["properties"]["slot_id"])
+        self.assertEqual(
+            resolution["properties"]["slot_id"]["type"], ["string", "null"]
+        )
+
+    def test_prompt_carries_the_candidate_evidence_and_its_own_catalog(self):
+        prompt = command.user_prompt("extractor", correction_target_request())
+        self.assertIn("correction:0", prompt)
+        self.assertIn("勤務先の記録は削除してください。", prompt)
+        self.assertIn("slot_empleador", prompt)
+        self.assertIn("slot_candidates", prompt)
+
+    def test_system_prompt_forbids_rewrites_and_foreign_slots(self):
+        system = command.system_prompt("extractor", correction_target_request())
+        self.assertIn("never use another candidate's slot", system)
+        self.assertIn("rewrite the correction", system)
+        self.assertIn("Return null", system)
 
 
 if __name__ == "__main__":

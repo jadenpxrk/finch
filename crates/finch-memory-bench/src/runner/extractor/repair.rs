@@ -2,6 +2,8 @@ use super::*;
 
 pub(crate) const LIFECYCLE_REPAIR_PHASE: &str = "repair_lifecycle_state";
 const LIFECYCLE_REPAIR_VERIFIER_PHASE: &str = "verify_lifecycle_repair";
+const LIFECYCLE_REPAIR_GROUNDED_RECOVERY_PHASE: &str = "recover_lifecycle_repair_grounding";
+const LIFECYCLE_REPAIR_SLOT_CONFIRMER_PHASE: &str = "confirm_lifecycle_repair_slot";
 
 pub(crate) struct PreparedLifecycleRepair {
     /// Event/slot authority for this pass. Held by Finch and never sent to a model.
@@ -149,6 +151,7 @@ fn bind_lifecycle_repair_candidates(
     Ok((cache_hit, latency_ms))
 }
 
+/// Runs the candidate-centered verifier, then confirms its accepts from the stored slot outward.
 fn verify_lifecycle_repair_response(
     cache_dir: &Path,
     config: &BenchmarkRunConfig,
@@ -168,7 +171,7 @@ fn verify_lifecycle_repair_response(
         "{}_{}_{:016x}",
         LIFECYCLE_REPAIR_VERIFIER_PROMPT_VERSION, LIFECYCLE_REPAIR_PHASE, request_hash
     );
-    let (verification_response, cache_hit, latency_ms) = read_or_run_cached_command(
+    let (verification_response, mut cache_hit, mut latency_ms) = read_or_run_cached_command(
         cache_dir,
         &cache_key,
         "lifecycle-repair-verifier",
@@ -177,8 +180,21 @@ fn verify_lifecycle_repair_response(
         config.lifecycle_repair_command.as_deref(),
         "lifecycle repair verifier cache miss; pass --lifecycle-repair-command to fill cache",
     )?;
-    let accepted =
+    let mut accepted =
         accepted_lifecycle_repair_candidates(&verification_request, &verification_response)?;
+    let (recovery_cache_hit, recovery_latency_ms) = recover_grounded_lifecycle_repair_candidates(
+        cache_dir,
+        config,
+        &verification_request,
+        &mut accepted,
+    )?;
+    cache_hit &= recovery_cache_hit;
+    latency_ms += recovery_latency_ms;
+    let (confirmation_cache_hit, confirmation_latency_ms) =
+        confirm_lifecycle_repair_slots(cache_dir, config, &verification_request, &mut accepted)?;
+    cache_hit &= confirmation_cache_hit;
+    latency_ms += confirmation_latency_ms;
+
     let mut filtered = repair_response.clone();
     for field in ["claims", "corrections"] {
         let records = repair_response[field]
@@ -196,11 +212,79 @@ fn verify_lifecycle_repair_response(
     Ok((filtered, cache_hit, latency_ms))
 }
 
+/// Gives first-gate rejects one source-grounded recovery attempt before final confirmation.
+fn recover_grounded_lifecycle_repair_candidates(
+    cache_dir: &Path,
+    config: &BenchmarkRunConfig,
+    verification_request: &Value,
+    accepted: &mut HashSet<String>,
+) -> ZResult<(bool, u128)> {
+    let Some(recovery_request) =
+        lifecycle_repair_grounded_recovery_request(verification_request, accepted)
+    else {
+        return Ok((true, 0));
+    };
+    let request_hash = value_hash(&recovery_request);
+    let cache_key = format!(
+        "{}_{}_{:016x}",
+        LIFECYCLE_REPAIR_GROUNDED_RECOVERY_PROMPT_VERSION,
+        LIFECYCLE_REPAIR_GROUNDED_RECOVERY_PHASE,
+        request_hash
+    );
+    let (recovery_response, cache_hit, latency_ms) = read_or_run_cached_command(
+        cache_dir,
+        &cache_key,
+        "lifecycle-repair-grounded-recovery",
+        LIFECYCLE_REPAIR_GROUNDED_RECOVERY_PROMPT_VERSION,
+        &recovery_request,
+        config.lifecycle_repair_command.as_deref(),
+        "lifecycle repair grounded recovery cache miss; pass --lifecycle-repair-command to fill cache",
+    )?;
+    accepted.extend(grounded_lifecycle_repair_recoveries(
+        &recovery_request,
+        &recovery_response,
+    )?);
+    Ok((cache_hit, latency_ms))
+}
+
+/// Narrows first-gate accepts to the records a slot-centered decision also accepted.
+fn confirm_lifecycle_repair_slots(
+    cache_dir: &Path,
+    config: &BenchmarkRunConfig,
+    verification_request: &Value,
+    accepted: &mut HashSet<String>,
+) -> ZResult<(bool, u128)> {
+    let Some(confirmation_request) =
+        lifecycle_repair_slot_confirmation_request(verification_request, accepted)
+    else {
+        return Ok((true, 0));
+    };
+    let request_hash = value_hash(&confirmation_request);
+    let cache_key = format!(
+        "{}_{}_{:016x}",
+        LIFECYCLE_REPAIR_SLOT_CONFIRMER_PROMPT_VERSION,
+        LIFECYCLE_REPAIR_SLOT_CONFIRMER_PHASE,
+        request_hash
+    );
+    let (confirmation_response, cache_hit, latency_ms) = read_or_run_cached_command(
+        cache_dir,
+        &cache_key,
+        "lifecycle-repair-slot-confirmer",
+        LIFECYCLE_REPAIR_SLOT_CONFIRMER_PROMPT_VERSION,
+        &confirmation_request,
+        config.lifecycle_repair_command.as_deref(),
+        "lifecycle repair slot confirmation cache miss; pass --lifecycle-repair-command to fill cache",
+    )?;
+    let confirmed =
+        confirmed_lifecycle_repair_slot_candidates(&confirmation_request, &confirmation_response)?;
+    accepted.retain(|candidate_id| confirmed.contains(candidate_id));
+    Ok((cache_hit, latency_ms))
+}
+
 /// Builds the verifier request from bound records that cite an authorized event-slot pair.
 ///
 /// A record that never bound, that bound outside the citing event's authorized subset, or that
-/// bound to a slot without prior state never becomes a candidate, so no verifier decision can
-/// accept it.
+/// bound to a slot without prior state never becomes a candidate, so no decision can accept it.
 pub(crate) fn lifecycle_repair_verification_request(
     authority: &Value,
     repair_response: &Value,
@@ -277,39 +361,213 @@ pub(crate) fn lifecycle_repair_verification_request(
     })
 }
 
+/// Builds a slot-centered request for the candidates the first gate accepted.
+pub(crate) fn lifecycle_repair_slot_confirmation_request(
+    verification_request: &Value,
+    accepted: &HashSet<String>,
+) -> Option<Value> {
+    let candidates = verification_request["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|candidate| {
+            candidate["candidate_id"]
+                .as_str()
+                .is_some_and(|candidate_id| accepted.contains(candidate_id))
+        })
+        .map(|candidate| {
+            json!({
+                "candidate_id": candidate["candidate_id"],
+                "record_type": candidate["record_type"],
+                "repair_slot": candidate["repair_slot"],
+                "record": candidate["record"],
+                "evidence_events": candidate["evidence_events"],
+            })
+        })
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "phase": LIFECYCLE_REPAIR_SLOT_CONFIRMER_PHASE,
+        "candidates": candidates,
+        "response_schema": {
+            "decisions": [{
+                "candidate_id": "candidate_id from this request",
+                "accepted": "boolean"
+            }]
+        }
+    }))
+}
+
+/// Builds a recovery request containing only candidates the first verifier did not accept.
+pub(crate) fn lifecycle_repair_grounded_recovery_request(
+    verification_request: &Value,
+    accepted: &HashSet<String>,
+) -> Option<Value> {
+    let candidates = verification_request["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|candidate| {
+            candidate["candidate_id"]
+                .as_str()
+                .is_some_and(|candidate_id| !accepted.contains(candidate_id))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "phase": LIFECYCLE_REPAIR_GROUNDED_RECOVERY_PHASE,
+        "candidates": candidates,
+        "response_schema": {
+            "decisions": [{
+                "candidate_id": "candidate_id from this request",
+                "relationship": "same_attribute, cause_or_input, or unrelated_or_ambiguous",
+                "stored_attribute_quote": "exact excerpt from repair_slot.current_state_text",
+                "evidence_attribute_quote": "exact excerpt from one evidence event text"
+            }]
+        }
+    }))
+}
+
+/// Accepts recovery decisions only when both claimed attribute excerpts are exact source slices.
+pub(crate) fn grounded_lifecycle_repair_recoveries(
+    recovery_request: &Value,
+    recovery_response: &Value,
+) -> ZResult<HashSet<String>> {
+    let candidates = recovery_request["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|candidate| Some((candidate["candidate_id"].as_str()?, candidate)))
+        .collect::<HashMap<_, _>>();
+    let decisions = recovery_response["decisions"].as_array().ok_or_else(|| {
+        Status::invalid_argument("lifecycle repair grounded recovery has no decisions")
+    })?;
+    let mut seen = HashSet::new();
+    let mut recovered = HashSet::new();
+    for decision in decisions {
+        let candidate_id = decision["candidate_id"].as_str().ok_or_else(|| {
+            Status::invalid_argument(
+                "lifecycle repair grounded recovery decision has no candidate_id",
+            )
+        })?;
+        let candidate = candidates.get(candidate_id).copied().ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "lifecycle repair grounded recovery returned unknown candidate {candidate_id}"
+            ))
+        })?;
+        if !seen.insert(candidate_id) {
+            return Err(Status::invalid_argument(format!(
+                "lifecycle repair grounded recovery returned duplicate candidate {candidate_id}"
+            )));
+        }
+        let relationship = decision["relationship"].as_str().ok_or_else(|| {
+            Status::invalid_argument(
+                "lifecycle repair grounded recovery decision has no relationship",
+            )
+        })?;
+        if !matches!(
+            relationship,
+            "same_attribute" | "cause_or_input" | "unrelated_or_ambiguous"
+        ) {
+            return Err(Status::invalid_argument(format!(
+                "lifecycle repair grounded recovery returned unknown relationship {relationship}"
+            )));
+        }
+        if relationship != "same_attribute" {
+            continue;
+        }
+        let stored_quote = exact_nonempty_quote(decision, "stored_attribute_quote")?;
+        let evidence_quote = exact_nonempty_quote(decision, "evidence_attribute_quote")?;
+        let stored_text = candidate["repair_slot"]["current_state_text"]
+            .as_str()
+            .unwrap_or_default();
+        let evidence_grounded = candidate["evidence_events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|event| event["text"].as_str())
+            .any(|text| text.contains(evidence_quote));
+        if stored_text.contains(stored_quote) && evidence_grounded {
+            recovered.insert(candidate_id.to_string());
+        }
+    }
+    Ok(recovered)
+}
+
+fn exact_nonempty_quote<'a>(decision: &'a Value, field: &str) -> ZResult<&'a str> {
+    decision[field]
+        .as_str()
+        .filter(|quote| !quote.trim().is_empty())
+        .ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "lifecycle repair grounded recovery decision has no non-empty {field}"
+            ))
+        })
+}
+
 fn accepted_lifecycle_repair_candidates(
     verification_request: &Value,
     verification_response: &Value,
 ) -> ZResult<HashSet<String>> {
-    let known = verification_request["candidates"]
+    accepted_repair_decisions(
+        verification_request,
+        verification_response,
+        "lifecycle repair verifier",
+    )
+}
+
+/// Reads one accept decision per supplied candidate, failing closed on anything else.
+///
+/// A candidate the answer never decided is simply never accepted, and an unknown, repeated, or
+/// non-boolean decision fails the pass instead of letting a partially understood answer through.
+pub(crate) fn confirmed_lifecycle_repair_slot_candidates(
+    confirmation_request: &Value,
+    confirmation_response: &Value,
+) -> ZResult<HashSet<String>> {
+    accepted_repair_decisions(
+        confirmation_request,
+        confirmation_response,
+        "lifecycle repair slot confirmation",
+    )
+}
+
+fn accepted_repair_decisions(
+    request: &Value,
+    response: &Value,
+    purpose: &str,
+) -> ZResult<HashSet<String>> {
+    let known = request["candidates"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|candidate| candidate["candidate_id"].as_str())
         .collect::<HashSet<_>>();
-    let decisions = verification_response["decisions"]
+    let decisions = response["decisions"]
         .as_array()
-        .ok_or_else(|| {
-            Status::invalid_argument("lifecycle repair verifier response has no decisions")
-        })?;
+        .ok_or_else(|| Status::invalid_argument(format!("{purpose} response has no decisions")))?;
     let mut seen = HashSet::new();
     let mut accepted = HashSet::new();
     for decision in decisions {
         let candidate_id = decision["candidate_id"].as_str().ok_or_else(|| {
-            Status::invalid_argument("lifecycle repair verifier decision has no candidate_id")
+            Status::invalid_argument(format!("{purpose} decision has no candidate_id"))
         })?;
         if !known.contains(candidate_id) {
             return Err(Status::invalid_argument(format!(
-                "lifecycle repair verifier returned unknown candidate {candidate_id}"
+                "{purpose} returned unknown candidate {candidate_id}"
             )));
         }
         if !seen.insert(candidate_id) {
             return Err(Status::invalid_argument(format!(
-                "lifecycle repair verifier returned duplicate candidate {candidate_id}"
+                "{purpose} returned duplicate candidate {candidate_id}"
             )));
         }
         if decision["accepted"].as_bool().ok_or_else(|| {
-            Status::invalid_argument("lifecycle repair verifier decision has no boolean accepted")
+            Status::invalid_argument(format!("{purpose} decision has no boolean accepted"))
         })? {
             accepted.insert(candidate_id.to_string());
         }

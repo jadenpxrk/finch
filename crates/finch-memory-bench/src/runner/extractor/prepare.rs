@@ -100,6 +100,18 @@ pub(crate) fn prepare_extractor(
         // after the ordinary binder so its wider catalog cannot move those trusted bindings.
         merge_lifecycle_repair_response(&mut response, repair)?;
     }
+    // Explicit destructive corrections the binder left unbound get one narrow, source-grounded
+    // pass at the existing catalog before the response becomes correction records.
+    let (correction_target_cache_hit, correction_target_latency_ms) =
+        resolve_unbound_correction_targets(
+            cache_dir,
+            Some(command),
+            case,
+            &known_slots,
+            &mut response,
+        )?;
+    cache_hit &= correction_target_cache_hit;
+    latency_ms += correction_target_latency_ms;
     Ok(Some(PreparedExtractor {
         response,
         cache_hit,

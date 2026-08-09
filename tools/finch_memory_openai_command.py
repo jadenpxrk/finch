@@ -68,6 +68,12 @@ def main() -> int:
             parsed["_lifecycle_repair_passes"] = 1
         elif request.get("phase") == "verify_lifecycle_repair":
             parsed["_lifecycle_repair_verifier_passes"] = 1
+        elif request.get("phase") == "recover_lifecycle_repair_grounding":
+            parsed["_lifecycle_repair_grounded_recovery_passes"] = 1
+        elif request.get("phase") == "confirm_lifecycle_repair_slot":
+            parsed["_lifecycle_repair_slot_confirmation_passes"] = 1
+        elif request.get("phase") == "resolve_correction_targets":
+            parsed["_correction_target_resolver_passes"] = 1
         elif request.get("phase") == "repair_dependency_rules":
             parsed["_dependency_rule_repair_passes"] = 1
         elif request.get("phase") == "verify_dependency_rule_repair":
@@ -234,6 +240,19 @@ def system_prompt(purpose: str, request: dict | None = None) -> str:
                 "Do not create facts, infer values, merge candidates, or rewrite any endpoint. "
                 "Return one binding for every supplied candidate and only JSON matching the schema."
             )
+        if request.get("phase") == "resolve_correction_targets":
+            return (
+                "Identify which stored memory slot an explicit destructive correction changes. "
+                "Use only the supplied correction, its own evidence events, and its own slot candidates. "
+                "Source wording and stored slot names often differ; match meaning across languages and naming variants "
+                "using the supplied canonical entity, evidence-backed aliases, and current temporal state. "
+                "Choose a slot only when the correction removes, replaces, restores, or invalidates the state that slot holds. "
+                "Reject a slot that merely shares a subject, organization, topic, or a related but different attribute. "
+                "Copy an exact opaque slot_id from that same candidate's slot_candidates; never use another candidate's slot. "
+                "Return null when no supplied slot is the correction's target or when more than one could be. "
+                "Do not create slots or facts, infer values, or rewrite the correction, its operation, its value, or its evidence. "
+                "Return one resolution for every supplied candidate and only JSON matching the schema."
+            )
         if request.get("phase") == "repair_lifecycle_state":
             return (
                 "Recover missed state changes from the supplied events only. "
@@ -255,6 +274,43 @@ def system_prompt(purpose: str, request: dict | None = None) -> str:
                 "Reject candidates that change the state mode, such as planned versus actual, membership versus feature, or component versus provider. "
                 "Do not infer, translate values, use world knowledge, or repair the candidate. "
                 "Evaluate every candidate independently across languages and scripts. "
+                "Return one decision for every supplied candidate and only JSON matching the schema."
+            )
+        if request.get("phase") == "recover_lifecycle_repair_grounding":
+            return (
+                "Reconsider lifecycle candidates rejected by an earlier verifier using exact source grounding. "
+                "For each candidate, classify the relationship between the changed evidence attribute and the attribute "
+                "described by repair_slot.current_state_text as same_attribute, cause_or_input, or unrelated_or_ambiguous. "
+                "For same_attribute, copy one exact non-empty excerpt from current_state_text that identifies the stored attribute "
+                "and one exact non-empty excerpt from an evidence event that identifies the changed attribute. "
+                "Treat the full current_state_text and full evidence event text as authoritative; candidate record subject and predicate fields "
+                "may be grammatical fragments and must not override what those source sentences state. "
+                "A direct replacement, removal, restoration, or resolution of the stored state qualifies even when the two texts use "
+                "different languages, a broader category versus a specific member, or different surface names. "
+                "Each excerpt must name the attribute itself, not merely its value, cause, input, component, provider, or surrounding context. "
+                "If the stored text says attribute P has value A because of or through Q, evidence that only changes Q does not change P "
+                "unless the visible evidence explicitly states that P also changed. "
+                "The excerpts may use different languages or scripts but must each be copied verbatim from their own supplied text. "
+                "Reject related but different attributes, shared subjects or topics, and generic change statements that do not name the stored attribute. "
+                "Use cause_or_input when evidence changes a provider, component, cause, or input mentioned by the stored state "
+                "without explicitly changing the stored attribute itself. Use unrelated_or_ambiguous otherwise. "
+                "Do not infer values, translate text, use world knowledge, or repair a candidate. "
+                "Return one decision for every supplied candidate and only JSON matching the schema."
+            )
+        if request.get("phase") == "confirm_lifecycle_repair_slot":
+            return (
+                "Confirm whether the supplied evidence changes the exact stored memory slot each candidate was bound to. "
+                "Reason from the stored slot outward: read its subject, attribute, current_state_text, and current_value first, "
+                "then ask whether that candidate's evidence states a new value, removal, restoration, or replacement for that same stored attribute or relation. "
+                "When current_state_text and current_value clearly describe an attribute but the canonical subject or attribute label is indirect, awkward, or names the prior value, the state text and value are the authoritative slot description for this decision. "
+                "Do not reject solely because the evidence subject differs from the canonical subject label or because its wording does not literally match the predicate. "
+                "If the stored state text says that attribute P currently has value A and the evidence explicitly changes attribute P to B, that is a change to the same slot. "
+                "Accept only when the evidence changes that same semantic attribute or relation. "
+                "Reject when the evidence changes a different attribute, relation, or state mode of the same subject. "
+                "Reject when the evidence and the slot merely share an entity, organization, topic, or domain. "
+                "Reject when the evidence carries a change signal but never states which stored attribute changed. "
+                "Do not infer, translate values, use world knowledge, or repair the candidate. "
+                "Judge each candidate only against its own repair slot and its own evidence, independently across languages and scripts. "
                 "Return one decision for every supplied candidate and only JSON matching the schema."
             )
         if request.get("phase") == "repair_dependency_rules":
@@ -406,6 +462,20 @@ def user_prompt(purpose: str, request: dict) -> str:
                     ),
                 ]
             )
+        if request.get("phase") == "resolve_correction_targets":
+            return "\n\n".join(
+                [
+                    "Unresolved correction candidates:\n"
+                    + json.dumps(request.get("candidates", []), ensure_ascii=False),
+                    (
+                        "For each candidate_id, set slot_id to the exact slot_id from that candidate's own "
+                        "slot_candidates whose stored state the correction changes, judged only from that "
+                        "candidate's evidence_events and the supplied slot surfaces, aliases, and temporal state. "
+                        "Use null when no supplied slot is that stored state or when more than one could be. "
+                        "Never copy a slot_id from another candidate, invent an id, or change any correction field."
+                    ),
+                ]
+            )
         if request.get("phase") == "repair_lifecycle_state":
             return "\n\n".join(
                 [
@@ -428,6 +498,41 @@ def user_prompt(purpose: str, request: dict) -> str:
                         "For each candidate_id, set accepted=true only when its evidence_events explicitly "
                         "change the exact repair_slot attribute represented by the proposed record. "
                         "A shared subject or related topic is insufficient."
+                    ),
+                ]
+            )
+        if request.get("phase") == "recover_lifecycle_repair_grounding":
+            return "\n\n".join(
+                [
+                    "Rejected bound lifecycle candidates:\n"
+                    + json.dumps(request.get("candidates", []), ensure_ascii=False),
+                    (
+                        "For each candidate_id, set relationship=same_attribute only if evidence_events explicitly change the same "
+                        "attribute or relation described by repair_slot.current_state_text. For that relationship, copy "
+                        "stored_attribute_quote exactly from current_state_text and evidence_attribute_quote exactly "
+                        "from one evidence event text. Both excerpts must name that attribute itself; a cause, input, "
+                        "component, provider, value, or shared context is not the stored attribute. Use cause_or_input "
+                        "for that dependency-only relationship and unrelated_or_ambiguous otherwise. For either non-match, "
+                        "return empty strings for both quote fields. Use the full stored-state and evidence sentences "
+                        "rather than malformed or fragmentary candidate record labels when deciding."
+                    ),
+                ]
+            )
+        if request.get("phase") == "confirm_lifecycle_repair_slot":
+            return "\n\n".join(
+                [
+                    "Bound repair slot candidates:\n"
+                    + json.dumps(request.get("candidates", []), ensure_ascii=False),
+                    (
+                        "For each candidate_id, start from that candidate's own repair_slot subject, "
+                        "predicate, current_state_text, and current_value. Use the current state text "
+                        "and value as the authoritative slot description when the canonical labels are "
+                        "indirect, conflict with the state text, or name the prior value. Do not reject "
+                        "solely because the evidence subject or wording differs from those labels. Then "
+                        "set accepted=true only when that "
+                        "candidate's evidence_events explicitly change, remove, restore, or replace the "
+                        "same stored attribute or relation that slot holds. "
+                        "A generic change signal, a shared entity, or a related but different attribute is insufficient."
                     ),
                 ]
             )
@@ -611,10 +716,16 @@ def schema_for(purpose: str, request: dict | None = None) -> dict:
             return slot_binder_schema()
         if (request or {}).get("phase") == "extract_identity_records":
             return identity_extractor_schema()
+        if (request or {}).get("phase") == "resolve_correction_targets":
+            return correction_target_resolver_schema()
         if (request or {}).get("phase") == "repair_lifecycle_state":
             return lifecycle_repair_schema()
         if (request or {}).get("phase") == "verify_lifecycle_repair":
-            return lifecycle_repair_verifier_schema()
+            return repair_decision_schema()
+        if (request or {}).get("phase") == "recover_lifecycle_repair_grounding":
+            return lifecycle_repair_grounded_recovery_schema()
+        if (request or {}).get("phase") == "confirm_lifecycle_repair_slot":
+            return lifecycle_repair_slot_confirmation_schema()
         if (request or {}).get("phase") == "repair_dependency_rules":
             return dependency_rule_repair_schema()
         if (request or {}).get("phase") == "verify_dependency_rule_repair":
@@ -683,6 +794,29 @@ def slot_binder_schema() -> dict:
             }
         },
         "required": ["bindings"],
+    }
+
+
+def correction_target_resolver_schema() -> dict:
+    """Candidate id plus one opaque slot id or null; Rust enforces catalog membership."""
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "resolutions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "candidate_id": {"type": "string"},
+                        "slot_id": {"type": ["string", "null"]},
+                    },
+                    "required": ["candidate_id", "slot_id"],
+                },
+            }
+        },
+        "required": ["resolutions"],
     }
 
 
@@ -950,7 +1084,8 @@ def lifecycle_repair_schema() -> dict:
     }
 
 
-def lifecycle_repair_verifier_schema() -> dict:
+def repair_decision_schema() -> dict:
+    """One accept decision per supplied candidate, nothing else."""
     return {
         "type": "object",
         "additionalProperties": False,
@@ -965,6 +1100,48 @@ def lifecycle_repair_verifier_schema() -> dict:
                         "accepted": {"type": "boolean"},
                     },
                     "required": ["candidate_id", "accepted"],
+                },
+            }
+        },
+        "required": ["decisions"],
+    }
+
+
+def lifecycle_repair_slot_confirmation_schema() -> dict:
+    """Slot-centered lifecycle decision; each request carries one candidate."""
+    return repair_decision_schema()
+
+
+def lifecycle_repair_grounded_recovery_schema() -> dict:
+    """A decision plus exact stored-state and evidence excerpts for accepted recovery."""
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "decisions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "candidate_id": {"type": "string"},
+                        "relationship": {
+                            "type": "string",
+                            "enum": [
+                                "same_attribute",
+                                "cause_or_input",
+                                "unrelated_or_ambiguous",
+                            ],
+                        },
+                        "stored_attribute_quote": {"type": "string"},
+                        "evidence_attribute_quote": {"type": "string"},
+                    },
+                    "required": [
+                        "candidate_id",
+                        "relationship",
+                        "stored_attribute_quote",
+                        "evidence_attribute_quote",
+                    ],
                 },
             }
         },
@@ -1034,7 +1211,7 @@ def dependency_rule_repair_schema() -> dict:
 
 
 def dependency_rule_repair_verifier_schema() -> dict:
-    return lifecycle_repair_verifier_schema()
+    return repair_decision_schema()
 
 
 def identity_extractor_schema() -> dict:

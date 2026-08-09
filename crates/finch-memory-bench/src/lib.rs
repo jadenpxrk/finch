@@ -27,12 +27,18 @@ const LIFECYCLE_REPAIR_BINDER_PROMPT_VERSION: &str =
     "lifecycle-repair-slot-binder-v1-repairable-trigger-slots";
 const LIFECYCLE_REPAIR_VERIFIER_PROMPT_VERSION: &str =
     "lifecycle-repair-verifier-v3-bound-slot-grounding";
+const LIFECYCLE_REPAIR_GROUNDED_RECOVERY_PROMPT_VERSION: &str =
+    "lifecycle-repair-grounded-recovery-v4-typed-relation";
+const LIFECYCLE_REPAIR_SLOT_CONFIRMER_PROMPT_VERSION: &str =
+    "lifecycle-repair-slot-confirmer-v3-state-text-authority";
 const DEPENDENCY_RULE_REPAIR_PROMPT_VERSION: &str =
     "dependency-rule-repair-v1-rule-uncovered-evidence";
 const DEPENDENCY_RULE_REPAIR_VERIFIER_PROMPT_VERSION: &str =
     "dependency-rule-repair-verifier-v1-explicit-grounding";
 const IDENTITY_EXTRACTOR_PROMPT_VERSION: &str = "identity-extractor-v1-evidence-aliases";
 const SLOT_BINDER_PROMPT_VERSION: &str = "slot-binder-v2-identity-context";
+const CORRECTION_TARGET_RESOLVER_PROMPT_VERSION: &str =
+    "correction-target-resolver-v1-unbound-destructive-corrections";
 const STATE_SELECTOR_PROMPT_VERSION: &str = "state-selector-v4-output-role";
 const MAX_RULE_MATERIALIZATION_HOPS: usize = 3;
 const MAX_EXTRACTOR_EVENTS_PER_BATCH: usize = 32;

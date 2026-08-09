@@ -1,6 +1,6 @@
 use super::*;
 
-fn has_state_bearing_source(case: &BenchCase, source_event_ids: &[String]) -> bool {
+pub(crate) fn has_state_bearing_source(case: &BenchCase, source_event_ids: &[String]) -> bool {
     matches!(
         finch_memory::shared_state_evidence_role(
             case.events
