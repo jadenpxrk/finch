@@ -3961,12 +3961,113 @@ fn dependency_rule_repair_only_reviews_rule_uncovered_grounded_endpoints() {
     assert!(dependency_rule_repair_request(&store, &case, &covered)
         .unwrap()
         .is_none());
-    let disabled = lifecycle_repair_config(&root, None, false, Some("exit 9".to_string()));
+    let disabled = lifecycle_repair_config(&root, None, false, None);
     assert!(
         prepare_dependency_rule_repair(&store, &case, &disabled, &primary)
             .unwrap()
-            .is_none()
+            .is_none(),
+        "neither the repair flag nor a repair command is configured"
     );
+    assert!(
+        !disabled.extractor_cache_dir.as_ref().unwrap().exists(),
+        "the disabled gate reached no cache and no command"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn dependency_rule_repair_runs_with_only_a_repair_command_configured() {
+    let root = temp_dir("dependency_rule_repair_command_only");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let script = root.join("repair.py");
+    fs::write(
+        &script,
+        r#"import json
+import sys
+
+request = json.load(sys.stdin)
+phase = request.get("phase")
+if phase == "repair_dependency_rules":
+    response = {"rules":[
+        {
+            "id":"regla_configuracion","trigger_claim_id":"region","trigger_slot_id":None,
+            "trigger_subject":"배포","trigger_predicate":"지역",
+            "target_claim_id":"configuracion","target_slot_id":None,
+            "target_subject":"도구","target_predicate":"설정","target_match":"exact_slot",
+            "activation":"on_change","action":"mark_unsupported","value_template":None,"value":None,
+            "source_event_ids":["evento_dependencia"],"valid_from_ms":10,"confidence":1.0
+        },
+        {
+            "id":"regla_sin_destino","trigger_claim_id":"region","trigger_slot_id":None,
+            "trigger_subject":"배포","trigger_predicate":"지역",
+            "target_claim_id":None,"target_slot_id":None,
+            "target_subject":"도구","target_predicate":"otro","target_match":"exact_slot",
+            "activation":"on_change","action":"mark_unsupported","value_template":None,"value":None,
+            "source_event_ids":["evento_dependencia"],"valid_from_ms":10,"confidence":1.0
+        }
+    ]}
+elif phase == "verify_dependency_rule_repair":
+    response = {"decisions":[{"candidate_id":c["candidate_id"],"accepted":True} for c in request["candidates"]]}
+else:
+    raise SystemExit(9)
+json.dump(response, sys.stdout, ensure_ascii=False)
+"#,
+    )
+    .unwrap();
+    let case = lifecycle_repair_case(
+        0,
+        20,
+        vec![lifecycle_repair_event(
+            "evento_dependencia",
+            "user",
+            "배포 지역이 바뀌면 도구 설정을 다시 확인해야 합니다.",
+            10,
+        )],
+    );
+    let primary = json!({
+        "claims": [
+            {"id":"region","subject":"배포","predicate":"지역","object_value":"동부","activation":"active","source_event_ids":["evento_dependencia"]},
+            {"id":"configuracion","subject":"도구","predicate":"설정","object_value":"안정","activation":"active","source_event_ids":["evento_dependencia"]}
+        ],
+        "rules": [],
+        "corrections": []
+    });
+    let command_only = lifecycle_repair_config(
+        &root,
+        None,
+        false,
+        Some(format!("python3 {}", script.display())),
+    );
+    assert!(
+        !command_only.lifecycle_repair,
+        "the repair command alone must enable the phase"
+    );
+
+    let repair = prepare_dependency_rule_repair(&store, &case, &command_only, &primary)
+        .unwrap()
+        .expect("a configured repair command enables dependency rule repair");
+
+    let rules = repair.response["rules"].as_array().unwrap();
+    assert_eq!(
+        rules.len(),
+        1,
+        "only the grounded rule survives verification"
+    );
+    assert_eq!(rules[0]["id"], "regla_configuracion");
+    assert_eq!(rules[0]["trigger_claim_id"], "region");
+    assert_eq!(rules[0]["target_claim_id"], "configuracion");
+    assert_eq!(rules[0]["target_match"], "exact_slot");
+    assert!(!repair.cache_hit);
+
+    let mut merged = primary.clone();
+    assert_eq!(
+        merge_dependency_rule_repair_response(&mut merged, &repair).unwrap(),
+        1
+    );
+    assert!(merged["rules"][0]["id"]
+        .as_str()
+        .unwrap()
+        .starts_with("dependency_repair_"));
     let _ = fs::remove_dir_all(root);
 }
 

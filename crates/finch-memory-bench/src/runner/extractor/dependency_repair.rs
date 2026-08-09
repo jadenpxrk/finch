@@ -14,13 +14,16 @@ pub(crate) struct PreparedDependencyRuleRepair {
 
 /// Recovers explicit dependency rules that the joint extractor omitted while preserving its
 /// claims, corrections, and existing rules unchanged.
+///
+/// The phase shares the enablement contract of lifecycle state repair: either the repair flag or a
+/// repair command turns it on, so a run configured with a command alone still repairs rules.
 pub(crate) fn prepare_dependency_rule_repair(
     store: &MemoryStore,
     case: &BenchCase,
     config: &BenchmarkRunConfig,
     primary_response: &Value,
 ) -> ZResult<Option<PreparedDependencyRuleRepair>> {
-    if !config.lifecycle_repair || !lifecycle_repair_is_configured(config) {
+    if !lifecycle_repair_is_configured(config) {
         return Ok(None);
     }
     let cache_dir = config.extractor_cache_dir.as_ref().ok_or_else(|| {
