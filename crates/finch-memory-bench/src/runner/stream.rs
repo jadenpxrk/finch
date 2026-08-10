@@ -272,6 +272,7 @@ pub(crate) fn select_state_slots(
     store: &MemoryStore,
     case: &BenchCase,
     config: &BenchmarkRunConfig,
+    candidate_slot_ids: &[MemoryId],
 ) -> ZResult<Vec<StateReadSelection>> {
     let Some(command) = config.state_selector_command.as_deref() else {
         return Ok(Vec::new());
@@ -334,6 +335,7 @@ pub(crate) fn select_state_slots(
             }
         }
     }
+    retain_state_selector_candidate_neighborhood(&mut slots, candidate_slot_ids);
     if slots.is_empty() {
         return Ok(Vec::new());
     }
@@ -376,6 +378,41 @@ pub(crate) fn select_state_slots(
         })
         .take(8)
         .collect())
+}
+
+pub(crate) fn retain_state_selector_candidate_neighborhood(
+    slots: &mut BTreeMap<String, Value>,
+    candidate_slot_ids: &[MemoryId],
+) {
+    if candidate_slot_ids.is_empty() {
+        return;
+    }
+    let seeds = candidate_slot_ids
+        .iter()
+        .filter(|slot_id| slots.contains_key(slot_id.as_str()))
+        .cloned()
+        .collect::<HashSet<_>>();
+    if seeds.is_empty() {
+        return;
+    }
+
+    let mut keep = seeds.clone();
+    for slot_id in seeds {
+        let Some(slot) = slots.get(&slot_id) else {
+            continue;
+        };
+        for field in ["dependency_trigger_slot_ids", "dependency_target_slot_ids"] {
+            keep.extend(
+                slot.get(field)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string),
+            );
+        }
+    }
+    slots.retain(|slot_id, _| keep.contains(slot_id));
 }
 
 fn push_unique_json_string(value: &mut Value, field: &str, item: &str) {
@@ -443,24 +480,29 @@ fn run_bench_case_query_output(
     let gold_span_ids = gold_span_ids_for_case(case, &ingest);
     let query_embedding = embeddings.embed(&case.question)?;
     let at_ms = case.question_time_ms;
-    let vector_state_selections = if packs_claims(config) {
-        store
-            .query_claim_slot_ids(
-                &scope_for_case(case),
-                query_embedding.clone(),
-                config.k,
-                at_ms,
-            )?
-            .into_iter()
-            .map(|slot_id| StateReadSelection {
-                slot_id,
-                view: StateReadView::Current,
-                role: StateReadRole::Supporting,
-            })
-            .collect::<Vec<_>>()
+    let ranked_state_slot_ids = if packs_claims(config) {
+        store.query_claim_slot_ids(
+            &scope_for_case(case),
+            query_embedding.clone(),
+            config
+                .k
+                .saturating_mul(STATE_SELECTOR_CANDIDATE_MULTIPLIER)
+                .max(config.k),
+            at_ms,
+        )?
     } else {
         Vec::new()
     };
+    let vector_state_selections = ranked_state_slot_ids
+        .iter()
+        .take(config.k)
+        .cloned()
+        .map(|slot_id| StateReadSelection {
+            slot_id,
+            view: StateReadView::Current,
+            role: StateReadRole::Supporting,
+        })
+        .collect::<Vec<_>>();
     let vector_started = Instant::now();
     let vector_hits = store.query_spans(
         &scope_for_case(case),
@@ -507,7 +549,7 @@ fn run_bench_case_query_output(
         None
     };
     let structured_state_selections = if packs_claims(config) {
-        select_state_slots(store, case, config)?
+        select_state_slots(store, case, config, &ranked_state_slot_ids)?
     } else {
         Vec::new()
     };

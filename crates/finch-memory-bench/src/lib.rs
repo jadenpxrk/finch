@@ -4,9 +4,9 @@ use finch_memory::{
     AnswerSupportContract, BaselineDelta, CanonicalSlotBindingContext, CanonicalSlotRecord,
     ChunkOptions, ClaimKind, ClaimPolarity, CompiledMemoryContext, ContextOptions,
     CorrectionAuthority, CorrectionInput, CorrectionOperation, CorrectionTargetMatch, EntityInput,
-    EpisodeInput, ManualClaimInput, MemoryScope, MemoryStatus, MemoryStore, RetrievalMetrics,
-    RuleAction, SourceKind, SpanSearchHit, StateMutationBatch, StateReadRole, StateReadSelection,
-    StateReadView, Visibility,
+    EpisodeInput, ManualClaimInput, MemoryId, MemoryScope, MemoryStatus, MemoryStore,
+    RetrievalMetrics, RuleAction, SourceKind, SpanSearchHit, StateMutationBatch, StateReadRole,
+    StateReadSelection, StateReadView, Visibility,
 };
 use finch_types::{CollectionOptions, Status, ZResult};
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,7 @@ const SLOT_BINDER_PROMPT_VERSION: &str = "slot-binder-v2-identity-context";
 const CORRECTION_TARGET_RESOLVER_PROMPT_VERSION: &str =
     "correction-target-resolver-v1-unbound-destructive-corrections";
 const STATE_SELECTOR_PROMPT_VERSION: &str = "state-selector-v4-output-role";
+const STATE_SELECTOR_CANDIDATE_MULTIPLIER: usize = 8;
 const MAX_RULE_MATERIALIZATION_HOPS: usize = 3;
 const MAX_EXTRACTOR_EVENTS_PER_BATCH: usize = 32;
 

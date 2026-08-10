@@ -538,7 +538,7 @@ fn every_behavior_request_family_hides_hidden_scoring_fields() {
     assert_request_hides_scoring_fields("reranker", &rerank);
 
     // The state selector request is captured from the real command boundary, not rebuilt.
-    let selected = select_state_slots(&store, &case, &config).unwrap();
+    let selected = select_state_slots(&store, &case, &config, &[]).unwrap();
     assert!(selected.is_empty(), "the stub selector selects nothing");
     let captured: Value =
         serde_json::from_str(&fs::read_to_string(&capture).unwrap()).expect("captured request");

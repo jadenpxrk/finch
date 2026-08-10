@@ -1744,7 +1744,7 @@ fn state_selector_uses_only_question_and_scoped_slot_catalog() {
         limit: None,
     };
 
-    let selected = select_state_slots(&store, &case, &config).unwrap();
+    let selected = select_state_slots(&store, &case, &config, &[]).unwrap();
     assert_eq!(selected.len(), 1);
     assert!(selected[0].slot_id.starts_with("slot_"));
     assert_eq!(selected[0].view, StateReadView::Timeline);
@@ -1779,6 +1779,48 @@ fn structured_state_targets_preserve_their_view_and_vector_coverage() {
 
     assert_eq!(targets, vec![target]);
     assert_eq!(coverage_slots, vec![coverage]);
+}
+
+#[test]
+fn state_selector_candidates_keep_direct_dependency_neighbors() {
+    let slot = |trigger_ids: &[&str], target_ids: &[&str]| {
+        json!({
+            "dependency_trigger_slot_ids": trigger_ids,
+            "dependency_target_slot_ids": target_ids,
+        })
+    };
+    let mut slots = BTreeMap::from([
+        (
+            "slot_창고".to_string(),
+            slot(&["slot_región"], &["slot_facturation"]),
+        ),
+        ("slot_región".to_string(), slot(&[], &[])),
+        ("slot_facturation".to_string(), slot(&[], &[])),
+        ("slot_sin_relación".to_string(), slot(&[], &[])),
+    ]);
+
+    retain_state_selector_candidate_neighborhood(&mut slots, &["slot_창고".to_string()]);
+
+    assert_eq!(
+        slots.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            "slot_facturation".to_string(),
+            "slot_región".to_string(),
+            "slot_창고".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn state_selector_unknown_candidates_preserve_the_full_fallback_catalog() {
+    let mut slots = BTreeMap::from([
+        ("slot_設定".to_string(), json!({})),
+        ("slot_estado".to_string(), json!({})),
+    ]);
+
+    retain_state_selector_candidate_neighborhood(&mut slots, &["slot_desconocido".to_string()]);
+
+    assert_eq!(slots.len(), 2);
 }
 
 #[test]

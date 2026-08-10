@@ -12,7 +12,8 @@ use crate::runner::{
     local_task_type, merge_dependency_rule_repair_response, merge_lifecycle_repair_response,
     normalize_extractor_local_rule_slots, partition_state_selections,
     prepare_dependency_rule_repair, prepare_extractor, repairable_trigger_slots, rerank_request,
-    retain_durable_rule_bindings, run_bench_case_output, select_state_slots, slot_binding_request,
+    retain_durable_rule_bindings, retain_state_selector_candidate_neighborhood,
+    run_bench_case_output, select_state_slots, slot_binding_request,
     uncovered_same_subject_slot_ids, validate_write_policy, PreparedDependencyRuleRepair,
     PreparedExtractor, PreparedLifecycleRepair,
 };
