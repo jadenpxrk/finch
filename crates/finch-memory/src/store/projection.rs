@@ -911,6 +911,13 @@ impl MemoryStore {
             )?;
             let mut rule_outcomes = completion.outcomes;
             for persisted in persisted_rule_outcomes {
+                if persisted
+                    .resolved_claim_id
+                    .as_ref()
+                    .is_some_and(|claim_id| completion.suppressed_claim_ids.contains(claim_id))
+                {
+                    continue;
+                }
                 if let Some(outcome) = rule_outcomes.iter_mut().find(|outcome| {
                     outcome.rule_id == persisted.rule_id
                         && outcome.target_slot_id == persisted.target_slot_id

@@ -746,6 +746,7 @@ impl MemoryStore {
         let mut visited = HashSet::new();
 
         let mut generated_claims = changed_claims.to_vec();
+        let materialization_known_ids = HashSet::new();
 
         while let Some((trigger, hop, path, parent_trace_ids)) = queue.pop_front() {
             if hop >= max_hops {
@@ -819,9 +820,13 @@ impl MemoryStore {
                     if !activated || !trigger_supports_value {
                         continue;
                     }
-                    if let Some(mut record) =
-                        materialize_rule_application(&trigger, rule, false, &known_ids)?
-                    {
+                    if let Some(mut record) = materialize_rule_application(
+                        &trigger,
+                        rule,
+                        false,
+                        &materialization_known_ids,
+                    )? {
+                        derived_target = true;
                         merge_prior_trigger_evidence(&mut record, prior_trigger.as_ref());
                         if known_ids.insert(record.id.clone()) {
                             let trace_id = dependency_trace_id(&rule.id, &trigger.id, &record.id);
@@ -849,7 +854,6 @@ impl MemoryStore {
                                 hop: hop + 1,
                                 parent_trace_ids: parent_trace_ids.clone(),
                             });
-                            derived_target = true;
                         }
                     }
                 }
@@ -1467,6 +1471,30 @@ impl MemoryStore {
                 progressed = true;
             }
 
+            let redundant_unsupported_claim_ids =
+                redundant_same_transition_unsupported_claim_ids(rules, &applications);
+            if !redundant_unsupported_claim_ids.is_empty() {
+                suppressed_claim_ids.extend(redundant_unsupported_claim_ids.iter().cloned());
+                applications.retain(|application| {
+                    !redundant_unsupported_claim_ids.contains(&application.claim.id)
+                });
+                claims.retain(|claim| !redundant_unsupported_claim_ids.contains(&claim.id));
+                for claim_id in &redundant_unsupported_claim_ids {
+                    known_ids.remove(claim_id);
+                }
+                for outcome in outcomes.values_mut() {
+                    if matches!(outcome.status, RuleResolutionStatus::AppliedUnsupported)
+                        && outcome.resolved_claim_id.as_ref().is_some_and(|claim_id| {
+                            redundant_unsupported_claim_ids.contains(claim_id)
+                        })
+                    {
+                        outcome.status = RuleResolutionStatus::NotApplicable;
+                        outcome.resolved_claim_id = None;
+                    }
+                }
+                claims = resolve_current_claims(claims, usize::MAX);
+            }
+
             let derived_target_slot_ids = outcomes
                 .values()
                 .filter(|outcome| matches!(outcome.status, RuleResolutionStatus::AppliedDerived))
@@ -1632,6 +1660,50 @@ impl MemoryStore {
             outcomes,
         })
     }
+}
+
+fn redundant_same_transition_unsupported_claim_ids(
+    rules: &[RuleRecord],
+    applications: &[ResolvedRuleApplication],
+) -> HashSet<MemoryId> {
+    let rules_by_id = rules
+        .iter()
+        .map(|rule| (rule.id.as_str(), rule))
+        .collect::<HashMap<_, _>>();
+    let derived_transitions = applications
+        .iter()
+        .filter_map(|application| {
+            let rule = rules_by_id.get(application.rule_id.as_str())?;
+            (matches!(rule.action, RuleAction::DeriveValue)
+                && matches!(application.claim.status, MemoryStatus::Active)
+                && matches!(application.claim.polarity, ClaimPolarity::Affirmative)
+                && application.claim.object_value.is_some())
+            .then(|| {
+                (
+                    rule.trigger_slot_id.clone(),
+                    application.claim.slot_id.clone(),
+                    application.trigger_claim_id.clone(),
+                )
+            })
+        })
+        .collect::<HashSet<_>>();
+
+    applications
+        .iter()
+        .filter_map(|application| {
+            let rule = rules_by_id.get(application.rule_id.as_str())?;
+            if !matches!(rule.action, RuleAction::MarkUnsupported) {
+                return None;
+            }
+            derived_transitions
+                .contains(&(
+                    rule.trigger_slot_id.clone(),
+                    application.claim.slot_id.clone(),
+                    application.trigger_claim_id.clone(),
+                ))
+                .then(|| application.claim.id.clone())
+        })
+        .collect()
 }
 
 fn claim_effective_from_ms(claim: &ClaimRecord) -> i64 {

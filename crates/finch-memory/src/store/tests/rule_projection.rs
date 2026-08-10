@@ -2159,3 +2159,431 @@ fn read_time_subject_wide_invalidation_keeps_distinct_concrete_targets() {
 
     let _ = std::fs::remove_dir_all(&store.path);
 }
+
+fn exact_dependency_rule(
+    id: &str,
+    trigger_subject: &str,
+    trigger_predicate: &str,
+    target_subject: &str,
+    target_predicate: &str,
+    action: RuleAction,
+    value: Option<&str>,
+) -> RuleInput {
+    RuleInput {
+        id: Some(id.to_string()),
+        scope: scope(),
+        status: MemoryStatus::Active,
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        trigger_subject_key: trigger_subject.to_string(),
+        trigger_predicate_key: trigger_predicate.to_string(),
+        target_subject_key: target_subject.to_string(),
+        target_predicate_key: target_predicate.to_string(),
+        trigger_slot_id: None,
+        target_slot_id: None,
+        trigger_subject: Some(trigger_subject.to_string()),
+        trigger_predicate: Some(trigger_predicate.to_string()),
+        target_subject: Some(target_subject.to_string()),
+        target_predicate: Some(target_predicate.to_string()),
+        target_match: RuleTargetMatch::ExactSlot,
+        activation: if matches!(&action, RuleAction::MarkUnsupported) {
+            RuleActivation::OnChange
+        } else {
+            RuleActivation::ContinuousProjection
+        },
+        action,
+        value_template: None,
+        value: value.map(str::to_string),
+        source_span_ids: vec![format!("span_{id}")],
+        source_episode_ids: vec![format!("episode_{id}")],
+        valid_from_ms: Some(0),
+        valid_to_ms: None,
+        confidence: Some(1.0),
+    }
+}
+
+#[test]
+fn answer_ready_projection_prefers_a_concrete_derivation_over_same_transition_invalidation() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("same_transition_derivation_precedence");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+
+    for claim in [
+        make_claim(
+            &scope,
+            "claim_relationship_before",
+            "利用者",
+            "関係状態",
+            Some("以前"),
+            5,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        ),
+        make_claim(
+            &scope,
+            "claim_travel_before",
+            "利用者",
+            "旅行計画",
+            Some("古い計画"),
+            10,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        ),
+    ] {
+        store.append_claim(&claim, None).unwrap();
+    }
+    store
+        .add_rule(exact_dependency_rule(
+            "rule_relationship_derives_travel",
+            "利用者",
+            "関係状態",
+            "利用者",
+            "旅行計画",
+            RuleAction::DeriveValue,
+            Some("旅行なし"),
+        ))
+        .unwrap();
+    store
+        .add_rule(exact_dependency_rule(
+            "rule_relationship_invalidates_travel",
+            "利用者",
+            "関係状態",
+            "利用者",
+            "旅行計画",
+            RuleAction::MarkUnsupported,
+            None,
+        ))
+        .unwrap();
+    store
+        .append_claim(
+            &make_claim(
+                &scope,
+                "claim_relationship_after",
+                "利用者",
+                "関係状態",
+                Some("現在"),
+                20,
+                ClaimKind::Fact,
+                ClaimPolarity::Affirmative,
+            ),
+            None,
+        )
+        .unwrap();
+
+    let target_slot_id = store
+        .scan_slots(&scope, usize::MAX, Some(20))
+        .unwrap()
+        .into_iter()
+        .find(|slot| slot.predicate.as_deref() == Some("旅行計画"))
+        .unwrap()
+        .slot_key;
+    let projection = store
+        .project_answer_ready_state_for_slots(
+            "same-transition-derivation",
+            &scope,
+            "利用者の旅行計画",
+            &[],
+            &[target_slot_id],
+            20,
+            0,
+            Some(20),
+        )
+        .unwrap();
+
+    assert_eq!(projection.support.state, AnswerSupportState::Supported);
+    assert!(projection.claims.iter().any(|claim| {
+        claim.predicate.as_deref() == Some("旅行計画")
+            && claim.object_value.as_deref() == Some("旅行なし")
+            && matches!(claim.polarity, ClaimPolarity::Affirmative)
+    }));
+    assert!(!projection.claims.iter().any(|claim| {
+        claim.predicate.as_deref() == Some("旅行計画")
+            && matches!(claim.polarity, ClaimPolarity::Uncertain)
+    }));
+    assert!(projection.rule_outcomes.iter().any(|outcome| {
+        outcome.rule_id == "rule_relationship_derives_travel"
+            && matches!(outcome.status, RuleResolutionStatus::AppliedDerived)
+    }));
+    assert!(projection.rule_outcomes.iter().any(|outcome| {
+        outcome.rule_id == "rule_relationship_invalidates_travel"
+            && matches!(outcome.status, RuleResolutionStatus::NotApplicable)
+    }));
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn write_time_resolution_does_not_invalidate_an_already_known_derivation() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("known_derivation_precedence");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let previous_trigger = make_claim(
+        &scope,
+        "claim_assignment_previous",
+        "equipo",
+        "asignación",
+        Some("anterior"),
+        5,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    let stale_target = make_claim(
+        &scope,
+        "claim_contact_stale",
+        "equipo",
+        "contacto",
+        Some("valor anterior"),
+        10,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    let current_trigger = make_claim(
+        &scope,
+        "claim_assignment_current",
+        "equipo",
+        "asignación",
+        Some("actual"),
+        20,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    for claim in [&previous_trigger, &stale_target, &current_trigger] {
+        store.append_claim(claim, None).unwrap();
+    }
+    let derive = store
+        .build_rule_record(exact_dependency_rule(
+            "rule_assignment_derives_contact",
+            "equipo",
+            "asignación",
+            "equipo",
+            "contacto",
+            RuleAction::DeriveValue,
+            Some("nuevo contacto"),
+        ))
+        .unwrap();
+    let invalidate = store
+        .build_rule_record(exact_dependency_rule(
+            "rule_assignment_invalidates_contact",
+            "equipo",
+            "asignación",
+            "equipo",
+            "contacto",
+            RuleAction::MarkUnsupported,
+            None,
+        ))
+        .unwrap();
+    insert_many(
+        &store.rules,
+        vec![rule_doc(&derive).unwrap(), rule_doc(&invalidate).unwrap()],
+    )
+    .unwrap();
+    let known_derived =
+        materialize_rule_application(&current_trigger, &derive, false, &HashSet::new())
+            .unwrap()
+            .unwrap();
+    let existing_ids = HashSet::from([
+        previous_trigger.id.clone(),
+        stale_target.id.clone(),
+        current_trigger.id.clone(),
+        known_derived.id,
+    ]);
+
+    let applications = store
+        .resolve_rules_for_changed_claims("known-derivation", &[current_trigger], &existing_ids, 3)
+        .unwrap();
+
+    assert!(applications.is_empty());
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn dependency_completion_keeps_invalidation_from_a_different_trigger() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("different_transition_invalidation");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let claims = vec![
+        make_claim(
+            &scope,
+            "claim_owner_current",
+            "proyecto",
+            "responsable",
+            Some("Ana"),
+            20,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        ),
+        make_claim(
+            &scope,
+            "claim_budget_current",
+            "proyecto",
+            "presupuesto",
+            Some("revisado"),
+            21,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        ),
+        make_claim(
+            &scope,
+            "claim_schedule_old",
+            "proyecto",
+            "calendario",
+            Some("anterior"),
+            10,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        ),
+    ];
+    for claim in [
+        make_claim(
+            &scope,
+            "claim_owner_previous",
+            "proyecto",
+            "responsable",
+            Some("Bea"),
+            5,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        ),
+        make_claim(
+            &scope,
+            "claim_budget_previous",
+            "proyecto",
+            "presupuesto",
+            Some("anterior"),
+            5,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        ),
+    ] {
+        store.append_claim(&claim, None).unwrap();
+    }
+    for claim in &claims {
+        store.append_claim(claim, None).unwrap();
+    }
+    let derive = store
+        .add_rule(exact_dependency_rule(
+            "rule_owner_derives_schedule",
+            "proyecto",
+            "responsable",
+            "proyecto",
+            "calendario",
+            RuleAction::DeriveValue,
+            Some("nuevo"),
+        ))
+        .unwrap();
+    let invalidate = store
+        .add_rule(exact_dependency_rule(
+            "rule_budget_invalidates_schedule",
+            "proyecto",
+            "presupuesto",
+            "proyecto",
+            "calendario",
+            RuleAction::MarkUnsupported,
+            None,
+        ))
+        .unwrap();
+
+    let completion = store
+        .complete_target_dependency_chains(&[derive, invalidate], &claims, &[], 3)
+        .unwrap();
+
+    assert!(completion.outcomes.iter().any(|outcome| {
+        outcome.rule_id == "rule_owner_derives_schedule"
+            && matches!(outcome.status, RuleResolutionStatus::AppliedDerived)
+    }));
+    assert!(completion.outcomes.iter().any(|outcome| {
+        outcome.rule_id == "rule_budget_invalidates_schedule"
+            && matches!(outcome.status, RuleResolutionStatus::AppliedUnsupported)
+    }));
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn dependency_completion_keeps_invalidation_when_derivation_has_no_value() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("unmaterialized_derivation_invalidation");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let claims = vec![
+        make_claim(
+            &scope,
+            "claim_owner_without_value",
+            "équipe",
+            "responsable",
+            None,
+            20,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        ),
+        make_claim(
+            &scope,
+            "claim_reviewer_old",
+            "équipe",
+            "réviseur",
+            Some("ancien"),
+            10,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        ),
+    ];
+    store
+        .append_claim(
+            &make_claim(
+                &scope,
+                "claim_owner_previous_value",
+                "équipe",
+                "responsable",
+                Some("ancien"),
+                5,
+                ClaimKind::Fact,
+                ClaimPolarity::Affirmative,
+            ),
+            None,
+        )
+        .unwrap();
+    for claim in &claims {
+        store.append_claim(claim, None).unwrap();
+    }
+    let derive = store
+        .add_rule(exact_dependency_rule(
+            "rule_owner_derives_reviewer",
+            "équipe",
+            "responsable",
+            "équipe",
+            "réviseur",
+            RuleAction::DeriveValue,
+            None,
+        ))
+        .unwrap();
+    let invalidate = store
+        .add_rule(exact_dependency_rule(
+            "rule_owner_invalidates_reviewer",
+            "équipe",
+            "responsable",
+            "équipe",
+            "réviseur",
+            RuleAction::MarkUnsupported,
+            None,
+        ))
+        .unwrap();
+
+    let completion = store
+        .complete_target_dependency_chains(&[derive, invalidate], &claims, &[], 3)
+        .unwrap();
+
+    assert!(!completion.outcomes.iter().any(|outcome| {
+        outcome.rule_id == "rule_owner_derives_reviewer"
+            && matches!(outcome.status, RuleResolutionStatus::AppliedDerived)
+    }));
+    assert!(completion.outcomes.iter().any(|outcome| {
+        outcome.rule_id == "rule_owner_invalidates_reviewer"
+            && matches!(outcome.status, RuleResolutionStatus::AppliedUnsupported)
+    }));
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
