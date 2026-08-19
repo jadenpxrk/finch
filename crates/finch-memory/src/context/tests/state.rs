@@ -877,3 +877,98 @@ fn resolved_unsupported_current_target_fails_closed_without_raw_history() {
     assert!(timeline.body.contains("read_view: timeline"));
     assert!(timeline.body.contains("### Memory span_cambio"));
 }
+
+#[test]
+fn mixed_current_targets_withhold_raw_only_for_non_supported_slots() {
+    let mut hours = claim(
+        "claim_horario",
+        "atelier",
+        "horaire",
+        Some("08:00"),
+        "L'atelier ouvre à 08:00.",
+        20,
+    );
+    hours.slot_id = Some("slot_atelier_horaire".to_string());
+    hours.source_span_ids = vec!["span_horaire".to_string()];
+
+    let mut contact = claim(
+        "claim_contacto",
+        "atelier",
+        "contacto",
+        Some("Noël"),
+        "El contacto anterior era Noël.",
+        10,
+    );
+    contact.slot_id = Some("slot_atelier_contacto".to_string());
+    contact.status = MemoryStatus::Tombstoned;
+    contact.source_span_ids = vec!["span_contacto".to_string()];
+
+    let mut coverage = claim(
+        "claim_turno",
+        "atelier",
+        "turno",
+        Some("noche"),
+        "El turno vigente es noche.",
+        15,
+    );
+    coverage.slot_id = Some("slot_atelier_turno".to_string());
+    coverage.source_span_ids = vec!["span_turno".to_string()];
+
+    let projection = AnswerReadyStateProjection {
+        claims: vec![hours.clone(), contact.clone(), coverage],
+        set_states: Vec::new(),
+        slot_histories: Vec::new(),
+        rules: Vec::new(),
+        rule_outcomes: Vec::new(),
+        corrections: Vec::new(),
+        entities: Vec::new(),
+        proof_span_ids: vec!["span_horaire".to_string(), "span_contacto".to_string()],
+        support: crate::AnswerSupportContract {
+            state: crate::AnswerSupportState::Deleted,
+            source_claim_ids: vec![hours.id.clone(), contact.id.clone()],
+            source_span_ids: vec!["span_horaire".to_string(), "span_contacto".to_string()],
+            slots: vec![
+                crate::AnswerSlotSupport {
+                    slot_id: "slot_atelier_horaire".to_string(),
+                    subject: Some("atelier".to_string()),
+                    predicate: Some("horaire".to_string()),
+                    view: crate::StateReadView::Current,
+                    state: crate::AnswerSupportState::Supported,
+                    source_claim_ids: vec![hours.id.clone()],
+                    source_span_ids: vec!["span_horaire".to_string()],
+                },
+                crate::AnswerSlotSupport {
+                    slot_id: "slot_atelier_contacto".to_string(),
+                    subject: Some("atelier".to_string()),
+                    predicate: Some("contacto".to_string()),
+                    view: crate::StateReadView::Current,
+                    state: crate::AnswerSupportState::Deleted,
+                    source_claim_ids: vec![contact.id.clone()],
+                    source_span_ids: vec!["span_contacto".to_string()],
+                },
+            ],
+        },
+    };
+
+    let compiled = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &[
+            hit_at("span_horaire", 1.0, "L'atelier ouvre à 08:00.", 20),
+            hit_at("span_contacto", 0.9, "El contacto es Noël.", 10),
+            hit_at("span_turno", 0.8, "El turno vigente es noche.", 15),
+        ],
+        ContextOptions::default(),
+    );
+
+    assert_eq!(compiled.body.matches("### ResolvedAnswerState").count(), 2);
+    assert!(compiled.body.contains("current_value: 08:00"));
+    assert!(compiled.body.contains("support_state: deleted"));
+    assert!(compiled.body.contains("current_value: null"));
+    assert!(compiled.body.contains("### CurrentState claim_turno"));
+    assert!(compiled.body.contains("### Memory span_horaire"));
+    assert!(compiled.body.contains("### Memory span_turno"));
+    assert!(!compiled.body.contains("### Memory span_contacto"));
+    assert!(!compiled.body.contains("El contacto es Noël."));
+}

@@ -32,6 +32,32 @@ Do not spend a session only adding hardening, wrappers, smoke tests, runtime
 knobs, docs, or benchmark plumbing unless the user explicitly asks. Those are
 support work only. The default task is to improve the memory architecture.
 
+This worktree parent is tag `meme-v38-303-20260809` / official **303/694**
+(Cas 40, Abs 40, Del 57, Cas+Abs+Del **137**, Agg 7, Tr 62, ER 97). Keep a
+v38-parented change only if Cas+Abs+Del beats 137, or Cascade rises without
+giving Deletion back.
+
+Rejected on this parent; do not rerun or official-score:
+
+- 2026-08-19 all-lifecycle coverage→answer-target (`Tombstone`/`Unsupported` too):
+  unpaid packing flipped 155 Supported questions to refuse. Dir
+  `target/bench-runs/meme-filler32k-lifecycle-authority-20260819`.
+- 2026-08-19 every `Derived` current in the selector read set → AnswerTarget:
+  official **293/694**, Cas 40, Abs 37, Del 54 (131), Tr 59, ER 96. The idea
+  was not mis-coded; it was too wide. Unrelated derived coverage became extra
+  answer values for the official value-only reader. Source
+  `target/bench-runs/meme-filler32k-derived-coverage-authority-20260819`;
+  summary
+  `target/bench-runs/meme-official-filler32k-derived-coverage-authority-vector-judge-20260819/summary.json`.
+  Narrowed unpaid follow-up (on-chain derived consequences + named lifecycle
+  in the read set) only moved derived-in-support 208→219. Same-subject named
+  lifecycle *outside* the selector read set added **zero** further packing
+  changes; MEME questions rarely match stored canonical subject/predicate
+  tokens. Do not official-score packing-authority or query-identity slices.
+  The wide run already showed +96 derived-in-support with Cascade unchanged
+  at 40. Next MEME-plausible lever is selector/retrieval admitting lifecycle
+  slots without depending on lexical identity (paid selector cache misses).
+
 ## Hard Rules
 
 - The default Finch Memory task is implementation of the N71-style state

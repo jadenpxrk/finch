@@ -191,6 +191,380 @@ fn answer_target_dependency_closure_excludes_downstream_siblings() {
 }
 
 #[test]
+fn retrieved_derived_consequence_of_selected_trigger_becomes_answer_authority() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("retrieved_derived_consequence_authority");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+
+    let contact = make_claim(
+        &scope,
+        "claim_contacto",
+        "atelier",
+        "contacto",
+        Some("Noël"),
+        10,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    let derive_rule = |id: &str, subject: &str, target_predicate: &str| RuleInput {
+        id: Some(id.to_string()),
+        scope: scope.clone(),
+        status: MemoryStatus::Active,
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        trigger_subject_key: subject.to_string(),
+        trigger_predicate_key: "responsable".to_string(),
+        target_subject_key: subject.to_string(),
+        target_predicate_key: target_predicate.to_string(),
+        trigger_slot_id: None,
+        target_slot_id: None,
+        trigger_subject: Some(subject.to_string()),
+        trigger_predicate: Some("responsable".to_string()),
+        target_subject: Some(subject.to_string()),
+        target_predicate: Some(target_predicate.to_string()),
+        target_match: RuleTargetMatch::ExactSlot,
+        activation: RuleActivation::ContinuousProjection,
+        action: RuleAction::DeriveValue,
+        value_template: Some("{value}".to_string()),
+        value: None,
+        source_span_ids: vec![format!("span_{id}")],
+        source_episode_ids: vec![format!("episode_{id}")],
+        valid_from_ms: Some(10),
+        valid_to_ms: None,
+        confidence: Some(1.0),
+    };
+    store
+        .apply_state_mutation_batch(StateMutationBatch {
+            scope: scope.clone(),
+            transaction_time_ms: 20,
+            propagation_seed: "read-set-lifecycle".to_string(),
+            max_rule_hops: 8,
+            claims: vec![
+                make_claim(
+                    &scope,
+                    "claim_responsable",
+                    "atelier",
+                    "responsable",
+                    Some("美咲"),
+                    10,
+                    ClaimKind::Fact,
+                    ClaimPolarity::Affirmative,
+                ),
+                make_claim(
+                    &scope,
+                    "claim_horaire",
+                    "atelier",
+                    "horaire",
+                    Some("08:00"),
+                    10,
+                    ClaimKind::Fact,
+                    ClaimPolarity::Affirmative,
+                ),
+                make_claim(
+                    &scope,
+                    "claim_bureau_responsable",
+                    "bureau",
+                    "responsable",
+                    Some("Noël"),
+                    10,
+                    ClaimKind::Fact,
+                    ClaimPolarity::Affirmative,
+                ),
+                contact.clone(),
+            ],
+            entities: Vec::new(),
+            rules: vec![
+                derive_rule("rule_responsable_approver", "atelier", "承認者"),
+                derive_rule("rule_responsable_suplente", "atelier", "suplente"),
+                derive_rule("rule_bureau_backup", "bureau", "backup"),
+            ],
+            slot_aliases: Vec::new(),
+            corrections: Vec::new(),
+        })
+        .unwrap();
+
+    let slots = store.scan_slots(&scope, usize::MAX, Some(20)).unwrap();
+    let slot_id = |predicate: &str| {
+        slots
+            .iter()
+            .find(|slot| slot.predicate.as_deref() == Some(predicate))
+            .map(|slot| slot.slot_key.clone())
+            .unwrap()
+    };
+    let trigger_slot = slots
+        .iter()
+        .find(|slot| {
+            slot.subject.as_deref() == Some("atelier")
+                && slot.predicate.as_deref() == Some("responsable")
+        })
+        .map(|slot| slot.slot_key.clone())
+        .unwrap();
+    let derived_slot = slot_id("承認者");
+    let sibling_slot = slot_id("suplente");
+    let coverage_slot = slot_id("horaire");
+    let unrelated_derived_slot = slot_id("backup");
+    let deleted_slot = slot_id("contacto");
+
+    let mut correction = crate::ingest::add_correction(
+        CorrectionInput {
+            id: Some("delete_atelier_contacto".to_string()),
+            scope: scope.clone(),
+            visibility: Visibility::Private,
+            policy_tags: Vec::new(),
+            operation: CorrectionOperation::Tombstone,
+            target_type: "claim".to_string(),
+            target_ids: vec![contact.id.clone()],
+            target_selector: None,
+            new_value: None,
+            reason: None,
+            actor: ActorKind::User,
+            authority: CorrectionAuthority::User,
+            effective_at_ms: Some(20),
+            applies_valid_from_ms: None,
+            applies_valid_to_ms: None,
+            cascade_policy: None,
+            metadata_json: None,
+        },
+        20,
+    );
+    correction.target_match = CorrectionTargetMatch::CanonicalSlot;
+    correction.target_subject_key = Some(canonical_slot_part("atelier"));
+    correction.target_predicate_key = Some(canonical_slot_part("contacto"));
+    correction.target_slot_id = Some(deleted_slot.clone());
+    store.add_correction(&correction).unwrap();
+
+    let states = store.scan_state_records(&scope, usize::MAX, Some(20)).unwrap();
+    assert!(states.iter().any(|state| {
+        state.slot_id.as_ref() == Some(&derived_slot)
+            && matches!(state.state_kind, StateRecordKind::Derived)
+    }));
+    assert!(states.iter().any(|state| {
+        state.slot_id.as_ref() == Some(&sibling_slot)
+            && matches!(state.state_kind, StateRecordKind::Derived)
+    }));
+    assert!(states.iter().any(|state| {
+        state.slot_id.as_ref() == Some(&unrelated_derived_slot)
+            && matches!(state.state_kind, StateRecordKind::Derived)
+    }));
+    assert!(states.iter().any(|state| {
+        state.slot_id.as_ref() == Some(&deleted_slot)
+            && matches!(state.state_kind, StateRecordKind::Tombstone)
+    }));
+
+    let from_coverage = store
+        .project_answer_ready_state_for_target_and_coverage_selections(
+            "coverage-lifecycle-authority",
+            &scope,
+            "atelier 承認者",
+            &[],
+            &[StateReadSelection {
+                slot_id: trigger_slot.clone(),
+                view: StateReadView::Current,
+                role: StateReadRole::AnswerTarget,
+            }],
+            &[
+                StateReadSelection {
+                    slot_id: derived_slot.clone(),
+                    view: StateReadView::Current,
+                    role: StateReadRole::Supporting,
+                },
+                StateReadSelection {
+                    slot_id: coverage_slot.clone(),
+                    view: StateReadView::Current,
+                    role: StateReadRole::Supporting,
+                },
+                StateReadSelection {
+                    slot_id: unrelated_derived_slot.clone(),
+                    view: StateReadView::Current,
+                    role: StateReadRole::Supporting,
+                },
+            ],
+            20,
+            0,
+            Some(20),
+        )
+        .unwrap();
+    let from_coverage_ids = from_coverage
+        .support
+        .slots
+        .iter()
+        .map(|slot| slot.slot_id.as_str())
+        .collect::<HashSet<_>>();
+    assert!(from_coverage_ids.contains(trigger_slot.as_str()));
+    assert!(from_coverage_ids.contains(derived_slot.as_str()));
+    assert!(!from_coverage_ids.contains(coverage_slot.as_str()));
+    assert!(!from_coverage_ids.contains(sibling_slot.as_str()));
+    assert!(!from_coverage_ids.contains(unrelated_derived_slot.as_str()));
+    assert!(!from_coverage_ids.contains(deleted_slot.as_str()));
+    assert!(from_coverage.resolved_answer_slots().iter().any(|slot| {
+        slot.predicate.as_deref() == Some("承認者") && slot.current_value.as_deref() == Some("美咲")
+    }));
+
+    let packed = build_answer_ready_state_context(
+        &[],
+        &from_coverage,
+        &[],
+        &[],
+        ContextOptions::default(),
+    );
+    assert!(packed.body.contains("### ResolvedAnswerState"));
+    assert!(packed.body.contains("承認者"));
+    assert!(packed.body.contains("read_role: answer_target"));
+    assert!(packed.body.contains("current_value: 美咲"));
+    assert!(packed.body.contains("### CurrentState"));
+    assert!(packed.body.contains("horaire"));
+
+    let with_tombstone = store
+        .project_answer_ready_state_for_target_and_coverage_selections(
+            "coverage-tombstone-stays-coverage",
+            &scope,
+            "atelier responsable",
+            &[],
+            &[StateReadSelection {
+                slot_id: trigger_slot.clone(),
+                view: StateReadView::Current,
+                role: StateReadRole::AnswerTarget,
+            }],
+            &[StateReadSelection {
+                slot_id: deleted_slot.clone(),
+                view: StateReadView::Current,
+                role: StateReadRole::Supporting,
+            }],
+            20,
+            0,
+            Some(20),
+        )
+        .unwrap();
+    assert!(!with_tombstone
+        .support
+        .slots
+        .iter()
+        .any(|slot| slot.slot_id == deleted_slot));
+    assert_eq!(with_tombstone.support.slots.len(), 1);
+    assert_eq!(with_tombstone.support.slots[0].slot_id, trigger_slot);
+    assert!(!with_tombstone
+        .support
+        .slots
+        .iter()
+        .any(|slot| slot.slot_id == sibling_slot));
+
+    let named_derived_without_trigger = store
+        .project_answer_ready_state_for_target_and_coverage_selections(
+            "query-matched-derived-without-selected-trigger",
+            &scope,
+            "atelier 承認者",
+            &[],
+            &[StateReadSelection {
+                slot_id: coverage_slot.clone(),
+                view: StateReadView::Current,
+                role: StateReadRole::AnswerTarget,
+            }],
+            &[StateReadSelection {
+                slot_id: derived_slot.clone(),
+                view: StateReadView::Current,
+                role: StateReadRole::Supporting,
+            }],
+            20,
+            0,
+            Some(20),
+        )
+        .unwrap();
+    let named_derived_ids = named_derived_without_trigger
+        .support
+        .slots
+        .iter()
+        .map(|slot| slot.slot_id.as_str())
+        .collect::<HashSet<_>>();
+    assert!(named_derived_ids.contains(coverage_slot.as_str()));
+    assert!(named_derived_ids.contains(derived_slot.as_str()));
+    assert!(!named_derived_ids.contains(unrelated_derived_slot.as_str()));
+
+    let named_tombstone = store
+        .project_answer_ready_state_for_target_and_coverage_selections(
+            "query-matched-tombstone-in-read-set",
+            &scope,
+            "atelier contacto",
+            &[],
+            &[StateReadSelection {
+                slot_id: trigger_slot.clone(),
+                view: StateReadView::Current,
+                role: StateReadRole::AnswerTarget,
+            }],
+            &[StateReadSelection {
+                slot_id: deleted_slot.clone(),
+                view: StateReadView::Current,
+                role: StateReadRole::Supporting,
+            }],
+            20,
+            0,
+            Some(20),
+        )
+        .unwrap();
+    assert!(named_tombstone
+        .support
+        .slots
+        .iter()
+        .any(|slot| slot.slot_id == deleted_slot));
+
+    let named_outside_read_set = store
+        .project_answer_ready_state_for_target_and_coverage_selections(
+            "named-tombstone-outside-selector-read-set",
+            &scope,
+            "atelier contacto",
+            &[],
+            &[StateReadSelection {
+                slot_id: trigger_slot.clone(),
+                view: StateReadView::Current,
+                role: StateReadRole::AnswerTarget,
+            }],
+            &[],
+            20,
+            0,
+            Some(20),
+        )
+        .unwrap();
+    assert!(named_outside_read_set
+        .support
+        .slots
+        .iter()
+        .any(|slot| slot.slot_id == deleted_slot));
+
+    let bureau_trigger = slots
+        .iter()
+        .find(|slot| {
+            slot.subject.as_deref() == Some("bureau")
+                && slot.predicate.as_deref() == Some("responsable")
+        })
+        .map(|slot| slot.slot_key.clone())
+        .unwrap();
+    let other_subject = store
+        .project_answer_ready_state_for_target_and_coverage_selections(
+            "named-tombstone-other-subject-stays-out",
+            &scope,
+            "atelier contacto",
+            &[],
+            &[StateReadSelection {
+                slot_id: bureau_trigger,
+                view: StateReadView::Current,
+                role: StateReadRole::AnswerTarget,
+            }],
+            &[],
+            20,
+            0,
+            Some(20),
+        )
+        .unwrap();
+    assert!(!other_subject
+        .support
+        .slots
+        .iter()
+        .any(|slot| slot.slot_id == deleted_slot));
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
 fn answer_ready_projection_fails_closed_for_an_unresolved_dependency_until_direct_reassertion() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("unresolved_dependency_closure");

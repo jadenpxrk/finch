@@ -347,10 +347,14 @@ fn build_query_state_context_with_raw_reserve_for_target_slots(
         .flat_map(|slot| slot.dependency_rule_ids.iter().map(String::as_str))
         .collect::<HashSet<_>>();
     let fail_closed_current_read = !resolved_answer_slots.is_empty()
-        && resolved_answer_slots.iter().all(|slot| {
-            matches!(slot.read_view, crate::StateReadView::Current)
-                && !matches!(slot.support_state, crate::AnswerSupportState::Supported)
-        });
+        && resolved_answer_slots
+            .iter()
+            .all(current_target_withholds_competing_raw);
+    let withheld_raw_span_ids = resolved_answer_slots
+        .iter()
+        .filter(|slot| current_target_withholds_competing_raw(slot))
+        .flat_map(|slot| slot.source_span_ids.iter().cloned())
+        .collect::<HashSet<_>>();
 
     for (order, slot) in resolved_answer_slots.iter().enumerate() {
         support_span_ids.extend(slot.source_span_ids.iter().cloned());
@@ -602,6 +606,9 @@ fn build_query_state_context_with_raw_reserve_for_target_slots(
     let mut target_proof_span_ids = Vec::new();
     let mut seen_target_proof_ids = HashSet::new();
     for slot in resolved_answer_slots {
+        if current_target_withholds_competing_raw(slot) {
+            continue;
+        }
         if let Some(span_id) = slot
             .source_span_ids
             .first()
@@ -613,6 +620,7 @@ fn build_query_state_context_with_raw_reserve_for_target_slots(
     let required_target_proof_count = target_proof_span_ids.len();
     for span_id in resolved_answer_slots
         .iter()
+        .filter(|slot| !current_target_withholds_competing_raw(slot))
         .flat_map(|slot| slot.source_span_ids.iter().cloned())
     {
         if seen_target_proof_ids.insert(span_id.clone()) {
@@ -649,6 +657,7 @@ fn build_query_state_context_with_raw_reserve_for_target_slots(
         .filter(|hit| {
             support_span_ids.contains(&hit.span.id)
                 && !target_proof_span_ids.contains(hit.span.id.as_str())
+                && !withheld_raw_span_ids.contains(&hit.span.id)
         })
         .collect::<Vec<_>>();
     sort_hits_chronologically(&mut supporting_hits);
@@ -663,7 +672,10 @@ fn build_query_state_context_with_raw_reserve_for_target_slots(
         });
     }
 
-    let mut raw_hits = hits.iter().collect::<Vec<_>>();
+    let mut raw_hits = hits
+        .iter()
+        .filter(|hit| !withheld_raw_span_ids.contains(&hit.span.id))
+        .collect::<Vec<_>>();
     sort_hits_chronologically(&mut raw_hits);
     for hit in raw_hits {
         items.push(RenderedContextItem {
@@ -705,6 +717,11 @@ fn build_query_state_context_with_raw_reserve_for_target_slots(
         raw_start,
         required_target_proof_count,
     )
+}
+
+fn current_target_withholds_competing_raw(slot: &ResolvedAnswerSlot) -> bool {
+    matches!(slot.read_view, crate::StateReadView::Current)
+        && !matches!(slot.support_state, crate::AnswerSupportState::Supported)
 }
 
 fn append_answer_target_role(rendered: &mut String) {

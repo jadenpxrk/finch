@@ -647,6 +647,147 @@ impl MemoryStore {
         )
     }
 
+    fn derived_consequences_of_selected_targets_in_read_set(
+        &self,
+        scope: &MemoryScope,
+        read_set_slot_ids: &HashSet<MemoryId>,
+        selected_answer_target_slot_ids: &HashSet<MemoryId>,
+        temporal: BiTemporalQuery,
+    ) -> ZResult<HashSet<MemoryId>> {
+        if read_set_slot_ids.is_empty() || selected_answer_target_slot_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let candidate_slot_ids = self
+            .scan_rules(scope, usize::MAX, temporal.valid_at_ms)?
+            .into_iter()
+            .filter(|rule| {
+                matches!(rule.trigger_binding_status, RuleBindingStatus::Bound)
+                    && matches!(rule.target_binding_status, RuleBindingStatus::Bound)
+                    && matches!(rule.target_match, RuleTargetMatch::ExactSlot)
+                    && matches!(rule.action, RuleAction::DeriveValue)
+            })
+            .filter_map(|rule| {
+                let trigger_id = rule.trigger_slot_id.as_ref()?;
+                let target_id = rule.target_slot_id.as_ref()?;
+                if selected_answer_target_slot_ids.contains(trigger_id)
+                    && read_set_slot_ids.contains(target_id)
+                {
+                    Some(target_id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect::<HashSet<_>>();
+        if candidate_slot_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let records = self.scan_state_records_bitemporal_for_slot_ids(
+            scope,
+            &candidate_slot_ids,
+            usize::MAX,
+            temporal,
+        )?;
+        let mut current_kind = HashMap::<MemoryId, StateRecordKind>::new();
+        for record in records {
+            let Some(slot_id) = record.slot_id.clone() else {
+                continue;
+            };
+            if !candidate_slot_ids.contains(&slot_id) {
+                continue;
+            }
+            let replace = current_kind.get(&slot_id).is_none_or(|existing| {
+                state_record_priority(record.state_kind) < state_record_priority(*existing)
+            });
+            if replace {
+                current_kind.insert(slot_id, record.state_kind);
+            }
+        }
+        Ok(current_kind
+            .into_iter()
+            .filter(|(_, kind)| matches!(kind, StateRecordKind::Derived))
+            .map(|(slot_id, _)| slot_id)
+            .collect())
+    }
+
+    fn query_matched_lifecycle_answer_target_slot_ids(
+        &self,
+        scope: &MemoryScope,
+        query_slot_ids: &HashSet<MemoryId>,
+        selected_answer_target_slot_ids: &HashSet<MemoryId>,
+        read_set_slot_ids: &HashSet<MemoryId>,
+        canonical_slots: &[CanonicalSlotRecord],
+        temporal: BiTemporalQuery,
+    ) -> ZResult<HashSet<MemoryId>> {
+        if query_slot_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let records = self.scan_state_records_bitemporal_for_slot_ids(
+            scope,
+            query_slot_ids,
+            usize::MAX,
+            temporal,
+        )?;
+        let mut current_kind = HashMap::<MemoryId, StateRecordKind>::new();
+        for record in records {
+            let Some(slot_id) = record.slot_id.clone() else {
+                continue;
+            };
+            if !query_slot_ids.contains(&slot_id) {
+                continue;
+            }
+            let replace = current_kind.get(&slot_id).is_none_or(|existing| {
+                state_record_priority(record.state_kind) < state_record_priority(*existing)
+            });
+            if replace {
+                current_kind.insert(slot_id, record.state_kind);
+            }
+        }
+        let lifecycle_ids = current_kind
+            .into_iter()
+            .filter(|(_, kind)| {
+                matches!(
+                    kind,
+                    StateRecordKind::Derived
+                        | StateRecordKind::Tombstone
+                        | StateRecordKind::Unsupported
+                )
+            })
+            .map(|(slot_id, _)| slot_id)
+            .collect::<HashSet<_>>();
+        if lifecycle_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let slots_by_id = canonical_slots
+            .iter()
+            .map(|slot| (slot.slot_key.as_str(), slot))
+            .collect::<HashMap<_, _>>();
+        let selected_subjects = selected_answer_target_slot_ids
+            .iter()
+            .filter_map(|slot_id| slots_by_id.get(slot_id.as_str()).copied())
+            .map(|slot| {
+                (
+                    slot.subject_entity_id.as_deref(),
+                    slot.subject_key.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        Ok(lifecycle_ids
+            .into_iter()
+            .filter(|slot_id| {
+                if read_set_slot_ids.contains(slot_id) {
+                    return true;
+                }
+                let Some(slot) = slots_by_id.get(slot_id.as_str()) else {
+                    return false;
+                };
+                selected_subjects.iter().any(|(entity_id, subject_key)| {
+                    (entity_id.is_some() && *entity_id == slot.subject_entity_id.as_deref())
+                        || *subject_key == slot.subject_key.as_str()
+                })
+            })
+            .collect())
+    }
+
     fn project_answer_ready_state_bitemporal_for_slots(
         &self,
         projection_seed: &str,
@@ -661,7 +802,7 @@ impl MemoryStore {
     ) -> ZResult<AnswerReadyStateProjection> {
         let at_ms = temporal.valid_at_ms;
         let preferred_slot_ids = selection_views.keys().cloned().collect::<HashSet<_>>();
-        let answer_target_slot_ids = answer_target_slot_ids
+        let mut answer_target_slot_ids = answer_target_slot_ids
             .cloned()
             .unwrap_or_else(|| preferred_slot_ids.clone());
         if claim_limit == 0 {
@@ -702,6 +843,26 @@ impl MemoryStore {
         let (query_slot_ids, mentioned_entity_ids) =
             query_state_identity_matches(query_text, &entities, &canonical_slots);
         let explicit_selection = !selection_views.is_empty();
+        if explicit_selection {
+            answer_target_slot_ids.extend(
+                self.derived_consequences_of_selected_targets_in_read_set(
+                    scope,
+                    &preferred_slot_ids,
+                    &answer_target_slot_ids,
+                    temporal,
+                )?,
+            );
+            answer_target_slot_ids.extend(
+                self.query_matched_lifecycle_answer_target_slot_ids(
+                    scope,
+                    &query_slot_ids,
+                    &answer_target_slot_ids,
+                    &preferred_slot_ids,
+                    &canonical_slots,
+                    temporal,
+                )?,
+            );
+        }
         let (_, initial_dependency_slot_ids) = if explicit_selection {
             self.dependency_closure(
                 scope,
@@ -722,6 +883,7 @@ impl MemoryStore {
             slot_ids
         };
         candidate_slot_ids.extend(preferred_slot_ids.iter().cloned());
+        candidate_slot_ids.extend(answer_target_slot_ids.iter().cloned());
         let mut persisted_states = self.scan_state_records_bitemporal_for_slot_ids(
             scope,
             &candidate_slot_ids,
