@@ -313,6 +313,7 @@ pub(crate) fn select_state_slots(
                 "state_kind": record.state_kind.as_str(),
                 "state_kinds": [],
                 "subject": record.subject,
+                "subject_entity_id": record.subject_entity_id,
                 "predicate": record.predicate,
                 "descriptions": [],
                 "dependency_trigger_slot_ids": [],
@@ -397,8 +398,8 @@ pub(crate) fn retain_state_selector_candidate_neighborhood(
     }
 
     let mut keep = seeds.clone();
-    for slot_id in seeds {
-        let Some(slot) = slots.get(&slot_id) else {
+    for slot_id in &seeds {
+        let Some(slot) = slots.get(slot_id) else {
             continue;
         };
         for field in ["dependency_trigger_slot_ids", "dependency_target_slot_ids"] {
@@ -412,7 +413,59 @@ pub(crate) fn retain_state_selector_candidate_neighborhood(
             );
         }
     }
+    let seed_slots = seeds
+        .iter()
+        .filter_map(|slot_id| slots.get(slot_id))
+        .cloned()
+        .collect::<Vec<_>>();
+    for (slot_id, slot) in slots.iter() {
+        if keep.contains(slot_id) || !slot_has_lifecycle_kind(slot) {
+            continue;
+        }
+        if seed_slots
+            .iter()
+            .any(|seed| slots_share_subject(seed, slot))
+        {
+            keep.insert(slot_id.clone());
+        }
+    }
     slots.retain(|slot_id, _| keep.contains(slot_id));
+}
+
+fn slot_has_lifecycle_kind(slot: &Value) -> bool {
+    let singular = slot.get("state_kind").and_then(Value::as_str);
+    let mut kinds = slot
+        .get("state_kinds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(singular);
+    kinds.any(|kind| matches!(kind, "derived" | "tombstone" | "unsupported"))
+}
+
+fn slots_share_subject(left: &Value, right: &Value) -> bool {
+    let left_entity = json_string_field(left, "subject_entity_id");
+    let right_entity = json_string_field(right, "subject_entity_id");
+    if let (Some(left_entity), Some(right_entity)) = (left_entity, right_entity) {
+        if left_entity == right_entity {
+            return true;
+        }
+    }
+    match (
+        json_string_field(left, "subject"),
+        json_string_field(right, "subject"),
+    ) {
+        (Some(left_subject), Some(right_subject)) => left_subject == right_subject,
+        _ => false,
+    }
+}
+
+fn json_string_field<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
 }
 
 fn push_unique_json_string(value: &mut Value, field: &str, item: &str) {

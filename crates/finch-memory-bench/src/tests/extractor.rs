@@ -1812,6 +1812,51 @@ fn state_selector_candidates_keep_direct_dependency_neighbors() {
 }
 
 #[test]
+fn state_selector_candidates_keep_same_subject_lifecycle_slots() {
+    let slot = |subject: &str, kinds: &[&str]| {
+        json!({
+            "subject": subject,
+            "state_kinds": kinds,
+            "dependency_trigger_slot_ids": [],
+            "dependency_target_slot_ids": [],
+        })
+    };
+    let mut slots = BTreeMap::from([
+        (
+            "slot_atelier_horaire".to_string(),
+            slot("atelier", &["current"]),
+        ),
+        (
+            "slot_atelier_contacto".to_string(),
+            slot("atelier", &["tombstone"]),
+        ),
+        (
+            "slot_atelier_backup".to_string(),
+            slot("atelier", &["derived"]),
+        ),
+        (
+            "slot_bureau_contacto".to_string(),
+            slot("bureau", &["tombstone"]),
+        ),
+        (
+            "slot_sin_relación".to_string(),
+            slot("otro", &["current"]),
+        ),
+    ]);
+
+    retain_state_selector_candidate_neighborhood(&mut slots, &["slot_atelier_horaire".to_string()]);
+
+    assert_eq!(
+        slots.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            "slot_atelier_backup".to_string(),
+            "slot_atelier_contacto".to_string(),
+            "slot_atelier_horaire".to_string(),
+        ]
+    );
+}
+
+#[test]
 fn state_selector_unknown_candidates_preserve_the_full_fallback_catalog() {
     let mut slots = BTreeMap::from([
         ("slot_設定".to_string(), json!({})),

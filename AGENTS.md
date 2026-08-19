@@ -55,8 +55,11 @@ Rejected on this parent; do not rerun or official-score:
   changes; MEME questions rarely match stored canonical subject/predicate
   tokens. Do not official-score packing-authority or query-identity slices.
   The wide run already showed +96 derived-in-support with Cascade unchanged
-  at 40. Next MEME-plausible lever is selector/retrieval admitting lifecycle
-  slots without depending on lexical identity (paid selector cache misses).
+  at 40. Same-subject lifecycle in the selector catalog (paid selector
+  retrieve `target/bench-runs/meme-filler32k-same-subject-lifecycle-catalog-20260819`)
+  changed 4/1188 packed questions vs the projection-only slice. Do not
+  official-score it. Next MEME-plausible lever is selector *choice*, not
+  catalog membership; a prompt change would miss all selector caches.
 
 ## Hard Rules
 
