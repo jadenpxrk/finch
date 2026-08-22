@@ -48,6 +48,32 @@ impl MemoryStore {
         k: usize,
         at_ms: Option<i64>,
     ) -> ZResult<Vec<MemoryId>> {
+        self.ranked_claim_vector_slot_ids(scope, query_embedding, k, at_ms)
+    }
+
+    pub fn query_current_state_slot_ids(
+        &self,
+        scope: &MemoryScope,
+        query_embedding: Vec<f32>,
+        query_text: &str,
+        k: usize,
+        at_ms: Option<i64>,
+    ) -> ZResult<Vec<MemoryId>> {
+        let vector = self.ranked_claim_vector_slot_ids(scope, query_embedding, k, at_ms)?;
+        let lexical = self.ranked_current_state_lexical_slot_ids(scope, query_text, k, at_ms)?;
+        if lexical.is_empty() {
+            return Ok(vector);
+        }
+        Ok(fuse_ranked_slot_ids(&vector, &lexical, k))
+    }
+
+    fn ranked_claim_vector_slot_ids(
+        &self,
+        scope: &MemoryScope,
+        query_embedding: Vec<f32>,
+        k: usize,
+        at_ms: Option<i64>,
+    ) -> ZResult<Vec<MemoryId>> {
         if query_embedding.is_empty() || k == 0 {
             return Ok(Vec::new());
         }
@@ -63,8 +89,7 @@ impl MemoryStore {
                 .map(|field| (*field).to_string())
                 .collect(),
         );
-        let mut seen = HashSet::new();
-        Ok(self
+        let hits = self
             .claims
             .query(query)?
             .into_iter()
@@ -72,13 +97,59 @@ impl MemoryStore {
             .collect::<ZResult<Vec<_>>>()?
             .into_iter()
             .filter(|claim| claim.scope.matches_filter(scope))
-            .filter(|claim| matches!(claim.status, MemoryStatus::Active))
             .filter(|claim| {
                 at_ms.is_none_or(|at| claim.valid_from_ms.is_none_or(|from| from <= at))
             })
+            .collect::<Vec<_>>();
+        let corrections = self.scan_claim_corrections_for_claims(scope, &hits, at_ms)?;
+        let hits = apply_corrections_to_claims(hits, &corrections, at_ms);
+        let mut seen = HashSet::new();
+        Ok(hits
+            .into_iter()
             .filter_map(|claim| claim.slot_id)
             .filter(|slot_id| seen.insert(slot_id.clone()))
             .take(k)
+            .collect())
+    }
+
+    fn ranked_current_state_lexical_slot_ids(
+        &self,
+        scope: &MemoryScope,
+        query_text: &str,
+        k: usize,
+        at_ms: Option<i64>,
+    ) -> ZResult<Vec<MemoryId>> {
+        let normalized_query = canonical_slot_part(query_text);
+        if normalized_query.is_empty() || k == 0 {
+            return Ok(Vec::new());
+        }
+        let fetch_k = expanded_claim_slot_vector_fetch_k(k);
+        let mut scored = self
+            .scan_state_records(scope, usize::MAX, at_ms)?
+            .into_iter()
+            .filter_map(|record| {
+                let slot_id = record.slot_id.clone()?;
+                let mut fields = vec![
+                    record.subject.as_deref().unwrap_or(""),
+                    record.predicate.as_deref().unwrap_or(""),
+                ];
+                if !matches!(
+                    record.state_kind,
+                    StateRecordKind::Tombstone | StateRecordKind::Unsupported
+                ) {
+                    fields.push(record.object_value.as_deref().unwrap_or(""));
+                    fields.push(record.state_text.as_str());
+                }
+                let score = current_state_query_overlap(query_text, &fields);
+                (score > 0).then_some((score, slot_id, record.id))
+            })
+            .collect::<Vec<_>>();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+        let mut seen = HashSet::new();
+        Ok(scored
+            .into_iter()
+            .filter_map(|(_, slot_id, _)| seen.insert(slot_id.clone()).then_some(slot_id))
+            .take(fetch_k)
             .collect())
     }
 
@@ -249,7 +320,7 @@ impl MemoryStore {
         self.scan_corrections_with_filter(scope, limit, Some(extra_filter))
     }
 
-    fn scan_claim_corrections_for_claims(
+    pub(super) fn scan_claim_corrections_for_claims(
         &self,
         scope: &MemoryScope,
         claims: &[ClaimRecord],
@@ -835,4 +906,29 @@ impl MemoryStore {
         });
         Ok(profiles)
     }
+}
+
+fn fuse_ranked_slot_ids(vector: &[MemoryId], lexical: &[MemoryId], k: usize) -> Vec<MemoryId> {
+    const RRF_K: f32 = 60.0;
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut scores = HashMap::<MemoryId, f32>::new();
+    for (rank, slot_id) in vector.iter().enumerate() {
+        *scores.entry(slot_id.clone()).or_default() += 1.0 / (RRF_K + rank as f32 + 1.0);
+    }
+    for (rank, slot_id) in lexical.iter().enumerate() {
+        *scores.entry(slot_id.clone()).or_default() += 1.0 / (RRF_K + rank as f32 + 1.0);
+    }
+    let mut ranked = scores.into_iter().collect::<Vec<_>>();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked
+        .into_iter()
+        .map(|(slot_id, _)| slot_id)
+        .take(k)
+        .collect()
 }

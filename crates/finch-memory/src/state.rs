@@ -727,9 +727,19 @@ impl MemoryStore {
             .into_iter()
             .map(|rule| (rule.id.clone(), rule))
             .collect::<HashMap<_, _>>();
-        let rebound_rule_records = self.rebind_rules_for_scope(&batch.scope, None)?;
+        let mut rebound_rule_records = self.rebind_rules_for_scope(&batch.scope, None)?;
+        // A derive rule is admitted only if the evidence it was stated with agrees with it: when
+        // its trigger and a direct assertion of its target both exist at the rule's start and the
+        // projected value contradicts that direct assertion, the rule is not a dependency the
+        // evidence supports and is retracted before it can overwrite asserted state.
+        let birth_inconsistent_rule_ids = self.retract_birth_inconsistent_derive_rules(
+            &batch.scope,
+            &incoming_rule_ids,
+            &mut rebound_rule_records,
+        )?;
         let reconciliation_rules = rebound_rule_records
             .iter()
+            .filter(|rule| !birth_inconsistent_rule_ids.contains(&rule.id))
             .filter(|rule| {
                 incoming_rule_ids.contains(&rule.id)
                     || rules_before_rebind
@@ -801,6 +811,27 @@ impl MemoryStore {
             usize::MAX,
             None,
         )?;
+        let mut trigger_slots_by_rule_from = HashMap::<i64, HashSet<MemoryId>>::new();
+        for rule in &reconciliation_rules {
+            if let (Some(from), Some(slot_id)) = (rule.valid_from_ms, rule.trigger_slot_id.clone()) {
+                trigger_slots_by_rule_from
+                    .entry(from)
+                    .or_default()
+                    .insert(slot_id);
+            }
+        }
+        let mut rule_start_trigger_claims = HashMap::<i64, Vec<ClaimRecord>>::new();
+        for (from, slot_ids) in &trigger_slots_by_rule_from {
+            rule_start_trigger_claims.insert(
+                *from,
+                self.scan_current_claims_for_slot_ids(
+                    &batch.scope,
+                    slot_ids,
+                    usize::MAX,
+                    Some(*from),
+                )?,
+            );
+        }
         valid_boundaries.extend(
             rule_activation_claims
                 .iter()
@@ -861,6 +892,9 @@ impl MemoryStore {
                 });
                 (claim_time == *boundary && active_rule).then(|| claim.clone())
             }));
+            if let Some(current_triggers) = rule_start_trigger_claims.get(boundary) {
+                boundary_claims.extend(current_triggers.iter().cloned());
+            }
 
             if corrections
                 .iter()

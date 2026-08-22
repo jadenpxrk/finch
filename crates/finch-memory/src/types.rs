@@ -543,6 +543,12 @@ pub struct ClaimRecord {
     pub object_value: Option<String>,
     pub subject_entity_id: Option<MemoryId>,
     pub slot_id: Option<MemoryId>,
+    /// Surface identity of this claim inside its canonical slot family. `None` means the claim's
+    /// own (subject, predicate) surface is the slot's identity (or an evidence-backed alias of it);
+    /// `Some(own_slot_id)` means the claim was bound into the family under a different surface, so
+    /// it is a co-current facet that does not supersede other facets.
+    #[serde(default)]
+    pub slot_facet: Option<MemoryId>,
     pub claim_kind: ClaimKind,
     pub polarity: ClaimPolarity,
     pub source_span_ids: Vec<MemoryId>,
@@ -668,6 +674,8 @@ pub struct StateRecord {
     pub object_value: Option<String>,
     pub subject_entity_id: Option<MemoryId>,
     pub slot_id: Option<MemoryId>,
+    #[serde(default)]
+    pub slot_facet: Option<MemoryId>,
     pub state_text: String,
     pub members: Vec<String>,
     pub claim_ids: Vec<MemoryId>,

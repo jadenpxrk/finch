@@ -17,6 +17,7 @@ pub(crate) fn load_benchmark_cases_limited(
             Ok(cases)
         }
         BenchmarkKind::Meme => load_meme_cases_limited(input, limit),
+        BenchmarkKind::MemoryStress => load_memorystress_cases_limited(input, limit),
     }
 }
 
@@ -486,4 +487,136 @@ fn append_meme_episode_cases(
 
 fn meme_answer(question: &Value) -> Option<String> {
     string_field(question, "gold_answer").or_else(|| string_field(question, "expected_answer"))
+}
+
+pub(crate) fn load_memorystress_cases_limited(
+    input: &Path,
+    limit: Option<usize>,
+) -> ZResult<Vec<BenchCase>> {
+    let value = read_json(input)?;
+    if !value.is_object() {
+        return Err(Status::invalid_argument(
+            "MemoryStress input must be a JSON object with sessions and questions",
+        ));
+    }
+    let empty = Vec::new();
+    let session_values = value
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Status::invalid_argument("MemoryStress input missing sessions"))?;
+    let mut sessions = Vec::new();
+    for (session_idx, session) in session_values.iter().enumerate() {
+        let event_time_ms = session
+            .get("simulated_date")
+            .or_else(|| session.get("date"))
+            .and_then(parse_time_ms);
+        let planted_fact_ids = string_array_field(session, "planted_fact_ids")
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let phase = session
+            .get("phase")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let turns = session
+            .get("turns")
+            .or_else(|| session.get("conversation"))
+            .and_then(Value::as_array)
+            .unwrap_or(&empty);
+        let session_id = format!("session_{session_idx:04}");
+        let mut events = Vec::new();
+        for (turn_idx, turn) in turns.iter().enumerate() {
+            let text = string_field(turn, "content")
+                .or_else(|| string_field(turn, "message"))
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                continue;
+            }
+            events.push(BenchEvent {
+                event_id: format!("event_{session_idx:04}_{turn_idx:04}"),
+                session_id: session_id.clone(),
+                actor: string_field(turn, "role")
+                    .or_else(|| string_field(turn, "speaker"))
+                    .unwrap_or_else(|| "user".to_string()),
+                text,
+                event_time_ms,
+                metadata: Value::Null,
+            });
+        }
+        sessions.push(MemoryStressSession {
+            phase,
+            planted_fact_ids,
+            events,
+        });
+    }
+
+    let mut cases = Vec::new();
+    let questions = value
+        .get("questions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Status::invalid_argument("MemoryStress input missing questions"))?;
+    for question in questions {
+        if limit.is_some_and(|limit| cases.len() >= limit) {
+            break;
+        }
+        let phase_asked = question
+            .get("phase_asked")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 4) as usize;
+        let visible_phase = phase_asked.min(3);
+        let events = sessions
+            .iter()
+            .filter(|session| session.phase <= visible_phase)
+            .flat_map(|session| session.events.iter().cloned())
+            .collect::<Vec<_>>();
+        let target_fact_ids = string_array_field(question, "target_fact_ids")
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let gold_event_ids = sessions
+            .iter()
+            .filter(|session| {
+                session.phase <= visible_phase
+                    && session
+                        .planted_fact_ids
+                        .iter()
+                        .any(|fact_id| target_fact_ids.contains(fact_id))
+            })
+            .flat_map(|session| session.events.iter().map(|event| event.event_id.clone()))
+            .collect();
+        let question_text = string_field(question, "question").unwrap_or_default();
+        let answer = string_field(question, "answer")
+            .or_else(|| string_field(question, "gold_answer"))
+            .or_else(|| string_field(question, "expected_answer"));
+        let question_id = string_field(question, "question_id")
+            .unwrap_or_else(|| format!("Q{:03}", cases.len() + 1));
+        let question_time_ms = question
+            .get("question_date")
+            .and_then(parse_time_ms)
+            .or_else(|| events.iter().rev().find_map(|event| event.event_time_ms));
+        cases.push(BenchCase {
+            benchmark: BenchmarkKind::MemoryStress.as_str().to_string(),
+            case_id: question_id,
+            memory_stream_id: "stream_0000".to_string(),
+            checkpoint_sequence: phase_asked.saturating_sub(1),
+            task_type: string_field(question, "question_type").unwrap_or_default(),
+            question: question_text,
+            answer,
+            question_time_ms,
+            events,
+            gold_event_ids,
+            required_exact_tokens: Vec::new(),
+            positive_evidence_terms: Vec::new(),
+            negative_evidence_terms: Vec::new(),
+            eval_questions: Vec::new(),
+            metadata: Value::Null,
+        });
+    }
+    Ok(cases)
+}
+
+struct MemoryStressSession {
+    phase: usize,
+    planted_fact_ids: BTreeSet<String>,
+    events: Vec<BenchEvent>,
 }

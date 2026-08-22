@@ -50,6 +50,7 @@ pub enum BenchmarkKind {
     LongMemEval,
     Memora,
     Meme,
+    MemoryStress,
 }
 
 impl BenchmarkKind {
@@ -58,6 +59,7 @@ impl BenchmarkKind {
             "longmemeval" | "long_mem_eval" => Ok(Self::LongMemEval),
             "memora" => Ok(Self::Memora),
             "meme" => Ok(Self::Meme),
+            "memorystress" | "memory_stress" => Ok(Self::MemoryStress),
             other => Err(Status::invalid_argument(format!(
                 "unknown benchmark: {other}"
             ))),
@@ -69,6 +71,7 @@ impl BenchmarkKind {
             Self::LongMemEval => "longmemeval",
             Self::Memora => "memora",
             Self::Meme => "meme",
+            Self::MemoryStress => "memorystress",
         }
     }
 }

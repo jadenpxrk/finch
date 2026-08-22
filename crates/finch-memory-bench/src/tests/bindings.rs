@@ -388,6 +388,7 @@ fn preserved_unknown_mapping_fails_closed_only_after_a_real_change() {
                 object_value: Some(value.to_string()),
                 subject_entity_id: None,
                 slot_id: None,
+                slot_facet: None,
                 claim_kind: ClaimKind::Fact,
                 polarity: ClaimPolarity::Affirmative,
                 source_span_ids: vec![span_id.to_string()],

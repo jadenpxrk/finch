@@ -58,8 +58,89 @@ Rejected on this parent; do not rerun or official-score:
   at 40. Same-subject lifecycle in the selector catalog (paid selector
   retrieve `target/bench-runs/meme-filler32k-same-subject-lifecycle-catalog-20260819`)
   changed 4/1188 packed questions vs the projection-only slice. Do not
-  official-score it. Next MEME-plausible lever is selector *choice*, not
-  catalog membership; a prompt change would miss all selector caches.
+  official-score it. Standing `continuous_projection` overlap at rule ingest
+  (unpaid retrieve
+  `target/bench-runs/meme-filler32k-standing-derive-current-20260819`) did
+  not move Cas/Abs/Del packing contracts vs that catalog run: Deleted 52,
+  Unsupported 138, Supported 959, `outside_validity_window` 1427. 128 body
+  diffs were SetState version hashes only. Do not official-score it. Those
+  packing outcomes stay `on_change` (no fabricated trigger change). Next
+  write-time lever is current-state retrieval, not another packing slice.
+- 2026-08-20/21 MemoryStress (product generalization check, not MEME): the
+  60/300 baseline `target/bench-runs/memorystress-full-20260819` fails on the
+  write side, not retrieval. The slot-binder's claim bindings are never applied
+  (`ManualClaimInput` has no `slot_id`), so claim slots are canonical
+  `(entity, predicate)` and under-merged; the 70-version "mega-slots" are
+  canonical-surface `derive_value`/`mark_unsupported` rule chains copying a busy
+  trigger's value down 2-4 hops. 210/726 answer-target blocks were
+  rule-originated `unsupported` (refuse) with the direct assertion hidden and
+  its raw spans withheld. Implemented: `ClaimRecord.slot_facet` /
+  `StateRecord.slot_facet` (proposed bindings under another surface are
+  co-current facets; `bind_rule_endpoints` adopts a slot's surface only for
+  identity-proven bindings) and `ResolvedAnswerSlot.overridden_direct_assertion`
+  (rule-originated derived/unsupported targets pack the overridden direct
+  assertion as `asserted_text` + proof spans, never a `value:` line). Unpaid
+  validation via the offline replay resolver
+  (`tools/finch_memory_replay_resolver.py`, binder replayed by `candidates`,
+  selector by question; zero API calls): facets alone changed 0 packets;
+  overridden assertions changed 123/300 packets (266/762 target blocks, 230
+  of them unsupported-by-rule). Runs:
+  `target/bench-runs/memorystress-facets-20260820`,
+  `target/bench-runs/memorystress-overridden-final-20260821`; compare with
+  `tools/finch_memorystress_compare_packing.py`. Paid gpt-4o answer + Omega
+  grade on the final replay: **65/300 (21.7%)** vs 60/300 baseline
+  (`.../memorystress-overridden-final-20260821/omega_protocol/metrics.json`);
+  among the 123 changed packets correct went 9→13, so exposing the overridden
+  assertion under a `refuse` contract recovers little. The remaining lever is
+  upstream: the rule-originated `unsupported`/derived states themselves
+  (extracted `derive_value`/`mark_unsupported` chains firing on unrelated
+  triggers), i.e. rule admission and bounded propagation, not packing.
+  Same day, rule admission: `retract_birth_inconsistent_derive_rules` (a
+  `derive_value` rule whose projection at its own start contradicts a direct
+  assertion of its target is retracted) cut derived claims 1,090→609 and
+  graded **74/300 (24.7%)** (`target/bench-runs/memorystress-birth-20260821`;
+  cross_agent 4→9, cold_start 0→3). Remaining refusal mass is rule-applied
+  `unsupported` (217/227 unsupported targets; `missing_trigger` 123 outcomes).
+  Follow-ups the same day: on_change transitions ignore a token-subset
+  refinement of the trigger value (76/300); missing-trigger invalidation is
+  scoped to `derive_value` rules (`mark_unsupported` waits for an observed
+  transition; 74/300, no packing change); rule endpoint bindings rebind to
+  their own surface when the surface has claim evidence and the proposal has
+  none (78/300, no packing change). Root cause of 91/92 all-refuse cases is
+  now pinned: 5 extractor `any_active_slot_for_subject` `mark_unsupported`
+  rules over `user` on volatile triggers (`user/wants` restated every
+  session). The store already rejects the continuous form and the on_change
+  form is a kept contract (`…structured_generic_target` test); the remaining
+  fix is the extractor contract (explicit subject-wide statements only), a
+  paid re-extraction. Do not add a store-side wildcard cutoff heuristic.
+  Superseded the same day by a principled store rule: a subject-wide
+  (`any_active_slot_for_subject`) rule whose own target surface has claim
+  evidence is demoted to `exact_slot` (evidence fixes scope; placeholder
+  generic targets stay wildcard, so `…structured_generic_target` and
+  `generic_fallback…` contracts hold). Plus selector-less fallback reads only
+  the top vector slot as answer target. Result **113/300 (37.7%)**
+  (`target/bench-runs/memorystress-wildcard-20260821`), above Omega's 32.7%
+  with the same gpt-4o protocol; refuse blocks 103→5, 98 cases flipped
+  unsupported→supported. 2026-08-22: coverage state after the answer targets
+  is capped at half of the remaining budget so retrieved evidence keeps the
+  rest (`memorystress-coverage-20260822`: truncated 92→10, **114/300**).
+  Current-view answer targets also carry their non-authoritative version
+  history (`SlotHistory`, support view stays Current;
+  `memorystress-history-20260822`: **116/300**, contradiction 17→19).
+  Full session progression 60→65→74→76→78→81→113→114→116 with zero extractor,
+  binder, or selector re-runs. Re-running only the selector live
+  (gpt-4.1-mini, fresher catalogs; `memorystress-selector-live-20260822`)
+  changed 116 target sets but scored 115/300 — selector choice is not moved
+  by cleaner catalogs at this model. A larger selector model was tried once
+  and scored worse (105/300); the internal model is now pinned to
+  gpt-4.1-mini in `tools/finch_memory_openai_command.py` — do not change it.
+  Instrument ceiling (oracle: gpt-4o reads only the planted sessions, same
+  grader; benchmark metadata only, never Finch input):
+  `target/bench-runs/memorystress-oracle-ceiling-20260822` **232/300 (77.3%)**.
+  Finch 116/300 is ~50% of achievable; the gap is write-side identity and the
+  needle tail, not the answer/grade protocol. Next paid step: extractor contract for
+  subject-wide rules + `ManualClaimInput.slot_id` passthrough with
+  identity-proven, fail-closed binding (re-extraction ~$35).
 
 ## Hard Rules
 

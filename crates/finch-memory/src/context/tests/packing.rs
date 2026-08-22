@@ -170,6 +170,7 @@ fn build_typed_context_packs_state_before_evidence() {
         object_value: Some("ABC-123".to_string()),
         subject_entity_id: None,
         slot_id: None,
+        slot_facet: None,
         claim_kind: ClaimKind::Fact,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: Vec::new(),
@@ -242,6 +243,7 @@ fn sourced_state_without_retrieved_evidence_does_not_crowd_out_hits() {
         object_value: Some("green".to_string()),
         subject_entity_id: None,
         slot_id: None,
+        slot_facet: None,
         claim_kind: ClaimKind::Fact,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: vec!["span_hit".to_string()],
@@ -300,6 +302,7 @@ fn query_state_context_admits_query_selected_sourced_state() {
         object_value: Some("green".to_string()),
         subject_entity_id: None,
         slot_id: None,
+        slot_facet: None,
         claim_kind: ClaimKind::Fact,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: vec!["span_source".to_string()],
@@ -397,5 +400,175 @@ fn ambiguous_entity_alias_collision_fails_closed() {
     assert_eq!(
         aliases.get("beta project").map(|(key, _)| key.as_str()),
         Some("beta project")
+    );
+}
+
+#[test]
+fn coverage_state_leaves_half_of_the_budget_to_retrieved_evidence() {
+    let mut claims = Vec::new();
+    let mut hits = Vec::new();
+    for index in 0..12 {
+        let span_id = format!("span_estado_{index}");
+        let mut record = claim(
+            &format!("claim_estado_{index}"),
+            "equipo",
+            &format!("atributo_{index}"),
+            Some("valor largo con muchas palabras descriptivas adicionales para ocupar presupuesto"),
+            "El equipo mantiene un atributo con un valor largo y descriptivo que ocupa bastante presupuesto de tokens.",
+            10 + index,
+        );
+        record.source_span_ids = vec![span_id.clone()];
+        record.source_episode_ids = vec!["episodio_equipo".to_string()];
+        claims.push(record);
+        hits.push(hit(
+            &span_id,
+            1.0 - index as f32 * 0.01,
+            "Evidencia cruda del equipo con suficiente texto para contar como un fragmento real.",
+        ));
+    }
+    for index in 0..12 {
+        hits.push(hit(
+            &format!("span_extra_{index}"),
+            0.5 - index as f32 * 0.01,
+            "Otro fragmento recuperado que podría contener el dato buscado por la pregunta.",
+        ));
+    }
+    let budget = 600;
+    let projection = AnswerReadyStateProjection {
+        claims,
+        set_states: Vec::new(),
+        slot_histories: Vec::new(),
+        rules: Vec::new(),
+        rule_outcomes: Vec::new(),
+        corrections: Vec::new(),
+        entities: Vec::new(),
+        proof_span_ids: Vec::new(),
+        support: AnswerSupportContract::default(),
+        overridden_direct_claims: Vec::new(),
+    };
+    let compiled = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &hits,
+        ContextOptions {
+            token_budget: budget,
+            include_provenance: false,
+        },
+    );
+    let span_tokens = compiled
+        .included
+        .iter()
+        .filter(|item| item.kind == "span")
+        .map(|item| item.estimated_tokens)
+        .sum::<usize>();
+    let state_tokens = compiled
+        .included
+        .iter()
+        .filter(|item| item.kind != "span")
+        .map(|item| item.estimated_tokens)
+        .sum::<usize>();
+    assert!(compiled.truncated);
+    assert!(state_tokens > 0);
+    assert!(
+        span_tokens * 10 >= budget * 4,
+        "evidence got {span_tokens} of {budget} tokens (state {state_tokens})"
+    );
+}
+
+#[test]
+fn coverage_after_an_answer_target_keeps_half_of_the_remaining_budget_for_evidence() {
+    let mut target = claim(
+        "claim_objetivo",
+        "proyecto",
+        "responsable",
+        Some("Ana"),
+        "La responsable del proyecto es Ana.",
+        10,
+    );
+    target.slot_id = Some("slot_proyecto_responsable".to_string());
+    target.source_span_ids = vec!["span_objetivo".to_string()];
+    let mut claims = vec![target];
+    let mut hits = vec![hit("span_objetivo", 1.0, "Ana es la responsable del proyecto.")];
+    for index in 0..12 {
+        let span_id = format!("span_cobertura_{index}");
+        let mut record = claim(
+            &format!("claim_cobertura_{index}"),
+            "equipo",
+            &format!("atributo_{index}"),
+            Some("valor largo con muchas palabras descriptivas adicionales para ocupar presupuesto"),
+            "El equipo mantiene un atributo con un valor largo y descriptivo que ocupa bastante presupuesto de tokens.",
+            10 + index,
+        );
+        record.slot_id = Some(format!("slot_cobertura_{index}"));
+        record.source_span_ids = vec![span_id.clone()];
+        claims.push(record);
+        hits.push(hit(
+            &span_id,
+            0.9 - index as f32 * 0.01,
+            "Evidencia cruda del equipo con suficiente texto para contar como un fragmento real.",
+        ));
+    }
+    for index in 0..12 {
+        hits.push(hit(
+            &format!("span_extra_{index}"),
+            0.5 - index as f32 * 0.01,
+            "Otro fragmento recuperado que podría contener el dato buscado por la pregunta.",
+        ));
+    }
+    let support = AnswerSupportContract {
+        state: crate::AnswerSupportState::Supported,
+        source_claim_ids: vec!["claim_objetivo".to_string()],
+        source_span_ids: vec!["span_objetivo".to_string()],
+        slots: vec![crate::AnswerSlotSupport {
+            slot_id: "slot_proyecto_responsable".to_string(),
+            subject: Some("proyecto".to_string()),
+            predicate: Some("responsable".to_string()),
+            view: crate::StateReadView::Current,
+            state: crate::AnswerSupportState::Supported,
+            source_claim_ids: vec!["claim_objetivo".to_string()],
+            source_span_ids: vec!["span_objetivo".to_string()],
+        }],
+    };
+    let budget = 700;
+    let projection = AnswerReadyStateProjection {
+        claims,
+        set_states: Vec::new(),
+        slot_histories: Vec::new(),
+        rules: Vec::new(),
+        rule_outcomes: Vec::new(),
+        corrections: Vec::new(),
+        entities: Vec::new(),
+        proof_span_ids: vec!["span_objetivo".to_string()],
+        support,
+        overridden_direct_claims: Vec::new(),
+    };
+    let compiled = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &hits,
+        ContextOptions {
+            token_budget: budget,
+            include_provenance: false,
+        },
+    );
+    assert!(compiled.body.contains("### ResolvedAnswerState slot_proyecto_responsable"));
+    let span_tokens = compiled
+        .included
+        .iter()
+        .filter(|item| item.kind == "span")
+        .map(|item| item.estimated_tokens)
+        .sum::<usize>();
+    let coverage_tokens = compiled
+        .included
+        .iter()
+        .filter(|item| item.kind == "state_current")
+        .map(|item| item.estimated_tokens)
+        .sum::<usize>();
+    assert!(coverage_tokens > 0);
+    assert!(
+        span_tokens >= coverage_tokens,
+        "evidence {span_tokens} vs coverage {coverage_tokens} of {budget}"
     );
 }

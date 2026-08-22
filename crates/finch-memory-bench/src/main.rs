@@ -232,6 +232,9 @@ Benchmarks:
                 gpt-4.1-mini answers, and official MEME export/judge
   longmemeval   LongMemEval cleaned JSON array; legacy regression only
   memora        Memora period directory, for example data/weekly; legacy regression only
+  memorystress  MemoryStress JSON object (sessions + questions); one shared
+                stream with phase checkpoints. Generalization check only, not
+                a MEME headline substitute. Do not use question_type routing.
 
 Options:
   --work-dir PATH       temporary Finch stores [default: target/finch-memory-bench-work]

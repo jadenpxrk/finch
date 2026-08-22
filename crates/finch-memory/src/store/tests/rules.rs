@@ -478,6 +478,200 @@ fn on_change_rule_requires_a_proven_value_transition() {
 }
 
 #[test]
+fn standing_derive_rule_applies_to_current_trigger_from_the_rule_boundary() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("standing_derive_current_trigger");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    store
+        .append_claim(
+            &make_claim(
+                &scope,
+                "claim_responsable_actual",
+                "proyecto",
+                "responsable",
+                Some("Ana"),
+                10,
+                ClaimKind::Fact,
+                ClaimPolarity::Affirmative,
+            ),
+            None,
+        )
+        .unwrap();
+
+    let mut standing = make_derived_rule_inputs();
+    standing.id = Some("rule_revisor_sigue_responsable".to_string());
+    standing.trigger_subject_key = "proyecto".to_string();
+    standing.trigger_predicate_key = "responsable".to_string();
+    standing.target_subject_key = "proyecto".to_string();
+    standing.target_predicate_key = "revisor".to_string();
+    standing.trigger_subject = Some("proyecto".to_string());
+    standing.trigger_predicate = Some("responsable".to_string());
+    standing.target_subject = Some("proyecto".to_string());
+    standing.target_predicate = Some("revisor".to_string());
+    standing.activation = RuleActivation::ContinuousProjection;
+    standing.valid_from_ms = Some(20);
+    store.add_rule(standing).unwrap();
+
+    let before_rule = store
+        .scan_current_claims(&scope, usize::MAX, Some(15))
+        .unwrap();
+    assert!(!before_rule
+        .iter()
+        .any(|claim| claim.predicate.as_deref() == Some("revisor")));
+
+    let after_rule = store
+        .scan_current_claims(&scope, usize::MAX, Some(20))
+        .unwrap();
+    let reviewer = after_rule
+        .iter()
+        .find(|claim| claim.predicate.as_deref() == Some("revisor"))
+        .expect("standing derive should copy the current trigger from the rule start");
+    assert_eq!(reviewer.object_value.as_deref(), Some("Ana"));
+    assert_eq!(reviewer.valid_from_ms, Some(20));
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn standing_derive_rule_in_a_later_batch_applies_to_existing_trigger() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("standing_derive_later_batch");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    store
+        .apply_state_mutation_batch(StateMutationBatch {
+            scope: scope.clone(),
+            transaction_time_ms: 10,
+            propagation_seed: "trigger-first".to_string(),
+            max_rule_hops: 8,
+            claims: vec![make_claim(
+                &scope,
+                "claim_owner_before_rule",
+                "proyecto",
+                "responsable",
+                Some("Ana"),
+                10,
+                ClaimKind::Fact,
+                ClaimPolarity::Affirmative,
+            )],
+            entities: Vec::new(),
+            rules: Vec::new(),
+            slot_aliases: Vec::new(),
+            corrections: Vec::new(),
+        })
+        .unwrap();
+
+    let mut standing = make_derived_rule_inputs();
+    standing.id = Some("rule_revisor_desde_ahora".to_string());
+    standing.trigger_subject_key = "proyecto".to_string();
+    standing.trigger_predicate_key = "responsable".to_string();
+    standing.target_subject_key = "proyecto".to_string();
+    standing.target_predicate_key = "revisor".to_string();
+    standing.trigger_subject = Some("proyecto".to_string());
+    standing.trigger_predicate = Some("responsable".to_string());
+    standing.target_subject = Some("proyecto".to_string());
+    standing.target_predicate = Some("revisor".to_string());
+    standing.activation = RuleActivation::ContinuousProjection;
+    standing.valid_from_ms = Some(20);
+    store
+        .apply_state_mutation_batch(StateMutationBatch {
+            scope: scope.clone(),
+            transaction_time_ms: 20,
+            propagation_seed: "rule-later".to_string(),
+            max_rule_hops: 8,
+            claims: Vec::new(),
+            entities: Vec::new(),
+            rules: vec![standing],
+            slot_aliases: Vec::new(),
+            corrections: Vec::new(),
+        })
+        .unwrap();
+
+    let current = store
+        .scan_current_claims(&scope, usize::MAX, Some(20))
+        .unwrap();
+    let reviewer = current
+        .iter()
+        .find(|claim| claim.predicate.as_deref() == Some("revisor"))
+        .expect("later standing rule should derive from the already-current trigger");
+    assert_eq!(reviewer.object_value.as_deref(), Some("Ana"));
+    assert_eq!(reviewer.valid_from_ms, Some(20));
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn on_change_derive_does_not_copy_a_pre_rule_trigger_without_a_later_change() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("on_change_no_pre_rule_copy");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    store
+        .append_claim(
+            &make_claim(
+                &scope,
+                "claim_responsable_antes",
+                "proyecto",
+                "responsable",
+                Some("Ana"),
+                10,
+                ClaimKind::Fact,
+                ClaimPolarity::Affirmative,
+            ),
+            None,
+        )
+        .unwrap();
+
+    let mut on_change = make_derived_rule_inputs();
+    on_change.id = Some("rule_revisor_cuando_cambie".to_string());
+    on_change.trigger_subject_key = "proyecto".to_string();
+    on_change.trigger_predicate_key = "responsable".to_string();
+    on_change.target_subject_key = "proyecto".to_string();
+    on_change.target_predicate_key = "revisor".to_string();
+    on_change.trigger_subject = Some("proyecto".to_string());
+    on_change.trigger_predicate = Some("responsable".to_string());
+    on_change.target_subject = Some("proyecto".to_string());
+    on_change.target_predicate = Some("revisor".to_string());
+    on_change.activation = RuleActivation::OnChange;
+    on_change.valid_from_ms = Some(20);
+    store.add_rule(on_change).unwrap();
+
+    let after_rule = store
+        .scan_current_claims(&scope, usize::MAX, Some(20))
+        .unwrap();
+    assert!(!after_rule
+        .iter()
+        .any(|claim| claim.predicate.as_deref() == Some("revisor")));
+
+    store
+        .append_claim(
+            &make_claim(
+                &scope,
+                "claim_responsable_despues",
+                "proyecto",
+                "responsable",
+                Some("Bea"),
+                30,
+                ClaimKind::Fact,
+                ClaimPolarity::Affirmative,
+            ),
+            None,
+        )
+        .unwrap();
+    let after_change = store
+        .scan_current_claims(&scope, usize::MAX, Some(30))
+        .unwrap();
+    let reviewer = after_change
+        .iter()
+        .find(|claim| claim.predicate.as_deref() == Some("revisor"))
+        .expect("on_change derive should fire on a later trigger change");
+    assert_eq!(reviewer.object_value.as_deref(), Some("Bea"));
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
 fn on_change_rule_finds_prior_value_after_slot_id_rebinding() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("rule_transition_rebound_slot");
@@ -1525,5 +1719,367 @@ fn memory_store_preserves_explicit_distinct_rule_slot_bindings() {
     assert_ne!(rule.trigger_slot_id, rule.target_slot_id);
     assert_eq!(rule.trigger_binding_status, RuleBindingStatus::Bound);
     assert_eq!(rule.target_binding_status, RuleBindingStatus::Bound);
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn derive_rule_contradicted_by_its_own_evidence_is_retracted_at_birth() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("derive_rule_birth_consistency");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let claims = vec![
+        make_claim(
+            &scope,
+            "claim_proyecto_propietaria",
+            "proyecto",
+            "propietaria",
+            Some("Ana"),
+            10,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        ),
+        make_claim(
+            &scope,
+            "claim_proyecto_revisora",
+            "proyecto",
+            "revisora",
+            Some("Ana"),
+            10,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        ),
+        make_claim(
+            &scope,
+            "claim_proyecto_presupuesto",
+            "proyecto",
+            "presupuesto",
+            Some("12000"),
+            10,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        ),
+    ];
+    let mut consistent = make_derived_rule_inputs();
+    consistent.id = Some("rule_revisora_sigue_propietaria".to_string());
+    consistent.trigger_subject_key = "proyecto".to_string();
+    consistent.trigger_predicate_key = "propietaria".to_string();
+    consistent.target_subject_key = "proyecto".to_string();
+    consistent.target_predicate_key = "revisora".to_string();
+    consistent.trigger_subject = Some("proyecto".to_string());
+    consistent.trigger_predicate = Some("propietaria".to_string());
+    consistent.target_subject = Some("proyecto".to_string());
+    consistent.target_predicate = Some("revisora".to_string());
+    consistent.valid_from_ms = Some(10);
+    let mut contradicted = make_derived_rule_inputs();
+    contradicted.id = Some("rule_presupuesto_copia_propietaria".to_string());
+    contradicted.trigger_subject_key = "proyecto".to_string();
+    contradicted.trigger_predicate_key = "propietaria".to_string();
+    contradicted.target_subject_key = "proyecto".to_string();
+    contradicted.target_predicate_key = "presupuesto".to_string();
+    contradicted.trigger_subject = Some("proyecto".to_string());
+    contradicted.trigger_predicate = Some("propietaria".to_string());
+    contradicted.target_subject = Some("proyecto".to_string());
+    contradicted.target_predicate = Some("presupuesto".to_string());
+    contradicted.valid_from_ms = Some(10);
+    let result = store
+        .apply_state_mutation_batch(StateMutationBatch {
+            scope: scope.clone(),
+            transaction_time_ms: 10,
+            propagation_seed: "birth-consistency".to_string(),
+            max_rule_hops: 8,
+            claims,
+            entities: Vec::new(),
+            rules: vec![consistent, contradicted],
+            slot_aliases: Vec::new(),
+            corrections: Vec::new(),
+        })
+        .unwrap();
+    let status = |id: &str| {
+        result
+            .rules
+            .iter()
+            .find(|rule| rule.id == id)
+            .map(|rule| rule.status)
+    };
+    assert_eq!(
+        status("rule_revisora_sigue_propietaria"),
+        Some(MemoryStatus::Active)
+    );
+    assert_eq!(
+        status("rule_presupuesto_copia_propietaria"),
+        Some(MemoryStatus::Retracted)
+    );
+    let active_rules = store.scan_rules(&scope, usize::MAX, Some(10)).unwrap();
+    assert!(active_rules
+        .iter()
+        .all(|rule| rule.id != "rule_presupuesto_copia_propietaria"));
+
+    store
+        .append_claim(
+            &make_claim(
+                &scope,
+                "claim_proyecto_propietaria_2",
+                "proyecto",
+                "propietaria",
+                Some("Bea"),
+                20,
+                ClaimKind::Fact,
+                ClaimPolarity::Affirmative,
+            ),
+            None,
+        )
+        .unwrap();
+    let current = store
+        .scan_current_claims(&scope, usize::MAX, Some(20))
+        .unwrap();
+    let value = |predicate: &str| {
+        current
+            .iter()
+            .find(|claim| claim.predicate.as_deref() == Some(predicate))
+            .and_then(|claim| claim.object_value.clone())
+    };
+    assert_eq!(value("revisora").as_deref(), Some("Bea"));
+    assert_eq!(value("presupuesto").as_deref(), Some("12000"));
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn on_change_rule_ignores_a_restatement_that_only_refines_the_trigger_value() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("on_change_refinement_not_a_change");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    store
+        .append_claim(
+            &make_claim(
+                &scope,
+                "claim_usuario_interes",
+                "usuario",
+                "interés",
+                Some("cocina"),
+                10,
+                ClaimKind::Preference,
+                ClaimPolarity::Affirmative,
+            ),
+            None,
+        )
+        .unwrap();
+    store
+        .append_claim(
+            &make_claim(
+                &scope,
+                "claim_usuario_plan",
+                "usuario",
+                "plan de comidas",
+                Some("semanal"),
+                10,
+                ClaimKind::Fact,
+                ClaimPolarity::Affirmative,
+            ),
+            None,
+        )
+        .unwrap();
+    let mut rule = make_derived_rule_inputs();
+    rule.id = Some("rule_plan_depende_interes".to_string());
+    rule.trigger_subject_key = "usuario".to_string();
+    rule.trigger_predicate_key = "interés".to_string();
+    rule.target_subject_key = "usuario".to_string();
+    rule.target_predicate_key = "plan de comidas".to_string();
+    rule.trigger_subject = Some("usuario".to_string());
+    rule.trigger_predicate = Some("interés".to_string());
+    rule.target_subject = Some("usuario".to_string());
+    rule.target_predicate = Some("plan de comidas".to_string());
+    rule.activation = RuleActivation::OnChange;
+    rule.action = RuleAction::MarkUnsupported;
+    rule.value_template = None;
+    rule.valid_from_ms = Some(15);
+    store.add_rule(rule).unwrap();
+
+    // Refinement of the same interest: not a transition.
+    store
+        .append_claim(
+            &make_claim(
+                &scope,
+                "claim_usuario_interes_refinado",
+                "usuario",
+                "interés",
+                Some("cocina y planificación de comidas"),
+                20,
+                ClaimKind::Preference,
+                ClaimPolarity::Affirmative,
+            ),
+            None,
+        )
+        .unwrap();
+    let plan = |at: i64| {
+        store
+            .scan_current_claims(&scope, usize::MAX, Some(at))
+            .unwrap()
+            .into_iter()
+            .find(|claim| claim.predicate.as_deref() == Some("plan de comidas"))
+            .map(|claim| (claim.polarity, claim.object_value))
+    };
+    assert_eq!(
+        plan(20),
+        Some((ClaimPolarity::Affirmative, Some("semanal".to_string())))
+    );
+
+    // A genuinely different value is a transition.
+    store
+        .append_claim(
+            &make_claim(
+                &scope,
+                "claim_usuario_interes_nuevo",
+                "usuario",
+                "interés",
+                Some("escalada"),
+                30,
+                ClaimKind::Preference,
+                ClaimPolarity::Affirmative,
+            ),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(plan(30), Some((ClaimPolarity::Uncertain, _))));
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn mark_unsupported_rule_with_a_never_observed_trigger_leaves_the_target_supported() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("mark_unsupported_never_observed_trigger");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let target = make_claim(
+        &scope,
+        "claim_oficina_sala",
+        "oficina",
+        "sala de reuniones",
+        Some("Sala Norte"),
+        10,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    store.append_claim(&target, None).unwrap();
+    let target_slot_id = store
+        .claims_by_ids(&scope, std::slice::from_ref(&target.id))
+        .unwrap()[0]
+        .slot_id
+        .clone()
+        .unwrap();
+    let mut rule = make_derived_rule_inputs();
+    rule.id = Some("rule_sala_reconfirmar_si_cambia_planta".to_string());
+    rule.trigger_subject_key = "oficina".to_string();
+    rule.trigger_predicate_key = "planta".to_string();
+    rule.target_subject_key = "oficina".to_string();
+    rule.target_predicate_key = "sala de reuniones".to_string();
+    rule.trigger_subject = Some("oficina".to_string());
+    rule.trigger_predicate = Some("planta".to_string());
+    rule.target_subject = Some("oficina".to_string());
+    rule.target_predicate = Some("sala de reuniones".to_string());
+    rule.activation = RuleActivation::OnChange;
+    rule.action = RuleAction::MarkUnsupported;
+    rule.value_template = None;
+    rule.valid_from_ms = Some(15);
+    store.add_rule(rule).unwrap();
+
+    let projection = store
+        .project_answer_ready_state_for_slots(
+            "never-observed-trigger",
+            &scope,
+            "¿cuál es la sala de reuniones de la oficina?",
+            &[],
+            std::slice::from_ref(&target_slot_id),
+            16,
+            16,
+            Some(20),
+        )
+        .unwrap();
+    assert_eq!(projection.support.state, AnswerSupportState::Supported);
+    let resolved = projection.resolved_answer_slots();
+    assert_eq!(resolved[0].current_value.as_deref(), Some("Sala Norte"));
+    assert!(projection.rule_outcomes.iter().any(|outcome| {
+        outcome.rule_id == "rule_sala_reconfirmar_si_cambia_planta"
+            && matches!(outcome.status, RuleResolutionStatus::MissingTrigger)
+    }));
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn subject_wide_invalidation_with_a_concrete_target_slot_only_retires_that_slot() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("wildcard_with_concrete_target");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let mk = |id: &str, predicate: &str, value: &str, at: i64| {
+        make_claim(
+            &scope,
+            id,
+            "usuaria",
+            predicate,
+            Some(value),
+            at,
+            ClaimKind::Fact,
+            ClaimPolarity::Affirmative,
+        )
+    };
+    let mut rule = make_derived_rule_inputs();
+    rule.id = Some("rule_zona_de_reforma_si_cambia_deseo".to_string());
+    rule.trigger_subject_key = "usuaria".to_string();
+    rule.trigger_predicate_key = "deseo".to_string();
+    rule.target_subject_key = "usuaria".to_string();
+    rule.target_predicate_key = "zona de reforma".to_string();
+    rule.trigger_subject = Some("usuaria".to_string());
+    rule.trigger_predicate = Some("deseo".to_string());
+    rule.target_subject = Some("usuaria".to_string());
+    rule.target_predicate = Some("zona de reforma".to_string());
+    rule.target_match = RuleTargetMatch::AnyActiveSlotForSubject;
+    rule.activation = RuleActivation::OnChange;
+    rule.action = RuleAction::MarkUnsupported;
+    rule.value_template = None;
+    rule.valid_from_ms = Some(10);
+    let result = store
+        .apply_state_mutation_batch(StateMutationBatch {
+            scope: scope.clone(),
+            transaction_time_ms: 10,
+            propagation_seed: "wildcard-concrete".to_string(),
+            max_rule_hops: 8,
+            claims: vec![
+                mk("c_deseo_1", "deseo", "reformar la casa", 10),
+                mk("c_zona", "zona de reforma", "cocina", 10),
+                mk("c_lenguaje", "lenguaje preferido", "Python", 10),
+            ],
+            entities: Vec::new(),
+            rules: vec![rule],
+            slot_aliases: Vec::new(),
+            corrections: Vec::new(),
+        })
+        .unwrap();
+    assert!(matches!(
+        result.rules[0].target_match,
+        RuleTargetMatch::ExactSlot
+    ));
+    store
+        .append_claim(&mk("c_deseo_2", "deseo", "aprender cerámica", 20), None)
+        .unwrap();
+    let current = store
+        .scan_current_claims(&scope, usize::MAX, Some(20))
+        .unwrap();
+    let state = |predicate: &str| {
+        current
+            .iter()
+            .find(|claim| claim.predicate.as_deref() == Some(predicate))
+            .map(|claim| (claim.polarity, claim.object_value.clone()))
+    };
+    assert!(matches!(state("zona de reforma"), Some((ClaimPolarity::Uncertain, _))));
+    assert_eq!(
+        state("lenguaje preferido"),
+        Some((ClaimPolarity::Affirmative, Some("Python".to_string())))
+    );
+
     let _ = std::fs::remove_dir_all(&store.path);
 }

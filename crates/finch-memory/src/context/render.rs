@@ -28,7 +28,7 @@ pub(super) fn build_rendered_context_with_raw_reserve(
     raw_start: usize,
     required_raw_items: usize,
 ) -> CompiledMemoryContext {
-    let raw_reserve = if required_raw_items == 0 {
+    let required_reserve = if required_raw_items == 0 {
         items
             .iter()
             .skip(raw_start)
@@ -50,6 +50,23 @@ pub(super) fn build_rendered_context_with_raw_reserve(
             .sum::<usize>()
             .min(token_budget.saturating_sub(prefix_tokens))
     };
+    // Coverage state must not crowd evidence out of the packet: after the resolved answer
+    // targets, raw evidence keeps at least half of the budget (bounded by what was retrieved).
+    let target_tokens = items
+        .iter()
+        .take(raw_start)
+        .filter(|item| item.kind == "state_resolved")
+        .map(|item| estimate_tokens(&item.rendered))
+        .sum::<usize>();
+    let raw_available = items
+        .iter()
+        .skip(raw_start)
+        .map(|item| estimate_tokens(&item.rendered))
+        .sum::<usize>();
+    let evidence_share = (token_budget / 2)
+        .min(raw_available)
+        .min(token_budget.saturating_sub(target_tokens));
+    let raw_reserve = required_reserve.max(evidence_share);
     let mut seen = HashSet::new();
     let mut subjects_with_specific_state = HashSet::new();
     let mut included = Vec::new();
@@ -436,13 +453,58 @@ pub(super) fn render_resolved_answer_slot(
         serde_json::to_string(&slot.members).unwrap_or_else(|_| "[]".to_string())
     };
     let authoritative_value = matches!(slot.support_state, crate::AnswerSupportState::Supported)
-        && matches!(slot.read_view, crate::StateReadView::Current);
+        && matches!(slot.read_view, crate::StateReadView::Current)
+        && (slot.facets.len() <= 1 || slot.current_value.is_some());
     let mut rendered = format!(
         "### ResolvedAnswerState {}\nslot: {rendered_slot}\nread_view: {read_view}\nsupport_state: {support_state}\nanswer_disposition: {answer_disposition}\nstate_kind: {state_kind}\nauthoritative_state: true\nauthoritative_current_value: {authoritative_value}\ncurrent_value: {current_value}\nmembers: {members}\nvalid_from_ms: {}\nvalid_to_ms: {}\n",
         slot.slot_id,
         display_i64(slot.valid_from_ms),
         display_i64(slot.valid_to_ms),
     );
+    if slot.facets.len() > 1 {
+        rendered.push_str(&format!("co_current_facets: {}\n", slot.facets.len()));
+        for facet in &slot.facets {
+            let facet_state = match facet.support_state {
+                crate::AnswerSupportState::Supported => "supported",
+                crate::AnswerSupportState::Unsupported => "unsupported",
+                crate::AnswerSupportState::Deleted => "deleted",
+                crate::AnswerSupportState::NoEvidence => "no_evidence",
+            };
+            rendered.push_str(&format!(
+                "- facet: {} | support_state: {facet_state} | value: {} | valid_from_ms: {} | valid_to_ms: {}\n",
+                render_slot(facet.subject.as_deref(), facet.predicate.as_deref()),
+                facet.value.as_deref().unwrap_or("null"),
+                display_i64(facet.valid_from_ms),
+                display_i64(facet.valid_to_ms),
+            ));
+            if include_provenance {
+                rendered.push_str(&format!(
+                    "  source_claim_ids: {}\n  source_span_ids: {}\n",
+                    facet.claim_ids.join(", "),
+                    facet.source_span_ids.join(", "),
+                ));
+            }
+        }
+    }
+    // The overridden assertion is evidence the rule-originated state replaced. It is rendered
+    // as statement text plus provenance, never as a `value:` field, so no reader mistakes it for
+    // the slot's current value.
+    if let Some(overridden) = &slot.overridden_direct_assertion {
+        rendered.push_str(&format!(
+            "overridden_direct_assertion: {}\n  asserted_text: {}\n  valid_from_ms: {}\n  valid_to_ms: {}\n  authoritative_current_value: false\n  note: directly asserted state that the current rule-originated state overrode\n",
+            render_slot(overridden.subject.as_deref(), overridden.predicate.as_deref()),
+            overridden.state_text.as_deref().unwrap_or(""),
+            display_i64(overridden.valid_from_ms),
+            display_i64(overridden.valid_to_ms),
+        ));
+        if include_provenance {
+            rendered.push_str(&format!(
+                "  source_claim_ids: {}\n  source_span_ids: {}\n",
+                overridden.claim_ids.join(", "),
+                overridden.source_span_ids.join(", "),
+            ));
+        }
+    }
     if !slot.dependency_rule_ids.is_empty() {
         rendered.push_str("dependency_resolution: applied\n");
     }

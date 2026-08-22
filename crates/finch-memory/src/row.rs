@@ -32,6 +32,7 @@ pub fn state_record_doc(record: &StateRecord) -> Result<Doc, serde_json::Error> 
         .set("object_value", opt_string(&record.object_value))
         .set("subject_entity_id", opt_string(&record.subject_entity_id))
         .set("slot_id", opt_string(&record.slot_id))
+        .set("slot_facet", opt_string(&record.slot_facet))
         .set("state_text", Value::String(record.state_text.clone()))
         .set("members_json", json_string(&record.members)?)
         .set("claim_ids_json", json_string(&record.claim_ids)?)
@@ -74,6 +75,7 @@ pub fn state_record_from_doc(doc: &Doc) -> ZResult<StateRecord> {
         object_value: optional_string(doc, "object_value")?,
         subject_entity_id: optional_string(doc, "subject_entity_id")?,
         slot_id: optional_string(doc, "slot_id")?,
+        slot_facet: optional_string(doc, "slot_facet")?,
         state_text: required_string(doc, "state_text")?,
         members: json_vec(doc, "members_json")?,
         claim_ids: json_vec(doc, "claim_ids_json")?,
@@ -490,6 +492,7 @@ pub fn claim_doc(
         .set("object_value", opt_string(&record.object_value))
         .set("subject_entity_id", opt_string(&record.subject_entity_id))
         .set("slot_id", opt_string(&record.slot_id))
+        .set("slot_facet", opt_string(&record.slot_facet))
         .set("claim_kind", Value::String(enum_name(record.claim_kind)?))
         .set("polarity", Value::String(enum_name(record.polarity)?))
         .set("source_spans_json", json_string(&record.source_span_ids)?)
@@ -528,6 +531,7 @@ pub fn claim_from_doc(doc: &Doc) -> ZResult<ClaimRecord> {
         object_value: optional_string(doc, "object_value")?,
         subject_entity_id: optional_string(doc, "subject_entity_id")?,
         slot_id: optional_string(doc, "slot_id")?,
+        slot_facet: optional_string(doc, "slot_facet")?,
         claim_kind: parse_enum::<ClaimKind>("claim_kind", &claim_kind)?,
         polarity: parse_enum::<ClaimPolarity>("polarity", &polarity)?,
         source_span_ids: json_vec(doc, "source_spans_json")?,

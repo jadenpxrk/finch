@@ -24,15 +24,10 @@ def main() -> int:
     args = parser.parse_args()
     request = json.load(sys.stdin)
     model = selected_model(args.model)
-    if model.startswith("gpt-5.4-nano"):
-        if os.getenv("FINCH_MEMORY_ALLOW_NANO") != "1":
-            print("gpt-5.4-nano requires FINCH_MEMORY_ALLOW_NANO=1", file=sys.stderr)
-            return 2
-    elif not (
-        model.startswith("gpt-5.4-mini")
-        or model.startswith("gpt-4.1-mini")
-    ):
-        print("model must be gpt-5.4-mini or gpt-4.1-mini", file=sys.stderr)
+    # Finch's internal extractor/selector model is pinned: a larger selector model scored worse
+    # (MemoryStress 105/300 vs 116/300 with gpt-4.1-mini, 2026-08-22) and breaks cache identity.
+    if not model.startswith("gpt-4.1-mini"):
+        print("model must be gpt-4.1-mini", file=sys.stderr)
         return 2
 
     key = os.getenv("OPENAI_API_KEY")

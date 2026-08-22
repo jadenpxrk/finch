@@ -488,10 +488,13 @@ pub(crate) fn partition_state_selections(
         .filter(|selection| seen_targets.insert(selection.slot_id.clone()))
         .cloned()
         .collect::<Vec<_>>();
+    // Without a structured pick, only the best-ranked vector slot is read as the answer target;
+    // the rest stay coverage so the packet is not flooded with twenty resolved targets.
     if targets.is_empty() {
         targets = vector
             .iter()
             .filter(|selection| seen_targets.insert(selection.slot_id.clone()))
+            .take(1)
             .cloned()
             .map(|mut selection| {
                 selection.role = StateReadRole::AnswerTarget;
@@ -534,9 +537,10 @@ fn run_bench_case_query_output(
     let query_embedding = embeddings.embed(&case.question)?;
     let at_ms = case.question_time_ms;
     let ranked_state_slot_ids = if packs_claims(config) {
-        store.query_claim_slot_ids(
+        store.query_current_state_slot_ids(
             &scope_for_case(case),
             query_embedding.clone(),
+            &case.question,
             config
                 .k
                 .saturating_mul(STATE_SELECTOR_CANDIDATE_MULTIPLIER)
@@ -801,7 +805,9 @@ fn run_bench_case_query_output(
 }
 
 pub(crate) fn local_task_type(case: &BenchCase) -> String {
-    if case.benchmark == BenchmarkKind::Meme.as_str() {
+    if case.benchmark == BenchmarkKind::Meme.as_str()
+        || case.benchmark == BenchmarkKind::MemoryStress.as_str()
+    {
         String::new()
     } else {
         case.task_type.clone()

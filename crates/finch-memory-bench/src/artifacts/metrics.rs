@@ -9,6 +9,10 @@ pub(crate) fn summarize_judgment_rows(rows: &[BenchJudgeOutputRow]) -> Value {
         .iter()
         .filter(|row| row.benchmark == BenchmarkKind::Memora.as_str())
         .collect::<Vec<_>>();
+    let memorystress = rows
+        .iter()
+        .filter(|row| row.benchmark == BenchmarkKind::MemoryStress.as_str())
+        .collect::<Vec<_>>();
     json!({
         "rows": rows.len(),
         "cache_hit_rate": mean(rows.iter().map(|row| if row.cache_hit { 1.0 } else { 0.0 })),
@@ -16,6 +20,7 @@ pub(crate) fn summarize_judgment_rows(rows: &[BenchJudgeOutputRow]) -> Value {
         "judge_latency_ms_p95": percentile(rows.iter().map(|row| row.latency_ms), 95),
         "longmemeval": summarize_lme_judgments(&lme),
         "memora": summarize_memora_judgments(&memora),
+        "memorystress": summarize_memorystress_judgments(&memorystress),
     })
 }
 
@@ -40,6 +45,41 @@ fn summarize_lme_judgment_set(rows: &[&BenchJudgeOutputRow]) -> Value {
         "rows": rows.len(),
         "accuracy": mean(rows.iter().map(|row| if row.correct { 1.0 } else { 0.0 })),
     })
+}
+
+pub(crate) fn summarize_memorystress_judgments(rows: &[&BenchJudgeOutputRow]) -> Value {
+    let mut by_mode: BTreeMap<String, Vec<&BenchJudgeOutputRow>> = BTreeMap::new();
+    let mut by_task: BTreeMap<String, Vec<&BenchJudgeOutputRow>> = BTreeMap::new();
+    let mut by_phase: BTreeMap<String, Vec<&BenchJudgeOutputRow>> = BTreeMap::new();
+    for row in rows {
+        by_mode.entry(row.mode.clone()).or_default().push(*row);
+        by_task.entry(row.task_type.clone()).or_default().push(*row);
+        let phase = row
+            .evaluation_type
+            .clone()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "phase_unknown".to_string());
+        by_phase.entry(phase).or_default().push(*row);
+    }
+    let by_mode = by_mode
+        .into_iter()
+        .map(|(mode, rows)| (mode, summarize_lme_judgment_set(&rows)))
+        .collect::<BTreeMap<_, _>>();
+    let by_task_type = by_task
+        .into_iter()
+        .map(|(task, rows)| (task, summarize_lme_judgment_set(&rows)))
+        .collect::<BTreeMap<_, _>>();
+    let by_phase = by_phase
+        .into_iter()
+        .map(|(phase, rows)| (phase, summarize_lme_judgment_set(&rows)))
+        .collect::<BTreeMap<_, _>>();
+    let mut summary = summarize_lme_judgment_set(rows);
+    if let Some(object) = summary.as_object_mut() {
+        object.insert("by_mode".to_string(), json!(by_mode));
+        object.insert("by_task_type".to_string(), json!(by_task_type));
+        object.insert("by_phase".to_string(), json!(by_phase));
+    }
+    summary
 }
 
 pub(crate) fn summarize_memora_judgments(rows: &[&BenchJudgeOutputRow]) -> Value {

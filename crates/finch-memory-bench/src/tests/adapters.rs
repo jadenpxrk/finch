@@ -56,6 +56,9 @@ fn meme_local_rows_do_not_carry_task_labels() {
 
     case.benchmark = "memora".to_string();
     assert_eq!(local_task_type(&case), "Cas");
+
+    case.benchmark = "memorystress".to_string();
+    assert_eq!(local_task_type(&case), "");
 }
 
 #[test]
@@ -579,4 +582,317 @@ fn memora_loader_maps_memory_and_forgetting_terms() {
         "memory_presence"
     );
     let _ = fs::remove_dir_all(root);
+}
+
+fn memorystress_fixture() -> &'static str {
+    r#"{
+        "version": "1.0",
+        "facts": [{
+            "fact_id": "F001",
+            "content": "SECRET_FACT_CATALOG rust is favorite",
+            "category": "preference"
+        }],
+        "contradiction_chains": [{
+            "chain_id": "C001",
+            "original_fact_id": "F001",
+            "final_ground_truth": "SECRET_CHAIN_TRUTH"
+        }],
+        "sessions": [
+            {
+                "session_id": "S0001",
+                "phase": 1,
+                "simulated_date": "2024-01-01T00:00:00",
+                "agent_id": "agent_a",
+                "planted_fact_ids": ["F001"],
+                "turns": [
+                    {"role": "user", "content": "I switched the editor to Helix."},
+                    {"role": "assistant", "content": "Noted."}
+                ]
+            },
+            {
+                "session_id": "S0002",
+                "phase": 2,
+                "simulated_date": "2024-02-01T00:00:00",
+                "agent_id": "agent_b",
+                "planted_fact_ids": ["F002"],
+                "turns": [
+                    {"role": "user", "content": "The deploy window moved to Friday."}
+                ]
+            },
+            {
+                "session_id": "S0003",
+                "phase": 3,
+                "simulated_date": "2024-03-01T00:00:00",
+                "agent_id": "agent_a",
+                "planted_fact_ids": ["F003"],
+                "turns": [
+                    {"role": "user", "content": "We added a second cluster in eu-west."}
+                ]
+            }
+        ],
+        "questions": [
+            {
+                "question_id": "Q001",
+                "question": "Which editor is in use?",
+                "answer": "Helix",
+                "answer_detail": "SECRET_GRADER_DETAIL",
+                "phase_asked": 1,
+                "question_type": "preference_recall",
+                "target_fact_ids": ["F001"],
+                "agent_scope": "agent_a",
+                "cold_start": false
+            },
+            {
+                "question_id": "Q002",
+                "question": "When is deploy?",
+                "answer": "Friday",
+                "phase_asked": 2,
+                "question_type": "fact_recall",
+                "target_fact_ids": ["F002"]
+            },
+            {
+                "question_id": "Q003",
+                "question": "Which editor is still in use after the year?",
+                "answer": "Helix",
+                "phase_asked": 4,
+                "question_type": "cold_start_recall",
+                "target_fact_ids": ["F001"],
+                "cold_start": true
+            }
+        ]
+    }"#
+}
+
+#[test]
+fn memorystress_loader_uses_one_stream_and_phase_checkpoints() {
+    let dir = temp_dir("memorystress_loader");
+    let path = dir.join("memorystress_v1.json");
+    fs::write(&path, memorystress_fixture()).unwrap();
+
+    let cases = load_memorystress_cases_limited(&path, None).unwrap();
+
+    assert_eq!(cases.len(), 3);
+    assert!(cases
+        .iter()
+        .all(|case| case.benchmark == "memorystress" && case.memory_stream_id == "stream_0000"));
+    assert_eq!(cases[0].case_id, "Q001");
+    assert_eq!(cases[0].checkpoint_sequence, 0);
+    assert_eq!(cases[0].task_type, "preference_recall");
+    assert_eq!(cases[0].events.len(), 2);
+    assert_eq!(cases[0].gold_event_ids, vec!["event_0000_0000", "event_0000_0001"]);
+    assert_eq!(cases[1].checkpoint_sequence, 1);
+    assert_eq!(cases[1].events.len(), 3);
+    assert_eq!(cases[1].gold_event_ids, vec!["event_0001_0000"]);
+    assert_eq!(cases[2].checkpoint_sequence, 3);
+    assert_eq!(cases[2].events.len(), 4);
+    assert_eq!(cases[2].gold_event_ids, vec!["event_0000_0000", "event_0000_0001"]);
+    assert!(cases.iter().all(|case| case.metadata.is_null()));
+    assert!(cases.iter().all(|case| case.required_exact_tokens.is_empty()));
+    assert!(cases
+        .iter()
+        .all(|case| case.events.iter().all(|event| event.metadata.is_null())));
+    assert!(cases.iter().all(|case| {
+        let blob = format!("{:?}{:?}", case.events, case.question);
+        !blob.contains("SECRET_FACT_CATALOG")
+            && !blob.contains("SECRET_CHAIN_TRUTH")
+            && !blob.contains("SECRET_GRADER_DETAIL")
+            && !blob.contains("S0001")
+            && !blob.contains("agent_a")
+            && !blob.contains("F001")
+    }));
+    let extraction = extractor_request(&cases[2]).to_string();
+    assert!(extraction.contains("event_0000_0000"));
+    assert!(!extraction.contains("SECRET_FACT_CATALOG"));
+    assert!(!extraction.contains("preference_recall"));
+    assert!(!extraction.contains("cold_start"));
+    assert!(!extraction.contains("Q003"));
+
+    let limited = load_memorystress_cases_limited(&path, Some(1)).unwrap();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].case_id, "Q001");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn memorystress_judge_request_does_not_route_on_question_type() {
+    let mut case = BenchCase {
+        benchmark: BenchmarkKind::MemoryStress.as_str().to_string(),
+        case_id: "Q001".to_string(),
+        memory_stream_id: "stream_0000".to_string(),
+        checkpoint_sequence: 0,
+        task_type: "contradiction_resolution".to_string(),
+        question: "What is current?".to_string(),
+        answer: Some("B".to_string()),
+        question_time_ms: None,
+        events: Vec::new(),
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: Value::Null,
+    };
+    let context = BenchPackedContextRow {
+        benchmark: case.benchmark.clone(),
+        case_id: case.case_id.clone(),
+        mode: "vector".to_string(),
+        budget_tokens: 4096,
+        question: case.question.clone(),
+        question_time_ms: None,
+        context: CompiledMemoryContext {
+            body: "### Memory span_1\nVisible.".to_string(),
+            estimated_tokens: 4,
+            budget: 4096,
+            included: vec![finch_memory::ContextItem {
+                id: "span_1".to_string(),
+                kind: "span".to_string(),
+                estimated_tokens: 4,
+                slot_ids: Vec::new(),
+                source_text: Some("Visible.".to_string()),
+            }],
+            truncated: false,
+            support: AnswerSupportContract {
+                state: finch_memory::AnswerSupportState::Supported,
+                source_claim_ids: Vec::new(),
+                source_span_ids: vec!["span_1".to_string()],
+                slots: Vec::new(),
+            },
+            rule_outcomes: Vec::new(),
+        },
+        support: AnswerSupportContract {
+            state: finch_memory::AnswerSupportState::Supported,
+            source_claim_ids: Vec::new(),
+            source_span_ids: vec!["span_1".to_string()],
+            slots: Vec::new(),
+        },
+    };
+    let answer = BenchReaderOutputRow {
+        benchmark: case.benchmark.clone(),
+        case_id: case.case_id.clone(),
+        mode: "vector".to_string(),
+        budget_tokens: 4096,
+        reader_profile: "external-command-v1".to_string(),
+        prompt_version: "reader-v7-uniform-official-prompt".to_string(),
+        cache_key: "k".to_string(),
+        cache_hit: false,
+        latency_ms: 1,
+        answer: "B".to_string(),
+        citations: Vec::new(),
+        invalid_citations: Vec::new(),
+        citation_id_valid_rate: 1.0,
+        confidence: None,
+        support: AnswerSupportContract::default(),
+        raw_response: json!({}),
+    };
+    let eval = BenchEvalQuestion {
+        id: "answer_correctness".to_string(),
+        question: "Is the model answer correct for the reference answer?".to_string(),
+        expected_answer: "yes".to_string(),
+        evaluation_type: "phase_1".to_string(),
+    };
+
+    let request = judge_request(&context, &case, &answer, &eval);
+    let encoded = request.to_string();
+    assert_eq!(request["benchmark"], "memorystress");
+    assert!(request.get("question_type").is_none());
+    assert!(request.get("task_type").is_none());
+    assert!(!encoded.contains("contradiction_resolution"));
+    assert!(!encoded.contains("phase_1"));
+    assert_eq!(request["reference_answer"], "B");
+
+    case.benchmark = "meme".to_string();
+    assert_eq!(local_task_type(&case), "");
+}
+
+#[test]
+fn summarize_judgment_rows_reports_memorystress_by_type_and_phase() {
+    let row = |task: &str, phase: &str, correct: bool| BenchJudgeOutputRow {
+        benchmark: BenchmarkKind::MemoryStress.as_str().to_string(),
+        case_id: format!("{task}_{phase}"),
+        task_type: task.to_string(),
+        mode: "vector".to_string(),
+        budget_tokens: 4096,
+        eval_question_id: Some("answer_correctness".to_string()),
+        evaluation_type: Some(phase.to_string()),
+        expected_answer: Some("yes".to_string()),
+        judge_profile: "external-command-v1".to_string(),
+        prompt_version: "judge-v1".to_string(),
+        cache_key: format!("{task}_{phase}"),
+        cache_hit: false,
+        latency_ms: 1,
+        judge_answer: Some(if correct { "yes" } else { "no" }.to_string()),
+        correct,
+        raw_response: json!({"correct": correct}),
+    };
+    let rows = vec![
+        row("fact_recall", "phase_1", true),
+        row("fact_recall", "phase_3", false),
+        row("contradiction_resolution", "phase_3", true),
+    ];
+
+    let metrics = summarize_judgment_rows(&rows);
+
+    assert_eq!(metrics["memorystress"]["rows"], 3);
+    assert!((metrics["memorystress"]["accuracy"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-6);
+    assert_eq!(
+        metrics["memorystress"]["by_task_type"]["fact_recall"]["accuracy"].as_f64(),
+        Some(0.5)
+    );
+    assert_eq!(
+        metrics["memorystress"]["by_phase"]["phase_3"]["accuracy"].as_f64(),
+        Some(0.5)
+    );
+}
+
+#[test]
+fn report_renders_memorystress_judgment_tables() {
+    let dir = temp_dir("memorystress_report");
+    let config = BenchmarkRunConfig {
+        benchmark: BenchmarkKind::MemoryStress,
+        input_path: dir.join("input.json"),
+        work_dir: dir.join("work"),
+        output_path: dir.join("retrieval.jsonl"),
+        budgets: vec![4096],
+        k: 5,
+        scan_limit: 1000,
+        embedding_dim: 256,
+        embedding_cache_path: None,
+        write_policy: "raw-only".to_string(),
+        rerank_command: None,
+        rerank_cache_dir: None,
+        state_selector_command: None,
+        extractor_command: None,
+        extractor_cache_dir: None,
+        lifecycle_repair: false,
+        lifecycle_repair_command: None,
+        limit: None,
+    };
+    let metrics = json!({
+        "row_count": 2,
+        "case_count": 2,
+        "retrieval": {"by_mode_at_reference_budget": {}},
+        "judgments": {
+            "memorystress": {
+                "by_mode": {
+                    "vector": {"rows": 2, "accuracy": 0.5}
+                },
+                "by_task_type": {
+                    "fact_recall": {"rows": 1, "accuracy": 1.0}
+                },
+                "by_phase": {
+                    "phase_1": {"rows": 1, "accuracy": 0.0}
+                }
+            }
+        }
+    });
+    let path = dir.join("report.md");
+
+    write_report(&path, &config, &metrics).unwrap();
+    let report = fs::read_to_string(&path).unwrap();
+
+    assert!(report.contains("## MemoryStress Judgment By Mode"));
+    assert!(report.contains("## MemoryStress Question Type"));
+    assert!(report.contains("## MemoryStress Phase"));
+    assert!(report.contains("| vector | 2 | 0.5000 |"));
+    let _ = fs::remove_dir_all(dir);
 }

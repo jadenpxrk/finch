@@ -93,7 +93,7 @@ pub(super) fn reconcile_state_record_intervals(
         let record_from = record.valid_from_ms.unwrap_or(record.observed_at_ms);
         let next_boundary = active_records
             .iter()
-            .filter(|active| active.slot_id == record.slot_id)
+            .filter(|active| same_slot_facet(active, record))
             .map(|active| active.valid_from_ms.unwrap_or(active.observed_at_ms))
             .filter(|active_from| *active_from > record_from)
             .min();
@@ -115,7 +115,7 @@ pub(super) fn reconcile_state_record_intervals(
         let stale_from = stale.valid_from_ms.unwrap_or(stale.observed_at_ms);
         let boundary = records
             .iter()
-            .filter(|record| record.slot_id == stale.slot_id)
+            .filter(|record| same_slot_facet(record, &stale))
             .map(|record| record.valid_from_ms.unwrap_or(record.observed_at_ms))
             .filter(|boundary| {
                 *boundary >= stale_from && stale.valid_to_ms.map_or(true, |to| *boundary < to)
@@ -155,6 +155,11 @@ pub(super) fn reconcile_state_record_intervals(
         superseded_records.push(superseded);
     }
     (historical_revisions, superseded_records)
+}
+
+/// State records compete for validity only inside one surface facet of a slot family.
+fn same_slot_facet(left: &StateRecord, right: &StateRecord) -> bool {
+    left.slot_id == right.slot_id && left.slot_facet == right.slot_facet
 }
 
 pub(super) fn reconcile_dependency_trace_intervals(

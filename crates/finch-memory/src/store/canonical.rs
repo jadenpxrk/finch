@@ -80,7 +80,7 @@ impl CanonicalRegistry {
             .is_some_and(|key| self.ambiguous_aliases.contains(&key))
     }
 
-    fn slot_id(
+    pub(super) fn slot_id(
         &self,
         subject_entity_id: Option<&str>,
         subject_key: &str,
@@ -322,7 +322,8 @@ pub(crate) fn canonicalize_claim(claim: &ClaimRecord, registry: &CanonicalRegist
         .or_else(|| resolved_entity_id.clone());
     let aliased_slot_id =
         registry.slot_id(subject_entity_id.as_deref(), &subject_key, &predicate_key);
-    let slot_id = if aliased_slot_id.is_some() {
+    let alias_resolved = aliased_slot_id.is_some();
+    let slot_id = if alias_resolved {
         aliased_slot_id
     } else if claim.subject_entity_id.is_none() && resolved_entity_id.is_some() {
         Some(canonical_slot_id(
@@ -339,9 +340,21 @@ pub(crate) fn canonicalize_claim(claim: &ClaimRecord, registry: &CanonicalRegist
             ))
         })
     };
+    let own_slot_id = canonical_slot_id(subject_entity_id.as_deref(), &subject_key, &predicate_key);
+    // An alias-resolved binding is evidence-backed identity; any other preset slot that differs
+    // from the claim's own surface slot is a proposed merge and stays a co-current facet.
+    let slot_facet = if alias_resolved {
+        None
+    } else {
+        slot_id
+            .as_deref()
+            .filter(|bound| *bound != own_slot_id)
+            .map(|_| own_slot_id)
+    };
     let mut out = claim.clone();
     out.subject_entity_id = subject_entity_id;
     out.slot_id = slot_id;
+    out.slot_facet = slot_facet;
     out
 }
 

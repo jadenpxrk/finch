@@ -359,6 +359,45 @@ pub(crate) fn write_report(
             }
         }
     }
+    if config.benchmark == BenchmarkKind::MemoryStress {
+        if let Some(modes) = metrics["judgments"]["memorystress"]["by_mode"].as_object() {
+            write_accuracy_by_mode_table(&mut file, "MemoryStress Judgment By Mode", modes)?;
+        }
+        if let Some(tasks) = metrics["judgments"]["memorystress"]["by_task_type"].as_object() {
+            writeln!(file).map_err(Status::from)?;
+            writeln!(file, "## MemoryStress Question Type").map_err(Status::from)?;
+            writeln!(file).map_err(Status::from)?;
+            writeln!(file, "| Type | Rows | Accuracy |").map_err(Status::from)?;
+            writeln!(file, "|---|---:|---:|").map_err(Status::from)?;
+            for (task, row) in tasks {
+                writeln!(
+                    file,
+                    "| {} | {} | {:.4} |",
+                    task,
+                    row["rows"].as_u64().unwrap_or(0),
+                    row["accuracy"].as_f64().unwrap_or(0.0)
+                )
+                .map_err(Status::from)?;
+            }
+        }
+        if let Some(phases) = metrics["judgments"]["memorystress"]["by_phase"].as_object() {
+            writeln!(file).map_err(Status::from)?;
+            writeln!(file, "## MemoryStress Phase").map_err(Status::from)?;
+            writeln!(file).map_err(Status::from)?;
+            writeln!(file, "| Phase | Rows | Accuracy |").map_err(Status::from)?;
+            writeln!(file, "|---|---:|---:|").map_err(Status::from)?;
+            for (phase, row) in phases {
+                writeln!(
+                    file,
+                    "| {} | {} | {:.4} |",
+                    phase,
+                    row["rows"].as_u64().unwrap_or(0),
+                    row["accuracy"].as_f64().unwrap_or(0.0)
+                )
+                .map_err(Status::from)?;
+            }
+        }
+    }
     Ok(())
 }
 

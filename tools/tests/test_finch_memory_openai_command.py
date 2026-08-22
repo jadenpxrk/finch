@@ -19,12 +19,12 @@ import finch_memory_openai_command as command  # noqa: E402
 
 class ModelSelection(unittest.TestCase):
     def test_explicit_model_wins(self):
-        with mock.patch.dict(os.environ, {"FINCH_MEMORY_OPENAI_MODEL": "gpt-5.4-mini"}):
+        with mock.patch.dict(os.environ, {"FINCH_MEMORY_OPENAI_MODEL": "gpt-4.1-mini-2025-04-14"}):
             self.assertEqual(command.selected_model("gpt-4.1-mini"), "gpt-4.1-mini")
 
     def test_generic_environment_model_is_used_without_an_explicit_model(self):
-        with mock.patch.dict(os.environ, {"FINCH_MEMORY_OPENAI_MODEL": "gpt-5.4-mini"}):
-            self.assertEqual(command.selected_model(None), "gpt-5.4-mini")
+        with mock.patch.dict(os.environ, {"FINCH_MEMORY_OPENAI_MODEL": "gpt-4.1-mini-2025-04-14"}):
+            self.assertEqual(command.selected_model(None), "gpt-4.1-mini-2025-04-14")
 
     def test_default_model_is_used_without_environment_or_argument(self):
         with mock.patch.dict(os.environ, {}, clear=True):

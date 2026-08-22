@@ -200,6 +200,7 @@ pub(super) fn replacement_claim_from_correction(
         object_value: Some(new_value.clone()),
         subject_entity_id: target.subject_entity_id.clone(),
         slot_id: target.slot_id.clone(),
+        slot_facet: target.slot_facet.clone(),
         claim_kind: target.claim_kind,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: correction.source_span_ids.clone(),
@@ -275,6 +276,12 @@ pub(super) fn materialize_rule_application(
         object_value,
         subject_entity_id: rule.target_subject_entity_id.clone(),
         slot_id: rule.target_slot_id.clone(),
+        slot_facet: slot_facet_for_surface(
+            rule.target_subject_entity_id.as_deref(),
+            &rule.target_subject_key,
+            &rule.target_predicate_key,
+            rule.target_slot_id.as_deref(),
+        ),
         claim_kind: ClaimKind::Fact,
         polarity,
         source_span_ids,
@@ -355,19 +362,20 @@ pub(super) fn rule_trigger_interval(
 ) -> Option<(i64, Option<i64>)> {
     let trigger_from_ms = trigger.valid_from_ms.unwrap_or(trigger.observed_at_ms);
     let rule_from_ms = rule.valid_from_ms.unwrap_or(i64::MIN);
-    let active = match rule.activation {
-        RuleActivation::ContinuousProjection => trigger_from_ms >= rule_from_ms,
-        RuleActivation::OnChange => temporal_position_is_after(
-            trigger_from_ms,
-            trigger.source_sequence_no,
-            rule_from_ms,
-            rule.source_sequence_no,
-        ),
+    let valid_from_ms = match rule.activation {
+        RuleActivation::ContinuousProjection => trigger_from_ms.max(rule_from_ms),
+        RuleActivation::OnChange => {
+            if !temporal_position_is_after(
+                trigger_from_ms,
+                trigger.source_sequence_no,
+                rule_from_ms,
+                rule.source_sequence_no,
+            ) {
+                return None;
+            }
+            trigger_from_ms
+        }
     };
-    if !active {
-        return None;
-    }
-    let valid_from_ms = trigger_from_ms;
     let valid_to_ms = match (trigger.valid_to_ms, rule.valid_to_ms) {
         (Some(trigger_to), Some(rule_to)) => Some(trigger_to.min(rule_to)),
         (Some(trigger_to), None) => Some(trigger_to),
@@ -579,15 +587,41 @@ pub(super) fn claim_projection_key(claim: &ClaimRecord) -> String {
         return format!(
             "{}\u{0}{}\u{0}{}",
             format!("{:?}", claim.claim_kind),
-            claim_slot_lifecycle_key(claim),
+            claim_facet_lifecycle_key(claim),
             canonical_slot_part(claim.object_value.as_deref().unwrap_or(""))
         );
     }
     if claim.subject.is_some() || claim.predicate.is_some() {
-        claim_slot_lifecycle_key(claim)
+        claim_facet_lifecycle_key(claim)
     } else {
         claim.claim_text.clone()
     }
+}
+
+/// Lifecycle key of one surface facet inside a slot family. Newest-wins supersession only
+/// applies between claims that share this key; facets bound into the family under another
+/// surface stay co-current until explicit lifecycle evidence retires them.
+pub(super) fn claim_facet_lifecycle_key(claim: &ClaimRecord) -> String {
+    match claim.slot_facet.as_deref() {
+        Some(facet) => format!("{}\u{0}{facet}", claim_slot_lifecycle_key(claim)),
+        None => claim_slot_lifecycle_key(claim),
+    }
+}
+
+/// Facet identity for a surface bound into `slot_id`: `None` when the surface's own canonical
+/// slot is that slot, otherwise the surface's own canonical slot id.
+pub(super) fn slot_facet_for_surface(
+    subject_entity_id: Option<&str>,
+    subject_key: &str,
+    predicate_key: &str,
+    slot_id: Option<&str>,
+) -> Option<MemoryId> {
+    let slot_id = slot_id?;
+    if subject_key.is_empty() || predicate_key.is_empty() {
+        return None;
+    }
+    let own = canonical_slot_id(subject_entity_id, subject_key, predicate_key);
+    (own != slot_id).then_some(own)
 }
 
 pub(super) fn claim_slot_lifecycle_key(claim: &ClaimRecord) -> String {

@@ -28,7 +28,7 @@ pub(super) fn current_scalar_lifecycle_claims(claims: &[ClaimRecord]) -> Vec<Cla
         if is_projectable_set_member(claim) {
             continue;
         }
-        let key = claim_slot_lifecycle_key(claim);
+        let key = claim_facet_lifecycle_key(claim);
         by_slot
             .entry(key)
             .and_modify(|current| {
@@ -40,8 +40,8 @@ pub(super) fn current_scalar_lifecycle_claims(claims: &[ClaimRecord]) -> Vec<Cla
     }
     let mut current = by_slot.into_values().collect::<Vec<_>>();
     current.sort_by(|a, b| {
-        claim_slot_lifecycle_key(a)
-            .cmp(&claim_slot_lifecycle_key(b))
+        claim_facet_lifecycle_key(a)
+            .cmp(&claim_facet_lifecycle_key(b))
             .then_with(|| a.id.cmp(&b.id))
     });
     current
@@ -284,6 +284,7 @@ pub(super) fn state_record_from_claim(
         object_value: (!hides_value).then(|| claim.object_value.clone()).flatten(),
         subject_entity_id: claim.subject_entity_id.clone(),
         slot_id: claim.slot_id.clone(),
+        slot_facet: claim.slot_facet.clone(),
         state_text,
         members: Vec::new(),
         claim_ids: vec![claim.id.clone()],
@@ -340,6 +341,7 @@ pub(super) fn state_record_from_set_state(
         object_value: None,
         subject_entity_id: state.subject_entity_id,
         slot_id: state.slot_id,
+        slot_facet: None,
         state_text,
         members: state.members,
         claim_ids: state.claim_ids,
@@ -391,7 +393,10 @@ pub(super) fn scalar_state_record_id(claim: &ClaimRecord, state_kind: StateRecor
             &predicate_key,
         )
     });
-    let slot_hash = stable_hash_hex(&[&slot_key, state_kind.as_str()]);
+    let slot_hash = match claim.slot_facet.as_deref() {
+        Some(facet) => stable_hash_hex(&[&slot_key, state_kind.as_str(), facet]),
+        None => stable_hash_hex(&[&slot_key, state_kind.as_str()]),
+    };
     match state_kind {
         StateRecordKind::Tombstone => format!("state_tombstone_{}", stable_hash_hex(&[&claim.id])),
         StateRecordKind::Unsupported => format!("state_unsupported_{slot_hash}"),
@@ -505,6 +510,7 @@ pub(super) fn state_records_semantically_equal(left: &StateRecord, right: &State
         && left.object_value == right.object_value
         && left.subject_entity_id == right.subject_entity_id
         && left.slot_id == right.slot_id
+        && left.slot_facet == right.slot_facet
         && left.members == right.members
         && left.claim_ids == right.claim_ids
         && left.rule_ids == right.rule_ids
@@ -740,6 +746,42 @@ pub(super) fn normalized_phrase_present(normalized_query: &str, phrase: &str) ->
         || (phrase.chars().any(|ch| !ch.is_ascii()) && normalized_query.contains(&phrase))
 }
 
+pub(super) fn current_state_query_overlap(query_text: &str, fields: &[&str]) -> usize {
+    let query_terms = lexical_query_terms(query_text);
+    if query_terms.is_empty() {
+        return 0;
+    }
+    let mut score = 0usize;
+    for field in fields {
+        if field.trim().is_empty() {
+            continue;
+        }
+        if normalized_phrase_present(&canonical_slot_part(query_text), field) {
+            score = score.saturating_add(4);
+        }
+        for term in lexical_terms(field)
+            .into_iter()
+            .filter(|term| usable_query_term(term))
+        {
+            if query_terms.contains(term.as_str()) {
+                score = score.saturating_add(1);
+            }
+        }
+    }
+    score
+}
+
+fn lexical_query_terms(query_text: &str) -> HashSet<String> {
+    lexical_terms(query_text)
+        .into_iter()
+        .filter(|term| usable_query_term(term))
+        .collect()
+}
+
+fn usable_query_term(term: &str) -> bool {
+    term.chars().any(|ch| !ch.is_ascii()) || term.chars().count() >= 2
+}
+
 pub(super) fn state_records_to_projection(records: Vec<StateRecord>) -> AnswerReadyStateProjection {
     let support = support_contract_for_state_records(&records);
     let mut claims = Vec::new();
@@ -777,6 +819,7 @@ pub(super) fn state_records_to_projection(records: Vec<StateRecord>) -> AnswerRe
         corrections: Vec::new(),
         entities: Vec::new(),
         proof_span_ids,
+        overridden_direct_claims: Vec::new(),
         support,
     }
 }
@@ -987,16 +1030,30 @@ pub(super) fn support_contract_for_claims(
                     current
                 }
             });
+            // Label the slot by its identity facet when one is projected; a co-current facet
+            // bound under another surface must not rename the slot.
+            let label_claim = slot_claims
+                .iter()
+                .copied()
+                .filter(|claim| claim.slot_facet.is_none())
+                .reduce(|current, candidate| {
+                    if claim_is_newer(candidate, current) {
+                        candidate
+                    } else {
+                        current
+                    }
+                })
+                .or(current_claim);
             let current_set = slot_sets
                 .iter()
                 .copied()
                 .max_by_key(|state| (state.valid_from_ms, state.observed_at_ms, &state.id));
             AnswerSlotSupport {
                 slot_id,
-                subject: current_claim
+                subject: label_claim
                     .and_then(|claim| claim.subject.clone())
                     .or_else(|| current_set.and_then(|state| state.subject.clone())),
-                predicate: current_claim
+                predicate: label_claim
                     .and_then(|claim| claim.predicate.clone())
                     .or_else(|| current_set.and_then(|state| state.predicate.clone())),
                 view: StateReadView::Current,
@@ -1055,7 +1112,7 @@ fn support_state_for_state_records(records: &[&StateRecord]) -> AnswerSupportSta
     }
 }
 
-fn support_state_for_claim_refs(
+pub(super) fn support_state_for_claim_refs(
     claims: &[&ClaimRecord],
     has_set_state: bool,
 ) -> AnswerSupportState {
@@ -1122,6 +1179,7 @@ pub(super) fn claim_from_state_record(record: StateRecord) -> ClaimRecord {
         object_value: record.object_value,
         subject_entity_id: record.subject_entity_id,
         slot_id: record.slot_id,
+        slot_facet: record.slot_facet,
         claim_kind: record.claim_kind,
         polarity,
         source_span_ids: record.source_span_ids,

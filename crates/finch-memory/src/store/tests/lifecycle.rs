@@ -678,6 +678,139 @@ fn claim_vector_retrieval_applies_limit_after_canonical_slot_deduplication() {
 }
 
 #[test]
+fn current_state_retrieval_admits_unembedded_derived_slots_by_slot_identity() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("current_state_lexical_derived_slot");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let owner = make_claim(
+        &scope,
+        "claim_responsable_vector",
+        "proyecto",
+        "responsable",
+        Some("Ana"),
+        10,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    store.append_claim(&owner, Some(&[1.0, 0.0, 0.0])).unwrap();
+
+    let mut standing = make_derived_rule_inputs();
+    standing.id = Some("rule_revisor_sigue_responsable_retrieval".to_string());
+    standing.trigger_subject_key = "proyecto".to_string();
+    standing.trigger_predicate_key = "responsable".to_string();
+    standing.target_subject_key = "proyecto".to_string();
+    standing.target_predicate_key = "revisor".to_string();
+    standing.trigger_subject = Some("proyecto".to_string());
+    standing.trigger_predicate = Some("responsable".to_string());
+    standing.target_subject = Some("proyecto".to_string());
+    standing.target_predicate = Some("revisor".to_string());
+    standing.activation = RuleActivation::ContinuousProjection;
+    standing.valid_from_ms = Some(20);
+    store.add_rule(standing).unwrap();
+
+    let vector_only = store
+        .query_claim_slot_ids(&scope, vec![1.0, 0.0, 0.0], 2, Some(20))
+        .unwrap();
+    let current = store
+        .query_current_state_slot_ids(
+            &scope,
+            vec![1.0, 0.0, 0.0],
+            "quién es el revisor",
+            2,
+            Some(20),
+        )
+        .unwrap();
+    let slot_predicate = |slot_id: &str| {
+        store
+            .scan_slots(&scope, usize::MAX, Some(20))
+            .unwrap()
+            .into_iter()
+            .find(|slot| slot.slot_key == slot_id)
+            .and_then(|slot| slot.predicate)
+    };
+    assert!(vector_only
+        .iter()
+        .any(|slot_id| { slot_predicate(slot_id).as_deref() == Some("responsable") }));
+    assert!(!vector_only
+        .iter()
+        .any(|slot_id| { slot_predicate(slot_id).as_deref() == Some("revisor") }));
+    assert!(current
+        .iter()
+        .any(|slot_id| { slot_predicate(slot_id).as_deref() == Some("revisor") }));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn current_state_retrieval_ranks_paraphrased_value_over_vector_neighbor() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("current_state_paraphrase_overlap");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let neighbor = make_claim(
+        &scope,
+        "claim_auth_vecina",
+        "cuenta",
+        "autenticacion",
+        Some("autenticación en dos pasos"),
+        10,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    let target = make_claim(
+        &scope,
+        "claim_gestor_contrasenas",
+        "cuenta",
+        "almacen_secretos",
+        Some("gestor de contraseñas"),
+        20,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    store
+        .append_claim(&neighbor, Some(&[1.0, 0.0, 0.0]))
+        .unwrap();
+    store
+        .append_claim(&target, Some(&[0.0, 1.0, 0.0]))
+        .unwrap();
+
+    let vector_only = store
+        .query_claim_slot_ids(&scope, vec![1.0, 0.0, 0.0], 1, Some(20))
+        .unwrap();
+    let current = store
+        .query_current_state_slot_ids(
+            &scope,
+            vec![1.0, 0.0, 0.0],
+            "cómo mejoré la seguridad de las contraseñas",
+            2,
+            Some(20),
+        )
+        .unwrap();
+    let slot_value = |slot_id: &str| {
+        store
+            .scan_state_records(&scope, usize::MAX, Some(20))
+            .unwrap()
+            .into_iter()
+            .find(|record| record.slot_id.as_deref() == Some(slot_id))
+            .and_then(|record| record.object_value)
+    };
+    assert_eq!(
+        slot_value(&vector_only[0]).as_deref(),
+        Some("autenticación en dos pasos")
+    );
+    assert!(current.iter().any(|slot_id| {
+        slot_value(slot_id).as_deref() == Some("gestor de contraseñas")
+    }));
+    assert_eq!(
+        slot_value(&current[0]).as_deref(),
+        Some("gestor de contraseñas")
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn projection_trace_separates_candidate_filtering_from_preserved_history() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("projection_trace_history");
@@ -744,7 +877,16 @@ fn projection_trace_separates_candidate_filtering_from_preserved_history() {
             Some(30),
         )
         .unwrap();
-    assert!(current_projection.slot_histories.is_empty());
+    // A current read keeps its Current support view; the version history rides along as
+    // non-authoritative context so supersession is visible rather than implied.
+    assert_eq!(
+        current_projection.support.slots[0].view,
+        StateReadView::Current
+    );
+    assert!(current_projection
+        .slot_histories
+        .iter()
+        .any(|history| history.slot_id == owner_slot && history.versions.len() == 3));
 
     let projection = store
         .project_answer_ready_state_for_selections(
@@ -1397,6 +1539,7 @@ fn answer_ready_evidence_hydration_attaches_missing_target_proof() {
         corrections: Vec::new(),
         entities: Vec::new(),
         proof_span_ids: vec![proof.id.clone()],
+        overridden_direct_claims: Vec::new(),
         support: AnswerSupportContract {
             state: AnswerSupportState::Supported,
             source_claim_ids: vec![target.id.clone()],
@@ -1725,4 +1868,298 @@ fn mixed_answer_targets_have_one_authoritative_state_per_slot() {
     assert!(!context.body.contains("### CurrentState"));
 
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mis_bound_rule_derivation_stays_a_co_current_facet_and_keeps_direct_state() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("facet_mis_bound_rule_derivation");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let responsable = make_claim(
+        &scope,
+        "claim_proyecto_responsable",
+        "proyecto",
+        "responsable",
+        Some("Ana"),
+        10,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    store.append_claim(&responsable, None).unwrap();
+    let responsable_slot_id = store
+        .claims_by_ids(&scope, std::slice::from_ref(&responsable.id))
+        .unwrap()[0]
+        .slot_id
+        .clone()
+        .unwrap();
+
+    // A binder bound this rule's target surface (proyecto/presupuesto) to the responsable slot.
+    let mut mis_bound = make_derived_rule_inputs();
+    mis_bound.id = Some("rule_presupuesto_sigue_cliente".to_string());
+    mis_bound.trigger_subject_key = "proyecto".to_string();
+    mis_bound.trigger_predicate_key = "cliente".to_string();
+    mis_bound.target_subject_key = "proyecto".to_string();
+    mis_bound.target_predicate_key = "presupuesto".to_string();
+    mis_bound.trigger_subject = Some("proyecto".to_string());
+    mis_bound.trigger_predicate = Some("cliente".to_string());
+    mis_bound.target_subject = Some("proyecto".to_string());
+    mis_bound.target_predicate = Some("presupuesto".to_string());
+    mis_bound.target_slot_id = Some(responsable_slot_id.clone());
+    mis_bound.valid_from_ms = Some(0);
+    store.add_rule(mis_bound).unwrap();
+    let cliente = make_claim(
+        &scope,
+        "claim_proyecto_cliente",
+        "proyecto",
+        "cliente",
+        Some("ACME"),
+        20,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    store.append_claim(&cliente, None).unwrap();
+
+    let current = store
+        .scan_current_claims(&scope, usize::MAX, Some(20))
+        .unwrap();
+    let direct = current
+        .iter()
+        .find(|claim| claim.id == responsable.id)
+        .expect("direct responsable state must survive a mis-bound derivation");
+    assert_eq!(direct.object_value.as_deref(), Some("Ana"));
+    assert!(direct.slot_facet.is_none());
+    let derived = current
+        .iter()
+        .find(|claim| {
+            claim.slot_id.as_deref() == Some(responsable_slot_id.as_str())
+                && claim.predicate.as_deref() == Some("presupuesto")
+        })
+        .expect("derived value is projected as a facet of the bound slot");
+    assert_eq!(derived.object_value.as_deref(), Some("ACME"));
+    assert!(derived.slot_facet.is_some());
+
+    let projection = store
+        .project_answer_ready_state_for_slots(
+            "facet_test",
+            &scope,
+            "¿quién es el responsable del proyecto?",
+            &[],
+            std::slice::from_ref(&responsable_slot_id),
+            16,
+            16,
+            Some(20),
+        )
+        .unwrap();
+    let resolved = projection.resolved_answer_slots();
+    assert_eq!(resolved.len(), 1);
+    let slot = &resolved[0];
+    assert_eq!(slot.support_state, AnswerSupportState::Supported);
+    assert_eq!(slot.facets.len(), 2);
+    assert_eq!(slot.current_value, None);
+    let facet_values = slot
+        .facets
+        .iter()
+        .filter_map(|facet| facet.value.clone())
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        facet_values,
+        HashSet::from(["Ana".to_string(), "ACME".to_string()])
+    );
+    assert!(slot.source_span_ids.contains(&"span_claim_proyecto_responsable".to_string()));
+    let context = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &[],
+        ContextOptions {
+            token_budget: 2048,
+            include_provenance: true,
+        },
+    );
+    assert!(context.body.contains("co_current_facets: 2"));
+    assert!(context.body.contains("authoritative_current_value: false"));
+    assert!(context.body.contains("value: Ana"));
+    assert!(context.body.contains("value: ACME"));
+
+    // A rule whose target surface is the slot's own identity still supersedes the direct value.
+    let mut canonical = make_derived_rule_inputs();
+    canonical.id = Some("rule_responsable_sigue_lider".to_string());
+    canonical.trigger_subject_key = "proyecto".to_string();
+    canonical.trigger_predicate_key = "lider".to_string();
+    canonical.target_subject_key = "proyecto".to_string();
+    canonical.target_predicate_key = "responsable".to_string();
+    canonical.trigger_subject = Some("proyecto".to_string());
+    canonical.trigger_predicate = Some("lider".to_string());
+    canonical.target_subject = Some("proyecto".to_string());
+    canonical.target_predicate = Some("responsable".to_string());
+    canonical.valid_from_ms = Some(0);
+    store.add_rule(canonical).unwrap();
+    let lider = make_claim(
+        &scope,
+        "claim_proyecto_lider",
+        "proyecto",
+        "lider",
+        Some("Bea"),
+        30,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    store.append_claim(&lider, None).unwrap();
+    let later = store
+        .scan_current_claims(&scope, usize::MAX, Some(30))
+        .unwrap();
+    assert!(!later.iter().any(|claim| claim.id == responsable.id));
+    let superseding = later
+        .iter()
+        .find(|claim| {
+            claim.slot_id.as_deref() == Some(responsable_slot_id.as_str())
+                && claim.slot_facet.is_none()
+        })
+        .expect("canonical-surface derivation supersedes the direct value");
+    assert_eq!(superseding.object_value.as_deref(), Some("Bea"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rule_originated_state_keeps_the_overridden_direct_assertion_visible_with_proof() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("overridden_direct_assertion_packet");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let direct = make_claim(
+        &scope,
+        "claim_equipo_sede",
+        "equipo",
+        "sede",
+        Some("Madrid"),
+        10,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    store.append_claim(&direct, None).unwrap();
+    let sede_slot_id = store
+        .claims_by_ids(&scope, std::slice::from_ref(&direct.id))
+        .unwrap()[0]
+        .slot_id
+        .clone()
+        .unwrap();
+
+    // Dependency rule on the slot's own surface: when the contract changes, sede is unsupported.
+    let mut rule = make_derived_rule_inputs();
+    rule.id = Some("rule_sede_depende_contrato".to_string());
+    rule.trigger_subject_key = "equipo".to_string();
+    rule.trigger_predicate_key = "contrato".to_string();
+    rule.target_subject_key = "equipo".to_string();
+    rule.target_predicate_key = "sede".to_string();
+    rule.trigger_subject = Some("equipo".to_string());
+    rule.trigger_predicate = Some("contrato".to_string());
+    rule.target_subject = Some("equipo".to_string());
+    rule.target_predicate = Some("sede".to_string());
+    rule.activation = RuleActivation::OnChange;
+    rule.action = RuleAction::MarkUnsupported;
+    rule.value_template = None;
+    rule.valid_from_ms = Some(0);
+    store.add_rule(rule).unwrap();
+    for (id, value, at) in [
+        ("claim_equipo_contrato_1", "anual", 12),
+        ("claim_equipo_contrato_2", "mensual", 20),
+    ] {
+        store
+            .append_claim(
+                &make_claim(
+                    &scope,
+                    id,
+                    "equipo",
+                    "contrato",
+                    Some(value),
+                    at,
+                    ClaimKind::Fact,
+                    ClaimPolarity::Affirmative,
+                ),
+                None,
+            )
+            .unwrap();
+    }
+
+    let projection = store
+        .project_answer_ready_state_for_slots(
+            "overridden_test",
+            &scope,
+            "¿dónde está la sede del equipo?",
+            &[],
+            std::slice::from_ref(&sede_slot_id),
+            16,
+            16,
+            Some(20),
+        )
+        .unwrap();
+    let resolved = projection.resolved_answer_slots();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].support_state, AnswerSupportState::Unsupported);
+    let overridden = resolved[0]
+        .overridden_direct_assertion
+        .as_ref()
+        .expect("rule-originated unsupported state keeps the overridden direct assertion");
+    assert_eq!(overridden.value.as_deref(), Some("Madrid"));
+    assert!(overridden
+        .source_span_ids
+        .contains(&"span_claim_equipo_sede".to_string()));
+
+    let span = span_record("span_claim_equipo_sede", MemoryStatus::Active, Some(10));
+    store.append_span(&span, None).unwrap();
+    let hits = store
+        .hydrate_answer_ready_state_evidence(&scope, &projection, &[])
+        .unwrap();
+    assert!(hits.iter().any(|hit| hit.span.id == "span_claim_equipo_sede"));
+    let context = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &hits,
+        ContextOptions {
+            token_budget: 2048,
+            include_provenance: true,
+        },
+    );
+    assert!(context.body.contains("support_state: unsupported"));
+    assert!(context.body.contains("answer_disposition: refuse"));
+    assert!(context.body.contains("overridden_direct_assertion: equipo / sede"));
+    assert!(context.body.contains("asserted_text: equipo sede is Madrid"));
+    assert!(!context.body.contains("value: Madrid"));
+    assert!(context
+        .included
+        .iter()
+        .any(|item| item.id == "span_claim_equipo_sede"));
+
+    // An explicit negative assertion by the user is not rule-originated: nothing is resurfaced.
+    let denial = make_claim(
+        &scope,
+        "claim_equipo_sede_negada",
+        "equipo",
+        "sede",
+        Some("Madrid"),
+        30,
+        ClaimKind::Fact,
+        ClaimPolarity::Negative,
+    );
+    store.append_claim(&denial, None).unwrap();
+    let projection = store
+        .project_answer_ready_state_for_slots(
+            "overridden_test_negative",
+            &scope,
+            "¿dónde está la sede del equipo?",
+            &[],
+            std::slice::from_ref(&sede_slot_id),
+            16,
+            16,
+            Some(30),
+        )
+        .unwrap();
+    let resolved = projection.resolved_answer_slots();
+    assert_eq!(resolved[0].support_state, AnswerSupportState::Unsupported);
+    assert!(resolved[0].overridden_direct_assertion.is_none());
+
+    let _ = std::fs::remove_dir_all(dir);
 }

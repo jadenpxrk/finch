@@ -538,7 +538,7 @@ reads `--model` or `FINCH_MEMORY_MEME_ANSWER_MODEL` and requires `gpt-4.1-mini`.
 
 ```dotenv
 OPENAI_API_KEY=sk-...
-FINCH_MEMORY_OPENAI_MODEL=gpt-5.4-mini
+FINCH_MEMORY_OPENAI_MODEL=gpt-4.1-mini
 FINCH_MEMORY_MEME_ANSWER_MODEL=gpt-4.1-mini
 FINCH_MEMORY_EMBEDDING_MODEL=text-embedding-3-small
 ```

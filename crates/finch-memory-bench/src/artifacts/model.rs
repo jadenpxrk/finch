@@ -101,6 +101,15 @@ pub(crate) fn judge_request(
             "expected_answer": &eval.expected_answer,
             "response_schema": {"answer": "yes|no"}
         })
+    } else if context.benchmark == BenchmarkKind::MemoryStress.as_str() {
+        json!({
+            "benchmark": "memorystress",
+            "case_id": &context.case_id,
+            "question": &context.question,
+            "reference_answer": &labels.answer,
+            "model_answer": &answer.answer,
+            "response_schema": {"correct": "boolean"}
+        })
     } else {
         json!({
             "benchmark": "longmemeval",

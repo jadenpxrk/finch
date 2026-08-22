@@ -83,6 +83,7 @@ fn claim(
         object_value: object_value.map(str::to_string),
         subject_entity_id: None,
         slot_id: None,
+        slot_facet: None,
         claim_kind: ClaimKind::Fact,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: Vec::new(),

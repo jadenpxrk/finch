@@ -348,6 +348,7 @@ pub fn create_manual_claim(input: ManualClaimInput) -> ClaimRecord {
         object_value: input.object_value,
         subject_entity_id: None,
         slot_id: None,
+        slot_facet: None,
         claim_kind: input.claim_kind,
         polarity: input.polarity,
         source_span_ids: input.source_span_ids,

@@ -105,6 +105,12 @@ pub struct AnswerReadyStateProjection {
     pub entities: Vec<EntityRecord>,
     pub proof_span_ids: Vec<MemoryId>,
     pub support: AnswerSupportContract,
+    /// Latest directly asserted claim per answer-target slot whose current state is
+    /// rule-originated (derived, or unsupported through a dependency rule). Kept so the answer
+    /// packet can show what the inference overrode, with proof, without changing the slot's
+    /// lifecycle state.
+    #[serde(default)]
+    pub overridden_direct_claims: Vec<ClaimRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,10 +123,35 @@ pub struct ResolvedAnswerSlot {
     pub predicate: Option<String>,
     pub current_value: Option<String>,
     pub members: Vec<String>,
+    /// Co-current surface facets of the slot family, newest first. A slot with more than one
+    /// supported facet value has no single authoritative `current_value`; the reader sees every
+    /// facet with its own validity and proof instead of a newest-wins guess.
+    #[serde(default)]
+    pub facets: Vec<ResolvedSlotFacet>,
+    /// The latest direct assertion a rule-originated current state overrode, if any. Never
+    /// authoritative; rendered so a reader can audit the inference against what was said.
+    #[serde(default)]
+    pub overridden_direct_assertion: Option<ResolvedSlotFacet>,
     pub source_claim_ids: Vec<MemoryId>,
     pub source_span_ids: Vec<MemoryId>,
     pub dependency_rule_ids: Vec<MemoryId>,
     pub dependency_trigger_slot_ids: Vec<MemoryId>,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedSlotFacet {
+    pub subject: Option<String>,
+    pub predicate: Option<String>,
+    pub support_state: AnswerSupportState,
+    pub state_kind: Option<StateRecordKind>,
+    pub value: Option<String>,
+    /// Evidence-side statement text of the newest claim in the facet.
+    #[serde(default)]
+    pub state_text: Option<String>,
+    pub claim_ids: Vec<MemoryId>,
+    pub source_span_ids: Vec<MemoryId>,
     pub valid_from_ms: Option<i64>,
     pub valid_to_ms: Option<i64>,
 }
@@ -388,6 +419,7 @@ const CLAIM_OUTPUT_FIELDS: &[&str] = &[
     "object_value",
     "subject_entity_id",
     "slot_id",
+    "slot_facet",
     "claim_kind",
     "polarity",
     "source_spans_json",
@@ -505,6 +537,7 @@ const STATE_RECORD_OUTPUT_FIELDS: &[&str] = &[
     "object_value",
     "subject_entity_id",
     "slot_id",
+    "slot_facet",
     "state_text",
     "members_json",
     "claim_ids_json",

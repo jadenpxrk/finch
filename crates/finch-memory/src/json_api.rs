@@ -645,8 +645,13 @@ impl MemoryStore {
         include_provenance: bool,
     ) -> ZResult<String> {
         let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let preferred_slot_ids =
-            self.query_claim_slot_ids(&scope, query_embedding.clone(), k, at_ms)?;
+        let preferred_slot_ids = self.query_current_state_slot_ids(
+            &scope,
+            query_embedding.clone(),
+            query_text,
+            k,
+            at_ms,
+        )?;
         let hits =
             self.hybrid_search_spans(&scope, query_embedding, query_text, k, scan_limit, at_ms)?;
         let completed = self.complete_span_evidence(&scope, &hits, 1, 1, scan_limit, at_ms)?;

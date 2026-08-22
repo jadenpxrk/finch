@@ -686,6 +686,13 @@ pub fn judge_benchmark_artifact_dir(run_dir: &Path, judge_command: Option<&str>)
                 expected_answer: labels.answer.clone().unwrap_or_default(),
                 evaluation_type: labels.task_type.clone(),
             }]
+        } else if context.benchmark == BenchmarkKind::MemoryStress.as_str() {
+            vec![BenchEvalQuestion {
+                id: "answer_correctness".to_string(),
+                question: "Is the model answer correct for the reference answer?".to_string(),
+                expected_answer: "yes".to_string(),
+                evaluation_type: format!("phase_{}", labels.checkpoint_sequence + 1),
+            }]
         } else {
             vec![BenchEvalQuestion {
                 id: "answer_correctness".to_string(),
