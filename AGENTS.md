@@ -138,7 +138,27 @@ Rejected on this parent; do not rerun or official-score:
   grader; benchmark metadata only, never Finch input):
   `target/bench-runs/memorystress-oracle-ceiling-20260822` **232/300 (77.3%)**.
   Finch 116/300 is ~50% of achievable; the gap is write-side identity and the
-  needle tail, not the answer/grade protocol. Next paid step: extractor contract for
+  needle tail, not the answer/grade protocol. Miss attribution (116 run, 184
+  wrong): 92 planted turn neither retrieved nor in the slot catalog (reach),
+  49 span retrieved but state not surfaced, 34 right state packed as coverage
+  with a neighbor slot as target, 7 target right (reader), 2 no claim
+  extracted. Re-extraction/binder identity would touch only the 34+49 pool
+  with no proof of merges (2,052/2,285 binder claim bindings lack identity
+  evidence) — not worth paid runs without new evidence.
+  MEME packing impact of the MemoryStress slices (unpaid replay vs
+  `meme-filler32k-same-subject-lifecycle-catalog-20260819`,
+  `meme-filler32k-memorystress-slices-replay-20260822`): 317 packets changed;
+  Deleted 52→36, Unsupported 138→93, Supported 959→1025. 40 refuse→answer came
+  from the top-1 fallback dropping a same-subject tombstone/unsupported vector
+  slot (fixed: fallback promotes any tombstone/unsupported vector candidate
+  to a target; `meme-filler32k-fallback-lifecycle-replay3-20260822`: Deleted
+  54, Unsupported 107, Supported 993 vs baseline 52/138/959; MemoryStress
+  `memorystress-fallback-lifecycle2-20260822` 110/300 with only 4/300
+  packets changed — gpt-4o answer noise; identical-packet runs scored
+  114–117, so treat ±5 as the noise band). The
+  remaining ~55 refuse→answer and ~37 answer→refuse come from the
+  rule-scoping slices themselves (MEME Absence/Cascade risk, unscored). Do
+  not official-score MEME from this branch without accepting that risk. Next paid step: extractor contract for
   subject-wide rules + `ManualClaimInput.slot_id` passthrough with
   identity-proven, fail-closed binding (re-extraction ~$35).
 
