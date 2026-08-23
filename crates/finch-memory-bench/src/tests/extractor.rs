@@ -4887,31 +4887,3 @@ fn correction_target_resolver_recovers_a_drifted_multilingual_destructive_correc
     assert_eq!(unresolved.current_claims.len(), 1);
     assert_eq!(unresolved.current_claims[0].status, MemoryStatus::Active);
 }
-
-#[test]
-fn primary_extraction_self_loop_rules_are_dropped_before_dependency_repair() {
-    let mut response = json!({
-        "rules": [
-            {
-                "id": "rule_0014_0001",
-                "trigger_subject": "usuario",
-                "trigger_predicate": "medicación",
-                "target_subject": "Usuario",
-                "target_predicate": "Medicación",
-                "trigger_claim_id": "claim_a",
-                "target_claim_id": "claim_b"
-            },
-            {
-                "id": "rule_0014_0002",
-                "trigger_subject": "usuario",
-                "trigger_predicate": "estado de salud",
-                "target_subject": "usuario",
-                "target_predicate": "medicación"
-            }
-        ]
-    });
-
-    assert_eq!(drop_self_loop_rules(&mut response, false), 1);
-    assert_eq!(response["rules"].as_array().unwrap().len(), 1);
-    assert_eq!(response["rules"][0]["id"], "rule_0014_0002");
-}

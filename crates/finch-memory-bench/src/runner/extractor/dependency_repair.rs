@@ -499,22 +499,14 @@ pub(crate) fn merge_dependency_rule_repair_response(
 }
 
 pub(crate) fn drop_dependency_rule_repair_self_loops(response: &mut Value) -> usize {
-    drop_self_loop_rules(response, true)
-}
-
-/// A rule whose trigger and target are the same slot cannot express a dependency: it is an
-/// extraction error, not a record. Dropping it before the repair pass lets that pass recover the
-/// dependency against the real endpoints. `repair_only` restricts the drop to repair-emitted rules.
-pub(crate) fn drop_self_loop_rules(response: &mut Value, repair_only: bool) -> usize {
     let Some(rules) = response["rules"].as_array_mut() else {
         return 0;
     };
     let before = rules.len();
     rules.retain(|rule| {
-        if repair_only
-            && !rule["id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with(DEPENDENCY_RULE_REPAIR_ID_PREFIX))
+        if !rule["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with(DEPENDENCY_RULE_REPAIR_ID_PREFIX))
         {
             return true;
         }

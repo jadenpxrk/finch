@@ -39,7 +39,6 @@ pub(crate) fn prepare_extractor(
         Some(command),
         "extractor cache miss; pass --extractor-command to fill cache",
     )?;
-    drop_self_loop_rules(&mut response, false);
     let primary_response = response.clone();
     let lifecycle_repair = prepare_lifecycle_repair(store, case, config, &response)?;
     if let Some(repair) = lifecycle_repair.as_ref() {

@@ -74,26 +74,8 @@ pub(crate) fn apply_prepared_extractor_with_embeddings(
     let mut rule_audits = Vec::new();
     let mut correction_records = Vec::new();
     let mut destructive_target_claim_ids = HashSet::new();
-    // A `conditional` label marks an outcome claim: the value a rule's target takes once the
-    // trigger changes. A mark_unsupported rule has no outcome value, so a valued claim it names as
-    // its target cannot be an outcome; it is the slot's current assertion and stays. Valueless
-    // conditional claims stay endpoint placeholders and are dropped as before.
-    let dependency_target_claim_ids = parsed
-        .rules
-        .iter()
-        .filter(|rule| rule.action.as_deref() == Some("mark_unsupported"))
-        .filter_map(|rule| rule.target_claim_id.clone())
-        .collect::<HashSet<_>>();
     for (claim_index, claim) in parsed.claims.into_iter().enumerate() {
-        let asserts_dependency_target_value = claim
-            .object_value
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-            && claim
-                .id
-                .as_ref()
-                .is_some_and(|id| dependency_target_claim_ids.contains(id));
-        if claim.activation.as_deref() == Some("conditional") && !asserts_dependency_target_value {
+        if claim.activation.as_deref() == Some("conditional") {
             rows.push(json!({
                 "benchmark": &case.benchmark,
                 "case_id": &case.case_id,

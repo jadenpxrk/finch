@@ -252,7 +252,18 @@ Rejected on this parent; do not rerun or official-score:
   kept. `tools/finch_memory_replay_resolver.py` now re-maps replayed
   selector picks by slot surface (subject/predicate/entity), so store- and
   bench-side changes that keep extraction requests identical can be scored
-  deterministically for ~$3 (arm C `meme-filler32k-v31c-20260823`). MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
+  deterministically for ~$3 (arm C `meme-filler32k-v31c-20260823`) — this
+  did NOT work: C scored 294 with 422 fallbacks because the selector's
+  candidate catalog itself changes when rules change, so replayed picks name
+  slots that are no longer offered. Any store-side change needs the live
+  selector (~$11). Arm D (`meme-filler32k-v31d-liveselector-20260823`:
+  self-loop drop + mark_unsupported-only conditional restore, extraction
+  identical to the 312 run, live selector, 176 fallbacks) scored **299/694**
+  (Abs 26, Cas 45, Del 65) — a clean loss vs 312 (Abs 37, Cas 50, Del 64).
+  Both bench-side fixes were reverted; product code is back at the 312
+  state (`a20aee6`) plus diagnostics rows. Remaining from this wave:
+  claim/rule diagnostic columns, the surface-aware replay resolver, and
+  `tools/finch_memory_claude_command.py` (claude -p backend; see arm E). MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
   number on this build needs a paid re-extraction (~$5–10). The
   top-1 fallback
   was then also restored to the parent's all-vector-targets behavior (bench

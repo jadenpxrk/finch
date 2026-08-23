@@ -5,7 +5,6 @@ use crate::runner::{
     clear_repair_slot_references, confirmed_lifecycle_repair_slot_candidates,
     correction_target_resolution_request, dependency_rule_repair_request,
     dependency_rule_repair_verification_request, drop_dependency_rule_repair_self_loops,
-    drop_self_loop_rules,
     drop_dependency_rule_repair_unproven_bindings, extractor_request,
     grounded_lifecycle_repair_recoveries, identity_extractor_request, ingest_case,
     lifecycle_repair_grounded_recovery_request, lifecycle_repair_plan,
