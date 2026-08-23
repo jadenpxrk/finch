@@ -1,7 +1,24 @@
 use super::*;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn extractor_request(case: &BenchCase) -> Value {
-    json!({
+    extractor_request_with_catalog(case, &[])
+}
+
+/// Extraction request carrying the memory's existing slot surfaces so the extractor reuses a
+/// known `subject / predicate` for an attribute that already has a slot instead of inventing a
+/// new surface. Only surfaces are sent: no values, no ids, no benchmark fields.
+pub(crate) fn extractor_request_with_catalog(
+    case: &BenchCase,
+    known_slots: &[CanonicalSlotBindingContext],
+) -> Value {
+    let mut surfaces = known_slots
+        .iter()
+        .map(|slot| (slot.subject.clone(), slot.predicate.clone()))
+        .collect::<Vec<_>>();
+    surfaces.sort();
+    surfaces.dedup();
+    let mut request = json!({
         "phase": "extract_records",
         "events": case.events.iter().map(|event| {
             json!({
@@ -61,7 +78,16 @@ pub(crate) fn extractor_request(case: &BenchCase) -> Value {
                 "reason": "optional string"
             }]
         }
-    })
+    });
+    if !surfaces.is_empty() {
+        request["known_slots"] = Value::Array(
+            surfaces
+                .into_iter()
+                .map(|(subject, predicate)| json!({"subject": subject, "predicate": predicate}))
+                .collect(),
+        );
+    }
+    request
 }
 
 pub(crate) fn extractor_catalog_at_ms(case: &BenchCase) -> Option<i64> {

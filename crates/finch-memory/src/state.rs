@@ -644,8 +644,14 @@ impl MemoryStore {
         upsert_many(&self.entities, entity_docs)?;
         self.upsert_entity_aliases(&entities, batch.transaction_time_ms)?;
 
-        let mut claims = Vec::with_capacity(batch.claims.len());
-        for mut claim in batch.claims {
+        // A caller-proposed slot binding on a claim is admitted only when the bound slot shares the
+        // claim's subject identity; an admitted binding under a different predicate surface is
+        // recorded as an evidence-backed slot alias so the surface merges now and in the future.
+        let mut incoming_claims = batch.claims;
+        let mut alias_inputs = batch.slot_aliases;
+        alias_inputs.extend(self.admit_bound_claim_slots(&batch.scope, &mut incoming_claims)?);
+        let mut claims = Vec::with_capacity(incoming_claims.len());
+        for mut claim in incoming_claims {
             claim.source_sequence_no =
                 self.source_sequence_no_for_episode_ids(&batch.scope, &claim.source_episode_ids)?;
             let registry = self.canonical_registry_for_names_at(
@@ -670,8 +676,8 @@ impl MemoryStore {
             .iter()
             .filter_map(|claim| claim.slot_id.clone())
             .collect::<HashSet<_>>();
-        let mut slot_aliases = Vec::with_capacity(batch.slot_aliases.len());
-        for input in batch.slot_aliases {
+        let mut slot_aliases = Vec::with_capacity(alias_inputs.len());
+        for input in alias_inputs {
             slot_aliases.push(self.build_slot_alias_record(
                 input,
                 batch.transaction_time_ms,

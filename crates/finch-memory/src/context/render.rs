@@ -558,6 +558,8 @@ pub(super) fn render_rule(
         RuleResolutionStatus::MissingTrigger
         | RuleResolutionStatus::MissingTriggerValue
         | RuleResolutionStatus::OutsideValidityWindow
+        | RuleResolutionStatus::NoPriorValue
+        | RuleResolutionStatus::NoValueChange
         | RuleResolutionStatus::NotApplicable => return None,
     };
     let trigger = render_slot(

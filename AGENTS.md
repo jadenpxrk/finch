@@ -181,7 +181,30 @@ Rejected on this parent; do not rerun or official-score:
   Final: five reverts + wildcard demotion, with facets, lifecycle fallback,
   coverage cap, and target history kept — official **296/694 — Abs 35,
   Cas 35, Del 62** (`meme-official-filler32k-bisect-final-vector-20260822-judge`),
-  parent-level within noise (arms A/B/final: 300/298/296). The top-1 fallback
+  parent-level within noise (arms A/B/final: 300/298/296). Identity arms
+  2026-08-23: admitting binder claim proposals (`admit_bound_claim_slots`,
+  alias synthesis) 298 — no change, because the bench already applies binder
+  bindings by rewriting claim surfaces (`normalize_extractor_slot_references`)
+  and the binder binds only 5% of claims; same-subject predicate token-subset
+  identity 301 — no change and unsafe (114/4,454 binds, some wrong), reverted.
+  Cas/Abs `outside_validity_window` (84) is predicate-surface splitting by the
+  extractor itself (`residence` vs `residence location`); the identity
+  extractor emits aliases only on explicit statements (2/100 episodes) by
+  design. Next lever, running 2026-08-23: catalog-aware extraction
+  (`extractor-v30-catalog-aware`: the extractor request carries the memory's
+  existing `subject / predicate` surfaces and must reuse a known surface for
+  the same attribute of the same entity; the slot-binder pass is off for v30).
+  Run `target/bench-runs/meme-filler32k-catalog-aware-20260823` (paid
+  extractor/identity/repair ≈ $15 actual, 5,231 live calls; selector
+  replayed; official judge): **302/694 — Cas 49 (35), Abs 30 (38), Del 63,
+  Tr 60, ER 97, Agg 3**. Cascade `real` passes 28→44 (never_knew 36→23);
+  Absence `real` unchanged at 22, the drop is `trivial` passes 16→8 (Finch now
+  knows the pre-change value more often). Cas+Abs+Del 142 vs 137 → kept.
+  Activation-failure reasons are now split (`no_prior_value`,
+  `no_value_change`); Cas/Abs `outside_validity_window` fell 72→~10 on this
+  run. MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
+  number on this build needs a paid re-extraction (~$5–10). The
+  top-1 fallback
   was then also restored to the parent's all-vector-targets behavior (bench
   contract test: the unsupported-after-change packet must keep the old
   value's raw span; a lone fail-closed target withheld it):

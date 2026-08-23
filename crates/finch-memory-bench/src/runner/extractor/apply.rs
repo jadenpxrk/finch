@@ -196,7 +196,10 @@ pub(crate) fn apply_prepared_extractor_with_embeddings(
             valid_from_ms: claim.valid_from_ms,
             valid_to_ms: claim.valid_to_ms,
         };
-        let record = finch_memory::create_manual_claim(input);
+        let mut record = finch_memory::create_manual_claim(input);
+        // The slot binder's proposal travels with the claim; the store admits it only with
+        // subject-identity evidence (see `admit_bound_claim_slots`).
+        record.slot_id = claim.slot_id.clone();
         if !generated_claim_ids.insert(record.id.clone()) {
             rows.push(json!({
                 "benchmark": &case.benchmark,

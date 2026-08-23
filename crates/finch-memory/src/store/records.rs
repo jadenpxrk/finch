@@ -14,16 +14,44 @@ impl MemoryStore {
         let mut record = record.clone();
         record.source_sequence_no =
             self.source_sequence_no_for_episode_ids(&record.scope, &record.source_episode_ids)?;
+        let record_scope = record.scope.clone();
+        let alias_inputs =
+            self.admit_bound_claim_slots(&record_scope, std::slice::from_mut(&mut record))?;
         let registry = self.canonical_registry_for_names_at(
             &record.scope,
             record.subject.iter().map(String::as_str),
             record.valid_from_ms.or(Some(record.observed_at_ms)),
         )?;
-        let record = canonicalize_claim(&record, &registry);
+        let mut record = canonicalize_claim(&record, &registry);
         insert_one(
             &self.claims,
             claim_doc(&record, embedding).map_err(json_error)?,
         )?;
+        if !alias_inputs.is_empty() {
+            let recorded_at_ms = system_time_ms();
+            let target_slot_ids = record.slot_id.iter().cloned().collect::<HashSet<_>>();
+            let alias_records = alias_inputs
+                .into_iter()
+                .map(|input| self.build_slot_alias_record(input, recorded_at_ms, &target_slot_ids))
+                .collect::<ZResult<Vec<_>>>()?;
+            upsert_many(
+                &self.slot_aliases,
+                alias_records
+                    .iter()
+                    .map(|alias| slot_alias_doc(alias).map_err(json_error))
+                    .collect::<ZResult<Vec<_>>>()?,
+            )?;
+            let registry = self.canonical_registry_for_names_at(
+                &record.scope,
+                record.subject.iter().map(String::as_str),
+                record.valid_from_ms.or(Some(record.observed_at_ms)),
+            )?;
+            record = canonicalize_claim(&record, &registry);
+            upsert_many(
+                &self.claims,
+                vec![claim_doc(&record, embedding).map_err(json_error)?],
+            )?;
+        }
         self.rebind_rules_for_scope(
             &record.scope,
             record.valid_from_ms.or(Some(record.observed_at_ms)),

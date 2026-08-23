@@ -75,6 +75,9 @@ def main() -> int:
             parsed["_dependency_rule_repair_verifier_passes"] = 1
         else:
             parsed["_extractor_passes"] = 1
+            # Catalog-aware extraction reuses known surfaces itself; the slot binder pass is off.
+            if request.get("known_slots") is not None:
+                parsed["supports_slot_binding"] = False
     print(json.dumps(parsed, ensure_ascii=False))
     return 0
 
@@ -346,6 +349,7 @@ def system_prompt(purpose: str, request: dict | None = None) -> str:
         return (
             "Extract durable memory facts from visible events only. "
             "Create typed, source-anchored claims with stable subject and predicate slots. "
+            "Known slots may be supplied as existing subject/predicate surfaces of this memory: when a fact concerns an attribute that a known slot already represents for the same entity, reuse that slot's subject and predicate exactly instead of inventing a new surface; create a new surface only for an attribute no known slot represents. "
             "Identify every durable claim, explicit dependency rule, and lifecycle correction supported by the events. "
             "Complete state-record discovery independently of entity or alias extraction. "
             "Use relationship claims for set/list memberships, one object per claim. "
@@ -599,9 +603,17 @@ def user_prompt(purpose: str, request: dict) -> str:
                     ]
                 )
             )
+        known_slots = request.get("known_slots") or []
+        known_block = (
+            "Known slots (existing subject / predicate surfaces; reuse exactly when the same attribute of the same entity is stated):\n"
+            + "\n".join(f"- {slot.get('subject', '')} / {slot.get('predicate', '')}" for slot in known_slots)
+            if known_slots
+            else "Known slots: none"
+        )
         return "\n\n".join(
             [
                 "Events:\n" + "\n\n---\n\n".join(rendered),
+                known_block,
                 (
                     "Extract atomic facts, preferences, relationships, constraints, events, "
                     "and task states that may be useful later. "

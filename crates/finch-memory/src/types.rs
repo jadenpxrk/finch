@@ -226,6 +226,10 @@ pub enum RuleResolutionStatus {
     MissingTrigger,
     MissingTriggerValue,
     OutsideValidityWindow,
+    /// The trigger slot has no earlier value to compare against, so no transition is provable.
+    NoPriorValue,
+    /// The trigger was restated with the same value, status, and polarity.
+    NoValueChange,
     NotApplicable,
 }
 

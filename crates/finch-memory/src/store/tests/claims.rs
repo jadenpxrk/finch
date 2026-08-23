@@ -962,3 +962,126 @@ fn memory_store_keeps_relationship_and_event_claims_separate_in_projection() {
     assert!(kinds.contains(&ClaimKind::Relationship));
     let _ = std::fs::remove_dir_all(&store.path);
 }
+
+#[test]
+fn proposed_claim_slot_binding_is_admitted_only_with_subject_identity_and_becomes_an_alias() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("admit_bound_claim_slots");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let responsable = make_claim(
+        &scope,
+        "claim_proyecto_responsable",
+        "proyecto",
+        "responsable",
+        Some("Ana"),
+        10,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    store.append_claim(&responsable, None).unwrap();
+    let slot_id = store
+        .claims_by_ids(&scope, std::slice::from_ref(&responsable.id))
+        .unwrap()[0]
+        .slot_id
+        .clone()
+        .unwrap();
+
+    // Same subject, different predicate surface, bound by a binder proposal: admitted as identity.
+    let mut encargada = make_claim(
+        &scope,
+        "claim_proyecto_encargada",
+        "proyecto",
+        "encargada",
+        Some("Bea"),
+        20,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    encargada.slot_id = Some(slot_id.clone());
+    // Different subject bound to the same slot: rejected, keeps its own canonical slot.
+    let mut cliente = make_claim(
+        &scope,
+        "claim_cliente_encargada",
+        "cliente",
+        "encargada",
+        Some("Zoe"),
+        20,
+        ClaimKind::Fact,
+        ClaimPolarity::Affirmative,
+    );
+    cliente.slot_id = Some(slot_id.clone());
+    store
+        .apply_state_mutation_batch(StateMutationBatch {
+            scope: scope.clone(),
+            transaction_time_ms: 20,
+            propagation_seed: "admit-bindings".to_string(),
+            max_rule_hops: 8,
+            claims: vec![encargada, cliente],
+            entities: Vec::new(),
+            rules: Vec::new(),
+            slot_aliases: Vec::new(),
+            corrections: Vec::new(),
+        })
+        .unwrap();
+
+    let stored = store
+        .claims_by_ids(
+            &scope,
+            &[
+                "claim_proyecto_encargada".to_string(),
+                "claim_cliente_encargada".to_string(),
+            ],
+        )
+        .unwrap();
+    let by_id = stored
+        .iter()
+        .map(|claim| (claim.id.as_str(), claim))
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(
+        by_id["claim_proyecto_encargada"].slot_id.as_deref(),
+        Some(slot_id.as_str())
+    );
+    assert!(by_id["claim_proyecto_encargada"].slot_facet.is_none());
+    assert_ne!(
+        by_id["claim_cliente_encargada"].slot_id.as_deref(),
+        Some(slot_id.as_str())
+    );
+    let aliases = store.scan_slot_aliases(&scope, usize::MAX, Some(20)).unwrap();
+    assert!(aliases.iter().any(|alias| {
+        alias.canonical_slot_id == slot_id
+            && alias.alias_predicate_key == "encargada"
+            && alias.source_claim_ids == vec!["claim_proyecto_encargada".to_string()]
+    }));
+    let current = store
+        .scan_current_claims(&scope, usize::MAX, Some(20))
+        .unwrap();
+    let current_value = current
+        .iter()
+        .find(|claim| claim.slot_id.as_deref() == Some(slot_id.as_str()))
+        .and_then(|claim| claim.object_value.clone());
+    assert_eq!(current_value.as_deref(), Some("Bea"));
+
+    // A later claim on the alias surface resolves to the same slot without any proposal.
+    store
+        .append_claim(
+            &make_claim(
+                &scope,
+                "claim_proyecto_encargada_2",
+                "proyecto",
+                "encargada",
+                Some("Cris"),
+                30,
+                ClaimKind::Fact,
+                ClaimPolarity::Affirmative,
+            ),
+            None,
+        )
+        .unwrap();
+    let later = store
+        .claims_by_ids(&scope, &["claim_proyecto_encargada_2".to_string()])
+        .unwrap();
+    assert_eq!(later[0].slot_id.as_deref(), Some(slot_id.as_str()));
+
+    let _ = std::fs::remove_dir_all(dir);
+}

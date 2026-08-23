@@ -297,6 +297,109 @@ impl MemoryStore {
     }
 }
 
+impl MemoryStore {
+    /// Admits or clears caller-proposed `slot_id` bindings on incoming claims. A binding is kept
+    /// only when the bound slot exists and shares the claim's subject identity (entity id, or
+    /// canonical subject key); an admitted binding under another predicate surface yields an
+    /// evidence-backed slot alias sourced by the claim, so the surface becomes identity now and
+    /// for later claims.
+    pub(crate) fn admit_bound_claim_slots(
+        &self,
+        scope: &MemoryScope,
+        claims: &mut [ClaimRecord],
+    ) -> ZResult<Vec<SlotAliasInput>> {
+        let preset = claims
+            .iter()
+            .filter_map(|claim| claim.slot_id.clone())
+            .collect::<HashSet<_>>();
+        let proposed_slots = self
+            .current_slots_for_slot_keys(scope, &preset)?
+            .into_iter()
+            .map(|slot| (slot.slot_key.clone(), slot))
+            .collect::<HashMap<_, _>>();
+        let mut aliases = Vec::new();
+        let mut seen = HashSet::new();
+        for claim in claims.iter_mut() {
+            let (Some(subject), Some(predicate)) = (claim.subject.clone(), claim.predicate.clone())
+            else {
+                claim.slot_id = None;
+                continue;
+            };
+            let subject_key = canonical_slot_part(&subject);
+            let predicate_key = canonical_slot_part(&predicate);
+            if subject_key.is_empty() || predicate_key.is_empty() {
+                claim.slot_id = None;
+                continue;
+            }
+            let registry = self.canonical_registry_for_names_at(
+                scope,
+                std::iter::once(subject.as_str()),
+                claim.valid_from_ms.or(Some(claim.observed_at_ms)),
+            )?;
+            let entity = claim
+                .subject_entity_id
+                .clone()
+                .or_else(|| registry.subject_entity_id(Some(&subject)));
+            let same_subject = |slot: &CanonicalSlotRecord| match (entity.as_deref(), slot.subject_entity_id.as_deref()) {
+                (Some(expected), Some(actual)) => expected == actual,
+                _ => {
+                    slot.subject_key == subject_key
+                        || slot.subject.as_deref().map(canonical_slot_part).as_deref()
+                            == Some(subject_key.as_str())
+                }
+            };
+            let own = canonical_slot_id(entity.as_deref(), &subject_key, &predicate_key);
+            // Already identity-resolved surfaces need nothing here.
+            if registry
+                .slot_id(entity.as_deref(), &subject_key, &predicate_key)
+                .is_some()
+            {
+                claim.slot_id = None;
+                continue;
+            }
+            let mut bound: Option<MemoryId> = None;
+            if let Some(preset_id) = claim.slot_id.clone() {
+                match proposed_slots.get(&preset_id) {
+                    Some(slot) if same_subject(slot) => bound = Some(preset_id),
+                    _ => {}
+                }
+            }
+            let Some(bound) = bound else {
+                claim.slot_id = None;
+                continue;
+            };
+            if bound == own {
+                claim.slot_id = None;
+                continue;
+            }
+            claim.slot_id = Some(bound.clone());
+            let bound_predicate_key = proposed_slots
+                .get(&bound)
+                .map(|slot| slot.predicate_key.clone())
+                .unwrap_or_default();
+            if bound_predicate_key == predicate_key {
+                continue;
+            }
+            if seen.insert((subject_key.clone(), predicate_key.clone(), bound.clone())) {
+                aliases.push(SlotAliasInput {
+                    id: None,
+                    scope: scope.clone(),
+                    visibility: claim.visibility,
+                    policy_tags: claim.policy_tags.clone(),
+                    alias_subject: subject,
+                    alias_predicate: predicate,
+                    canonical_slot_id: Some(bound),
+                    target_claim_id: None,
+                    source_claim_ids: vec![claim.id.clone()],
+                    valid_from_ms: claim.valid_from_ms.or(Some(claim.observed_at_ms)),
+                    valid_to_ms: None,
+                });
+            }
+        }
+        Ok(aliases)
+    }
+}
+
 pub(super) fn canonical_slot_id(
     subject_entity_id: Option<&str>,
     subject_key: &str,

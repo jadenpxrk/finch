@@ -1051,16 +1051,28 @@ impl MemoryStore {
         rule: &RuleRecord,
         trigger: &ClaimRecord,
     ) -> ZResult<(bool, Option<ClaimRecord>)> {
+        let (activated, prior, _) = self.rule_activation_evidence_with_reason(rule, trigger)?;
+        Ok((activated, prior))
+    }
+
+    /// Like `rule_activation_evidence`, but names why an on_change rule did not activate so
+    /// observability can separate a transition before the rule from a missing prior value.
+    fn rule_activation_evidence_with_reason(
+        &self,
+        rule: &RuleRecord,
+        trigger: &ClaimRecord,
+    ) -> ZResult<(bool, Option<ClaimRecord>, RuleResolutionStatus)> {
         let trigger_time = trigger.valid_from_ms.unwrap_or(trigger.observed_at_ms);
         let rule_time = rule.valid_from_ms.unwrap_or(i64::MIN);
         if matches!(rule.activation, RuleActivation::ContinuousProjection) {
             if trigger_time < rule_time {
-                return Ok((rule_trigger_interval(rule, trigger).is_some(), None));
+                let active = rule_trigger_interval(rule, trigger).is_some();
+                return Ok((active, None, RuleResolutionStatus::OutsideValidityWindow));
             }
-            return Ok((true, None));
+            return Ok((true, None, RuleResolutionStatus::OutsideValidityWindow));
         }
         if trigger_time < rule_time {
-            return Ok((false, None));
+            return Ok((false, None, RuleResolutionStatus::OutsideValidityWindow));
         }
         if !temporal_position_is_after(
             trigger_time,
@@ -1068,7 +1080,7 @@ impl MemoryStore {
             rule_time,
             rule.source_sequence_no,
         ) {
-            return Ok((false, None));
+            return Ok((false, None, RuleResolutionStatus::OutsideValidityWindow));
         }
         let sequence_aware_change = trigger.source_sequence_no.is_some();
         let prior_at_ms = Some(if sequence_aware_change {
@@ -1150,14 +1162,17 @@ impl MemoryStore {
                 }
             });
         let Some(prior) = prior else {
-            return Ok((false, None));
+            return Ok((false, None, RuleResolutionStatus::NoPriorValue));
         };
-        // A restatement that only refines the same value (token subset/superset) is not a value
-        // transition; only a genuinely different value, status, or polarity counts as a change.
         let value_changed = prior.object_value != trigger.object_value;
         let changed =
             prior.status != trigger.status || prior.polarity != trigger.polarity || value_changed;
-        Ok((changed, changed.then_some(prior)))
+        let reason = if changed {
+            RuleResolutionStatus::OutsideValidityWindow
+        } else {
+            RuleResolutionStatus::NoValueChange
+        };
+        Ok((changed, changed.then_some(prior), reason))
     }
 
     pub fn project_missing_read_time_rule_state(
@@ -1363,12 +1378,10 @@ impl MemoryStore {
                 let trigger_supports_value = matches!(trigger.status, MemoryStatus::Active)
                     && matches!(trigger.polarity, ClaimPolarity::Affirmative)
                     && trigger.object_value.is_some();
-                let (activated, prior_trigger) = self.rule_activation_evidence(rule, &trigger)?;
+                let (activated, prior_trigger, block_reason) =
+                    self.rule_activation_evidence_with_reason(rule, &trigger)?;
                 if !activated {
-                    outcomes.insert(
-                        outcome_key,
-                        unresolved_rule_outcome(rule, RuleResolutionStatus::OutsideValidityWindow),
-                    );
+                    outcomes.insert(outcome_key, unresolved_rule_outcome(rule, block_reason));
                     continue;
                 }
 

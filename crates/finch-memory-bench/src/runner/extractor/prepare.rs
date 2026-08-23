@@ -21,7 +21,10 @@ pub(crate) fn prepare_extractor(
         .as_ref()
         .ok_or_else(|| Status::invalid_argument("extractor cache directory is not configured"))?;
     fs::create_dir_all(cache_dir).map_err(Status::from)?;
-    let request = extractor_request(case);
+    let catalog_at_ms = extractor_catalog_at_ms(case);
+    let known_slots =
+        store.canonical_slot_binding_contexts(&scope_for_case(case), usize::MAX, catalog_at_ms)?;
+    let request = extractor_request_with_catalog(case, &known_slots);
     let request_hash = value_hash(&request);
     let cache_key = format!(
         "{}_{}_events_{:016x}",
@@ -68,9 +71,6 @@ pub(crate) fn prepare_extractor(
         cache_hit &= identity_cache_hit;
         latency_ms += identity_latency_ms;
     }
-    let catalog_at_ms = extractor_catalog_at_ms(case);
-    let known_slots =
-        store.canonical_slot_binding_contexts(&scope_for_case(case), usize::MAX, catalog_at_ms)?;
     if response["supports_slot_binding"].as_bool() == Some(true) {
         if let Some(binding_request) = slot_binding_request(&response, &known_slots) {
             let binding_request_hash = value_hash(&binding_request);
