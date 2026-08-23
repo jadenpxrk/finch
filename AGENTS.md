@@ -190,7 +190,14 @@ Rejected on this parent; do not rerun or official-score:
   same build: `memorystress-final2-20260822` **102/300 (34.0%)** — still above
   Omega's 32.7% with the same gpt-4o protocol (116 was with the three
   MEME-harmful slices). Keep rule: MEME Cas/Abs/Del first; MemoryStress is a
-  generalization check. Next paid step: extractor contract for
+  generalization check.
+  **MemoryStress-best config is preserved**: tag `memorystress-v38-116-20260822`
+  (commit 2b22796, run `target/bench-runs/memorystress-history-20260822`,
+  116/300 = 38.7%) and `memorystress-v38-117-20260822` (commit 409e628,
+  `memorystress-fallback-lifecycle-20260822`). Those commits include the
+  birth-consistency retraction, overridden-assertion packets, and top-1
+  fallback that cost MEME Abs/Cas; reuse them only on a MemoryStress-specific
+  branch, never on the MEME line. Next paid step: extractor contract for
   subject-wide rules + `ManualClaimInput.slot_id` passthrough with
   identity-proven, fail-closed binding (re-extraction ~$35).
 
