@@ -622,3 +622,83 @@ fn extractor_rule_resolver_does_not_loop_on_cycles() {
     assert!(body.contains("value: green"));
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn valued_conditional_claim_named_as_a_dependency_target_stays_a_current_assertion() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("extractor_valued_conditional_dependency_target_runner");
+    let persona = root.join("weekly").join("software_engineer");
+    fs::create_dir_all(persona.join("conversations")).unwrap();
+    fs::write(
+        persona.join("conversations/session_0001.json"),
+        r#"{
+            "session_id": 1,
+            "date": "2025-06-01",
+            "persona": "software_engineer",
+            "conversation": [
+                {"turn":1,"speaker":"user","message":"Vivo en un piso; eso depende de mi estado civil. Si cambia, mi tipo de vivienda pasará a casa.","share_memory":false},
+                {"turn":2,"speaker":"user","message":"Mi estado civil es soltero.","share_memory":false}
+            ]
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        persona.join("evaluation_questions_software_engineer.json"),
+        r#"{
+            "persona":"software_engineer",
+            "questions":{
+                "remembering":[
+                    {"question_id":"q1","question":"¿Dónde vivo?","question_date":"2025-06-07","memory_evidence":{"fact":"piso"},"forgetting_evidence":{}}
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let run_dir = root.join("run");
+    run_benchmark_artifact_dir(
+        &BenchmarkRunConfig {
+            benchmark: BenchmarkKind::Memora,
+            input_path: root.join("weekly"),
+            work_dir: root.join("ignored_work"),
+            output_path: root.join("ignored.jsonl"),
+            budgets: vec![512],
+            k: 5,
+            scan_limit: 32,
+            embedding_dim: 32,
+            embedding_cache_path: None,
+            write_policy: "raw-only".to_string(),
+            rerank_command: None,
+            rerank_cache_dir: None,
+            state_selector_command: None,
+            extractor_command: Some(r#"cat >/dev/null; printf '{"claims":[{"id":"claim_estado","text":"Mi estado civil es soltero.","subject":"usuario","predicate":"estado civil","object_value":"soltero","claim_kind":"fact","polarity":"affirmative","derived":false,"source_event_ids":["1:1"],"confidence":1.0},{"id":"claim_vivienda","text":"Vivo en un piso.","activation":"conditional","subject":"usuario","predicate":"tipo de vivienda","object_value":"piso","claim_kind":"fact","polarity":"affirmative","derived":false,"source_event_ids":["1:0"],"confidence":1.0},{"id":"claim_vivienda_futura","text":"Mi tipo de vivienda pasará a casa.","activation":"conditional","subject":"usuario","predicate":"tipo de vivienda","object_value":"casa","claim_kind":"fact","polarity":"affirmative","derived":false,"source_event_ids":["1:0"],"confidence":1.0}],"rules":[{"id":"rule_dependencia","trigger_claim_id":"claim_estado","trigger_subject":"usuario","trigger_predicate":"estado civil","target_subject":"usuario","target_predicate":"tipo de vivienda","target_claim_id":"claim_vivienda","action":"mark_unsupported","activation":"on_change","value_template":null,"value":null,"source_event_ids":["1:0"],"valid_from_ms":0,"confidence":1.0},{"id":"rule_resultado","trigger_claim_id":"claim_estado","trigger_subject":"usuario","trigger_predicate":"estado civil","target_subject":"usuario","target_predicate":"tipo de vivienda","target_claim_id":"claim_vivienda_futura","action":"derive_value","activation":"on_change","value_template":null,"value":"casa","source_event_ids":["1:0"],"valid_from_ms":0,"confidence":1.0}],"corrections":[]}'"#.to_string()),
+            extractor_cache_dir: None,
+            lifecycle_repair: false,
+            lifecycle_repair_command: None,
+            limit: None,
+        },
+        &run_dir,
+    )
+    .unwrap();
+
+    let extractions = fs::read_to_string(run_dir.join("ingest/extractions.jsonl")).unwrap();
+    let rows = extractions
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let row_for = |external_id: &str| {
+        rows.iter()
+            .find(|row| row["external_record_id"] == external_id)
+            .unwrap_or_else(|| panic!("row for {external_id}"))
+    };
+    assert_eq!(row_for("claim_vivienda")["generated_record_type"], "claim");
+    assert_eq!(
+        row_for("claim_vivienda_futura")["generated_record_type"],
+        "dropped_claim"
+    );
+    assert_eq!(
+        row_for("claim_vivienda_futura")["drop_reason"],
+        "conditional_not_current"
+    );
+    let _ = fs::remove_dir_all(root);
+}

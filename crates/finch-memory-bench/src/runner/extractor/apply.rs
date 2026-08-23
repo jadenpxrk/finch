@@ -74,8 +74,27 @@ pub(crate) fn apply_prepared_extractor_with_embeddings(
     let mut rule_audits = Vec::new();
     let mut correction_records = Vec::new();
     let mut destructive_target_claim_ids = HashSet::new();
+    // A `conditional` label marks an outcome claim only when a rule names the claim as its target
+    // and carries the fixed outcome value. A valued claim that a rule names as a plain dependency
+    // target (no fixed value) is the slot's current assertion: the rule says the slot depends on
+    // something, not that this value waits on a condition. Valueless conditional claims stay
+    // endpoint placeholders and are dropped as before.
+    let dependency_target_claim_ids = parsed
+        .rules
+        .iter()
+        .filter(|rule| rule.value.as_deref().is_none_or(|value| value.trim().is_empty()))
+        .filter_map(|rule| rule.target_claim_id.clone())
+        .collect::<HashSet<_>>();
     for (claim_index, claim) in parsed.claims.into_iter().enumerate() {
-        if claim.activation.as_deref() == Some("conditional") {
+        let asserts_dependency_target_value = claim
+            .object_value
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+            && claim
+                .id
+                .as_ref()
+                .is_some_and(|id| dependency_target_claim_ids.contains(id));
+        if claim.activation.as_deref() == Some("conditional") && !asserts_dependency_target_value {
             rows.push(json!({
                 "benchmark": &case.benchmark,
                 "case_id": &case.case_id,
@@ -829,6 +848,31 @@ pub(crate) fn apply_prepared_extractor_with_embeddings(
         &claim_embeddings,
     )?;
 
+    let stored_claim_slots = mutation
+        .claims
+        .iter()
+        .map(|claim| {
+            (
+                claim.id.clone(),
+                (claim.slot_id.clone(), claim.subject_entity_id.clone()),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    for row in &mut rows {
+        if row.get("generated_record_type").and_then(Value::as_str) != Some("claim") {
+            continue;
+        }
+        let Some((slot_id, subject_entity_id)) = row
+            .get("generated_record_id")
+            .and_then(Value::as_str)
+            .and_then(|id| stored_claim_slots.get(id))
+        else {
+            continue;
+        };
+        row["slot_id"] = json!(slot_id);
+        row["subject_entity_id"] = json!(subject_entity_id);
+    }
+
     for (record, mut row) in mutation.slot_aliases.iter().zip(slot_alias_audits) {
         row["generated_record_type"] = json!("slot_alias");
         row["generated_record_id"] = json!(record.id);
@@ -873,6 +917,11 @@ pub(crate) fn apply_prepared_extractor_with_embeddings(
             "canonical_target_predicate": record.target_predicate_key,
             "trigger_binding_status": record.trigger_binding_status,
             "target_binding_status": record.target_binding_status,
+            "trigger_slot_id": record.trigger_slot_id,
+            "target_slot_id": record.target_slot_id,
+            "trigger_subject_entity_id": record.trigger_subject_entity_id,
+            "target_subject_entity_id": record.target_subject_entity_id,
+            "valid_from_ms": record.valid_from_ms,
             "source_event_ids": source_event_ids,
             "source_span_ids": record.source_span_ids,
             "leakage_fields_used": false,

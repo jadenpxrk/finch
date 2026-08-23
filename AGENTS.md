@@ -213,7 +213,26 @@ Rejected on this parent; do not rerun or official-score:
   (Cas+Abs+Del 151 vs 137; fallback questions 180 vs 234). New branch best
   (`meme-official-filler32k-catalog-aware-liveselector-vector-20260823-judge`).
   Rule for future replays: any change to slot identity invalidates replayed
-  selections; score with a live selector. MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
+  selections; score with a live selector.
+- 2026-08-22 diagnosis of the 312 run (free; packed contexts + extractor
+  caches + a zero-cost re-ingest with slot/entity diagnostics,
+  `target/bench-runs/meme-filler32k-diag-20260822`; claim rows now carry
+  `slot_id`/`subject_entity_id`, rule rows carry endpoint slot/entity ids):
+  of 593 extracted rules only 162 have a trigger slot that changes after the
+  rule; 78 are self-loops (trigger == target), 65 triggers and 163 targets
+  bind to slots with no claims. 306 claims were dropped as
+  `conditional_not_current`; only 58 are consumed by a fixed-value rule, 163
+  are valued claims a no-value dependency rule names as its target (the
+  slot's current assertion mislabelled "conditional", e.g. `home_type =
+  condo`), 85 have no rule at all. Rule endpoints were absent from the
+  extractor's known-slot catalog, so later changes of an endpoint attribute
+  opened new surfaces (pl_001 `health condition` → `medical_condition`).
+  Fixes: rule endpoints join `canonical_slot_binding_contexts`; primary
+  self-loop rules are dropped before the repair pass; valued conditional
+  claims named as no-value dependency targets stay current. Arm A
+  (`meme-filler32k-v31a-20260822`: self-loop + conditional fixes, replayed
+  selector) and arm B (`meme-filler32k-v31-endpoints-20260822`: + catalog
+  endpoints, live selector) record the effect. MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
   number on this build needs a paid re-extraction (~$5–10). The
   top-1 fallback
   was then also restored to the parent's all-vector-targets behavior (bench
