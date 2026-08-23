@@ -33,9 +33,11 @@ knobs, docs, or benchmark plumbing unless the user explicitly asks. Those are
 support work only. The default task is to improve the memory architecture.
 
 This worktree parent is tag `meme-v38-303-20260809` / official **303/694**
-(Cas 40, Abs 40, Del 57, Cas+Abs+Del **137**, Agg 7, Tr 62, ER 97). Keep a
-v38-parented change only if Cas+Abs+Del beats 137, or Cascade rises without
-giving Deletion back.
+(Cas 40, Abs 40, Del 57, Cas+Abs+Del **137**, Agg 7, Tr 62, ER 97). Branch
+best as of 2026-08-23 (commit after `a20aee6`, catalog-aware extraction +
+live selector): **312/694** (Cas 50, Abs 37, Del 64, Cas+Abs+Del **151**).
+Keep a change only if Cas+Abs+Del beats 151, or Cascade rises without giving
+Deletion back.
 
 Rejected on this parent; do not rerun or official-score:
 
@@ -202,7 +204,16 @@ Rejected on this parent; do not rerun or official-score:
   knows the pre-change value more often). Cas+Abs+Del 142 vs 137 → kept.
   Activation-failure reasons are now split (`no_prior_value`,
   `no_value_change`); Cas/Abs `outside_validity_window` fell 72→~10 on this
-  run. MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
+  run. Caveat: that run replayed the baseline's selector picks by question;
+  with reused surfaces the picked slot ids no longer existed, so 1,023/1,188
+  questions fell back to vector targets (234 in the parent run) — the 302 is
+  with a mostly-broken selector. Re-scored with the selector live
+  (`meme-filler32k-catalog-aware-liveselector-20260823`, ~$11 selector + $3
+  judge): **312/694 — Abs 37, Cas 50, Del 64, Tr 59, ER 99, Agg 3**
+  (Cas+Abs+Del 151 vs 137; fallback questions 180 vs 234). New branch best
+  (`meme-official-filler32k-catalog-aware-liveselector-vector-20260823-judge`).
+  Rule for future replays: any change to slot identity invalidates replayed
+  selections; score with a live selector. MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
   number on this build needs a paid re-extraction (~$5–10). The
   top-1 fallback
   was then also restored to the parent's all-vector-targets behavior (bench
