@@ -486,25 +486,6 @@ pub(super) fn render_resolved_answer_slot(
             }
         }
     }
-    // The overridden assertion is evidence the rule-originated state replaced. It is rendered
-    // as statement text plus provenance, never as a `value:` field, so no reader mistakes it for
-    // the slot's current value.
-    if let Some(overridden) = &slot.overridden_direct_assertion {
-        rendered.push_str(&format!(
-            "overridden_direct_assertion: {}\n  asserted_text: {}\n  valid_from_ms: {}\n  valid_to_ms: {}\n  authoritative_current_value: false\n  note: directly asserted state that the current rule-originated state overrode\n",
-            render_slot(overridden.subject.as_deref(), overridden.predicate.as_deref()),
-            overridden.state_text.as_deref().unwrap_or(""),
-            display_i64(overridden.valid_from_ms),
-            display_i64(overridden.valid_to_ms),
-        ));
-        if include_provenance {
-            rendered.push_str(&format!(
-                "  source_claim_ids: {}\n  source_span_ids: {}\n",
-                overridden.claim_ids.join(", "),
-                overridden.source_span_ids.join(", "),
-            ));
-        }
-    }
     if !slot.dependency_rule_ids.is_empty() {
         rendered.push_str("dependency_resolution: applied\n");
     }

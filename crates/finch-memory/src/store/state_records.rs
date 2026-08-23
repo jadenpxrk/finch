@@ -819,7 +819,6 @@ pub(super) fn state_records_to_projection(records: Vec<StateRecord>) -> AnswerRe
         corrections: Vec::new(),
         entities: Vec::new(),
         proof_span_ids,
-        overridden_direct_claims: Vec::new(),
         support,
     }
 }

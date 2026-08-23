@@ -350,17 +350,10 @@ fn build_query_state_context_with_raw_reserve_for_target_slots(
         && resolved_answer_slots
             .iter()
             .all(current_target_withholds_competing_raw);
-    // Proof of an overridden direct assertion is part of the state packet, never competing raw.
-    let overridden_proof_span_ids = resolved_answer_slots
-        .iter()
-        .filter_map(|slot| slot.overridden_direct_assertion.as_ref())
-        .flat_map(|facet| facet.source_span_ids.iter().cloned())
-        .collect::<Vec<_>>();
     let withheld_raw_span_ids = resolved_answer_slots
         .iter()
         .filter(|slot| current_target_withholds_competing_raw(slot))
         .flat_map(|slot| slot.source_span_ids.iter().cloned())
-        .filter(|span_id| !overridden_proof_span_ids.contains(span_id))
         .collect::<HashSet<_>>();
 
     for (order, slot) in resolved_answer_slots.iter().enumerate() {
@@ -607,30 +600,7 @@ fn build_query_state_context_with_raw_reserve_for_target_slots(
         .collect::<BTreeMap<_, _>>();
     if fail_closed_current_read {
         let raw_start = items.len();
-        let mut seen_overridden = HashSet::new();
-        for span_id in &overridden_proof_span_ids {
-            let Some(hit) = hits_by_id.get(span_id.as_str()) else {
-                continue;
-            };
-            if !seen_overridden.insert(span_id.clone()) {
-                continue;
-            }
-            items.push(RenderedContextItem {
-                id: hit.span.id.clone(),
-                kind: "span",
-                rendered: render_hit(hit, options.include_provenance),
-                subject_key: None,
-                slot_ids: Vec::new(),
-                source_text: Some(hit.span.text.clone()),
-            });
-        }
-        let required = items.len() - raw_start;
-        return build_rendered_context_with_raw_reserve(
-            items,
-            options.token_budget,
-            raw_start,
-            required,
-        );
+        return build_rendered_context_with_raw_reserve(items, options.token_budget, raw_start, 0);
     }
     if !has_resolved_targets {
         items.append(&mut coverage_items);
@@ -639,11 +609,6 @@ fn build_query_state_context_with_raw_reserve_for_target_slots(
     let raw_start = items.len();
     let mut target_proof_span_ids = Vec::new();
     let mut seen_target_proof_ids = HashSet::new();
-    for span_id in &overridden_proof_span_ids {
-        if seen_target_proof_ids.insert(span_id.clone()) {
-            target_proof_span_ids.push(span_id.clone());
-        }
-    }
     for slot in resolved_answer_slots {
         if current_target_withholds_competing_raw(slot) {
             continue;

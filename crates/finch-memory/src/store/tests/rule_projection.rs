@@ -904,7 +904,6 @@ fn answer_context_only_emits_proof_for_the_projected_rule_result() {
         corrections: Vec::new(),
         entities: Vec::new(),
         proof_span_ids: Vec::new(),
-        overridden_direct_claims: Vec::new(),
         support: AnswerSupportContract::default(),
     };
 
@@ -925,7 +924,6 @@ fn answer_context_only_emits_proof_for_the_projected_rule_result() {
         corrections: Vec::new(),
         entities: Vec::new(),
         proof_span_ids: Vec::new(),
-        overridden_direct_claims: Vec::new(),
         support: AnswerSupportContract::default(),
     };
     let superseded = build_answer_ready_state_context(

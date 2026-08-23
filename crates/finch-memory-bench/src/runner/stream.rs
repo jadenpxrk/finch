@@ -477,53 +477,6 @@ fn push_unique_json_string(value: &mut Value, field: &str, item: &str) {
     }
 }
 
-fn promote_lifecycle_fallback_targets(
-    store: &MemoryStore,
-    scope: &MemoryScope,
-    at_ms: Option<i64>,
-    targets: &mut Vec<StateReadSelection>,
-    coverage: &mut Vec<StateReadSelection>,
-) -> ZResult<()> {
-    if targets.is_empty() || coverage.is_empty() {
-        return Ok(());
-    }
-    let coverage_ids = coverage
-        .iter()
-        .map(|selection| selection.slot_id.clone())
-        .collect::<HashSet<_>>();
-    let records = store.scan_state_records(scope, usize::MAX, at_ms)?;
-    let mut promote = HashSet::new();
-    for record in &records {
-        let Some(slot_id) = record.slot_id.as_deref() else {
-            continue;
-        };
-        if coverage_ids.contains(slot_id)
-            && matches!(
-                record.state_kind,
-                finch_memory::StateRecordKind::Tombstone | finch_memory::StateRecordKind::Unsupported
-            )
-        {
-            promote.insert(slot_id.to_string());
-        }
-    }
-    if promote.is_empty() {
-        return Ok(());
-    }
-    coverage.retain(|selection| {
-        if promote.contains(&selection.slot_id) {
-            targets.push(StateReadSelection {
-                slot_id: selection.slot_id.clone(),
-                view: selection.view,
-                role: StateReadRole::AnswerTarget,
-            });
-            false
-        } else {
-            true
-        }
-    });
-    Ok(())
-}
-
 pub(crate) fn partition_state_selections(
     structured: Vec<StateReadSelection>,
     vector: Vec<StateReadSelection>,
@@ -535,13 +488,10 @@ pub(crate) fn partition_state_selections(
         .filter(|selection| seen_targets.insert(selection.slot_id.clone()))
         .cloned()
         .collect::<Vec<_>>();
-    // Without a structured pick, only the best-ranked vector slot is read as the answer target;
-    // the rest stay coverage so the packet is not flooded with twenty resolved targets.
     if targets.is_empty() {
         targets = vector
             .iter()
             .filter(|selection| seen_targets.insert(selection.slot_id.clone()))
-            .take(1)
             .cloned()
             .map(|mut selection| {
                 selection.role = StateReadRole::AnswerTarget;
@@ -657,23 +607,8 @@ fn run_bench_case_query_output(
     } else {
         Vec::new()
     };
-    let structured_had_targets = structured_state_selections
-        .iter()
-        .any(|selection| matches!(selection.role, StateReadRole::AnswerTarget));
-    let (mut target_state_selections, mut coverage_state_selections) =
+    let (target_state_selections, coverage_state_selections) =
         partition_state_selections(structured_state_selections, vector_state_selections);
-    if !structured_had_targets {
-        // Selector-less fallback reads the best vector slot, plus any vector candidate that
-        // carries tombstone/unsupported lifecycle: a retired retrieved slot is part of the
-        // answer contract, not coverage.
-        promote_lifecycle_fallback_targets(
-            store,
-            &scope_for_case(case),
-            at_ms,
-            &mut target_state_selections,
-            &mut coverage_state_selections,
-        )?;
-    }
     let state_selections = target_state_selections
         .iter()
         .chain(&coverage_state_selections)

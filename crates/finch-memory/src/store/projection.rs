@@ -178,12 +178,6 @@ impl AnswerReadyStateProjection {
                     current_value,
                     members,
                     facets,
-                    overridden_direct_assertion: self
-                        .overridden_direct_claims
-                        .iter()
-                        .filter(|claim| claim_slot_lifecycle_key(claim) == support.slot_id)
-                        .map(|claim| resolved_slot_facets(&[claim]))
-                        .find_map(|facets| facets.into_iter().next()),
                     source_claim_ids,
                     source_span_ids: support.source_span_ids.clone(),
                     dependency_rule_ids,
@@ -196,21 +190,6 @@ impl AnswerReadyStateProjection {
         resolved.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
         resolved
     }
-}
-
-/// Claims whose lifecycle state a dependency rule produced rather than evidence asserting it.
-fn claim_is_rule_originated(claim: &ClaimRecord) -> bool {
-    claim.asserted_by == crate::DERIVED_STATE_ASSERTED_BY
-        || claim.asserted_by == "dependency_resolution"
-}
-
-/// A direct, affirmative, still-active assertion that a rule-originated state may have overrode.
-fn claim_is_overridable_direct_assertion(claim: &ClaimRecord) -> bool {
-    crate::is_direct_state_claim(claim)
-        && claim.asserted_by != "dependency_resolution"
-        && matches!(claim.status, MemoryStatus::Active)
-        && matches!(claim.polarity, ClaimPolarity::Affirmative)
-        && claim.object_value.is_some()
 }
 
 /// One entry per surface facet projected for a slot family, newest first.
@@ -268,71 +247,6 @@ fn resolved_slot_facets(claims: &[&ClaimRecord]) -> Vec<ResolvedSlotFacet> {
 }
 
 impl MemoryStore {
-    /// For each answer-target slot whose current claim is rule-originated, the newest direct,
-    /// affirmative, active claim it overrode (valid at `at_ms`).
-    fn overridden_direct_claims_for_targets(
-        &self,
-        scope: &MemoryScope,
-        answer_target_slot_ids: &HashSet<MemoryId>,
-        rule_originated_slot_ids: &HashSet<MemoryId>,
-        projected_claims: &[ClaimRecord],
-        at_ms: Option<i64>,
-    ) -> ZResult<Vec<ClaimRecord>> {
-        let mut current_by_slot = HashMap::<String, &ClaimRecord>::new();
-        for claim in projected_claims {
-            let key = claim_slot_lifecycle_key(claim);
-            if !answer_target_slot_ids.contains(&key) {
-                continue;
-            }
-            current_by_slot
-                .entry(key)
-                .and_modify(|current| {
-                    if claim_is_newer(claim, current) {
-                        *current = claim;
-                    }
-                })
-                .or_insert(claim);
-        }
-        let rule_overridden_slot_ids = current_by_slot
-            .iter()
-            .filter(|(slot_id, claim)| {
-                claim_is_rule_originated(claim) || rule_originated_slot_ids.contains(*slot_id)
-            })
-            .map(|(slot_id, _)| slot_id.clone())
-            .collect::<HashSet<_>>();
-        if rule_overridden_slot_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let versions =
-            self.scan_claim_versions_for_slot_ids(scope, &rule_overridden_slot_ids, usize::MAX, at_ms)?;
-        let corrections = self.scan_claim_corrections_for_claims(scope, &versions, at_ms)?;
-        let versions = apply_corrections_to_claims(versions, &corrections, at_ms);
-        let mut newest_direct = HashMap::<String, ClaimRecord>::new();
-        for claim in versions {
-            if !claim_is_overridable_direct_assertion(&claim) {
-                continue;
-            }
-            let key = claim_slot_lifecycle_key(&claim);
-            let Some(current) = current_by_slot.get(&key) else {
-                continue;
-            };
-            if claim.slot_facet != current.slot_facet || !claim_is_newer(current, &claim) {
-                continue;
-            }
-            newest_direct
-                .entry(key)
-                .and_modify(|best| {
-                    if claim_is_newer(&claim, best) {
-                        *best = claim.clone();
-                    }
-                })
-                .or_insert(claim);
-        }
-        let mut out = newest_direct.into_values().collect::<Vec<_>>();
-        out.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(out)
-    }
-
     pub fn hydrate_answer_ready_state_evidence(
         &self,
         scope: &MemoryScope,
@@ -342,14 +256,7 @@ impl MemoryStore {
         let mut required_span_ids = projection
             .resolved_answer_slots()
             .into_iter()
-            .flat_map(|slot| {
-                let overridden = slot
-                    .overridden_direct_assertion
-                    .as_ref()
-                    .map(|facet| facet.source_span_ids.clone())
-                    .unwrap_or_default();
-                slot.source_span_ids.into_iter().chain(overridden)
-            })
+            .flat_map(|slot| slot.source_span_ids)
             .collect::<Vec<_>>();
         required_span_ids.sort();
         required_span_ids.dedup();
@@ -972,7 +879,6 @@ impl MemoryStore {
                 corrections: Vec::new(),
                 entities: Vec::new(),
                 proof_span_ids: Vec::new(),
-                overridden_direct_claims: Vec::new(),
                 support: AnswerSupportContract {
                     state: AnswerSupportState::NoEvidence,
                     source_claim_ids: Vec::new(),
@@ -1185,17 +1091,6 @@ impl MemoryStore {
                     });
                 }
             }
-            // Lifecycle produced by dependency rules (derived, or unsupported through a rule) is
-            // recorded on the state records; the projected claims lose that origin.
-            let rule_originated_slot_ids = selected_states
-                .iter()
-                .filter(|state| {
-                    matches!(state.state_kind, StateRecordKind::Derived)
-                        || (matches!(state.state_kind, StateRecordKind::Unsupported)
-                            && !state.rule_ids.is_empty())
-                })
-                .filter_map(|state| state.slot_id.clone())
-                .collect::<HashSet<_>>();
             let mut projection = state_records_to_projection(selected_states);
             projection.slot_histories = slot_histories;
             projection.claims.extend(dependency_claim_fallback);
@@ -1310,15 +1205,6 @@ impl MemoryStore {
             );
             projection.corrections =
                 self.scan_context_corrections(scope, &projection.claims, evidence_hits, at_ms)?;
-            if explicit_selection {
-                projection.overridden_direct_claims = self.overridden_direct_claims_for_targets(
-                    scope,
-                    &answer_target_slot_ids,
-                    &rule_originated_slot_ids,
-                    &projection.claims,
-                    at_ms,
-                )?;
-            }
             projection.entities = entities.into_iter().take(entity_limit).collect();
             projection.proof_span_ids = proof_span_ids_for_claims(&projection.claims);
             projection.proof_span_ids.extend(
@@ -1371,7 +1257,6 @@ impl MemoryStore {
                 corrections: Vec::new(),
                 entities: Vec::new(),
                 proof_span_ids: Vec::new(),
-                overridden_direct_claims: Vec::new(),
                 support,
             });
         }
@@ -1386,7 +1271,6 @@ impl MemoryStore {
                 corrections: Vec::new(),
                 entities: Vec::new(),
                 proof_span_ids: Vec::new(),
-                overridden_direct_claims: Vec::new(),
                 support: AnswerSupportContract::default(),
             });
         }
@@ -1423,7 +1307,6 @@ impl MemoryStore {
             corrections,
             entities,
             proof_span_ids,
-            overridden_direct_claims: Vec::new(),
             support,
         })
     }

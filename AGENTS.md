@@ -157,8 +157,40 @@ Rejected on this parent; do not rerun or official-score:
   packets changed — gpt-4o answer noise; identical-packet runs scored
   114–117, so treat ±5 as the noise band). The
   remaining ~55 refuse→answer and ~37 answer→refuse come from the
-  rule-scoping slices themselves (MEME Absence/Cascade risk, unscored). Do
-  not official-score MEME from this branch without accepting that risk. Next paid step: extractor contract for
+  rule-scoping slices themselves. **Official MEME on this branch
+  (`meme-official-filler32k-memorystress-slices-vector-20260822-judge`):
+  253/694 — Abs 11 (was 40), Cas 11 (was 40), Del 65 (was 57), Agg 6, Tr 61,
+  ER 99; Cas+Abs+Del 87 vs 137.** The MemoryStress slices (rule endpoint
+  rebinding to own surface, birth-consistency retraction, missing-trigger
+  scoped to derive_value, wildcard demotion, overridden assertions in
+  packets) are MEME-negative as a set; bisect before keeping any on a MEME
+  branch. Official answer+judge from already-packed contexts costs ~$3.
+  Bisect (branch `bisect/meme-recovery`): reverting those five slices while
+  keeping facets, lifecycle fallback, coverage cap, and target history scores
+  **300/694 — Abs 36, Cas 35, Del 63** (`meme-official-filler32k-bisect-armA-revert5-vector-20260822-judge`),
+  i.e. the kept slices are MEME-neutral. Endpoint rebinding and
+  missing-trigger/refinement scoping changed zero MemoryStress packets and
+  stay reverted; wildcard demotion, birth-consistency, and overridden
+  assertions are re-tested one at a time. Arm B (wildcard demotion only):
+  **298/694 — Abs 35, Cas 35, Del 65** → MEME-neutral, keep. Arm C
+  (birth-consistency retraction only): **279 — Cas 13**, Abs 34, Del 64 → the
+  Cascade killer (a "from now on Y follows X" rule is legitimately stated
+  while Y's current value differs); permanently out. Arm D (overridden
+  direct assertions in packets): **279 — Abs 15**, Cas 36, Del 61 → the
+  Absence killer (the reader answers from `asserted_text`); feature removed.
+  Final: five reverts + wildcard demotion, with facets, lifecycle fallback,
+  coverage cap, and target history kept — official **296/694 — Abs 35,
+  Cas 35, Del 62** (`meme-official-filler32k-bisect-final-vector-20260822-judge`),
+  parent-level within noise (arms A/B/final: 300/298/296). The top-1 fallback
+  was then also restored to the parent's all-vector-targets behavior (bench
+  contract test: the unsupported-after-change packet must keep the old
+  value's raw span; a lone fail-closed target withheld it):
+  `meme-official-filler32k-bisect-final2-vector-20260822-judge` **298/694 —
+  Abs 39, Cas 36, Del 61** (Cas+Abs+Del 136 vs 137). MemoryStress on the
+  same build: `memorystress-final2-20260822` **102/300 (34.0%)** — still above
+  Omega's 32.7% with the same gpt-4o protocol (116 was with the three
+  MEME-harmful slices). Keep rule: MEME Cas/Abs/Del first; MemoryStress is a
+  generalization check. Next paid step: extractor contract for
   subject-wide rules + `ManualClaimInput.slot_id` passthrough with
   identity-proven, fail-closed binding (re-extraction ~$35).
 

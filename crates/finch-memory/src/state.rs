@@ -727,19 +727,9 @@ impl MemoryStore {
             .into_iter()
             .map(|rule| (rule.id.clone(), rule))
             .collect::<HashMap<_, _>>();
-        let mut rebound_rule_records = self.rebind_rules_for_scope(&batch.scope, None)?;
-        // A derive rule is admitted only if the evidence it was stated with agrees with it: when
-        // its trigger and a direct assertion of its target both exist at the rule's start and the
-        // projected value contradicts that direct assertion, the rule is not a dependency the
-        // evidence supports and is retracted before it can overwrite asserted state.
-        let birth_inconsistent_rule_ids = self.retract_birth_inconsistent_derive_rules(
-            &batch.scope,
-            &incoming_rule_ids,
-            &mut rebound_rule_records,
-        )?;
+        let rebound_rule_records = self.rebind_rules_for_scope(&batch.scope, None)?;
         let reconciliation_rules = rebound_rule_records
             .iter()
-            .filter(|rule| !birth_inconsistent_rule_ids.contains(&rule.id))
             .filter(|rule| {
                 incoming_rule_ids.contains(&rule.id)
                     || rules_before_rebind

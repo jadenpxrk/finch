@@ -105,12 +105,6 @@ pub struct AnswerReadyStateProjection {
     pub entities: Vec<EntityRecord>,
     pub proof_span_ids: Vec<MemoryId>,
     pub support: AnswerSupportContract,
-    /// Latest directly asserted claim per answer-target slot whose current state is
-    /// rule-originated (derived, or unsupported through a dependency rule). Kept so the answer
-    /// packet can show what the inference overrode, with proof, without changing the slot's
-    /// lifecycle state.
-    #[serde(default)]
-    pub overridden_direct_claims: Vec<ClaimRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,10 +122,6 @@ pub struct ResolvedAnswerSlot {
     /// facet with its own validity and proof instead of a newest-wins guess.
     #[serde(default)]
     pub facets: Vec<ResolvedSlotFacet>,
-    /// The latest direct assertion a rule-originated current state overrode, if any. Never
-    /// authoritative; rendered so a reader can audit the inference against what was said.
-    #[serde(default)]
-    pub overridden_direct_assertion: Option<ResolvedSlotFacet>,
     pub source_claim_ids: Vec<MemoryId>,
     pub source_span_ids: Vec<MemoryId>,
     pub dependency_rule_ids: Vec<MemoryId>,

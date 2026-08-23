@@ -228,6 +228,9 @@ impl MemoryStore {
         // A subject-wide target is a proposal about scope. When the rule's own target surface is
         // already a concrete slot with claim evidence, that evidence fixes the scope: the rule is
         // about that slot, not about every slot of the subject.
+        // A subject-wide target is a proposal about scope. When the rule's own target surface is
+        // already a concrete slot with claim evidence, that evidence fixes the scope: the rule is
+        // about that slot, not about every slot of the subject.
         if matches!(rule.target_match, RuleTargetMatch::AnyActiveSlotForSubject)
             && endpoint_surface_has_evidence(
                 &claims,
@@ -281,85 +284,10 @@ impl MemoryStore {
             .cloned()
             .collect::<HashSet<_>>();
         let slots = self.current_slots_for_slot_keys(&rule.scope, &bound_slot_ids)?;
-        // A proposed endpoint binding without identity evidence (an evidence-backed alias, the
-        // same surface on that slot, or claims of this surface already living in that slot) does
-        // not move the rule onto another slot when the endpoint surface has evidence of its own:
-        // evidence beats a proposal, and the endpoint binds to its own canonical surface. A
-        // proposal still fills the void for a surface no claim has ever used.
-        if !matches!(rule.trigger_binding_status, RuleBindingStatus::Ambiguous) {
-            if let Some(bound) = rule.trigger_slot_id.clone() {
-                let own = canonical_slot_id(
-                    rule.trigger_subject_entity_id.as_deref(),
-                    &rule.trigger_subject_key,
-                    &rule.trigger_predicate_key,
-                );
-                if bound != own
-                    && endpoint_surface_has_evidence(
-                        &claims,
-                        rule.trigger_subject_entity_id.as_deref(),
-                        &rule.trigger_subject_key,
-                        &rule.trigger_predicate_key,
-                    )
-                    && !endpoint_binding_is_proven(
-                        &registry,
-                        &claims,
-                        &slots,
-                        rule.trigger_subject_entity_id.as_deref(),
-                        &rule.trigger_subject_key,
-                        &rule.trigger_predicate_key,
-                        &bound,
-                    )
-                {
-                    rule.trigger_slot_id = Some(own);
-                }
-            }
-        }
-        if !matches!(rule.target_binding_status, RuleBindingStatus::Ambiguous)
-            && !matches!(rule.target_match, RuleTargetMatch::AnyActiveSlotForSubject)
-        {
-            if let Some(bound) = rule.target_slot_id.clone() {
-                let own = canonical_slot_id(
-                    rule.target_subject_entity_id.as_deref(),
-                    &rule.target_subject_key,
-                    &rule.target_predicate_key,
-                );
-                if bound != own
-                    && endpoint_surface_has_evidence(
-                        &claims,
-                        rule.target_subject_entity_id.as_deref(),
-                        &rule.target_subject_key,
-                        &rule.target_predicate_key,
-                    )
-                    && !endpoint_binding_is_proven(
-                        &registry,
-                        &claims,
-                        &slots,
-                        rule.target_subject_entity_id.as_deref(),
-                        &rule.target_subject_key,
-                        &rule.target_predicate_key,
-                        &bound,
-                    )
-                {
-                    rule.target_slot_id = Some(own);
-                }
-            }
-        }
-        // Only an identity-proven binding (evidence-backed alias, or the same surface rebound to
-        // an entity-keyed slot) may adopt the slot's canonical surface. A proposed binding under
-        // another surface keeps its own surface so its derivations project as co-current facets.
         if let Some(slot) = rule
             .trigger_slot_id
             .as_ref()
             .and_then(|slot_id| slots.iter().find(|slot| slot.slot_key == *slot_id))
-            .filter(|slot| {
-                endpoint_identity_matches_slot(
-                    &registry,
-                    rule.trigger_subject_entity_id.as_deref(),
-                    &rule.trigger_subject_key,
-                    &rule.trigger_predicate_key,
-                    slot,
-                )
-            })
         {
             rule.trigger_subject_entity_id = slot.subject_entity_id.clone();
             rule.trigger_subject_key = slot.subject_key.clone();
@@ -371,15 +299,6 @@ impl MemoryStore {
             .target_slot_id
             .as_ref()
             .and_then(|slot_id| slots.iter().find(|slot| slot.slot_key == *slot_id))
-            .filter(|slot| {
-                endpoint_identity_matches_slot(
-                    &registry,
-                    rule.target_subject_entity_id.as_deref(),
-                    &rule.target_subject_key,
-                    &rule.target_predicate_key,
-                    slot,
-                )
-            })
         {
             rule.target_subject_entity_id = slot.subject_entity_id.clone();
             rule.target_subject_key = slot.subject_key.clone();
@@ -388,109 +307,6 @@ impl MemoryStore {
             rule.target_predicate = slot.predicate.clone().or(rule.target_predicate);
         }
         Ok(rule)
-    }
-
-    /// Retracts incoming `DeriveValue` rules whose projection, evaluated on the state present at
-    /// the rule's own start, contradicts a direct assertion of the target slot. Returns the ids
-    /// of the retracted rules; their records are updated in place and persisted.
-    pub(crate) fn retract_birth_inconsistent_derive_rules(
-        &self,
-        scope: &MemoryScope,
-        incoming_rule_ids: &HashSet<MemoryId>,
-        rules: &mut [RuleRecord],
-    ) -> ZResult<HashSet<MemoryId>> {
-        let mut retracted = HashSet::new();
-        for rule in rules.iter_mut() {
-            if !incoming_rule_ids.contains(&rule.id) || !matches!(rule.status, MemoryStatus::Active)
-            {
-                continue;
-            }
-            if !matches!(rule.action, RuleAction::DeriveValue)
-                || !matches!(rule.target_match, RuleTargetMatch::ExactSlot)
-            {
-                continue;
-            }
-            let (Some(trigger_slot_id), Some(target_slot_id)) =
-                (rule.trigger_slot_id.clone(), rule.target_slot_id.clone())
-            else {
-                continue;
-            };
-            if trigger_slot_id == target_slot_id {
-                continue;
-            }
-            let at_ms = rule.valid_from_ms;
-            let trigger = self
-                .scan_current_claims_for_slot_ids(
-                    scope,
-                    &HashSet::from([trigger_slot_id]),
-                    usize::MAX,
-                    at_ms,
-                )?
-                .into_iter()
-                .filter(|claim| {
-                    claim.slot_facet.is_none()
-                        && matches!(claim.status, MemoryStatus::Active)
-                        && matches!(claim.polarity, ClaimPolarity::Affirmative)
-                        && claim.object_value.is_some()
-                })
-                .reduce(|current, candidate| {
-                    if claim_is_newer(&candidate, &current) {
-                        candidate
-                    } else {
-                        current
-                    }
-                });
-            let Some(trigger) = trigger else {
-                continue;
-            };
-            let target_direct = self
-                .scan_current_claims_for_slot_ids(
-                    scope,
-                    &HashSet::from([target_slot_id]),
-                    usize::MAX,
-                    at_ms,
-                )?
-                .into_iter()
-                .filter(|claim| {
-                    claim.slot_facet.is_none()
-                        && crate::is_direct_state_claim(claim)
-                        && claim.asserted_by != "dependency_resolution"
-                        && matches!(claim.status, MemoryStatus::Active)
-                        && matches!(claim.polarity, ClaimPolarity::Affirmative)
-                        && claim.object_value.is_some()
-                })
-                .reduce(|current, candidate| {
-                    if claim_is_newer(&candidate, &current) {
-                        candidate
-                    } else {
-                        current
-                    }
-                });
-            let Some(target_direct) = target_direct else {
-                continue;
-            };
-            let Some((Some(projected), ClaimPolarity::Affirmative, _)) =
-                materialized_rule_value(rule, &trigger, false)?
-            else {
-                continue;
-            };
-            let asserted = target_direct.object_value.as_deref().unwrap_or_default();
-            if !rule_values_agree(&projected, asserted) {
-                rule.status = MemoryStatus::Retracted;
-                retracted.insert(rule.id.clone());
-            }
-        }
-        if !retracted.is_empty() {
-            upsert_many(
-                &self.rules,
-                rules
-                    .iter()
-                    .filter(|rule| retracted.contains(&rule.id))
-                    .map(|rule| rule_doc(rule).map_err(json_error))
-                    .collect::<ZResult<Vec<_>>>()?,
-            )?;
-        }
-        Ok(retracted)
     }
 
     pub(crate) fn rebind_rules_for_scope(
@@ -1338,10 +1154,7 @@ impl MemoryStore {
         };
         // A restatement that only refines the same value (token subset/superset) is not a value
         // transition; only a genuinely different value, status, or polarity counts as a change.
-        let value_changed = match (prior.object_value.as_deref(), trigger.object_value.as_deref()) {
-            (Some(before), Some(after)) => !rule_values_agree(before, after),
-            (before, after) => before != after,
-        };
+        let value_changed = prior.object_value != trigger.object_value;
         let changed =
             prior.status != trigger.status || prior.polarity != trigger.polarity || value_changed;
         Ok((changed, changed.then_some(prior)))
@@ -1728,7 +1541,6 @@ impl MemoryStore {
             // transition of its trigger; a trigger that was never observed is not one.
             let missing_by_target = rules
                 .iter()
-                .filter(|rule| matches!(rule.action, RuleAction::DeriveValue))
                 .filter_map(|rule| {
                     let target_slot_id = rule.target_slot_id.as_ref()?;
                     let outcome = outcomes.get(&(rule.id.clone(), Some(target_slot_id.clone())))?;
@@ -2103,19 +1915,6 @@ fn unresolved_rule_outcome(
     }
 }
 
-/// Two values agree when their canonical forms are equal or one is a token-prefix/superset of
-/// the other (e.g. a short name versus the full name). Language-agnostic token comparison only.
-fn rule_values_agree(left: &str, right: &str) -> bool {
-    let left = canonical_slot_part(left);
-    let right = canonical_slot_part(right);
-    if left.is_empty() || right.is_empty() || left == right {
-        return left == right;
-    }
-    let left_terms = left.split(' ').collect::<HashSet<_>>();
-    let right_terms = right.split(' ').collect::<HashSet<_>>();
-    left_terms.is_subset(&right_terms) || right_terms.is_subset(&left_terms)
-}
-
 /// Whether any claim carries this endpoint surface (same subject identity and predicate key).
 fn endpoint_surface_has_evidence(
     claims: &[ClaimRecord],
@@ -2130,71 +1929,6 @@ fn endpoint_surface_has_evidence(
                 _ => canonical_slot_part(claim.subject.as_deref().unwrap_or_default()) == subject_key,
             }
     })
-}
-
-/// Evidence that an endpoint surface belongs to `bound`: an alias resolves it there, the slot
-/// record carries the same surface, or claims with this surface already live in that slot.
-fn endpoint_binding_is_proven(
-    registry: &CanonicalRegistry,
-    claims: &[ClaimRecord],
-    slots: &[CanonicalSlotRecord],
-    subject_entity_id: Option<&str>,
-    subject_key: &str,
-    predicate_key: &str,
-    bound: &str,
-) -> bool {
-    if slots
-        .iter()
-        .filter(|slot| slot.slot_key == bound)
-        .any(|slot| {
-            endpoint_identity_matches_slot(registry, subject_entity_id, subject_key, predicate_key, slot)
-        })
-    {
-        return true;
-    }
-    if registry
-        .slot_id(subject_entity_id, subject_key, predicate_key)
-        .is_some_and(|aliased| aliased == bound)
-    {
-        return true;
-    }
-    claims.iter().any(|claim| {
-        claim.slot_id.as_deref() == Some(bound)
-            && canonical_slot_part(claim.predicate.as_deref().unwrap_or_default()) == predicate_key
-            && match (subject_entity_id, claim.subject_entity_id.as_deref()) {
-                (Some(expected), Some(actual)) => expected == actual,
-                _ => canonical_slot_part(claim.subject.as_deref().unwrap_or_default()) == subject_key,
-            }
-    })
-}
-
-/// A bound endpoint shares the slot's identity when an evidence-backed alias resolves its surface
-/// to that slot, or when it is the same predicate on the same subject (entity rebinding).
-fn endpoint_identity_matches_slot(
-    registry: &CanonicalRegistry,
-    subject_entity_id: Option<&str>,
-    subject_key: &str,
-    predicate_key: &str,
-    slot: &CanonicalSlotRecord,
-) -> bool {
-    if registry
-        .slot_id(subject_entity_id, subject_key, predicate_key)
-        .is_some_and(|aliased| aliased == slot.slot_key)
-    {
-        return true;
-    }
-    if predicate_key != slot.predicate_key {
-        return false;
-    }
-    let slot_subject_surface = slot
-        .subject
-        .as_deref()
-        .map(canonical_slot_part)
-        .unwrap_or_default();
-    match (subject_entity_id, slot.subject_entity_id.as_deref()) {
-        (Some(expected), Some(actual)) => expected == actual,
-        _ => subject_key == slot.subject_key || subject_key == slot_subject_surface,
-    }
 }
 
 fn bind_exact_rule_endpoint(

@@ -737,7 +737,6 @@ fn answer_ready_context_emits_one_resolved_target_with_its_raw_proof() {
         corrections: Vec::new(),
         entities: Vec::new(),
         proof_span_ids: vec!["span_revision".to_string()],
-        overridden_direct_claims: Vec::new(),
         support: crate::AnswerSupportContract {
             state: crate::AnswerSupportState::Supported,
             source_claim_ids: vec![target.id.clone()],
@@ -824,7 +823,6 @@ fn resolved_unsupported_current_target_fails_closed_without_raw_history() {
         corrections: Vec::new(),
         entities: Vec::new(),
         proof_span_ids: vec!["span_cambio".to_string()],
-        overridden_direct_claims: Vec::new(),
         support: crate::AnswerSupportContract {
             state: crate::AnswerSupportState::Unsupported,
             source_claim_ids: vec![unsupported.id.clone()],
@@ -927,7 +925,6 @@ fn mixed_current_targets_withhold_raw_only_for_non_supported_slots() {
         corrections: Vec::new(),
         entities: Vec::new(),
         proof_span_ids: vec!["span_horaire".to_string(), "span_contacto".to_string()],
-        overridden_direct_claims: Vec::new(),
         support: crate::AnswerSupportContract {
             state: crate::AnswerSupportState::Deleted,
             source_claim_ids: vec![hours.id.clone(), contact.id.clone()],

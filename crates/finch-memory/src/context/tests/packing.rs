@@ -444,7 +444,6 @@ fn coverage_state_leaves_half_of_the_budget_to_retrieved_evidence() {
         entities: Vec::new(),
         proof_span_ids: Vec::new(),
         support: AnswerSupportContract::default(),
-        overridden_direct_claims: Vec::new(),
     };
     let compiled = build_answer_ready_state_context(
         &[],
@@ -541,7 +540,6 @@ fn coverage_after_an_answer_target_keeps_half_of_the_remaining_budget_for_eviden
         entities: Vec::new(),
         proof_span_ids: vec!["span_objetivo".to_string()],
         support,
-        overridden_direct_claims: Vec::new(),
     };
     let compiled = build_answer_ready_state_context(
         &[],
