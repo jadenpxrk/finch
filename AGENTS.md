@@ -293,7 +293,15 @@ Rejected on this parent; do not rerun or official-score:
   medium). Run: `target/bench-runs/meme-filler32k-claude-opus-med-full-20260823`,
   judge `meme-official-filler32k-claude-opus-med-full-vector-20260823-judge`.
   vs parent 303 and best gpt-4.1-mini 312. Effort low is untested (run
-  stopped early at user request for medium). MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
+  stopped early at user request for medium).
+- **Set-view fix (2026-08-23): 459/694, new best** (tag
+  `meme-opus-setview-459-20260823`). A set read over scalar history lists
+  every value the slot has held (projection.rs: synthesized members +
+  history/support for Set targets). Same Opus extraction from cache, live
+  selector: Agg 8→11, Del 70→72, Tr 67→68, Abs 102→101, Cas/ER unchanged.
+  Remaining Agg mass is extraction-side: distinct activity attributes
+  (hobby/sports/club) collapse into one surface and some values are never
+  extracted at all. MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
   number on this build needs a paid re-extraction (~$5–10). The
   top-1 fallback
   was then also restored to the parent's all-vector-targets behavior (bench
