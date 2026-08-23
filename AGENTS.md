@@ -232,7 +232,11 @@ Rejected on this parent; do not rerun or official-score:
   claims named as no-value dependency targets stay current. Arm A
   (`meme-filler32k-v31a-20260822`: self-loop + conditional fixes, replayed
   selector) and arm B (`meme-filler32k-v31-endpoints-20260822`: + catalog
-  endpoints, live selector) record the effect. MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
+  endpoints, live selector) record the effect. Arm A scored 308/694 (Abs 21,
+  Cas 64, Del 63) but 515/1188 packets fell back (vs 180): the replayed picks
+  no longer matched the catalogs once ~160 claims were restored, so A is not
+  a clean read (Abs trivial passes 14→3, knew_but_failed 83→95 — the values
+  are now known but the rules still do not fire). MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
   number on this build needs a paid re-extraction (~$5–10). The
   top-1 fallback
   was then also restored to the parent's all-vector-targets behavior (bench
