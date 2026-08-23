@@ -221,10 +221,9 @@ impl MemoryStore {
 
         let mut trigger_ids = HashMap::<MemoryId, BTreeSet<MemoryId>>::new();
         let mut target_ids = HashMap::<MemoryId, BTreeSet<MemoryId>>::new();
-        let rules = self.scan_rules(scope, usize::MAX, at_ms)?;
-        for rule in &rules {
+        for rule in self.scan_rules(scope, usize::MAX, at_ms)? {
             let (Some(trigger_slot_id), Some(target_slot_id)) =
-                (rule.trigger_slot_id.as_ref(), rule.target_slot_id.as_ref())
+                (rule.trigger_slot_id, rule.target_slot_id)
             else {
                 continue;
             };
@@ -233,9 +232,9 @@ impl MemoryStore {
                 .or_default()
                 .insert(trigger_slot_id.clone());
             target_ids
-                .entry(trigger_slot_id.clone())
+                .entry(trigger_slot_id)
                 .or_default()
-                .insert(target_slot_id.clone());
+                .insert(target_slot_id);
         }
 
         let mut contexts = self
@@ -292,71 +291,6 @@ impl MemoryStore {
                 }
             })
             .collect::<Vec<_>>();
-        // Dependency endpoints are part of the memory's schema even before any claim lands on
-        // them: a rule that names a trigger or target surface fixes that surface's identity, so
-        // later evidence about it must bind there rather than open a new surface.
-        let mut known_slot_ids = contexts
-            .iter()
-            .map(|context| context.slot_id.clone())
-            .collect::<HashSet<_>>();
-        for rule in &rules {
-            let endpoints = [
-                (
-                    rule.trigger_slot_id.as_ref(),
-                    rule.trigger_subject_entity_id.as_ref(),
-                    rule.trigger_subject
-                        .clone()
-                        .unwrap_or_else(|| rule.trigger_subject_key.clone()),
-                    rule.trigger_predicate
-                        .clone()
-                        .unwrap_or_else(|| rule.trigger_predicate_key.clone()),
-                ),
-                (
-                    rule.target_slot_id.as_ref(),
-                    rule.target_subject_entity_id.as_ref(),
-                    rule.target_subject
-                        .clone()
-                        .unwrap_or_else(|| rule.target_subject_key.clone()),
-                    rule.target_predicate
-                        .clone()
-                        .unwrap_or_else(|| rule.target_predicate_key.clone()),
-                ),
-            ];
-            for (slot_id, subject_entity_id, subject, predicate) in endpoints {
-                let Some(slot_id) = slot_id else {
-                    continue;
-                };
-                if subject.is_empty()
-                    || predicate.is_empty()
-                    || !known_slot_ids.insert(slot_id.clone())
-                {
-                    continue;
-                }
-                let entity = subject_entity_id
-                    .and_then(|entity_id| entities_by_id.get(entity_id.as_str()).copied());
-                contexts.push(CanonicalSlotBindingContext {
-                    slot_id: slot_id.clone(),
-                    subject,
-                    predicate,
-                    subject_entity_id: subject_entity_id.cloned(),
-                    entity_type: entity.map(|entity| entity.entity_type.clone()),
-                    canonical_entity_name: entity.map(|entity| entity.canonical_name.clone()),
-                    entity_aliases: Vec::new(),
-                    slot_aliases: Vec::new(),
-                    temporal_state: Vec::new(),
-                    dependency_trigger_slot_ids: trigger_ids
-                        .remove(slot_id)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .collect(),
-                    dependency_target_slot_ids: target_ids
-                        .remove(slot_id)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .collect(),
-                });
-            }
-        }
         contexts.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
         contexts.truncate(limit);
         Ok(contexts)

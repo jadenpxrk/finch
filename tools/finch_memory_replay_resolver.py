@@ -127,9 +127,57 @@ def main():
         return 4
     row = json.load(open(path))
     response = row["response"]
+    if phase == "select_state":
+        response = translate_selector_slots(response, (row.get("request") or {}).get("slots") or [], request.get("slots") or [])
     response["_replayed_from"] = os.path.basename(path)
     json.dump(response, sys.stdout, ensure_ascii=False)
     return 0
+
+
+def slot_surface(slot):
+    return (
+        (slot.get("subject") or "").strip().lower(),
+        (slot.get("predicate") or "").strip().lower(),
+        (slot.get("subject_entity_id") or ""),
+    )
+
+
+def translate_selector_slots(response, cached_slots, live_slots):
+    """Re-map replayed picks onto the live catalog. Slot ids are store-derived, so a store-side
+    change can renumber a slot without changing what it is; a pick is kept when its id still
+    exists, re-mapped when its cached surface names exactly one live slot, dropped otherwise."""
+    live_ids = {slot.get("slot_id") for slot in live_slots if isinstance(slot, dict)}
+    cached_by_id = {slot.get("slot_id"): slot for slot in cached_slots if isinstance(slot, dict)}
+    live_by_surface = {}
+    live_by_loose = {}
+    for slot in live_slots:
+        if not isinstance(slot, dict):
+            continue
+        surface = slot_surface(slot)
+        live_by_surface.setdefault(surface, []).append(slot.get("slot_id"))
+        live_by_loose.setdefault(surface[:2], []).append(slot.get("slot_id"))
+    kept, dropped, translated = [], 0, 0
+    for selection in response.get("selections") or []:
+        slot_id = selection.get("slot_id")
+        if slot_id in live_ids:
+            kept.append(selection)
+            continue
+        cached = cached_by_id.get(slot_id)
+        if cached is None:
+            dropped += 1
+            continue
+        surface = slot_surface(cached)
+        ids = live_by_surface.get(surface) or live_by_loose.get(surface[:2]) or []
+        if len(ids) == 1:
+            kept.append({**selection, "slot_id": ids[0]})
+            translated += 1
+        else:
+            dropped += 1
+    out = dict(response)
+    out["selections"] = kept
+    out["_replay_dropped_selections"] = dropped
+    out["_replay_translated_selections"] = translated
+    return out
 
 
 if __name__ == "__main__":

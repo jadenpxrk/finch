@@ -236,7 +236,23 @@ Rejected on this parent; do not rerun or official-score:
   Cas 64, Del 63) but 515/1188 packets fell back (vs 180): the replayed picks
   no longer matched the catalogs once ~160 claims were restored, so A is not
   a clean read (Abs trivial passes 14→3, knew_but_failed 83→95 — the values
-  are now known but the rules still do not fire). MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
+  are now known but the rules still do not fire). Arm B (all three, live
+  selector, 178 fallbacks) scored **305/694** (Abs 26, Cas 60 with 39
+  `trivial`, Del 58, Agg 2): the valued-conditional restore was too broad —
+  conditional claims named by a no-value `derive_value` rule are the stated
+  outcome ("will change to yoga 2x/week"), and restoring them created
+  co-current values (Cas accidental passes, Abs/Del losses). Only 58
+  extract batches re-ran under the endpoint catalog, yet they yielded 669
+  claims vs 845 for the same events, and rule firing did not improve
+  (applied:derived 49→36, no_rule 31→47): any request perturbation
+  re-rolls the extractor, so single-run comparisons of re-extraction arms
+  are ±5–10 per task. Decisions: catalog endpoints reverted; the
+  conditional restore is limited to `mark_unsupported` targets (an action
+  with no outcome value cannot make its target conditional); self-loop drop
+  kept. `tools/finch_memory_replay_resolver.py` now re-maps replayed
+  selector picks by slot surface (subject/predicate/entity), so store- and
+  bench-side changes that keep extraction requests identical can be scored
+  deterministically for ~$3 (arm C `meme-filler32k-v31c-20260823`). MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
   number on this build needs a paid re-extraction (~$5–10). The
   top-1 fallback
   was then also restored to the parent's all-vector-targets behavior (bench
