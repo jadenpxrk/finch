@@ -281,7 +281,19 @@ Rejected on this parent; do not rerun or official-score:
   exports must be all 100 episodes). Conclusion: extraction quality is
   model-bound, not harness-bound. A full run costs ~3.5–4 h of Opus
   subscription time (~1,700 `claude -p` calls) + ~$14 OpenAI (live
-  selector + judge). MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
+  selector + judge).
+- **Full Opus-medium extractor run (2026-08-23): 454/694 (65.4%)** — Abs
+  102/130, Cas 114/164, Del 70/100, Tr 67/100, ER 93/100, Agg 8/100;
+  passes are real (Abs real 101, Cas real 112), fallback packets 119.
+  Extraction: 480 rules, 0 self-loops, 262 with outcome values, 11,981
+  claims; 1 batch refused by the `[cyber]` safety filter and replaced by
+  an empty batch (`_claude_error_fallback` in
+  tools/finch_memory_claude_command.py). Same product code as the 312 run
+  (`b30ff81`); only the extractor model changed (claude -p opus, effort
+  medium). Run: `target/bench-runs/meme-filler32k-claude-opus-med-full-20260823`,
+  judge `meme-official-filler32k-claude-opus-med-full-vector-20260823-judge`.
+  vs parent 303 and best gpt-4.1-mini 312. Effort low is untested (run
+  stopped early at user request for medium). MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
   number on this build needs a paid re-extraction (~$5–10). The
   top-1 fallback
   was then also restored to the parent's all-vector-targets behavior (bench

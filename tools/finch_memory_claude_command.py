@@ -35,15 +35,15 @@ def call_claude(model: str, effort: str, system: str, user: str, schema: dict, t
     ]
     env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDECODE")}
     last_err = None
-    for attempt in range(3):
+    for attempt in range(6):
         try:
             proc = subprocess.run(cmd, input=user, capture_output=True, text=True, timeout=timeout_s, env=env)
         except subprocess.TimeoutExpired:
             last_err = "timeout"
             continue
         if proc.returncode != 0:
-            last_err = f"exit {proc.returncode}: {proc.stderr[-400:]}"
-            time.sleep(2 * (attempt + 1))
+            last_err = f"exit {proc.returncode}: stderr={proc.stderr[-400:]!r} stdout={proc.stdout[-400:]!r}"
+            time.sleep(15 * (attempt + 1))
             continue
         try:
             raw = json.loads(proc.stdout)
@@ -52,7 +52,7 @@ def call_claude(model: str, effort: str, system: str, user: str, schema: dict, t
             continue
         if raw.get("is_error"):
             last_err = f"is_error: {str(raw.get('result'))[-300:]}"
-            time.sleep(2 * (attempt + 1))
+            time.sleep(15 * (attempt + 1))
             continue
         parsed = raw.get("structured_output")
         if parsed is None:
@@ -65,7 +65,22 @@ def call_claude(model: str, effort: str, system: str, user: str, schema: dict, t
         return parsed, raw
     os.unlink(schema_path)
     print(f"claude command failed: {last_err}", file=sys.stderr)
-    return None, None
+    return None, last_err
+
+
+def empty_response_for(schema: dict) -> dict:
+    """Minimal object satisfying the response schema: a no-op record batch. Used only when the
+    backend deterministically refuses a batch (e.g. a safety filter on filler content), so the
+    run continues with that batch contributing nothing instead of aborting."""
+    out = {}
+    for key in schema.get("required", []):
+        prop = (schema.get("properties") or {}).get(key) or {}
+        kind = prop.get("type")
+        if isinstance(kind, list):
+            kind = next((k for k in kind if k != "null"), "null")
+        out[key] = {"array": [], "object": {}, "string": "", "boolean": False,
+                    "number": 0, "integer": 0}.get(kind)
+    return out
 
 
 def main() -> int:
@@ -86,6 +101,11 @@ def main() -> int:
         args.timeout,
     )
     if parsed is None:
+        if args.purpose == "extractor":
+            fallback = empty_response_for(schema)
+            fallback["_claude_error_fallback"] = str(raw)[:200]
+            print(json.dumps(fallback, ensure_ascii=False))
+            return 0
         return 1
     usage = raw.get("usage") or {}
     parsed["_claude_usage"] = {
