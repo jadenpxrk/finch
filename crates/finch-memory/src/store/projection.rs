@@ -115,9 +115,19 @@ impl AnswerReadyStateProjection {
                     .then(|| current_claim.and_then(|claim| claim.object_value.clone()))
                     .flatten();
                 let members = if matches!(support.state, AnswerSupportState::Supported) {
-                    set_state
+                    let explicit = set_state
                         .map(|state| state.members.clone())
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    // A set read over a slot with no explicit set state is a question about
+                    // every value the slot has held: its versioned history is that set. Values
+                    // whose only record is a tombstone or unsupported state stay excluded.
+                    if explicit.is_empty() && matches!(support.view, StateReadView::Set) {
+                        history
+                            .map(|history| distinct_history_values(&history.versions))
+                            .unwrap_or_default()
+                    } else {
+                        explicit
+                    }
                 } else {
                     Vec::new()
                 };
@@ -1043,7 +1053,7 @@ impl MemoryStore {
                 selection_views
                     .iter()
                     .filter_map(|(slot_id, view)| {
-                        (matches!(view, StateReadView::Timeline)
+                        (matches!(view, StateReadView::Timeline | StateReadView::Set)
                             || (matches!(view, StateReadView::Current)
                                 && answer_target_slot_ids.contains(slot_id)))
                         .then(|| slot_id.clone())
@@ -2220,6 +2230,35 @@ fn support_contract_for_target_slots(
     support
 }
 
+/// Distinct supported values a slot has held, oldest first: the synthesized member list for a
+/// set read over scalar history. Tombstoned/unsupported versions contribute nothing.
+fn distinct_history_values(versions: &[SlotHistoryVersion]) -> Vec<String> {
+    let mut ordered = versions
+        .iter()
+        .filter(|version| {
+            matches!(
+                version.state_kind,
+                StateRecordKind::Current | StateRecordKind::Derived | StateRecordKind::Set
+            )
+        })
+        .collect::<Vec<_>>();
+    ordered.sort_by_key(|version| (version.valid_from_ms, version.observed_at_ms));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for version in ordered {
+        for value in version
+            .object_value
+            .iter()
+            .chain(version.members.iter())
+        {
+            if seen.insert(canonical_slot_part(value)) {
+                out.push(value.clone());
+            }
+        }
+    }
+    out
+}
+
 fn apply_read_views_to_support(
     support: &mut AnswerSupportContract,
     selection_views: &HashMap<MemoryId, StateReadView>,
@@ -2235,7 +2274,7 @@ fn apply_read_views_to_support(
             .get(&slot.slot_id)
             .copied()
             .unwrap_or(StateReadView::Current);
-        if !matches!(slot.view, StateReadView::Timeline) {
+        if !matches!(slot.view, StateReadView::Timeline | StateReadView::Set) {
             continue;
         }
         let Some(history) = histories_by_slot.get(slot.slot_id.as_str()) else {

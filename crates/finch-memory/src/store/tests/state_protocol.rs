@@ -2768,3 +2768,89 @@ fn unsupported_slot_state_keeps_partial_readd_fail_closed() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn set_read_over_scalar_history_lists_every_value_the_slot_has_held() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("state_protocol_set_read_scalar_history");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let values = [("claim_hobby_gitarre", "ギター", 10), ("claim_hobby_klettern", "クライミング", 20), ("claim_hobby_comedy", "コメディ", 30)];
+    for (id, value, at) in values {
+        store
+            .apply_state_mutation_batch(mutation(
+                &scope,
+                i64::from(at) * 10,
+                vec![make_claim(
+                    &scope,
+                    id,
+                    "利用者",
+                    "趣味",
+                    Some(value),
+                    i64::from(at),
+                    ClaimKind::Fact,
+                    ClaimPolarity::Affirmative,
+                )],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ))
+            .unwrap();
+    }
+    let slot_id = store
+        .claims_by_ids(&scope, &["claim_hobby_gitarre".to_string()])
+        .unwrap()[0]
+        .slot_id
+        .clone()
+        .unwrap();
+
+    let projection = store
+        .project_answer_ready_state_for_selections(
+            "set_read_history",
+            &scope,
+            "利用者の趣味を全部",
+            &[],
+            &[StateReadSelection {
+                slot_id: slot_id.clone(),
+                view: StateReadView::Set,
+                role: StateReadRole::AnswerTarget,
+            }],
+            10,
+            0,
+            Some(40),
+        )
+        .unwrap();
+    let resolved = projection
+        .resolved_answer_slots()
+        .into_iter()
+        .find(|slot| slot.slot_id == slot_id)
+        .expect("target slot resolved");
+    assert_eq!(resolved.support_state, AnswerSupportState::Supported);
+    assert_eq!(resolved.members, vec!["ギター", "クライミング", "コメディ"]);
+
+    // A current read keeps its scalar shape: no synthesized members.
+    let current = store
+        .project_answer_ready_state_for_selections(
+            "current_read_history",
+            &scope,
+            "利用者の趣味",
+            &[],
+            &[StateReadSelection {
+                slot_id: slot_id.clone(),
+                view: StateReadView::Current,
+                role: StateReadRole::AnswerTarget,
+            }],
+            10,
+            0,
+            Some(40),
+        )
+        .unwrap();
+    let current_resolved = current
+        .resolved_answer_slots()
+        .into_iter()
+        .find(|slot| slot.slot_id == slot_id)
+        .unwrap();
+    assert!(current_resolved.members.is_empty());
+    assert_eq!(current_resolved.current_value.as_deref(), Some("コメディ"));
+    let _ = std::fs::remove_dir_all(dir);
+}
