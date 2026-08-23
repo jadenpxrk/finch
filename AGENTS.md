@@ -263,7 +263,25 @@ Rejected on this parent; do not rerun or official-score:
   Both bench-side fixes were reverted; product code is back at the 312
   state (`a20aee6`) plus diagnostics rows. Remaining from this wave:
   claim/rule diagnostic columns, the surface-aware replay resolver, and
-  `tools/finch_memory_claude_command.py` (claude -p backend; see arm E). MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
+  `tools/finch_memory_claude_command.py` (claude -p backend; see arm E).
+- **Arm E — extractor model swap (2026-08-23).** First 10 episodes (110
+  cases, `--limit 110`), identical pipeline, only the extractor model
+  changed to Claude Opus through `claude -p` (logged-in account, no API
+  key; `tools/finch_memory_claude_command.py extractor --model opus
+  --effort medium`, same prompts/schemas, `--json-schema` structured
+  output, 4 stream workers, ~55 s/batch). Same 10 episodes, same
+  reader/judge: gpt-4.1-mini extractor **29/65** (Abs 5/11, Cas 4/14,
+  Del 6/10, Tr 4/10, ER 10/10, Agg 0/10) vs Opus extractor **41/65**
+  (Abs 10/11, Cas 7/14, Del 8/10, Tr 6/10, ER 9/10, Agg 1/10). On the
+  same 103 extraction batches Opus emitted 0 self-loop rules (4.1-mini:
+  23), 29 rules carrying the outcome value (13), 45 rules total (127,
+  mostly junk). Runs: `target/bench-runs/meme-filler32k-claude-opus-10ep-20260823`,
+  judge `meme-official-filler32k-claude-opus-10ep-vector-20260823-judge`
+  (export needs `--diagnostic-non-headline` for a subset; headline
+  exports must be all 100 episodes). Conclusion: extraction quality is
+  model-bound, not harness-bound. A full run costs ~3.5–4 h of Opus
+  subscription time (~1,700 `claude -p` calls) + ~$14 OpenAI (live
+  selector + judge). MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
   number on this build needs a paid re-extraction (~$5–10). The
   top-1 fallback
   was then also restored to the parent's all-vector-targets behavior (bench
