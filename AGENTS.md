@@ -321,6 +321,15 @@ Rejected on this parent; do not rerun or official-score:
   `slot_state_version_count` store APIs, bench gate + `slot_rankings`
   diagnostics on packed rows. Runs `meme-fastpath-20260823` (v1),
   `meme-fastpath2-20260824` (v2).
+- **Routed extraction (2026-08-24): 42/65 on the 10-episode subset** —
+  equals pure Opus (41/65) with only 23/212 batches (11%) escalated.
+  `tools/finch_memory_routed_claude_command.py`: Haiku extracts every
+  batch; a batch re-runs on Opus only when Haiku's own output contains
+  rules, corrections, or conditional claims (no text classifiers, no
+  benchmark fields). The 5 "missed" Opus-rule batches in the signal audit
+  were filler noise where Opus over-extracted generic-knowledge rules —
+  Haiku's silence was correct. Run
+  `target/bench-runs/meme-filler32k-routed-10ep-20260824`.
 - Extractor-model curve on the first 10 episodes (same pipeline/judge):
   gpt-4.1-mini 29/65, claude-haiku 35/65 (0 self-loops, 37 rules),
   claude-opus 41/65 (0 self-loops, 45 rules). Haiku extrapolates to ~375
