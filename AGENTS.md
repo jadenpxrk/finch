@@ -330,6 +330,15 @@ Rejected on this parent; do not rerun or official-score:
   were filler noise where Opus over-extracted generic-knowledge rules —
   Haiku's silence was correct. Run
   `target/bench-runs/meme-filler32k-routed-10ep-20260824`.
+- **Set-cardinality prompt experiment (2026-08-24): negative, reverted.**
+  Teaching the extractor to label coexisting values as `relationship`
+  (which already accumulates via `is_projectable_set_member`) scored 39/65
+  vs routed 42/65: Agg 1→3 but the label over-fired (384 relationship
+  claims) and broke wanted supersession (Del 7→5, Abs 10→8) — the same
+  Agg/Deletion tradeoff N71 reported. Additive-vs-replacing needs
+  finer-than-prompt judgment (fine-tune target). Run
+  `target/bench-runs/meme-filler32k-setcard-10ep-20260824`; prompt and
+  `EXTRACTOR_PROMPT_VERSION` reverted to extractor-v30-catalog-aware.
 - Extractor-model curve on the first 10 episodes (same pipeline/judge):
   gpt-4.1-mini 29/65, claude-haiku 35/65 (0 self-loops, 37 rules),
   claude-opus 41/65 (0 self-loops, 45 rules). Haiku extrapolates to ~375
