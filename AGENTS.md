@@ -301,7 +301,15 @@ Rejected on this parent; do not rerun or official-score:
   selector: Agg 8→11, Del 70→72, Tr 67→68, Abs 102→101, Cas/ER unchanged.
   Remaining Agg mass is extraction-side: distinct activity attributes
   (hobby/sports/club) collapse into one surface and some values are never
-  extracted at all. MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
+  extracted at all.
+- Extractor-model curve on the first 10 episodes (same pipeline/judge):
+  gpt-4.1-mini 29/65, claude-haiku 35/65 (0 self-loops, 37 rules),
+  claude-opus 41/65 (0 self-loops, 45 rules). Haiku extrapolates to ~375
+  full-run. N71 discloses only the protocol models (gpt-4.1-mini answerer,
+  gpt-4o judge) and withholds its memory-side models ("How we achieve them
+  stays ours"). Haiku run:
+  `target/bench-runs/meme-filler32k-claude-haiku-10ep-20260823` (subset
+  export needs `--diagnostic-non-headline`, judge run manually). MemoryStress v29 caches no longer match (`extractor-v30`); a MemoryStress
   number on this build needs a paid re-extraction (~$5–10). The
   top-1 fallback
   was then also restored to the parent's all-vector-targets behavior (bench
