@@ -604,6 +604,13 @@ pub struct SlotHistoryVersion {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CurrentStateSlotRankings {
+    pub vector: Vec<MemoryId>,
+    pub lexical: Vec<MemoryId>,
+    pub fused: Vec<MemoryId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlotHistoryRecord {
     pub id: MemoryId,
     pub slot_id: MemoryId,

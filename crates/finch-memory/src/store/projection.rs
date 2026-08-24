@@ -1468,6 +1468,28 @@ impl MemoryStore {
         Ok(records)
     }
 
+    /// Number of state versions a slot has ever held (all kinds). A slot with more than one
+    /// version has a real read-view choice (current vs history), so callers gating a
+    /// selection fast path must see the full history, not just currently visible state.
+    pub fn slot_state_version_count(
+        &self,
+        scope: &MemoryScope,
+        slot_id: &MemoryId,
+        at_ms: Option<i64>,
+    ) -> ZResult<usize> {
+        let ids = std::iter::once(slot_id.clone()).collect::<HashSet<_>>();
+        Ok(self
+            .scan_state_record_history_for_slot_ids(
+                scope,
+                &ids,
+                BiTemporalQuery {
+                    valid_at_ms: at_ms,
+                    transaction_at_ms: None,
+                },
+            )?
+            .len())
+    }
+
     fn scan_state_record_history_for_slot_ids(
         &self,
         scope: &MemoryScope,

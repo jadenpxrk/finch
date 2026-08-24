@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::CurrentStateSlotRankings;
+
 impl MemoryStore {
     pub(super) fn index_span_terms(&self, span: &SpanRecord) -> ZResult<()> {
         insert_many(&self.terms, term_docs_for_span(span))
@@ -59,12 +61,34 @@ impl MemoryStore {
         k: usize,
         at_ms: Option<i64>,
     ) -> ZResult<Vec<MemoryId>> {
+        Ok(self
+            .query_current_state_slot_rankings(scope, query_embedding, query_text, k, at_ms)?
+            .fused)
+    }
+
+    /// Per-modality slot rankings plus their fusion. The separate lists let a caller apply an
+    /// agreement gate (both modalities naming the same top slot) before spending a model call on
+    /// slot selection.
+    pub fn query_current_state_slot_rankings(
+        &self,
+        scope: &MemoryScope,
+        query_embedding: Vec<f32>,
+        query_text: &str,
+        k: usize,
+        at_ms: Option<i64>,
+    ) -> ZResult<CurrentStateSlotRankings> {
         let vector = self.ranked_claim_vector_slot_ids(scope, query_embedding, k, at_ms)?;
         let lexical = self.ranked_current_state_lexical_slot_ids(scope, query_text, k, at_ms)?;
-        if lexical.is_empty() {
-            return Ok(vector);
-        }
-        Ok(fuse_ranked_slot_ids(&vector, &lexical, k))
+        let fused = if lexical.is_empty() {
+            vector.clone()
+        } else {
+            fuse_ranked_slot_ids(&vector, &lexical, k)
+        };
+        Ok(CurrentStateSlotRankings {
+            vector,
+            lexical,
+            fused,
+        })
     }
 
     fn ranked_claim_vector_slot_ids(

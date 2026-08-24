@@ -533,8 +533,8 @@ fn run_bench_case_query_output(
     let gold_span_ids = gold_span_ids_for_case(case, &ingest);
     let query_embedding = embeddings.embed(&case.question)?;
     let at_ms = case.question_time_ms;
-    let ranked_state_slot_ids = if packs_claims(config) {
-        store.query_current_state_slot_ids(
+    let slot_rankings = if packs_claims(config) {
+        Some(store.query_current_state_slot_rankings(
             &scope_for_case(case),
             query_embedding.clone(),
             &case.question,
@@ -543,10 +543,25 @@ fn run_bench_case_query_output(
                 .saturating_mul(STATE_SELECTOR_CANDIDATE_MULTIPLIER)
                 .max(config.k),
             at_ms,
-        )?
+        )?)
     } else {
-        Vec::new()
+        None
     };
+    let ranked_state_slot_ids = slot_rankings
+        .as_ref()
+        .map(|rankings| rankings.fused.clone())
+        .unwrap_or_default();
+    let slot_rankings_diag = slot_rankings.as_ref().map(|rankings| {
+        serde_json::json!({
+            "vector_top": rankings.vector.first(),
+            "lexical_top": rankings.lexical.first(),
+            "modalities_agree": !rankings.vector.is_empty()
+                && rankings.vector.first() == rankings.lexical.first(),
+            "fused_top": rankings.fused.iter().take(5).collect::<Vec<_>>(),
+        })
+    });
+    #[allow(unused_mut)]
+    let mut slot_rankings_diag = slot_rankings_diag;
     let vector_state_selections = ranked_state_slot_ids
         .iter()
         .take(config.k)
@@ -602,7 +617,35 @@ fn run_bench_case_query_output(
     } else {
         None
     };
-    let structured_state_selections = if packs_claims(config) {
+    // Fast path: when both retrieval modalities name the same top slot and that slot has at
+    // most one temporal state (so no read-view choice exists), the selection is already
+    // determined and the model call adds nothing.
+    let fast_path_selection = if packs_claims(config) {
+        slot_rankings
+            .as_ref()
+            .and_then(|rankings| {
+                let top = rankings.vector.first()?;
+                if rankings.lexical.first() != Some(top) {
+                    return None;
+                }
+                let unambiguous = store
+                    .slot_state_version_count(&scope_for_case(case), top, case.question_time_ms)
+                    .is_ok_and(|versions| versions <= 1);
+                unambiguous.then(|| {
+                    vec![StateReadSelection {
+                        slot_id: top.clone(),
+                        view: StateReadView::Current,
+                        role: StateReadRole::AnswerTarget,
+                    }]
+                })
+            })
+    } else {
+        None
+    };
+    let fast_path_taken = fast_path_selection.is_some();
+    let structured_state_selections = if let Some(selection) = fast_path_selection {
+        selection
+    } else if packs_claims(config) {
         select_state_slots(store, case, config, &ranked_state_slot_ids)?
     } else {
         Vec::new()
@@ -772,6 +815,14 @@ fn run_bench_case_query_output(
                 question_time_ms: case.question_time_ms,
                 support: packed.support.clone(),
                 context: packed,
+                slot_rankings: (mode == "vector")
+                    .then(|| {
+                        slot_rankings_diag.clone().map(|mut diag| {
+                            diag["fast_path"] = serde_json::json!(fast_path_taken);
+                            diag
+                        })
+                    })
+                    .flatten(),
             });
             rows.push(BenchJsonlRow {
                 benchmark: case.benchmark.clone(),

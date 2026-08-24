@@ -310,6 +310,17 @@ Rejected on this parent; do not rerun or official-score:
   0 diffs). The BTreeMap `by_target` propagation fix is present; all 8
   `chunks(MAX_CONTAINS_FILTER_VALUES)` sites take sorted input. Harness:
   scratchpad `aa_test.sh`, runs `target/bench-runs/meme-aa{1,2}-20260823`.
+- **Selector fast path (2026-08-24):** measurement on the 459 run showed
+  vector and lexical retrieval agree on the top slot for 600/1188 questions
+  and the live selector picked exactly that slot 417/433 single-target
+  times. Gate = modalities agree AND `slot_state_version_count(slot) <= 1`
+  (full history — gating on visible temporal_state alone cost Tracking 6
+  points in fastpath v1, 456). v2: **457/694** with 420/1188 reads skipping
+  the selector call (Tr 67, Del 70, rest = baseline; within reader/judge
+  rerun noise of 459). Kept: `query_current_state_slot_rankings` +
+  `slot_state_version_count` store APIs, bench gate + `slot_rankings`
+  diagnostics on packed rows. Runs `meme-fastpath-20260823` (v1),
+  `meme-fastpath2-20260824` (v2).
 - Extractor-model curve on the first 10 episodes (same pipeline/judge):
   gpt-4.1-mini 29/65, claude-haiku 35/65 (0 self-loops, 37 rules),
   claude-opus 41/65 (0 self-loops, 45 rules). Haiku extrapolates to ~375

@@ -319,6 +319,9 @@ pub struct BenchPackedContextRow {
     pub context: CompiledMemoryContext,
     #[serde(default)]
     pub support: AnswerSupportContract,
+    /// Per-modality slot rankings at query time (diagnostics for the selector fast-path gate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_rankings: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
