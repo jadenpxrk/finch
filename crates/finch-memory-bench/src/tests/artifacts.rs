@@ -655,6 +655,7 @@ fn uniform_reader_context() -> BenchPackedContextRow {
             rule_outcomes: Vec::new(),
         },
         support,
+        slot_rankings: None,
     }
 }
 

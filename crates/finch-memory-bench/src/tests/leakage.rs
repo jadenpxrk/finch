@@ -98,6 +98,7 @@ fn behavior_model_requests_do_not_include_labels() {
             source_span_ids: vec!["span_1".to_string()],
             slots: Vec::new(),
         },
+        slot_rankings: None,
     };
 
     let extractor = extractor_request(&case).to_string();
@@ -161,6 +162,7 @@ fn citation_failure_detects_stale_cited_context_items() {
             source_span_ids: vec!["span_old".to_string()],
             slots: Vec::new(),
         },
+        slot_rankings: None,
     };
     let labels = BenchCase {
         benchmark: "memora".to_string(),
@@ -433,6 +435,7 @@ fn leakage_packed_context(case: &BenchCase, span_id: &str, text: &str) -> BenchP
             source_span_ids: vec![span_id.to_string()],
             slots: Vec::new(),
         },
+        slot_rankings: None,
     }
 }
 

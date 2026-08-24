@@ -765,6 +765,7 @@ fn memorystress_judge_request_does_not_route_on_question_type() {
             source_span_ids: vec!["span_1".to_string()],
             slots: Vec::new(),
         },
+        slot_rankings: None,
     };
     let answer = BenchReaderOutputRow {
         benchmark: case.benchmark.clone(),
