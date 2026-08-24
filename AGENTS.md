@@ -302,6 +302,14 @@ Rejected on this parent; do not rerun or official-score:
   Remaining Agg mass is extraction-side: distinct activity attributes
   (hobby/sports/club) collapse into one surface and some values are never
   extracted at all.
+- **Determinism A/A (2026-08-23, this branch at `0798f53`):** two-process
+  cache-only replays of the setview run are structurally identical —
+  extractions 20,906/20,906 and projection traces 1,188/1,188 byte-equal
+  (volatile fields masked), 3/3,564 packed contexts differ only in the 4th
+  decimal of keyword/hybrid span scores (float summation order; vector mode
+  0 diffs). The BTreeMap `by_target` propagation fix is present; all 8
+  `chunks(MAX_CONTAINS_FILTER_VALUES)` sites take sorted input. Harness:
+  scratchpad `aa_test.sh`, runs `target/bench-runs/meme-aa{1,2}-20260823`.
 - Extractor-model curve on the first 10 episodes (same pipeline/judge):
   gpt-4.1-mini 29/65, claude-haiku 35/65 (0 self-loops, 37 rules),
   claude-opus 41/65 (0 self-loops, 45 rules). Haiku extrapolates to ~375
