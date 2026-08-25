@@ -347,6 +347,16 @@ Rejected on this parent; do not rerun or official-score:
   nothing. Remaining failures are memory-content, not reader
   comprehension. Tool `tools/finch_memory_meme_answer_tuned_diagnostic.py`,
   run `meme-tunedreader-DIAGNOSTIC-20260825`. Never report as official.
+- **MemoryStress routed-Opus run (2026-08-25): 71/300 — inconclusive-negative.**
+  Down in every category vs the 102/300 prior (4.1-mini extractor, pre-fastpath
+  code): cold 2/16, contra 10/56, cross 9/32, fact 24/80, pref 8/35,
+  single 10/47, temporal 8/34. Two variables changed at once (routed Claude
+  extractor AND the MEME-validated selector fast path in the binary); the
+  uniform drop points at the fast path misfiring on MemoryStress's
+  1,000-session catalogs. Do NOT quote a MemoryStress number from this
+  config; gate the fast path per benchmark before re-running. Run
+  `target/bench-runs/memorystress-routed-20260824` (~34 h subscription
+  extraction).
 - **DeepSeek V4 Flash full run (2026-08-25): 420/694 (60.5%)** on the
   store3 code (Opus = 477 on the same code): Abs 82, Cas 101, Del 60,
   Tr 69, ER 98, Agg 10. Extractor `tools/finch_memory_fireworks_command.py`
