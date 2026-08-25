@@ -40,3 +40,16 @@ Store is ms; picker is the read bottleneck (2–8 s, or ~50 ms on the fast
 path). Approved cheap wins if/when built: prompt-cache the catalog, cache
 repeat questions, prune picker input. Distilled picker/extractor are later
 fine-tune projects fed by logged traffic.
+
+## Product feel (added after review — governs all UI briefs)
+The magic moment is the first answer to something never explicitly told.
+- Onboarding: one connect button, then watch memory form live in the
+  Activity feed (plain-language "learned/discarded" lines, no spinners).
+- After first ingest, suggest three questions it can definitely answer.
+- Ask: sources appear instantly, answer streams; refusals are warm and
+  honest, never error-shaped.
+- Inspector reads as "what I know about you" belief cards with one-tap
+  fix/forget; technical detail behind a toggle.
+- Zero configuration. Settings = connections + delete-my-data, nothing else.
+- Lovability metric: time from connect → first "how did it know that?"
+  answer. Target < 5 minutes.
