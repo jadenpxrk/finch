@@ -347,6 +347,14 @@ Rejected on this parent; do not rerun or official-score:
   nothing. Remaining failures are memory-content, not reader
   comprehension. Tool `tools/finch_memory_meme_answer_tuned_diagnostic.py`,
   run `meme-tunedreader-DIAGNOSTIC-20260825`. Never report as official.
+- **DeepSeek V4 Flash full run (2026-08-25): 420/694 (60.5%)** on the
+  store3 code (Opus = 477 on the same code): Abs 82, Cas 101, Del 60,
+  Tr 69, ER 98, Agg 10. Extractor `tools/finch_memory_fireworks_command.py`
+  (Fireworks, json_object+schema, 24k output cap — reasoning tokens eat
+  ~4k/call; an 8k cap silently truncates to empty rule arrays). Actual
+  usage 1,571 calls, 11.0M in / 11.9M out ≈ $28 Fireworks + $14 OpenAI.
+  Probe gotcha: an early "0 rules" verdict came from probing a batch with
+  no dependency statements — probe the batch containing the behavior.
 - **Store-fixes arm (2026-08-25): 477/694 (68.7%), NEW BEST** (tag
   `meme-store3-477-20260825`). Three product fixes on the cached Opus
   extraction + fast path: (1) preference values are co-current set members
