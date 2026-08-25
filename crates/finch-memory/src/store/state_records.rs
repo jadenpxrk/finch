@@ -1394,7 +1394,10 @@ pub(super) fn is_projectable_set_member(claim: &ClaimRecord) -> bool {
     matches!(claim.status, MemoryStatus::Active)
         && matches!(claim.polarity, ClaimPolarity::Affirmative)
         && crate::is_direct_state_claim(claim)
-        && matches!(claim.claim_kind, ClaimKind::Relationship | ClaimKind::Event)
+        && matches!(
+            claim.claim_kind,
+            ClaimKind::Relationship | ClaimKind::Event | ClaimKind::Preference
+        )
         && claim.object_value.is_some()
 }
 
@@ -1402,7 +1405,8 @@ pub(super) fn set_claim_kind_key(claim_kind: ClaimKind) -> u8 {
     match claim_kind {
         ClaimKind::Relationship => 0,
         ClaimKind::Event => 1,
-        _ => 2,
+        ClaimKind::Preference => 2,
+        _ => 3,
     }
 }
 

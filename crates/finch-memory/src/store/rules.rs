@@ -534,12 +534,36 @@ impl MemoryStore {
             .collect::<Vec<_>>();
         subject_keys.sort();
         subject_keys.dedup();
+        // Alias surfaces are the same slot under another name: a rule bound to an alias surface
+        // governs the canonical slot and vice versa, so both directions join the target filter.
+        let mut alias_slot_ids = vec![target_slot_id.clone()];
+        let mut alias_predicate_keys = vec![target_predicate_key.clone()];
+        for alias in self.scan_slot_aliases(scope, usize::MAX, at_ms)? {
+            let alias_surface_id = canonical_slot_id(
+                None,
+                &alias.alias_subject_key,
+                &alias.alias_predicate_key,
+            );
+            if alias.canonical_slot_id == target_slot_id {
+                alias_slot_ids.push(alias_surface_id);
+                alias_predicate_keys.push(alias.alias_predicate_key.clone());
+            } else if alias_surface_id == target_slot_id {
+                alias_slot_ids.push(alias.canonical_slot_id.clone());
+            }
+        }
+        alias_slot_ids.sort();
+        alias_slot_ids.dedup();
+        alias_predicate_keys.sort();
+        alias_predicate_keys.dedup();
         let filter = format!(
-            "{} AND status = 'active' AND (target_slot_id = '{}' OR (({}) AND (target_predicate_key = '{}' OR target_match = 'any_active_slot_for_subject')))",
+            "{} AND status = 'active' AND (({}) OR (({}) AND (({}) OR target_match = 'any_active_slot_for_subject')))",
             scope_filter(scope),
-            sql_escape(&target_slot_id),
+            sql_or_eq_list("target_slot_id", alias_slot_ids.iter().map(String::as_str)),
             sql_or_eq_list("target_subject_key", subject_keys.iter().map(String::as_str)),
-            sql_escape(&target_predicate_key),
+            sql_or_eq_list(
+                "target_predicate_key",
+                alias_predicate_keys.iter().map(String::as_str)
+            ),
         );
         let query = VectorQuery::new("", Vec::new(), limit)
             .with_filter(filter)
@@ -1062,6 +1086,19 @@ impl MemoryStore {
         rule: &RuleRecord,
         trigger: &ClaimRecord,
     ) -> ZResult<(bool, Option<ClaimRecord>, RuleResolutionStatus)> {
+        self.rule_activation_evidence_with_reason_for_target(rule, trigger, None)
+    }
+
+    /// A standing dependency governs its target from the moment the dependency holds, not from
+    /// the moment it was uttered: when the rule is stated after the trigger's transition but the
+    /// target's current value was asserted BEFORE that transition, the assertion predates the
+    /// world it depends on and the rule still applies to that transition.
+    fn rule_activation_evidence_with_reason_for_target(
+        &self,
+        rule: &RuleRecord,
+        trigger: &ClaimRecord,
+        target_asserted_at_ms: Option<i64>,
+    ) -> ZResult<(bool, Option<ClaimRecord>, RuleResolutionStatus)> {
         let trigger_time = trigger.valid_from_ms.unwrap_or(trigger.observed_at_ms);
         let rule_time = rule.valid_from_ms.unwrap_or(i64::MIN);
         if matches!(rule.activation, RuleActivation::ContinuousProjection) {
@@ -1071,15 +1108,15 @@ impl MemoryStore {
             }
             return Ok((true, None, RuleResolutionStatus::OutsideValidityWindow));
         }
-        if trigger_time < rule_time {
-            return Ok((false, None, RuleResolutionStatus::OutsideValidityWindow));
-        }
+        let retroactive = target_asserted_at_ms
+            .is_some_and(|target_time| target_time < trigger_time);
         if !temporal_position_is_after(
             trigger_time,
             trigger.source_sequence_no,
             rule_time,
             rule.source_sequence_no,
-        ) {
+        ) && !retroactive
+        {
             return Ok((false, None, RuleResolutionStatus::OutsideValidityWindow));
         }
         let sequence_aware_change = trigger.source_sequence_no.is_some();
@@ -1378,8 +1415,18 @@ impl MemoryStore {
                 let trigger_supports_value = matches!(trigger.status, MemoryStatus::Active)
                     && matches!(trigger.polarity, ClaimPolarity::Affirmative)
                     && trigger.object_value.is_some();
-                let (activated, prior_trigger, block_reason) =
-                    self.rule_activation_evidence_with_reason(rule, &trigger)?;
+                let target_asserted_at_ms = target
+                    .map(|claim| claim.valid_from_ms.unwrap_or(claim.observed_at_ms));
+                // The stated dependency reaches a transition that happened before the rule was
+                // uttered whenever the target's value predates that transition.
+                let retroactively_governs = !trigger_after_rule
+                    && target_asserted_at_ms.is_some_and(|target_time| target_time < trigger_time);
+                let (activated, prior_trigger, block_reason) = self
+                    .rule_activation_evidence_with_reason_for_target(
+                        rule,
+                        &trigger,
+                        target_asserted_at_ms,
+                    )?;
                 if !activated {
                     outcomes.insert(outcome_key, unresolved_rule_outcome(rule, block_reason));
                     continue;
@@ -1421,7 +1468,7 @@ impl MemoryStore {
                                 restoration_boundary.1,
                             )
                         });
-                        if !independently_reasserted && trigger_after_rule {
+                        if !independently_reasserted && (trigger_after_rule || retroactively_governs) {
                             materialize_rule_application(
                                 &trigger,
                                 rule,
@@ -1462,7 +1509,7 @@ impl MemoryStore {
                                         claim.source_sequence_no,
                                     )
                             });
-                            if stale_target && trigger_after_rule {
+                            if stale_target && (trigger_after_rule || retroactively_governs) {
                                 existing_materialized
                             } else {
                                 outcomes.insert(

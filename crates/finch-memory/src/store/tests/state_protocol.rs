@@ -2860,3 +2860,138 @@ fn set_read_over_scalar_history_lists_every_value_the_slot_has_held() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn preference_values_accumulate_as_set_members() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("state_protocol_preference_set");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    for (id, value, at) in [("claim_gusta_te", "té verde", 10), ("claim_gusta_cafe", "café", 20)] {
+        store
+            .apply_state_mutation_batch(mutation(
+                &scope,
+                i64::from(at) * 10,
+                vec![{
+                    let mut claim = make_claim(
+                        &scope,
+                        id,
+                        "usuario",
+                        "bebida preferida",
+                        Some(value),
+                        i64::from(at),
+                        ClaimKind::Preference,
+                        ClaimPolarity::Affirmative,
+                    );
+                    claim
+                }],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ))
+            .unwrap();
+    }
+    let states = store.scan_state_records(&scope, 20, Some(30)).unwrap();
+    let set_state = states
+        .iter()
+        .find(|state| matches!(state.state_kind, StateRecordKind::Set))
+        .expect("preference slot projects a set state");
+    assert!(set_state.members.contains(&"té verde".to_string()));
+    assert!(set_state.members.contains(&"café".to_string()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn standing_dependency_governs_a_transition_stated_before_the_rule() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("state_protocol_retroactive_rule_window");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    // target asserted t=10; trigger holds v1 at t=5 and changes at t=20; rule stated t=30
+    let batch = |t, claims, rules| mutation(&scope, t, claims, Vec::new(), rules, Vec::new());
+    store.apply_state_mutation_batch(batch(50, vec![
+        make_claim(&scope, "claim_ciudad_v1", "usuario", "ciudad", Some("Lima"), 5, ClaimKind::Fact, ClaimPolarity::Affirmative),
+        make_claim(&scope, "claim_gimnasio", "usuario", "gimnasio", Some("Club Andino"), 10, ClaimKind::Fact, ClaimPolarity::Affirmative),
+    ], Vec::new())).unwrap();
+    store.apply_state_mutation_batch(batch(200, vec![
+        make_claim(&scope, "claim_ciudad_v2", "usuario", "ciudad", Some("Cusco"), 20, ClaimKind::Fact, ClaimPolarity::Affirmative),
+    ], Vec::new())).unwrap();
+    let mut rule = exact_rule(&scope, "rule_gimnasio_ciudad", "usuario", "ciudad", "gimnasio", RuleAction::MarkUnsupported);
+    rule.valid_from_ms = Some(30);
+    store.apply_state_mutation_batch(batch(300, Vec::new(), vec![rule])).unwrap();
+
+    let projection = store
+        .project_answer_ready_state("retro_rule", &scope, "usuario gimnasio", &[], 10, 0, Some(40))
+        .unwrap();
+    let resolved = projection
+        .resolved_answer_slots()
+        .into_iter()
+        .find(|slot| slot.predicate.as_deref() == Some("gimnasio"))
+        .expect("target slot resolved");
+    assert_eq!(resolved.support_state, AnswerSupportState::Unsupported);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rules_bound_to_an_alias_surface_reach_the_canonical_slot() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("state_protocol_alias_rule_reach");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let batch = |t, claims, rules| mutation(&scope, t, claims, Vec::new(), rules, Vec::new());
+    store.apply_state_mutation_batch(batch(100, vec![
+        make_claim(&scope, "claim_estado_salud", "利用者", "健康状態", Some("良好"), 5, ClaimKind::Fact, ClaimPolarity::Affirmative),
+        make_claim(&scope, "claim_medicacion", "利用者", "薬", Some("A錠"), 10, ClaimKind::Fact, ClaimPolarity::Affirmative),
+    ], Vec::new())).unwrap();
+    let med_slot = store
+        .claims_by_ids(&scope, &["claim_medicacion".to_string()])
+        .unwrap()[0]
+        .slot_id
+        .clone()
+        .unwrap();
+    store
+        .add_slot_alias(
+            SlotAliasInput {
+                id: Some("alias_medicamento".to_string()),
+                scope: scope.clone(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                alias_subject: "利用者".to_string(),
+                alias_predicate: "服用薬".to_string(),
+                canonical_slot_id: Some(med_slot.clone()),
+                target_claim_id: None,
+                source_claim_ids: vec!["claim_medicacion".to_string()],
+                valid_from_ms: Some(10),
+                valid_to_ms: None,
+            },
+            10,
+        )
+        .unwrap();
+    // rule targets the ALIAS surface, trigger changes after the rule
+    let mut rule = exact_rule(&scope, "rule_salud_medicacion", "利用者", "健康状態", "服用薬", RuleAction::MarkUnsupported);
+    rule.valid_from_ms = Some(12);
+    store.apply_state_mutation_batch(batch(200, Vec::new(), vec![rule])).unwrap();
+    store.apply_state_mutation_batch(batch(300, vec![
+        make_claim(&scope, "claim_estado_salud_v2", "利用者", "健康状態", Some("高血圧"), 20, ClaimKind::Fact, ClaimPolarity::Affirmative),
+    ], Vec::new())).unwrap();
+
+    let projection = store
+        .project_answer_ready_state_for_selections(
+            "alias_rule_reach",
+            &scope,
+            "利用者の薬",
+            &[],
+            &[StateReadSelection { slot_id: med_slot.clone(), view: StateReadView::Current, role: StateReadRole::AnswerTarget }],
+            10,
+            0,
+            Some(40),
+        )
+        .unwrap();
+    let resolved = projection
+        .resolved_answer_slots()
+        .into_iter()
+        .find(|slot| slot.slot_id == med_slot)
+        .expect("target slot resolved");
+    assert_eq!(resolved.support_state, AnswerSupportState::Unsupported);
+    let _ = std::fs::remove_dir_all(dir);
+}

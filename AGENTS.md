@@ -339,7 +339,26 @@ Rejected on this parent; do not rerun or official-score:
   finer-than-prompt judgment (fine-tune target). Run
   `target/bench-runs/meme-filler32k-setcard-10ep-20260824`; prompt and
   `EXTRACTOR_PROMPT_VERSION` reverted to extractor-v30-catalog-aware.
-- Extractor-model curve on the first 10 episodes (same pipeline/judge):
+- **Tuned-reader diagnostic (2026-08-25, NON-OFFICIAL):** replacing the
+  official bare answer prompt with a general memory-consumption contract
+  (trust state packets, refuse on deleted/unsupported, enumerate members)
+  on the identical 459 packing scored **458/694** — every task within ±1.
+  The packets already carry the reasoning; reader prompt tuning adds
+  nothing. Remaining failures are memory-content, not reader
+  comprehension. Tool `tools/finch_memory_meme_answer_tuned_diagnostic.py`,
+  run `meme-tunedreader-DIAGNOSTIC-20260825`. Never report as official.
+- **Store-fixes arm (2026-08-25): 477/694 (68.7%), NEW BEST** (tag
+  `meme-store3-477-20260825`). Three product fixes on the cached Opus
+  extraction + fast path: (1) preference values are co-current set members
+  (`claim_projection_key` + `is_projectable_set_member` include
+  Preference) — Agg 11→23, ER 93→100; (2) retroactive on_change windows: a
+  rule stated after the trigger's transition governs a target asserted
+  before it (`rule_activation_evidence_with_reason_for_target`,
+  `retroactively_governs` gates) — Cas 114→116; (3) alias-aware
+  `rules_for_target_slot` (alias surfaces join the target filter). Del 72,
+  Abs 100, Tr 66 (noise). Run `meme-store3-20260825`; note: two arm
+  instances collided first (Fjall corruption) — always verify a single
+  instance per run dir. (same pipeline/judge):
   gpt-4.1-mini 29/65, claude-haiku 35/65 (0 self-loops, 37 rules),
   claude-opus 41/65 (0 self-loops, 45 rules). Haiku extrapolates to ~375
   full-run. N71 discloses only the protocol models (gpt-4.1-mini answerer,
