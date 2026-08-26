@@ -620,7 +620,10 @@ fn run_bench_case_query_output(
     // Fast path: when both retrieval modalities name the same top slot and that slot has at
     // most one temporal state (so no read-view choice exists), the selection is already
     // determined and the model call adds nothing.
-    let fast_path_selection = if packs_claims(config) {
+    let fast_path_enabled = std::env::var("FINCH_MEMORY_SELECTOR_FAST_PATH")
+        .map(|value| value != "0")
+        .unwrap_or(true);
+    let fast_path_selection = if packs_claims(config) && fast_path_enabled {
         slot_rankings
             .as_ref()
             .and_then(|rankings| {
