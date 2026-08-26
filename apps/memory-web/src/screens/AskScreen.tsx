@@ -100,26 +100,36 @@ const styles = stylex.create({
     maxWidth: "40rem",
     marginInline: "auto",
     display: "grid",
-    gap: "0.625rem",
+    gap: "0.5rem",
     paddingInline: "1.25rem",
     paddingBlock: "0.75rem",
     paddingBottom: "1.25rem",
   },
   field: {
-    display: "grid",
+    display: "flex",
+    alignItems: "stretch",
     gap: "0.5rem",
   },
   composerField: {
-    width: "100%",
+    flex: "1 1 auto",
+    minWidth: 0,
+    width: "auto",
   },
-  actions: {
-    display: "flex",
-    justifyContent: "flex-end",
+  send: {
+    height: "auto",
+    flexShrink: 0,
+    alignSelf: "stretch",
   },
   chipSkeleton: {
     height: "1.5rem",
     width: "6.5rem",
-    borderRadius: "0.5rem",
+    borderRadius: "0.375rem",
+    ["@media (prefers-reduced-motion: reduce)"]: { animationName: null, animationDuration: "0s" },
+  },
+  sourceSkeleton: {
+    height: "1.5rem",
+    width: "6.5rem",
+    borderRadius: "var(--radius)",
     ["@media (prefers-reduced-motion: reduce)"]: { animationName: null, animationDuration: "0s" },
   },
   lineSkeleton: {
@@ -379,11 +389,9 @@ export function AskScreen() {
             size="sm"
             aria-label="Question"
           />
-          <div {...sx(styles.actions)}>
-            <Button type="submit" disabled={busy || draft.trim().length === 0}>
-              Ask
-            </Button>
-          </div>
+          <Button type="submit" disabled={busy || draft.trim().length === 0} sx={styles.send}>
+            Ask
+          </Button>
         </div>
       </form>
     </div>
@@ -412,8 +420,8 @@ function AssistantBody({ message }: { message: ChatMessage }) {
     <div {...sx(styles.waiting)}>
       {waitingForSources ? (
         <ChipRow>
-          <Skeleton sx={styles.chipSkeleton} />
-          <Skeleton sx={styles.chipSkeleton} />
+          <Skeleton sx={styles.sourceSkeleton} />
+          <Skeleton sx={styles.sourceSkeleton} />
         </ChipRow>
       ) : message.sources && message.sources.length > 0 ? (
         <div {...sx(styles.waiting)}>

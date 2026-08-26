@@ -34,6 +34,7 @@ export function AppSidebar() {
                   <SidebarMenuButton
                     render={<Link to={item.to} />}
                     isActive={pathname === item.to}
+                    size="default"
                   >
                     {item.label}
                   </SidebarMenuButton>
