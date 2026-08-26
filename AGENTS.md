@@ -357,6 +357,12 @@ Rejected on this parent; do not rerun or official-score:
   config; gate the fast path per benchmark before re-running. Run
   `target/bench-runs/memorystress-routed-20260824` (~34 h subscription
   extraction).
+- **Cursor Grok 4.6 subset (2026-08-26): 37/65** (Abs 8, Cas 3(!), Del 7,
+  Tr 7, ER 10, Agg 2) via `tools/finch_memory_cursor_command.py`
+  (cursor-agent, non-fast, high effort, 10 workers). Ties DeepSeek, beats
+  Haiku, loses to Opus 41 — Cascade collapse despite a perfect single-batch
+  probe. Full run not launched per beat-Opus rule. Campaign summary:
+  docs/finch-memory-campaign-summary-20260826.md.
 - **gpt-4.1-mini on store3 code (2026-08-26): 302/694** — LOWER than its
   pre-fixes 312 (Abs 26 vs 37, Cas 45 vs 50, Del 67 vs 64, Agg 2, ER 99,
   Tr 63). Key finding: the store fixes COMPOUND with extraction quality —
