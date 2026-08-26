@@ -38,6 +38,13 @@ def main() -> int:
         args.cheap_model, "medium", system, user, schema, args.timeout
     )
     if cheap is None:
+        refusal = any(
+            marker in str(cheap_raw).lower()
+            for marker in ("cyber", "safeguard", "policy", "filter", "refus")
+        )
+        if not refusal:
+            # transient/quota failure: die resumable rather than write an empty batch
+            sys.exit(1)
         cheap = claude_cmd.empty_response_for(schema)
         cheap["_claude_error_fallback"] = str(cheap_raw)[:200]
     parsed, raw, routed = cheap, cheap_raw, args.cheap_model

@@ -101,7 +101,15 @@ def main() -> int:
         args.timeout,
     )
     if parsed is None:
-        if args.purpose == "extractor":
+        # Empty-batch fallback is ONLY for deterministic content refusals (safety filters):
+        # those never succeed on retry, and an empty batch is the honest outcome. Transient or
+        # quota failures must fail hard so the run stops cleanly and resumes from cache later —
+        # falling back there would silently corrupt the run with missing extractions.
+        refusal = any(
+            marker in str(raw).lower()
+            for marker in ("cyber", "safeguard", "policy", "filter", "refus")
+        )
+        if args.purpose == "extractor" and refusal:
             fallback = empty_response_for(schema)
             fallback["_claude_error_fallback"] = str(raw)[:200]
             print(json.dumps(fallback, ensure_ascii=False))
