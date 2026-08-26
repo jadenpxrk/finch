@@ -357,6 +357,14 @@ Rejected on this parent; do not rerun or official-score:
   config; gate the fast path per benchmark before re-running. Run
   `target/bench-runs/memorystress-routed-20260824` (~34 h subscription
   extraction).
+- **gpt-4.1-mini on store3 code (2026-08-26): 302/694** — LOWER than its
+  pre-fixes 312 (Abs 26 vs 37, Cas 45 vs 50, Del 67 vs 64, Agg 2, ER 99,
+  Tr 63). Key finding: the store fixes COMPOUND with extraction quality —
+  Opus +23, mini −10. Preference co-currency accumulates mini's noisy
+  claims instead of superseding them; precise extraction is a precondition
+  for co-current state. Full-run grid on identical store3 code:
+  mini 302 / DeepSeek 420 / Opus 477. Run
+  `target/bench-runs/meme-mini-store3-full-20260826`.
 - **DeepSeek V4 Flash full run (2026-08-25): 420/694 (60.5%)** on the
   store3 code (Opus = 477 on the same code): Abs 82, Cas 101, Del 60,
   Tr 69, ER 98, Agg 10. Extractor `tools/finch_memory_fireworks_command.py`
