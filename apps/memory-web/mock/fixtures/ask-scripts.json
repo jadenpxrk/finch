@@ -1,0 +1,56 @@
+{
+  "scripts": [
+    {
+      "id": "refuse",
+      "keywords": ["never", "unknown", "mars", "skydiving", "haven't seen", "have not seen"],
+      "disposition": "refuse",
+      "answer": "",
+      "slots": [],
+      "fast_path": true,
+      "latency_ms": { "retrieval": 6, "picker": 3 }
+    },
+    {
+      "id": "hobbies",
+      "keywords": ["hobby", "hobbies"],
+      "disposition": "answer",
+      "answer": "Your hobbies are pottery, trail running, and chess.",
+      "slots": [
+        { "slot_id": "slot_hobbies", "subject": "you", "predicate": "hobbies" }
+      ],
+      "fast_path": false,
+      "latency_ms": { "retrieval": 18, "picker": 42 }
+    },
+    {
+      "id": "deleted",
+      "keywords": ["old email", "forget", "deleted"],
+      "disposition": "answer",
+      "answer": "You asked me to forget your old email address, so I no longer keep it.",
+      "slots": [
+        { "slot_id": "slot_old_email", "subject": "you", "predicate": "old_email" }
+      ],
+      "fast_path": true,
+      "latency_ms": { "retrieval": 9, "picker": 4 }
+    },
+    {
+      "id": "unsupported",
+      "keywords": ["neighborhood", "hayes", "live", "moved"],
+      "disposition": "answer",
+      "answer": "You used to live in Hayes Valley. After the move I'm no longer sure what to call the new neighborhood.",
+      "slots": [
+        { "slot_id": "slot_neighborhood", "subject": "you", "predicate": "neighborhood" }
+      ],
+      "fast_path": false,
+      "latency_ms": { "retrieval": 22, "picker": 110 }
+    }
+  ],
+  "fallback": {
+    "id": "workplace",
+    "disposition": "answer",
+    "answer": "You work at Acme Studio.",
+    "slots": [
+      { "slot_id": "slot_workplace", "subject": "you", "predicate": "workplace" }
+    ],
+    "fast_path": true,
+    "latency_ms": { "retrieval": 11, "picker": 5 }
+  }
+}
