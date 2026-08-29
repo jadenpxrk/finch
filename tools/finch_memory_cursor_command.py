@@ -39,7 +39,7 @@ def call_cursor(model, system, user, timeout_s):
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("purpose", choices=["extractor"])
-    parser.add_argument("--model", default="cursor-grok-4.6-high-fast")
+    parser.add_argument("--model", default="cursor-grok-4.6-high")
     parser.add_argument("--timeout", type=int, default=900)
     args = parser.parse_args()
     request = json.load(sys.stdin)

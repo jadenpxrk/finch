@@ -27,7 +27,13 @@ def main() -> int:
     # Finch's internal extractor/selector model is pinned: a larger selector model scored worse
     # (MemoryStress 105/300 vs 116/300 with gpt-4.1-mini, 2026-08-22) and breaks cache identity.
     # Memory-side models stay pinned; the judge is scoring-side and uses gpt-4o.
-    allowed = ("gpt-4o",) if args.purpose == "judge" else ("gpt-4.1-mini",)
+    allowed = (
+        ("gpt-4o",)
+        if args.purpose == "judge"
+        else ("gpt-4.1-mini", "gpt-4o")
+        if args.purpose == "reader"
+        else ("gpt-4.1-mini",)
+    )
     if not model.startswith(allowed):
         print(f"model must be one of {allowed} for {args.purpose}", file=sys.stderr)
         return 2
