@@ -357,6 +357,16 @@ Rejected on this parent; do not rerun or official-score:
   config; gate the fast path per benchmark before re-running. Run
   `target/bench-runs/memorystress-routed-20260824` (~34 h subscription
   extraction).
+- **LongMemEval-S stratified slice (2026-08-29): 28/60 (47%)** — 10 per
+  question type, DeepSeek extractor (~$25 credits), Finch reader
+  gpt-4.1-mini, gpt-4o judge, fast path OFF, store3 code. Per type:
+  needle 9/10, knowledge-update 6/10, assistant 5/10, preference 3/10,
+  multi-session 3/10, temporal 2/10; abstention 3/8. Pattern matches MEME:
+  single-fact state strong, cross-session synthesis + temporal reasoning
+  weak. Dataset slice `target/bench-data/longmemeval_s_stratified60.json`
+  (the full dataset is SORTED BY TYPE — never use --limit for slices).
+  Judge purpose now allows gpt-4o (memory-side pin unchanged). Run
+  `lme-s-deepseek-strat60-20260828`.
 - **Cursor Grok 4.6 subset (2026-08-26): 37/65** (Abs 8, Cas 3(!), Del 7,
   Tr 7, ER 10, Agg 2) via `tools/finch_memory_cursor_command.py`
   (cursor-agent, non-fast, high effort, 10 workers). Ties DeepSeek, beats
