@@ -9,12 +9,34 @@ import finch_memory_claude_command as claude_cmd  # noqa: E402
 
 WORKDIR = os.path.expanduser("~/.cache/finch-cursor-extractor")
 
-def call_cursor(model, system, user, timeout_s):
+REQUIRED_FIELDS = {
+    "claims": ("text", "claim_kind", "polarity", "source_event_ids"),
+    "rules": ("trigger_subject", "trigger_predicate", "target_subject",
+              "target_predicate", "action", "source_event_ids"),
+    "corrections": ("operation", "target_type", "source_event_ids"),
+}
+
+
+def drop_incomplete_records(parsed):
+    """Records missing required fields are dropped (counted), never fabricated."""
+    dropped = 0
+    for kind, required in REQUIRED_FIELDS.items():
+        rows = parsed.get(kind)
+        if not isinstance(rows, list):
+            parsed[kind] = []
+            continue
+        kept = [r for r in rows if isinstance(r, dict) and all(r.get(f) is not None for f in required)]
+        dropped += len(rows) - len(kept)
+        parsed[kind] = kept
+    return dropped
+
+
+def call_cursor(model, system, user, schema, timeout_s):
     os.makedirs(WORKDIR, exist_ok=True)
     prompt = system + "\n\n" + user + (
-        "\n\nReturn ONLY one JSON object with keys supports_slot_binding, "
-        "supports_identity_extraction, claims, rules, corrections (arrays may be empty). "
-        "No markdown fences, no commentary.")
+        "\n\nReturn ONLY one JSON object conforming exactly to this JSON schema "
+        "(every listed required field present on every record; arrays may be empty; "
+        "no markdown fences, no commentary):\n" + json.dumps(schema))
     last = None
     for attempt in range(3):
         try:
@@ -30,7 +52,11 @@ def call_cursor(model, system, user, timeout_s):
             last = f"rc {p.returncode}: {out[:150]} {p.stderr[-150:]}"
             time.sleep(10 * (attempt + 1)); continue
         try:
-            return json.loads(m.group(0))
+            parsed = json.loads(m.group(0))
+            dropped = drop_incomplete_records(parsed)
+            if dropped:
+                parsed["_cursor_dropped_incomplete"] = dropped
+            return parsed
         except json.JSONDecodeError as exc:
             last = f"bad json: {exc}"
     print(f"cursor command failed: {last}", file=sys.stderr)
@@ -47,6 +73,7 @@ def main() -> int:
     parsed = call_cursor(args.model,
                          openai_cmd.system_prompt(args.purpose, request),
                          openai_cmd.user_prompt(args.purpose, request),
+                         schema,
                          args.timeout)
     if parsed is None:
         parsed = claude_cmd.empty_response_for(schema)
