@@ -29,6 +29,38 @@ FIELD_TYPES = {
 }
 
 
+def coerce_to_schema(value, schema):
+    """Walk the JSON schema and coerce scalars in place: booleans/numbers arriving where
+    strings belong become strings, string booleans become booleans, whole floats become
+    ints. Anything uncoercible is left for the record-level validator to drop."""
+    if not isinstance(schema, dict):
+        return value
+    stype = schema.get("type")
+    types = stype if isinstance(stype, list) else [stype]
+    if isinstance(value, dict) and "object" in types:
+        props = schema.get("properties") or {}
+        for key, sub in props.items():
+            if key in value:
+                value[key] = coerce_to_schema(value[key], sub)
+        return value
+    if isinstance(value, list) and "array" in types:
+        item = schema.get("items") or {}
+        for i, element in enumerate(value):
+            value[i] = coerce_to_schema(element, item)
+        return value
+    if value is None:
+        return value
+    if "string" in types and isinstance(value, (bool, int, float)):
+        return str(value).lower() if isinstance(value, bool) else str(value)
+    if "boolean" in types and isinstance(value, str) and value.lower() in ("true", "false"):
+        return value.lower() == "true"
+    if "integer" in types and isinstance(value, float) and value.is_integer():
+        return int(value)
+    if "number" in types and isinstance(value, int) and "integer" not in types:
+        return float(value)
+    return value
+
+
 def coerce_field(value, want):
     if value is None or isinstance(value, want):
         return value, True
@@ -110,6 +142,7 @@ def call_cursor(model, system, user, schema, timeout_s):
             time.sleep(10 * (attempt + 1)); continue
         try:
             parsed = json.loads(m.group(0))
+            coerce_to_schema(parsed, schema)
             dropped = drop_incomplete_records(parsed)
             if dropped:
                 parsed["_cursor_dropped_incomplete"] = dropped
