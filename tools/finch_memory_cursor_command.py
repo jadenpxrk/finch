@@ -61,6 +61,39 @@ def coerce_to_schema(value, schema):
     return value
 
 
+def drop_enum_invalid(parsed, schema):
+    """Drop array elements containing a string value outside its schema enum
+    (e.g. claim_kind: "attribute"). Returns count of dropped records."""
+    def violates(value, sub):
+        if not isinstance(sub, dict):
+            return False
+        enum = sub.get("enum")
+        if enum is not None and value is not None and value not in enum:
+            return True
+        if isinstance(value, dict):
+            props = sub.get("properties") or {}
+            return any(k in value and violates(value[k], p) for k, p in props.items())
+        if isinstance(value, list):
+            item = sub.get("items") or {}
+            return any(violates(v, item) for v in value)
+        return False
+
+    dropped = 0
+    if not isinstance(parsed, dict) or not isinstance(schema, dict):
+        return dropped
+    props = schema.get("properties") or {}
+    for key, sub in props.items():
+        stype = sub.get("type")
+        types = stype if isinstance(stype, list) else [stype]
+        if "array" not in types or not isinstance(parsed.get(key), list):
+            continue
+        item = sub.get("items") or {}
+        kept = [v for v in parsed[key] if not violates(v, item)]
+        dropped += len(parsed[key]) - len(kept)
+        parsed[key] = kept
+    return dropped
+
+
 def coerce_field(value, want):
     if value is None or isinstance(value, want):
         return value, True
@@ -143,6 +176,9 @@ def call_cursor(model, system, user, schema, timeout_s):
         try:
             parsed = json.loads(m.group(0))
             coerce_to_schema(parsed, schema)
+            enum_dropped = drop_enum_invalid(parsed, schema)
+            if enum_dropped:
+                parsed["_cursor_dropped_enum_invalid"] = enum_dropped
             dropped = drop_incomplete_records(parsed)
             if dropped:
                 parsed["_cursor_dropped_incomplete"] = dropped
