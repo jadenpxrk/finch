@@ -42,7 +42,8 @@ def call_cursor(model, system, user, schema, timeout_s):
         try:
             p = subprocess.run(
                 ["cursor-agent", "-p", "--trust", "--mode", "ask",
-                 "--output-format", "text", "--model", model, prompt],
+                 "--output-format", "text", "--model", model],
+                input=prompt,
                 capture_output=True, text=True, timeout=timeout_s, cwd=WORKDIR)
         except subprocess.TimeoutExpired:
             last = "timeout"; continue
