@@ -176,6 +176,10 @@ def call_cursor(model, system, user, schema, timeout_s):
         try:
             parsed = json.loads(m.group(0))
             coerce_to_schema(parsed, schema)
+            for _k, _sub in ((schema.get("properties") or {}).items()):
+                _t = _sub.get("type"); _ts = _t if isinstance(_t, list) else [_t]
+                if "array" in _ts and not isinstance(parsed.get(_k), list):
+                    parsed[_k] = []
             enum_dropped = drop_enum_invalid(parsed, schema)
             if enum_dropped:
                 parsed["_cursor_dropped_enum_invalid"] = enum_dropped
