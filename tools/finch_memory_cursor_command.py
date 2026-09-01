@@ -21,6 +21,11 @@ FIELD_TYPES = {
     "corrections": {"id":str,"operation":str,"target_type":str,"target_ids":list,
                     "target_selector":str,"target_subject":str,"target_predicate":str,
                     "new_value":str,"source_event_ids":list,"effective_at_ms":int,"reason":str},
+    "entities": {"id":str,"entity_type":str,"canonical_name":str,"aliases":list,
+                 "source_event_ids":list,"confidence":float},
+    "slot_aliases": {"id":str,"alias_subject":str,"alias_predicate":str,"source_claim_id":str,
+                     "target_claim_id":str,"target_slot_id":str,"source_event_ids":list,
+                     "valid_from_ms":int,"valid_to_ms":int},
 }
 
 
@@ -39,6 +44,8 @@ def coerce_field(value, want):
 
 
 REQUIRED_FIELDS = {
+    "entities": ("entity_type", "canonical_name", "source_event_ids"),
+    "slot_aliases": ("alias_subject", "alias_predicate", "source_event_ids"),
     "claims": ("text", "claim_kind", "polarity", "source_event_ids"),
     "rules": ("trigger_subject", "trigger_predicate", "target_subject",
               "target_predicate", "action", "source_event_ids"),
@@ -50,6 +57,8 @@ def drop_incomplete_records(parsed):
     """Records missing required fields are dropped (counted), never fabricated."""
     dropped = 0
     for kind, required in REQUIRED_FIELDS.items():
+        if kind not in parsed:
+            continue
         rows = parsed.get(kind)
         if not isinstance(rows, list):
             parsed[kind] = []

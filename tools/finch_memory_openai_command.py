@@ -355,7 +355,7 @@ def system_prompt(purpose: str, request: dict | None = None) -> str:
                 "Return only JSON matching the schema."
             )
         return (
-            "Extract durable memory facts from visible events only. "
+            "Extract durable memory facts from visible events only. Durable facts stated by the assistant (recommendations made, information provided, commitments) are memory too: capture them as claims whose subject names the assistant or the recommended item, grounded in the assistant turn. "
             "Create typed, source-anchored claims with stable subject and predicate slots. "
             "Known slots may be supplied as existing subject/predicate surfaces of this memory: when a fact concerns an attribute that a known slot already represents for the same entity, reuse that slot's subject and predicate exactly instead of inventing a new surface; create a new surface only for an attribute no known slot represents. "
             "Identify every durable claim, explicit dependency rule, and lifecycle correction supported by the events. "
