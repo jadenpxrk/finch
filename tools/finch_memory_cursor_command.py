@@ -9,6 +9,35 @@ import finch_memory_claude_command as claude_cmd  # noqa: E402
 
 WORKDIR = os.path.expanduser("~/.cache/finch-cursor-extractor")
 
+# field -> expected python type for every record kind; unknown fields pass through.
+FIELD_TYPES = {
+    "claims": {"id":str,"text":str,"subject":str,"predicate":str,"object_value":str,
+               "claim_kind":str,"polarity":str,"derived":bool,"activation":str,
+               "source_event_ids":list,"valid_from_ms":int,"valid_to_ms":int,"confidence":float},
+    "rules": {"id":str,"trigger_claim_id":str,"trigger_subject":str,"trigger_predicate":str,
+              "target_claim_id":str,"target_subject":str,"target_predicate":str,
+              "target_match":str,"activation":str,"action":str,"value_template":str,
+              "value":str,"source_event_ids":list,"valid_from_ms":int,"confidence":float},
+    "corrections": {"id":str,"operation":str,"target_type":str,"target_ids":list,
+                    "target_selector":str,"target_subject":str,"target_predicate":str,
+                    "new_value":str,"source_event_ids":list,"effective_at_ms":int,"reason":str},
+}
+
+
+def coerce_field(value, want):
+    if value is None or isinstance(value, want):
+        return value, True
+    if want is str and isinstance(value, (int, float, bool)):
+        return (str(value).lower() if isinstance(value, bool) else str(value)), True
+    if want is bool and isinstance(value, str) and value.lower() in ("true", "false"):
+        return value.lower() == "true", True
+    if want is int and isinstance(value, float) and value.is_integer():
+        return int(value), True
+    if want is float and isinstance(value, int):
+        return float(value), True
+    return value, False
+
+
 REQUIRED_FIELDS = {
     "claims": ("text", "claim_kind", "polarity", "source_event_ids"),
     "rules": ("trigger_subject", "trigger_predicate", "target_subject",
@@ -25,9 +54,27 @@ def drop_incomplete_records(parsed):
         if not isinstance(rows, list):
             parsed[kind] = []
             continue
-        kept = [r for r in rows if isinstance(r, dict) and all(r.get(f) is not None for f in required)]
-        dropped += len(rows) - len(kept)
+        kept = []
+        types = FIELD_TYPES.get(kind, {})
+        for r in rows:
+            if not isinstance(r, dict) or any(r.get(f) is None for f in required):
+                dropped += 1
+                continue
+            ok = True
+            for field, want in types.items():
+                if field in r:
+                    r[field], valid = coerce_field(r[field], want)
+                    ok = ok and valid
+            if ok:
+                kept.append(r)
+            else:
+                dropped += 1
         parsed[kind] = kept
+    # top-level booleans sometimes arrive as strings
+    for key in ("supports_slot_binding", "supports_identity_extraction"):
+        v = parsed.get(key)
+        if isinstance(v, str):
+            parsed[key] = v.lower() == "true"
     return dropped
 
 
