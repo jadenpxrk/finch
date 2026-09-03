@@ -212,6 +212,8 @@ def system_prompt(purpose: str, request: dict | None = None) -> str:
             "When it supports an answer, emit one or more claims whose text exactly forms the final answer, and ground every claim in a verbatim quote from an allowed raw span. "
             "When it does not support an answer, emit disposition refuse, no claims, an empty answer, and no citations. "
             "Do not infer support from stale raw evidence that conflicts with unsupported or deleted state. "
+            "When the question involves dates, durations, or ordering, compute the arithmetic step by step from the timestamps in the context before answering; timestamps and valid_from/valid_to dates are grounding evidence for derived date answers. "
+            "When the question asks for a suggestion, recommendation, or preference-based choice, an answer inferred from preferences stated in the context is supported: ground it in the quoted preference and answer rather than refusing. "
             "This protocol is language independent; reason from the supplied structure and source text rather than matching words or phrases. "
             "Return only JSON matching the schema."
         )
