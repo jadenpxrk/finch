@@ -85,7 +85,7 @@ def empty_response_for(schema: dict) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("purpose", choices=["extractor", "state-selector"])
+    parser.add_argument("purpose", choices=["extractor", "state-selector", "reader"])
     parser.add_argument("--model", default="opus")
     parser.add_argument("--effort", default="medium")
     parser.add_argument("--timeout", type=int, default=900)
@@ -126,6 +126,8 @@ def main() -> int:
     }
     models = list((raw.get("modelUsage") or {}).keys())
     parsed["_claude_model"] = ",".join(models) if models else args.model
+    if args.purpose == "reader":
+        parsed["_finch_reader_protocol"] = "grounded-emission-v1"
     if args.purpose == "extractor":
         phase = request.get("phase")
         flags = {
