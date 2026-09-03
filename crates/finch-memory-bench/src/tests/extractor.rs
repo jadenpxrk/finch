@@ -316,6 +316,7 @@ fn state_and_identity_extraction_use_independent_cached_phases() {
         extractor_cache_dir: Some(cache_dir.clone()),
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     };
 
@@ -768,6 +769,7 @@ fn extractor_deletion_binds_persisted_slot_and_tombstones_repeated_claim() {
         extractor_cache_dir: None,
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     })
     .unwrap();
@@ -874,6 +876,7 @@ fn extractor_structured_deletion_binds_a_same_batch_grounded_slot() {
         extractor_cache_dir: None,
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     })
     .unwrap();
@@ -1147,6 +1150,7 @@ fn extractor_command_writes_audited_claims_without_question_labels() {
                 extractor_cache_dir: None,
                 lifecycle_repair: false,
                 lifecycle_repair_command: None,
+                hybrid_source: false,
                 limit: None,
             },
             &run_dir,
@@ -1222,6 +1226,7 @@ fn extractor_cache_is_shared_for_identical_visible_events() {
         extractor_cache_dir: Some(cache_dir),
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     };
     let embeddings = EmbeddingLookup::load(&config).unwrap();
@@ -1297,6 +1302,7 @@ fn memory_stream_replays_checkpoints_once_and_preserves_dependency_state() {
         extractor_cache_dir: Some(cache_dir),
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     };
     let before_event = BenchEvent {
@@ -1425,6 +1431,7 @@ json.dump(response, sys.stdout, ensure_ascii=False)
         extractor_cache_dir: Some(root.join("cache")),
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     };
     let event_rule = BenchEvent {
@@ -1539,6 +1546,7 @@ fn memory_stream_extracts_ordered_bounded_event_batches() {
         extractor_cache_dir: Some(cache_dir.clone()),
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     };
     let mut events = vec![BenchEvent {
@@ -1741,6 +1749,7 @@ fn state_selector_uses_only_question_and_scoped_slot_catalog() {
         extractor_cache_dir: Some(root.join("cache")),
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     };
 
@@ -1970,6 +1979,7 @@ fn lifecycle_repair_config(
         extractor_cache_dir: Some(root.join("cache")),
         lifecycle_repair,
         lifecycle_repair_command,
+        hybrid_source: false,
         limit: None,
     }
 }

@@ -70,6 +70,7 @@ fn memora_runner_writes_jsonl_for_modes_and_budgets() {
         extractor_cache_dir: None,
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     })
     .unwrap();
@@ -143,6 +144,7 @@ fn runner_writes_hybrid_rerank_when_command_is_configured() {
         extractor_cache_dir: None,
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     })
     .unwrap();

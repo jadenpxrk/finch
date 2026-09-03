@@ -236,6 +236,7 @@ pub(crate) fn config_json(config: &BenchmarkRunConfig) -> Value {
         "extractor_command": &config.extractor_command,
         "lifecycle_repair": config.lifecycle_repair,
         "lifecycle_repair_command": &config.lifecycle_repair_command,
+        "hybrid_source": config.hybrid_source,
         "limit": config.limit,
     })
 }
@@ -306,6 +307,10 @@ pub(crate) fn config_from_run_dir(run_dir: &Path) -> ZResult<BenchmarkRunConfig>
             .get("lifecycle_repair_command")
             .and_then(Value::as_str)
             .map(str::to_string),
+        hybrid_source: config
+            .get("hybrid_source")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         limit: config
             .get("limit")
             .and_then(Value::as_u64)

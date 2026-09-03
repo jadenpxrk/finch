@@ -433,6 +433,7 @@ pub fn retrieve_benchmark_artifact_dir(run_dir: &Path) -> ZResult<()> {
             "write_policy": &staged.write_policy,
             "rerank_profile": if staged.rerank_command.is_some() { Some("external-command-v1") } else { None },
             "extractor_profile": if staged.extractor_command.is_some() { Some("external-command-v1") } else { None },
+            "hybrid_source_profile": if staged.hybrid_source { Some("session-bm25-rrf-v1") } else { None },
         }),
     )
 }

@@ -702,6 +702,7 @@ fn extractor_rules_are_written_to_memory_rule_store() {
         extractor_cache_dir: Some(cache_dir),
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     };
     let embeddings = EmbeddingLookup::load(&config).unwrap();
@@ -804,6 +805,7 @@ fn extractor_drops_claims_and_rules_without_source_events() {
         extractor_cache_dir: Some(cache_dir),
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     };
     let embeddings = EmbeddingLookup::load(&config).unwrap();
@@ -883,6 +885,7 @@ fn assistant_only_extractions_do_not_mutate_shared_state() {
         extractor_cache_dir: None,
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     };
     let embeddings = EmbeddingLookup::load(&config).unwrap();
@@ -1157,6 +1160,7 @@ fn extractor_merges_compatible_duplicate_correction_ids() {
         extractor_cache_dir: None,
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     })
     .unwrap();

@@ -594,7 +594,7 @@ fn run_bench_case_query_output(
     let hybrid_started = Instant::now();
     let hybrid_hits = store.hybrid_search_spans(
         &scope_for_case(case),
-        query_embedding,
+        query_embedding.clone(),
         &case.question,
         config.k,
         config.scan_limit,
@@ -678,6 +678,32 @@ fn run_bench_case_query_output(
             config.k,
         );
         modes.push(("hybrid_rerank", hits, hybrid_query_ms, retrieval));
+    }
+    if case.benchmark == BenchmarkKind::LongMemEval.as_str() && config.hybrid_source {
+        let index = SessionLexicalIndex::build(case, ingest);
+        let started = Instant::now();
+        let hits = query_hybrid_source_spans(
+            store,
+            &scope_for_case(case),
+            query_embedding,
+            &case.question,
+            &index,
+            HybridSourceOptions::for_k(config.k),
+            at_ms,
+        )?;
+        let retrieval = evaluate_span_hits_with_admission(
+            &hits,
+            &gold_span_ids,
+            &case.required_exact_tokens,
+            &[],
+            config.k,
+        );
+        modes.push((
+            "hybrid_source",
+            hits,
+            started.elapsed().as_millis(),
+            retrieval,
+        ));
     }
     let mut rows = Vec::new();
     let mut contexts = Vec::new();

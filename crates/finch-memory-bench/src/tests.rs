@@ -72,6 +72,7 @@ mod adapters;
 mod artifacts;
 mod bindings;
 mod extractor;
+mod hybrid_source;
 mod leakage;
 mod official;
 mod rules;

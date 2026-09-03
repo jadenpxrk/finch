@@ -401,6 +401,7 @@ fn report_renders_longmemeval_judgment_by_mode() {
         extractor_cache_dir: None,
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     };
     let metrics = json!({
@@ -448,6 +449,7 @@ fn report_renders_memora_judgment_by_mode() {
         extractor_cache_dir: None,
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     };
     let metrics = json!({
@@ -866,6 +868,7 @@ fn report_renders_memorystress_judgment_tables() {
         extractor_cache_dir: None,
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     };
     let metrics = json!({

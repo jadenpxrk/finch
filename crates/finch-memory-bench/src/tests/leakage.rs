@@ -360,6 +360,7 @@ fn leakage_config(root: &Path, state_selector_command: Option<String>) -> Benchm
         extractor_cache_dir: Some(root.join("cache")),
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     }
 }

@@ -37,6 +37,7 @@ fn run() -> ZResult<()> {
     let mut extractor_command = None;
     let mut lifecycle_repair = false;
     let mut lifecycle_repair_command = None;
+    let mut hybrid_source = false;
     let mut work_dir = PathBuf::from("target/finch-memory-bench-work");
     let mut write_policy = None;
     let mut budgets = vec![512, 1024, 2048, 4096, 8192, 16384];
@@ -81,6 +82,7 @@ fn run() -> ZResult<()> {
                 lifecycle_repair_command =
                     Some(next_value(&mut args, "--lifecycle-repair-command")?)
             }
+            "--hybrid-source" => hybrid_source = true,
             "--embedding-cache" => {
                 embedding_cache_path =
                     Some(PathBuf::from(next_value(&mut args, "--embedding-cache")?))
@@ -114,10 +116,11 @@ fn run() -> ZResult<()> {
             || state_selector_command.is_some()
             || extractor_command.is_some()
             || lifecycle_repair
-            || lifecycle_repair_command.is_some())
+            || lifecycle_repair_command.is_some()
+            || hybrid_source)
     {
         return Err(Status::invalid_argument(
-            "--embedding-cache, --write-policy, --rerank-command, --state-selector-command, --extractor-command, --lifecycle-repair, and --lifecycle-repair-command must be set during prepare or run",
+            "--embedding-cache, --write-policy, --rerank-command, --state-selector-command, --extractor-command, --lifecycle-repair, --lifecycle-repair-command, and --hybrid-source must be set during prepare or run",
         ));
     }
 
@@ -196,6 +199,7 @@ fn run() -> ZResult<()> {
         extractor_cache_dir,
         lifecycle_repair,
         lifecycle_repair_command,
+        hybrid_source,
         limit,
     };
     match (command.as_str(), run_dir) {
@@ -256,6 +260,7 @@ Options:
                        repair responses and fails on a cache miss without a repair command
   --lifecycle-repair-command CMD optional command that repairs uncovered lifecycle evidence for
                        waiting on_change triggers; enables the repair phase
+  --hybrid-source       longmemeval-only session BM25 + dense RRF retrieval mode
   --limit N             run only the first N cases; never a MEME headline substitute
       --reader-command CMD  command that reads a reader JSON request on stdin and writes JSON on stdout
       --answer-mode MODE    answer only one packed-context mode, e.g. vector; predeclare for scoring

@@ -21,7 +21,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const READER_PROMPT_VERSION: &str = "reader-v7-uniform-official-prompt";
 const JUDGE_PROMPT_VERSION: &str = "judge-v1";
 const RERANK_PROMPT_VERSION: &str = "rerank-v1";
-const EXTRACTOR_PROMPT_VERSION: &str = "extractor-v30-catalog-aware";
+const EXTRACTOR_PROMPT_VERSION: &str = "extractor-v32-assistant-facts";
 const LIFECYCLE_REPAIR_PROMPT_VERSION: &str = "lifecycle-repair-v3-source-surface-candidates";
 const LIFECYCLE_REPAIR_BINDER_PROMPT_VERSION: &str =
     "lifecycle-repair-slot-binder-v1-repairable-trigger-slots";
@@ -95,6 +95,7 @@ pub struct BenchmarkRunConfig {
     pub extractor_cache_dir: Option<PathBuf>,
     pub lifecycle_repair: bool,
     pub lifecycle_repair_command: Option<String>,
+    pub hybrid_source: bool,
     pub limit: Option<usize>,
 }
 

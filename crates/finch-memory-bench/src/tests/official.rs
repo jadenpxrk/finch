@@ -494,6 +494,7 @@ fn runner_uses_imported_embedding_cache() {
         extractor_cache_dir: None,
         lifecycle_repair: false,
         lifecycle_repair_command: None,
+        hybrid_source: false,
         limit: None,
     })
     .unwrap();
