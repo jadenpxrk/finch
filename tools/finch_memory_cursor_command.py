@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cursor CLI (cursor-agent) backend for the finch-memory extractor.
+"""Cursor CLI (cursor-agent) backend for the finch-memory extractor and reader.
 Same stdin/stdout contract and prompts/schemas as the other backends."""
 import argparse, json, os, re, subprocess, sys, time
 
@@ -194,7 +194,7 @@ def call_cursor(model, system, user, schema, timeout_s):
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("purpose", choices=["extractor"])
+    parser.add_argument("purpose", choices=["extractor", "reader"])
     parser.add_argument("--model", default="cursor-grok-4.6-high")
     parser.add_argument("--timeout", type=int, default=900)
     args = parser.parse_args()
@@ -209,24 +209,27 @@ def main() -> int:
         parsed = claude_cmd.empty_response_for(schema)
         parsed["_cursor_error_fallback"] = 1
     parsed["_cursor_model"] = args.model
-    phase = request.get("phase")
-    flags = {
-        "bind_slots": "_slot_binder_passes",
-        "extract_identity_records": "_identity_extractor_passes",
-        "repair_lifecycle_state": "_lifecycle_repair_passes",
-        "verify_lifecycle_repair": "_lifecycle_repair_verifier_passes",
-        "recover_lifecycle_repair_grounding": "_lifecycle_repair_grounded_recovery_passes",
-        "confirm_lifecycle_repair_slot": "_lifecycle_repair_slot_confirmation_passes",
-        "resolve_correction_targets": "_correction_target_resolver_passes",
-        "repair_dependency_rules": "_dependency_rule_repair_passes",
-        "verify_dependency_rule_repair": "_dependency_rule_repair_verifier_passes",
-    }
-    if phase in flags:
-        parsed[flags[phase]] = 1
-    else:
-        parsed["_extractor_passes"] = 1
-        if request.get("known_slots") is not None:
-            parsed["supports_slot_binding"] = False
+    if args.purpose == "reader":
+        parsed["_finch_reader_protocol"] = "grounded-emission-v1"
+    if args.purpose == "extractor":
+        phase = request.get("phase")
+        flags = {
+            "bind_slots": "_slot_binder_passes",
+            "extract_identity_records": "_identity_extractor_passes",
+            "repair_lifecycle_state": "_lifecycle_repair_passes",
+            "verify_lifecycle_repair": "_lifecycle_repair_verifier_passes",
+            "recover_lifecycle_repair_grounding": "_lifecycle_repair_grounded_recovery_passes",
+            "confirm_lifecycle_repair_slot": "_lifecycle_repair_slot_confirmation_passes",
+            "resolve_correction_targets": "_correction_target_resolver_passes",
+            "repair_dependency_rules": "_dependency_rule_repair_passes",
+            "verify_dependency_rule_repair": "_dependency_rule_repair_verifier_passes",
+        }
+        if phase in flags:
+            parsed[flags[phase]] = 1
+        else:
+            parsed["_extractor_passes"] = 1
+            if request.get("known_slots") is not None:
+                parsed["supports_slot_binding"] = False
     print(json.dumps(parsed, ensure_ascii=False))
     return 0
 
