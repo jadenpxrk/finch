@@ -1,0 +1,33 @@
+[package]
+name = "finch-memory-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "finch-memory-server"
+path = "src/main.rs"
+
+[dependencies]
+finch-memory = { workspace = true }
+finch-memory-bench = { path = "../finch-memory-bench" }
+finch-types = { path = "../finch-types" }
+anyhow = "1"
+# `json`/`query`/`form` pull serde_path_to_error; bodies are parsed with serde_json and query
+# strings with form_urlencoded instead.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "matched-path", "original-uri", "tracing", "tower-log"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+clap = { version = "4", features = ["derive", "env"] }
+form_urlencoded = "1"
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tower = { version = "0.5", features = ["util"] }

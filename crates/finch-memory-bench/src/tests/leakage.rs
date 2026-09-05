@@ -395,6 +395,7 @@ fn seed_leakage_dependency_rule(store: &MemoryStore, embeddings: &EmbeddingLooku
             }),
             cache_hit: false,
             latency_ms: 0,
+            prompt_version: EXTRACTOR_PROMPT_VERSION,
             cache_key: "leakage_seed".to_string(),
             request_hash: 1,
         },

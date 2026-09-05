@@ -90,6 +90,22 @@ pub(crate) fn extractor_request_with_catalog(
     request
 }
 
+/// The installed schema travels with every request built from the same catalog. Absent an
+/// ontology the request is byte-identical to the untyped one, so cached runs still hit.
+pub(crate) fn attach_ontology(request: &mut Value, ontology: Option<&Value>) {
+    if let Some(ontology) = ontology {
+        request["ontology"] = ontology.clone();
+    }
+}
+
+pub(crate) fn extractor_prompt_version(request: &Value) -> &'static str {
+    if request.get("ontology").is_some() {
+        EXTRACTOR_ONTOLOGY_PROMPT_VERSION
+    } else {
+        EXTRACTOR_PROMPT_VERSION
+    }
+}
+
 pub(crate) fn extractor_catalog_at_ms(case: &BenchCase) -> Option<i64> {
     case.events
         .iter()

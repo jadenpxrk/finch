@@ -199,6 +199,7 @@ pub(super) fn replacement_claim_from_correction(
         predicate,
         object_value: Some(new_value.clone()),
         subject_entity_id: target.subject_entity_id.clone(),
+        subject_entity_type: target.subject_entity_type.clone(),
         slot_id: target.slot_id.clone(),
         slot_facet: target.slot_facet.clone(),
         claim_kind: target.claim_kind,
@@ -275,6 +276,7 @@ pub(super) fn materialize_rule_application(
         predicate: Some(target_predicate),
         object_value,
         subject_entity_id: rule.target_subject_entity_id.clone(),
+        subject_entity_type: None,
         slot_id: rule.target_slot_id.clone(),
         slot_facet: slot_facet_for_surface(
             rule.target_subject_entity_id.as_deref(),

@@ -648,6 +648,11 @@ impl MemoryStore {
         // claim's subject identity; an admitted binding under a different predicate surface is
         // recorded as an evidence-backed slot alias so the surface merges now and in the future.
         let mut incoming_claims = batch.claims;
+        // The ontology rewrite has to land before slot admission, or a slot alias keys on the raw
+        // predicate surface and the same input lands on a different slot in the next batch.
+        for claim in &mut incoming_claims {
+            self.apply_ontology_predicate_to_claim(&batch.scope, claim)?;
+        }
         let mut alias_inputs = batch.slot_aliases;
         alias_inputs.extend(self.admit_bound_claim_slots(&batch.scope, &mut incoming_claims)?);
         let mut claims = Vec::with_capacity(incoming_claims.len());

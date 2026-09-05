@@ -18,6 +18,7 @@ pub const STATE_RECORDS_COLLECTION: &str = "memory_state_records";
 pub const DEPENDENCY_TRACES_COLLECTION: &str = "memory_dependency_traces";
 pub const SLOTS_COLLECTION: &str = "memory_slots";
 pub const SLOT_ALIASES_COLLECTION: &str = "memory_slot_aliases";
+pub const ONTOLOGY_COLLECTION: &str = "memory_ontology";
 
 fn string_field(name: &str) -> FieldSchema {
     FieldSchema::new(name, DataType::String)
@@ -167,6 +168,7 @@ pub fn claim_schema(embedding_dim: usize) -> CollectionSchema {
         .with_field(string_field("predicate"))
         .with_field(string_field("object_value"))
         .with_field(string_field("subject_entity_id"))
+        .with_field(string_field("subject_entity_type"))
         .with_field(string_field("slot_id"))
         .with_field(string_field("slot_facet"))
         .with_field(string_field("claim_kind"))
@@ -212,6 +214,11 @@ pub fn entity_schema(embedding_dim: usize) -> CollectionSchema {
         .with_field(string_field("merge_parents_json"))
         .with_field(string_field("split_from_id"))
         .with_field(f32_field("confidence"))
+        .with_field(string_field("origin"))
+        .with_field(i64_field("confirmed"))
+        .with_field(string_field("external_source"))
+        .with_field(string_field("external_id"))
+        .with_field(string_field("merged_into_id"))
         .with_field(vector_field("embedding", embedding_dim))
 }
 
@@ -365,6 +372,18 @@ pub fn slot_schema() -> CollectionSchema {
         .with_field(i64_field("superseded_at_ms"))
 }
 
+pub fn ontology_schema() -> CollectionSchema {
+    add_scope_fields(CollectionSchema::new(ONTOLOGY_COLLECTION))
+        .with_field(string_field("id"))
+        .with_field(string_field("status"))
+        .with_field(string_field("kind"))
+        .with_field(string_field("ontology_json"))
+        .with_field(string_field("entity_type"))
+        .with_field(string_field("predicate_key"))
+        .with_field(i64_field("count"))
+        .with_field(i64_field("recorded_at_ms"))
+}
+
 pub fn active_collection_schemas(embedding_dim: usize) -> Vec<CollectionSchema> {
     vec![
         episode_schema(),
@@ -382,6 +401,7 @@ pub fn active_collection_schemas(embedding_dim: usize) -> Vec<CollectionSchema> 
         dependency_trace_schema(),
         slot_schema(),
         slot_alias_schema(),
+        ontology_schema(),
     ]
 }
 

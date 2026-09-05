@@ -10,18 +10,19 @@ use crate::retrieval::{
 use crate::row::{
     artifact_doc, artifact_from_doc, claim_doc, claim_from_doc, correction_doc,
     correction_from_doc, dependency_trace_doc, dependency_trace_from_doc, edge_doc, edge_from_doc,
-    entity_alias_doc, entity_alias_from_doc, entity_doc, entity_from_doc, episode_doc, profile_doc,
+    entity_alias_doc, entity_alias_from_doc, entity_doc, entity_from_doc, episode_doc,
+    ontology_doc, ontology_from_doc, open_predicate_doc, open_predicate_from_doc, profile_doc,
     profile_from_doc, rule_doc, rule_from_doc, slot_alias_doc, slot_alias_from_doc, slot_doc,
     slot_from_doc, span_doc, span_from_doc, state_record_doc, state_record_from_doc,
 };
 use crate::schema::{
     artifact_schema, claim_schema, correction_schema, dependency_trace_schema, edge_schema,
-    entity_alias_schema, entity_schema, episode_schema, profile_schema, slot_alias_schema,
-    slot_schema, span_schema, state_record_schema, term_schema, ARTIFACTS_COLLECTION,
-    CLAIMS_COLLECTION, CORRECTIONS_COLLECTION, DEPENDENCY_TRACES_COLLECTION, EDGES_COLLECTION,
-    ENTITIES_COLLECTION, ENTITY_ALIASES_COLLECTION, EPISODES_COLLECTION, PROFILES_COLLECTION,
-    RULES_COLLECTION, SLOTS_COLLECTION, SLOT_ALIASES_COLLECTION, SPANS_COLLECTION,
-    STATE_RECORDS_COLLECTION, TERMS_COLLECTION,
+    entity_alias_schema, entity_schema, episode_schema, ontology_schema, profile_schema,
+    slot_alias_schema, slot_schema, span_schema, state_record_schema, term_schema,
+    ARTIFACTS_COLLECTION, CLAIMS_COLLECTION, CORRECTIONS_COLLECTION, DEPENDENCY_TRACES_COLLECTION,
+    EDGES_COLLECTION, ENTITIES_COLLECTION, ENTITY_ALIASES_COLLECTION, EPISODES_COLLECTION,
+    ONTOLOGY_COLLECTION, PROFILES_COLLECTION, RULES_COLLECTION, SLOTS_COLLECTION,
+    SLOT_ALIASES_COLLECTION, SPANS_COLLECTION, STATE_RECORDS_COLLECTION, TERMS_COLLECTION,
 };
 use crate::state::{
     aggregate_support_state, AnswerSlotSupport, AnswerSupportContract, AnswerSupportState,
@@ -30,16 +31,23 @@ use crate::state::{
 use crate::types::{
     canonical_slot_part, ArtifactRecord, CanonicalSlot, CanonicalSlotBindingContext,
     CanonicalSlotRecord, ClaimKind, ClaimPolarity, ClaimRecord, CorrectionOperation,
-    CorrectionRecord, CorrectionTargetMatch, DependencyTraceRecord, EdgeRecord, EntityAliasRecord,
-    EntityRecord, EpisodeRecord, MemoryId, MemoryScope, MemoryStatus, ProfileRecord,
-    RepairableTriggerSlot, ResolvedRuleApplication, RuleAction, RuleActivation, RuleBindingStatus,
-    RuleInput, RuleRecord, RuleResolutionOutcome, RuleResolutionStatus, RuleTargetMatch,
-    SetStateRecord, SlotAliasInput, SlotAliasRecord, SlotHistoryRecord, SlotHistoryVersion,
-    SlotSurfaceAlias, SlotTemporalState, SpanRecord, StateReadRole, StateReadSelection,
-    StateReadView, StateRecord, StateRecordKind, Visibility,
+    CorrectionRecord, CorrectionTargetMatch, DependencyTraceRecord, DirectoryEntityInput,
+    EdgeRecord, EntityAliasCollision, EntityAliasRecord, EntityOrigin, EntityRecord,
+    EntityResolution, EntityTypeDef, EpisodeRecord, MemoryId, MemoryScope, MemoryStatus,
+    MergeReport, Ontology, OntologyRecord, OntologyValueType, OpenPredicateRecord, PredicateDef,
+    ProfileRecord, RepairableTriggerSlot, ResolvedRuleApplication, RuleAction, RuleActivation,
+    RuleBindingStatus, RuleInput, RuleRecord, RuleResolutionOutcome, RuleResolutionStatus,
+    RuleTargetMatch, SeedReport, SetStateRecord, SlotAliasInput, SlotAliasRecord,
+    SlotHistoryRecord, SlotHistoryVersion, SlotSurfaceAlias, SlotTemporalState, SpanRecord,
+    StateReadRole, StateReadSelection, StateReadView, StateRecord, StateRecordKind,
+    StructuralRuleDef, Visibility, ONTOLOGY_OPEN_POLICY_TAG, ONTOLOGY_RECORD_KIND,
+    ONTOLOGY_STRUCTURAL_POLICY_TAG, ONTOLOGY_UNBOUND_POLICY_TAG, OPEN_PREDICATE_RECORD_KIND,
 };
 use finch_db::Collection;
-use finch_types::{CollectionOptions, Doc, Status, Value, VectorQuery, ZResult};
+use finch_types::{
+    AddColumnOptions, CollectionOptions, CollectionSchema, Doc, FieldSchema, Status, Value,
+    VectorQuery, ZResult,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -48,10 +56,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub(crate) mod canonical;
 mod corrections;
+mod entities;
 mod graph;
 mod hybrid;
 mod lifecycle;
 mod mutation_journal;
+mod ontology;
 mod projection;
 mod records;
 mod rules;
@@ -81,6 +91,7 @@ pub struct MemoryStore {
     pub dependency_traces: Arc<Collection>,
     pub slots: Arc<Collection>,
     pub slot_aliases: Arc<Collection>,
+    pub ontologies: Arc<Collection>,
     pub(crate) state_mutation_lock: Mutex<()>,
 }
 
@@ -408,6 +419,7 @@ const CLAIM_OUTPUT_FIELDS: &[&str] = &[
     "predicate",
     "object_value",
     "subject_entity_id",
+    "subject_entity_type",
     "slot_id",
     "slot_facet",
     "claim_kind",
@@ -466,6 +478,11 @@ const ENTITY_OUTPUT_FIELDS: &[&str] = &[
     "merge_parents_json",
     "split_from_id",
     "confidence",
+    "origin",
+    "confirmed",
+    "external_source",
+    "external_id",
+    "merged_into_id",
 ];
 
 const ENTITY_ALIAS_OUTPUT_FIELDS: &[&str] = &[
@@ -685,6 +702,11 @@ impl MemoryStore {
             slot_aliases: Collection::create_and_open(
                 &path.join(SLOT_ALIASES_COLLECTION),
                 slot_alias_schema(),
+                options.clone(),
+            )?,
+            ontologies: Collection::create_and_open(
+                &path.join(ONTOLOGY_COLLECTION),
+                ontology_schema(),
                 options,
             )?,
             state_mutation_lock: Mutex::new(()),
@@ -699,6 +721,7 @@ impl MemoryStore {
         let slots_path = path.join(SLOTS_COLLECTION);
         let entity_aliases_path = path.join(ENTITY_ALIASES_COLLECTION);
         let slot_aliases_path = path.join(SLOT_ALIASES_COLLECTION);
+        let ontology_path = path.join(ONTOLOGY_COLLECTION);
         let state_records = if state_records_path.exists() {
             Collection::open(&state_records_path, options.clone())?
         } else if options.read_only {
@@ -761,6 +784,16 @@ impl MemoryStore {
         } else {
             Collection::create_and_open(&slot_aliases_path, slot_alias_schema(), options.clone())?
         };
+        let ontology = if ontology_path.exists() {
+            Collection::open(&ontology_path, options.clone())?
+        } else if options.read_only {
+            return Err(Status::not_found(format!(
+                "memory ontology registry collection missing at {}",
+                ontology_path.display()
+            )));
+        } else {
+            Collection::create_and_open(&ontology_path, ontology_schema(), options.clone())?
+        };
         let store = Self {
             path: path.to_path_buf(),
             episodes: Collection::open(&path.join(EPISODES_COLLECTION), options.clone())?,
@@ -778,10 +811,50 @@ impl MemoryStore {
             dependency_traces,
             slots,
             slot_aliases,
+            ontologies: ontology,
             state_mutation_lock: Mutex::new(()),
         };
+        if !options.read_only {
+            store.migrate_missing_columns()?;
+        }
         store.recover_pending_state_mutation()?;
         Ok(store)
+    }
+
+    /// A store written before a column was added keeps the old persisted schema, and every write
+    /// touching the new field then fails validation. Adding the missing scalar columns on open
+    /// backfills them as NULL, which is what a record written before the column meant anyway.
+    fn migrate_missing_columns(&self) -> ZResult<()> {
+        // Vector fields carry a dimension the schema functions take as an argument; only scalar
+        // columns are compared here, so the placeholder dimension is never used.
+        let collections: [(&Collection, CollectionSchema); 16] = [
+            (&self.episodes, episode_schema()),
+            (&self.spans, crate::schema::span_schema(1)),
+            (&self.artifacts, artifact_schema()),
+            (&self.corrections, correction_schema()),
+            (&self.terms, term_schema()),
+            (&self.claims, claim_schema(1)),
+            (&self.profiles, profile_schema()),
+            (&self.entities, entity_schema(1)),
+            (&self.entity_aliases, entity_alias_schema()),
+            (&self.edges, edge_schema()),
+            (&self.rules, crate::schema::rule_schema()),
+            (&self.state_records, state_record_schema()),
+            (&self.dependency_traces, dependency_trace_schema()),
+            (&self.slots, slot_schema()),
+            (&self.slot_aliases, slot_alias_schema()),
+            (&self.ontologies, ontology_schema()),
+        ];
+        for (collection, current) in collections {
+            let persisted = collection.schema_info();
+            for field in current.fields.into_iter().filter(FieldSchema::is_scalar) {
+                if persisted.has_field(&field.name) {
+                    continue;
+                }
+                collection.add_column(field, AddColumnOptions::default())?;
+            }
+        }
+        Ok(())
     }
 
     pub fn append_episode(&self, record: &EpisodeRecord) -> ZResult<()> {

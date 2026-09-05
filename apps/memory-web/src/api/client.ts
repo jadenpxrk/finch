@@ -10,7 +10,9 @@ import type {
   SuggestionsResponse,
 } from "./types";
 
-const AUTH = "Bearer local-dev";
+const AUTH = `Bearer ${import.meta.env.VITE_API_TOKEN ?? "local-dev"}`;
+/** Empty (the default) keeps same-origin requests, which the dev server answers with the mock. */
+const API_BASE = (import.meta.env.VITE_API_BASE ?? "").replace(/\/$/, "");
 
 async function api(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
@@ -18,7 +20,7 @@ async function api(path: string, init: RequestInit = {}): Promise<Response> {
   if (init.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const response = await fetch(path, { ...init, headers });
+  const response = await fetch(`${API_BASE}${path}`, { ...init, headers });
   if (!response.ok) {
     throw new Error(`${init.method ?? "GET"} ${path} failed (${response.status})`);
   }

@@ -22,9 +22,14 @@ def main() -> int:
         description="Build Finch benchmark embedding-cache JSONL with OpenAI embeddings."
     )
     source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "--stdin",
+        action="store_true",
+        help='Read {"texts": [...]} on stdin and print {"vectors": [[...], ...]} on stdout.',
+    )
     source.add_argument("--input", type=Path)
     source.add_argument("--extractor-cache-dir", type=Path)
-    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--model", default=os.getenv("FINCH_MEMORY_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL))
     parser.add_argument("--batch-size", type=int, default=128)
     args = parser.parse_args()
@@ -37,6 +42,27 @@ def main() -> int:
         print("--batch-size must be positive", file=sys.stderr)
         return 2
 
+    if args.stdin:
+        request = json.load(sys.stdin)
+        texts = request.get("texts")
+        if not isinstance(texts, list) or not all(isinstance(text, str) for text in texts):
+            print("stdin request needs a texts array of strings", file=sys.stderr)
+            return 2
+        dim = request.get("dim")
+        if dim is not None and (not isinstance(dim, int) or dim <= 0):
+            print("stdin request dim must be a positive integer", file=sys.stderr)
+            return 2
+        vectors = []
+        for start in range(0, len(texts), args.batch_size):
+            vectors.extend(
+                embed_batch(key, args.model, texts[start : start + args.batch_size], dim)
+            )
+        print(json.dumps({"vectors": vectors}, separators=(",", ":")))
+        return 0
+
+    if args.out is None:
+        print("--out is required unless --stdin is used", file=sys.stderr)
+        return 2
     records = (
         load_embedding_inputs(args.input)
         if args.input is not None
@@ -126,8 +152,13 @@ def existing_hashes(path: Path) -> set[str]:
     return out
 
 
-def embed_batch(key: str, model: str, texts: list[str]) -> list[list[float]]:
-    payload = json.dumps({"model": model, "input": texts}).encode("utf-8")
+def embed_batch(
+    key: str, model: str, texts: list[str], dim: int | None = None
+) -> list[list[float]]:
+    body: dict[str, Any] = {"model": model, "input": texts}
+    if dim is not None:
+        body["dimensions"] = dim
+    payload = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
         "https://api.openai.com/v1/embeddings",
         data=payload,

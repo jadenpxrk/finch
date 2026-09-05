@@ -891,7 +891,6 @@ pub(crate) fn local_task_type(case: &BenchCase) -> String {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn ingest_case(
     store: &MemoryStore,
     case: &BenchCase,

@@ -22,6 +22,8 @@ const READER_PROMPT_VERSION: &str = "reader-v7-uniform-official-prompt";
 const JUDGE_PROMPT_VERSION: &str = "judge-v1";
 const RERANK_PROMPT_VERSION: &str = "rerank-v1";
 const EXTRACTOR_PROMPT_VERSION: &str = "extractor-v32-assistant-facts";
+/// Extraction under an installed ontology: a different prompt, schema, and cache namespace.
+const EXTRACTOR_ONTOLOGY_PROMPT_VERSION: &str = "extractor-v31-schema";
 const LIFECYCLE_REPAIR_PROMPT_VERSION: &str = "lifecycle-repair-v3-source-surface-candidates";
 const LIFECYCLE_REPAIR_BINDER_PROMPT_VERSION: &str =
     "lifecycle-repair-slot-binder-v1-repairable-trigger-slots";
@@ -158,7 +160,11 @@ struct ExtractorClaim {
     text: String,
     activation: Option<String>,
     subject: Option<String>,
+    entity_type: Option<String>,
     predicate: Option<String>,
+    /// Schema-constrained extraction only: the attribute surface for a claim the ontology has no
+    /// predicate for. Used as the predicate so the store tags and counts it as open.
+    open_predicate: Option<String>,
     slot_id: Option<String>,
     object_value: Option<String>,
     claim_kind: Option<String>,
@@ -214,9 +220,14 @@ struct ExtractorRule {
     confidence: Option<f32>,
 }
 
-struct EmbeddingLookup {
+pub struct EmbeddingLookup {
     dim: usize,
     vectors: Option<BTreeMap<String, Vec<f32>>>,
+    /// Service pipeline only: fills cache misses by running a command. `None` keeps the benchmark
+    /// behaviour of failing closed on a miss.
+    command: Option<String>,
+    cache_path: Option<PathBuf>,
+    fetched: std::sync::Mutex<BTreeMap<String, Vec<f32>>>,
 }
 
 impl EmbeddingLookup {
@@ -226,29 +237,135 @@ impl EmbeddingLookup {
             Ok(Self {
                 dim,
                 vectors: Some(vectors),
+                command: None,
+                cache_path: None,
+                fetched: std::sync::Mutex::new(BTreeMap::new()),
             })
         } else {
             Ok(Self {
                 dim: config.embedding_dim,
                 vectors: None,
+                command: None,
+                cache_path: None,
+                fetched: std::sync::Mutex::new(BTreeMap::new()),
             })
         }
     }
 
+    #[cfg(test)]
+    fn fixed(dim: usize, vectors: BTreeMap<String, Vec<f32>>) -> Self {
+        Self {
+            dim,
+            vectors: Some(vectors),
+            command: None,
+            cache_path: None,
+            fetched: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// A lookup backed by an on-disk cache that a command refills on demand.
+    pub fn command_backed(
+        dim: usize,
+        cache_path: PathBuf,
+        command: Option<String>,
+    ) -> ZResult<Self> {
+        let vectors = if cache_path.exists() {
+            let (cached_dim, vectors) = read_embedding_cache(&cache_path)?;
+            if cached_dim != dim {
+                return Err(Status::invalid_argument(format!(
+                    "embedding cache {} holds {cached_dim}-d vectors but the store is configured \
+                     for {dim}; pass --embedding-dim {cached_dim} or start from an empty cache",
+                    cache_path.display()
+                )));
+            }
+            vectors
+        } else {
+            BTreeMap::new()
+        };
+        Ok(Self {
+            dim,
+            vectors: Some(vectors),
+            command,
+            cache_path: Some(cache_path),
+            fetched: std::sync::Mutex::new(BTreeMap::new()),
+        })
+    }
+
     fn embed(&self, text: &str) -> ZResult<Vec<f32>> {
         match &self.vectors {
-            Some(vectors) => vectors.get(&text_hash(text)).cloned().ok_or_else(|| {
-                Status::invalid_argument(format!(
-                    "missing embedding for text hash {}",
-                    text_hash(text)
-                ))
-            }),
+            Some(vectors) => match vectors.get(&text_hash(text)) {
+                Some(vector) => Ok(vector.clone()),
+                None => self.fetch_embedding(text),
+            },
             None => Ok(hash_embedding(text, self.dim)),
         }
     }
 
     fn cached_embedding(&self, text: &str) -> Option<Vec<f32>> {
-        self.vectors.as_ref()?.get(&text_hash(text)).cloned()
+        let vectors = self.vectors.as_ref()?;
+        match vectors.get(&text_hash(text)) {
+            Some(vector) => Some(vector.clone()),
+            None if self.command.is_some() => self.fetch_embedding(text).ok(),
+            None => None,
+        }
+    }
+
+    fn fetch_embedding(&self, text: &str) -> ZResult<Vec<f32>> {
+        let key = text_hash(text);
+        let missing = || {
+            Status::invalid_argument(format!(
+                "missing embedding for text hash {}",
+                text_hash(text)
+            ))
+        };
+        {
+            let fetched = self
+                .fetched
+                .lock()
+                .map_err(|_| Status::internal("embedding cache lock poisoned"))?;
+            if let Some(vector) = fetched.get(&key) {
+                return Ok(vector.clone());
+            }
+        }
+        let command = self.command.as_deref().ok_or_else(missing)?;
+        let response = run_json_command(command, &json!({ "texts": [text], "dim": self.dim }))?;
+        let vector = response
+            .get("vectors")
+            .and_then(Value::as_array)
+            .and_then(|vectors| vectors.first())
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_f64)
+                    .map(|value| value as f32)
+                    .collect::<Vec<_>>()
+            })
+            .ok_or_else(|| Status::internal("embedding command returned no vectors"))?;
+        if vector.len() != self.dim {
+            return Err(Status::invalid_argument(format!(
+                "embedding command returned dimension {}, expected {}",
+                vector.len(),
+                self.dim
+            )));
+        }
+        if let Some(path) = &self.cache_path {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(Status::from)?;
+            }
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(Status::from)?;
+            writeln!(file, "{}", json!({ "text_hash": &key, "vector": &vector }))
+                .map_err(Status::from)?;
+        }
+        self.fetched
+            .lock()
+            .map_err(|_| Status::internal("embedding cache lock poisoned"))?
+            .insert(key, vector.clone());
+        Ok(vector)
     }
 }
 
@@ -406,6 +523,7 @@ pub struct LatencyMetrics {
 
 mod adapters;
 mod artifacts;
+pub mod pipeline;
 mod runner;
 mod util;
 

@@ -317,10 +317,11 @@ impl Collection {
         self.add_column_with_expression(field, None, options)
     }
 
-    /// Add a new numeric scalar field, optionally populated by an arithmetic expression.
+    /// Add a new scalar field, optionally populated by an arithmetic expression.
     ///
     /// `expression` is supported for numeric scalar fields and is evaluated
-    /// across all existing persisted segments.
+    /// across all existing persisted segments; without one, any nullable scalar
+    /// field may be added and backfills as NULL.
     pub fn add_column_with_expression(
         &self,
         field: FieldSchema,
@@ -330,13 +331,15 @@ impl Collection {
         self.check_not_readonly()?;
         let _guard = self.write_lock.lock();
 
-        if !field.data_type.is_scalar() || !is_basic_numeric(field.data_type) {
+        let expr_trimmed = expression.map(str::trim).unwrap_or("");
+        if !field.data_type.is_scalar()
+            || (!expr_trimmed.is_empty() && !is_basic_numeric(field.data_type))
+        {
             return Err(Status::invalid_argument(
                 "add_column expression is only supported for basic numeric scalar fields",
             ));
         }
 
-        let expr_trimmed = expression.map(str::trim).unwrap_or("");
         if expr_trimmed.is_empty() && !field.nullable {
             return Err(Status::invalid_argument(
                 "add_column with empty expression is not supported for non-nullable columns",

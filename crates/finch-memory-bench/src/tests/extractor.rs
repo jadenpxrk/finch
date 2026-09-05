@@ -632,14 +632,14 @@ fn extractor_normalizes_unsupported_rule_to_on_change() {
         eval_questions: Vec::new(),
         metadata: json!({}),
     };
-    let embeddings = EmbeddingLookup {
-        dim: 3,
-        vectors: Some(BTreeMap::from([
+    let embeddings = EmbeddingLookup::fixed(
+        3,
+        BTreeMap::from([
             (text_hash(&case.events[0].text), vec![0.0, 0.0, 1.0]),
             (text_hash("La propietaria es Ana."), vec![1.0, 0.0, 0.0]),
             (text_hash("La responsable es Bea."), vec![0.0, 1.0, 0.0]),
-        ])),
-    };
+        ]),
+    );
     let ingest = ingest_case(&store, &case, &embeddings).unwrap();
 
     let rows = apply_prepared_extractor_with_embeddings(
@@ -660,6 +660,7 @@ fn extractor_normalizes_unsupported_rule_to_on_change() {
             }),
             cache_hit: false,
             latency_ms: 0,
+            prompt_version: EXTRACTOR_PROMPT_VERSION,
             cache_key: "invalid_rule".to_string(),
             request_hash: 1,
         },
@@ -809,6 +810,7 @@ fn extractor_deletion_binds_persisted_slot_and_tombstones_repeated_claim() {
             }),
             cache_hit: false,
             latency_ms: 0,
+            prompt_version: EXTRACTOR_PROMPT_VERSION,
             cache_key: "persisted_deletion".to_string(),
             request_hash: 7,
         },
@@ -916,6 +918,7 @@ fn extractor_structured_deletion_binds_a_same_batch_grounded_slot() {
             }),
             cache_hit: false,
             latency_ms: 0,
+            prompt_version: EXTRACTOR_PROMPT_VERSION,
             cache_key: "same_batch_deletion".to_string(),
             request_hash: 8,
         },
@@ -1031,6 +1034,7 @@ fn extractor_persists_explicit_multilingual_slot_aliases() {
             }),
             cache_hit: false,
             latency_ms: 0,
+            prompt_version: EXTRACTOR_PROMPT_VERSION,
             cache_key: "slot_alias_first".to_string(),
             request_hash: 1,
         },
@@ -1075,6 +1079,7 @@ fn extractor_persists_explicit_multilingual_slot_aliases() {
             }),
             cache_hit: false,
             latency_ms: 0,
+            prompt_version: EXTRACTOR_PROMPT_VERSION,
             cache_key: "slot_alias_second".to_string(),
             request_hash: 2,
         },
@@ -1847,10 +1852,7 @@ fn state_selector_candidates_keep_same_subject_lifecycle_slots() {
             "slot_bureau_contacto".to_string(),
             slot("bureau", &["tombstone"]),
         ),
-        (
-            "slot_sin_relación".to_string(),
-            slot("otro", &["current"]),
-        ),
+        ("slot_sin_relación".to_string(), slot("otro", &["current"])),
     ]);
 
     retain_state_selector_candidate_neighborhood(&mut slots, &["slot_atelier_horaire".to_string()]);
@@ -2022,6 +2024,7 @@ fn seed_dependency_rule(
             }),
             cache_hit: false,
             latency_ms: 0,
+            prompt_version: EXTRACTOR_PROMPT_VERSION,
             cache_key: "lifecycle_repair_seed".to_string(),
             request_hash: 11,
         },
@@ -3740,6 +3743,7 @@ fn seed_on_change_trigger(
             }),
             cache_hit: false,
             latency_ms: 0,
+            prompt_version: EXTRACTOR_PROMPT_VERSION,
             cache_key: format!("seed_{event_id}"),
             request_hash: 21,
         },
@@ -3805,6 +3809,7 @@ fn lifecycle_repair_keeps_a_trigger_repairable_after_an_earlier_transition() {
             }),
             cache_hit: false,
             latency_ms: 0,
+            prompt_version: EXTRACTOR_PROMPT_VERSION,
             cache_key: "lifecycle_repair_first_transition".to_string(),
             request_hash: 31,
         },
@@ -4896,4 +4901,112 @@ fn correction_target_resolver_recovers_a_drifted_multilingual_destructive_correc
     }));
     assert_eq!(unresolved.current_claims.len(), 1);
     assert_eq!(unresolved.current_claims[0].status, MemoryStatus::Active);
+}
+
+#[test]
+fn extraction_request_carries_the_ontology_only_when_one_is_installed() {
+    let case = correction_target_case(vec![BenchEvent {
+        event_id: "evento".to_string(),
+        session_id: "sesión".to_string(),
+        actor: "user".to_string(),
+        text: "El precio de Acme subió.".to_string(),
+        event_time_ms: Some(20),
+        metadata: json!({}),
+    }]);
+    let slots = vec![correction_target_slot("slot_precio", "Acme", "price")];
+
+    let untyped = extractor_request_with_catalog(&case, &slots);
+    assert!(untyped.get("ontology").is_none());
+    assert_eq!(extractor_prompt_version(&untyped), EXTRACTOR_PROMPT_VERSION);
+
+    let ontology = serde_json::to_value(finch_memory::Ontology::core()).unwrap();
+    let mut typed = extractor_request_with_catalog(&case, &slots);
+    attach_ontology(&mut typed, Some(&ontology));
+    assert_eq!(
+        extractor_prompt_version(&typed),
+        EXTRACTOR_ONTOLOGY_PROMPT_VERSION
+    );
+    assert_eq!(typed["ontology"], ontology);
+    let mut stripped = typed.clone();
+    stripped.as_object_mut().unwrap().remove("ontology");
+    assert_eq!(stripped, untyped, "the ontology is the only added field");
+}
+
+#[test]
+fn an_off_schema_open_predicate_reaches_the_store_as_the_predicate() {
+    let _guard = BENCH_TEST_MUTEX.lock().unwrap();
+    let root = temp_dir("extractor_open_predicate");
+    let store = MemoryStore::create(&root.join("store"), 3, CollectionOptions::default()).unwrap();
+    let case = BenchCase {
+        benchmark: BenchmarkKind::Memora.as_str().to_string(),
+        case_id: "open-predicate-case".to_string(),
+        memory_stream_id: "open-predicate-stream".to_string(),
+        checkpoint_sequence: 0,
+        task_type: String::new(),
+        question: "¿Qué sabemos de Ada?".to_string(),
+        answer: None,
+        question_time_ms: Some(20),
+        events: vec![BenchEvent {
+            event_id: "evento".to_string(),
+            session_id: "sesión".to_string(),
+            actor: "user".to_string(),
+            text: "Ada tiene alergia a los frutos secos.".to_string(),
+            event_time_ms: Some(10),
+            metadata: json!({}),
+        }],
+        gold_event_ids: Vec::new(),
+        required_exact_tokens: Vec::new(),
+        positive_evidence_terms: Vec::new(),
+        negative_evidence_terms: Vec::new(),
+        eval_questions: Vec::new(),
+        metadata: json!({}),
+    };
+    let scope = scope_for_case(&case);
+    store
+        .install_ontology(&scope, &finch_memory::Ontology::core())
+        .unwrap();
+    let embeddings = EmbeddingLookup::fixed(
+        3,
+        BTreeMap::from([
+            (text_hash(&case.events[0].text), vec![0.0, 0.0, 1.0]),
+            (text_hash("Ada tiene alergia."), vec![1.0, 0.0, 0.0]),
+        ]),
+    );
+    let ingest = ingest_case(&store, &case, &embeddings).unwrap();
+
+    apply_prepared_extractor_with_embeddings(
+        &store,
+        &case,
+        &ingest,
+        Some(&embeddings),
+        PreparedExtractor {
+            response: json!({
+                "claims": [
+                    {"id":"allergy","text":"Ada tiene alergia.","subject":"Ada","entity_type":"person","predicate":null,"open_predicate":"allergy","object_value":"frutos secos","claim_kind":"fact","polarity":"affirmative","source_event_ids":["evento"],"valid_from_ms":10,"confidence":1.0}
+                ],
+                "rules": [],
+                "corrections": [],
+                "entities": [],
+                "slot_aliases": []
+            }),
+            cache_hit: false,
+            latency_ms: 0,
+            prompt_version: EXTRACTOR_ONTOLOGY_PROMPT_VERSION,
+            cache_key: "open_predicate".to_string(),
+            request_hash: 1,
+        },
+    )
+    .unwrap();
+
+    let claims = store.scan_current_claims(&scope, 10, Some(20)).unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].predicate.as_deref(), Some("allergy"));
+    assert!(
+        claims[0]
+            .policy_tags
+            .iter()
+            .any(|tag| tag == finch_memory::ONTOLOGY_OPEN_POLICY_TAG),
+        "the off-schema predicate was not tagged open: {:?}",
+        claims[0].policy_tags
+    );
 }

@@ -1177,6 +1177,7 @@ pub(super) fn claim_from_state_record(record: StateRecord) -> ClaimRecord {
         predicate: record.predicate,
         object_value: record.object_value,
         subject_entity_id: record.subject_entity_id,
+        subject_entity_type: None,
         slot_id: record.slot_id,
         slot_facet: record.slot_facet,
         claim_kind: record.claim_kind,

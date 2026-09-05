@@ -137,8 +137,10 @@ fn make_claim(
 }
 
 mod claims;
+mod entities;
 mod graph;
 mod lifecycle;
+mod ontology;
 mod retrieval;
 mod rule_projection;
 mod rules;

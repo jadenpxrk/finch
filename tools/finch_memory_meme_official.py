@@ -179,11 +179,17 @@ def export_outputs(args: argparse.Namespace) -> None:
         budget = budgets[0]
 
     answer_models = answer_model_counts(answers.values())
-    validate_default_answer_models(answer_models)
+    # Non-headline exports may carry an internal-LLM-swap answer model; the manifest marks them.
+    if not args.diagnostic_non_headline:
+        validate_default_answer_models(answer_models)
     answer_protocols = answer_protocol_counts(answers.values())
     validate_default_answer_protocols(answer_protocols)
     agent_model = args.agent_model or infer_agent_model(answer_models)
-    if args.agent_model is not None and not args.agent_model.startswith(DEFAULT_MEME_ANSWER_MODEL):
+    if (
+        args.agent_model is not None
+        and not args.diagnostic_non_headline
+        and not args.agent_model.startswith(DEFAULT_MEME_ANSWER_MODEL)
+    ):
         raise SystemExit(
             f"official MEME headline exports must use answer model "
             f"{DEFAULT_MEME_ANSWER_MODEL}; got --agent-model {args.agent_model!r}"
@@ -646,6 +652,12 @@ def summarize_judge_outputs(judge_dir: Path, out_path: Path | None) -> None:
             if row.get("u_pass"):
                 task_counts[task]["pass"] += 1
                 total["pass"] += 1
+                # Paper protocol (trivial-pass filtering): Cas/Abs/Del credit requires the
+                # before-change answer to have passed too. The released judge counts trivial
+                # passes; the paper's Table 2 does not.
+                if row.get("pass_type") != "trivial":
+                    task_counts[task]["paper_pass"] += 1
+                    total["paper_pass"] += 1
             if row.get("pass_type"):
                 pass_types[task][row["pass_type"]] += 1
     summary = {
@@ -653,6 +665,16 @@ def summarize_judge_outputs(judge_dir: Path, out_path: Path | None) -> None:
         "judge_dir": str(judge_dir),
         "episodes": len(files),
         "overall": ratio_summary(total["pass"], total["total"]),
+        "paper_comparable": {
+            "note": "trivial passes excluded on Cas/Abs/Del (MEME paper trivial-pass filtering)",
+            "overall": ratio_summary(total["paper_pass"], total["total"]),
+            "trivial_passes_excluded": total["pass"] - total["paper_pass"],
+            "by_task": {
+                task: ratio_summary(counts["paper_pass"], counts["total"])
+                for task, counts in sorted(task_counts.items())
+                if counts["pass"] != counts["paper_pass"]
+            },
+        },
         "by_task": {
             task: {
                 **ratio_summary(counts["pass"], counts["total"]),
@@ -685,6 +707,13 @@ def print_summary(summary: dict[str, Any]) -> None:
         f"Official MEME overall: {overall['pass']}/{overall['total']} "
         f"= {format_accuracy(overall['accuracy'])}"
     )
+    paper = summary.get("paper_comparable")
+    if paper:
+        po = paper["overall"]
+        print(
+            f"Paper-comparable (trivial passes excluded, -{paper['trivial_passes_excluded']}): "
+            f"{po['pass']}/{po['total']} = {format_accuracy(po['accuracy'])}"
+        )
     for task in ["Cas", "Abs", "Del", "Agg", "Tr", "ER"]:
         if task not in summary["by_task"]:
             continue

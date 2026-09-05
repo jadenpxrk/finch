@@ -6,6 +6,8 @@ No model calls.
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import sys
 import unittest
@@ -293,6 +295,221 @@ class CorrectionTargetResolverPrompt(unittest.TestCase):
         self.assertIn("never use another candidate's slot", system)
         self.assertIn("rewrite the correction", system)
         self.assertIn("Return null", system)
+
+
+def sample_ontology() -> dict:
+    """Invented schema. No benchmark predicates."""
+    return {
+        "entity_types": [
+            {
+                "name": "vendor",
+                "predicates": [
+                    {"name": "price", "value_type": "money", "aliases": ["cost", "rate"]},
+                    {"name": "contact", "value_type": "scalar", "aliases": []},
+                ],
+            },
+            {
+                "name": "person",
+                "predicates": [{"name": "team", "value_type": "scalar", "aliases": []}],
+            },
+        ],
+        "structural_rules": [],
+        "promote_open_after": 3,
+    }
+
+
+def ontology_extraction_request() -> dict:
+    return {
+        "phase": "extract_records",
+        "events": [
+            {
+                "event_id": "evt_1",
+                "session_id": "ses_1",
+                "actor": "user",
+                "text": "Nordwind hat den Preis erhöht.",
+                "event_time_ms": 10,
+            }
+        ],
+        "known_slots": [{"subject": "Nordwind", "predicate": "price"}],
+        "ontology": sample_ontology(),
+    }
+
+
+class ExtractorSchemaContract(unittest.TestCase):
+    def test_schema_without_an_ontology_is_byte_identical_to_the_stored_baseline(self):
+        baseline = json.loads(
+            (Path(__file__).resolve().parent / "extractor_schema_baseline.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            command.schema_for("extractor", {"phase": "extract_records", "events": []}),
+            baseline,
+        )
+
+    def test_ontology_schema_constrains_claims_and_rules(self):
+        schema = command.schema_for("extractor", ontology_extraction_request())
+        claim = schema["properties"]["claims"]["items"]["properties"]
+        rule = schema["properties"]["rules"]["items"]["properties"]
+        self.assertNotIn("other", claim["claim_kind"]["enum"])
+        self.assertEqual(claim["entity_type"]["enum"], ["person", "vendor", None])
+        self.assertEqual(
+            claim["predicate"]["enum"], ["contact", "cost", "price", "rate", "team", None]
+        )
+        self.assertEqual(claim["open_predicate"]["type"], ["string", "null"])
+        self.assertIn("entity_type", schema["properties"]["claims"]["items"]["required"])
+        self.assertIn("open_predicate", schema["properties"]["claims"]["items"]["required"])
+        self.assertEqual(
+            rule["trigger_predicate"]["enum"], ["contact", "cost", "price", "rate", "team"]
+        )
+        self.assertEqual(rule["target_predicate"]["enum"], rule["trigger_predicate"]["enum"])
+        self.assertEqual(rule["target_match"]["enum"], ["exact_slot"])
+        self.assertEqual(rule["activation"]["enum"], ["on_change"])
+
+    def test_ontology_prompts_carry_the_schema_table_and_its_rules(self):
+        request = ontology_extraction_request()
+        system = command.system_prompt("extractor", request)
+        user = command.user_prompt("extractor", request)
+        self.assertIn("open_predicate", system)
+        self.assertIn("- vendor: contact:scalar; price:money (= cost, rate)", user)
+        self.assertIn("Use only the entity types and predicates", user)
+
+
+class OntologyPostValidation(unittest.TestCase):
+    def response(self) -> dict:
+        return {
+            "claims": [
+                {"id": "c1", "entity_type": "vendor", "predicate": "cost"},
+                {"id": "c2", "entity_type": "vendor", "predicate": "team"},
+            ],
+            "rules": [
+                {
+                    "id": "r_catalog",
+                    "trigger_claim_id": None,
+                    "trigger_subject": "Nordwind",
+                    "trigger_predicate": "price",
+                },
+                {
+                    "id": "r_claim",
+                    "trigger_claim_id": "c1",
+                    "trigger_subject": "Nordwind",
+                    "trigger_predicate": "price",
+                },
+                {
+                    "id": "r_unbound",
+                    "trigger_claim_id": "c_missing",
+                    "trigger_subject": "Südwind",
+                    "trigger_predicate": "contact",
+                },
+            ],
+        }
+
+    def test_aliases_map_and_out_of_type_claims_and_unbound_rules_drop(self):
+        parsed = self.response()
+        command.apply_ontology_post_validation(ontology_extraction_request(), parsed)
+        self.assertEqual([claim["id"] for claim in parsed["claims"]], ["c1"])
+        self.assertEqual(parsed["claims"][0]["predicate"], "price")
+        self.assertEqual(parsed["_dropped_claims"], 1)
+        self.assertEqual([rule["id"] for rule in parsed["rules"]], ["r_catalog", "r_claim"])
+        self.assertEqual(parsed["_dropped_rules"], 1)
+        self.assertEqual(parsed["_dropped_rule_records"][0]["id"], "r_unbound")
+
+    def test_an_aliased_rule_endpoint_is_canonicalized_not_dropped(self):
+        parsed = {
+            "claims": [],
+            "rules": [
+                {
+                    "id": "r_alias",
+                    "trigger_claim_id": None,
+                    "trigger_subject": "Nordwind",
+                    "trigger_predicate": "cost",
+                    "target_subject": "Nordwind",
+                    "target_predicate": "rate",
+                }
+            ],
+        }
+        command.apply_ontology_post_validation(ontology_extraction_request(), parsed)
+        self.assertEqual([rule["id"] for rule in parsed["rules"]], ["r_alias"])
+        self.assertEqual(parsed["rules"][0]["trigger_predicate"], "price")
+        self.assertEqual(parsed["rules"][0]["target_predicate"], "price")
+        self.assertNotIn("_dropped_rules", parsed)
+
+    def test_a_repair_phase_response_is_left_alone(self):
+        parsed = self.response()
+        untouched = json.loads(json.dumps(parsed))
+        request = ontology_extraction_request()
+        request["phase"] = "repair_dependency_rules"
+        command.apply_ontology_post_validation(request, parsed)
+        self.assertEqual(parsed, untouched)
+
+    def test_a_request_without_an_ontology_is_left_alone(self):
+        parsed = self.response()
+        untouched = json.loads(json.dumps(parsed))
+        command.apply_ontology_post_validation({"phase": "extract_records"}, parsed)
+        self.assertEqual(parsed, untouched)
+
+
+class TriagePurpose(unittest.TestCase):
+    def run_main(self, argv: list[str], request: dict):
+        captured: dict = {}
+
+        def fake_structured_response(key, model, purpose, schema, system, user, *args, **kwargs):
+            captured.update(
+                model=model, purpose=purpose, schema=schema, system=system, user=user, kwargs=kwargs
+            )
+            return {"state_bearing": True, "reason": "states a durable role"}, {"model": model}
+
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(
+            command, "structured_response", fake_structured_response
+        ), mock.patch.object(sys, "stdin", io.StringIO(json.dumps(request))), mock.patch.dict(
+            os.environ, {"OPENAI_API_KEY": "test-key"}
+        ), mock.patch(
+            "sys.stdout", new_callable=io.StringIO
+        ) as stdout:
+            code = command.main()
+        return code, stdout.getvalue(), captured
+
+    def test_triage_returns_a_state_bearing_decision(self):
+        code, output, captured = self.run_main(
+            ["cmd", "triage", "--model", "gpt-4.1-mini"],
+            {"text": "Rina leitet jetzt das Lagerteam.", "source": "chat"},
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(output)["state_bearing"])
+        self.assertEqual(captured["schema"], command.triage_schema())
+        self.assertIn("durable fact", captured["system"])
+        self.assertIn("Rina leitet jetzt das Lagerteam.", captured["user"])
+        self.assertEqual(captured["kwargs"]["effort"], "low")
+
+    def test_triage_rejects_a_model_outside_the_allowlist(self):
+        code, _, captured = self.run_main(
+            ["cmd", "triage", "--model", "gpt-4o"], {"text": "hi", "source": None}
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(captured, {})
+
+
+class ReasoningEffort(unittest.TestCase):
+    def test_default_effort_is_medium(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                command.reasoning_options("gpt-5.6-luna")["reasoning"]["effort"], "medium"
+            )
+
+    def test_environment_overrides_the_default_effort(self):
+        with mock.patch.dict(os.environ, {"FINCH_MEMORY_OPENAI_REASONING_EFFORT": "high"}):
+            self.assertEqual(
+                command.reasoning_options("gpt-5.6-luna")["reasoning"]["effort"], "high"
+            )
+
+    def test_an_explicit_effort_ignores_the_environment(self):
+        with mock.patch.dict(os.environ, {"FINCH_MEMORY_OPENAI_REASONING_EFFORT": "high"}):
+            self.assertEqual(
+                command.reasoning_options("gpt-5.6-luna", "low")["reasoning"]["effort"], "low"
+            )
+
+    def test_non_reasoning_models_carry_no_reasoning_options(self):
+        self.assertEqual(command.reasoning_options("gpt-4.1-mini"), {})
 
 
 if __name__ == "__main__":

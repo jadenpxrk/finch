@@ -1,8 +1,8 @@
 use crate::types::{
     ActorKind, ArtifactRecord, ClaimKind, ClaimPolarity, ClaimRecord, CorrectionAuthority,
-    CorrectionOperation, CorrectionRecord, EdgeRecord, EntityRecord, EpisodeRecord, MemoryId,
-    MemoryScope, MemoryStatus, ProfileRecord, ProvenanceRef, SourceKind, SourceType, SpanRecord,
-    TemporalFields, Visibility,
+    CorrectionOperation, CorrectionRecord, EdgeRecord, EntityOrigin, EntityRecord, EpisodeRecord,
+    MemoryId, MemoryScope, MemoryStatus, ProfileRecord, ProvenanceRef, SourceKind, SourceType,
+    SpanRecord, TemporalFields, Visibility,
 };
 use serde::{Deserialize, Serialize};
 
@@ -347,6 +347,7 @@ pub fn create_manual_claim(input: ManualClaimInput) -> ClaimRecord {
         predicate: input.predicate,
         object_value: input.object_value,
         subject_entity_id: None,
+        subject_entity_type: None,
         slot_id: None,
         slot_facet: None,
         claim_kind: input.claim_kind,
@@ -428,6 +429,11 @@ pub fn create_entity(input: EntityInput) -> EntityRecord {
         merge_parent_ids: input.merge_parent_ids,
         split_from_id: input.split_from_id,
         confidence: input.confidence,
+        origin: EntityOrigin::Extracted,
+        confirmed: true,
+        external_source: None,
+        external_id: None,
+        merged_into_id: None,
     }
 }
 

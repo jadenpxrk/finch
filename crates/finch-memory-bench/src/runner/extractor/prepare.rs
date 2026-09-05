@@ -6,6 +6,7 @@ pub(crate) struct PreparedExtractor {
     pub(crate) latency_ms: u128,
     pub(crate) cache_key: String,
     pub(crate) request_hash: u64,
+    pub(crate) prompt_version: &'static str,
 }
 
 pub(crate) fn prepare_extractor(
@@ -22,19 +23,28 @@ pub(crate) fn prepare_extractor(
         .ok_or_else(|| Status::invalid_argument("extractor cache directory is not configured"))?;
     fs::create_dir_all(cache_dir).map_err(Status::from)?;
     let catalog_at_ms = extractor_catalog_at_ms(case);
-    let known_slots =
-        store.canonical_slot_binding_contexts(&scope_for_case(case), usize::MAX, catalog_at_ms)?;
-    let request = extractor_request_with_catalog(case, &known_slots);
+    let scope = scope_for_case(case);
+    let known_slots = store.canonical_slot_binding_contexts(&scope, usize::MAX, catalog_at_ms)?;
+    let ontology = store
+        .ontology(&scope)?
+        .map(|ontology| {
+            serde_json::to_value(ontology)
+                .map_err(|err| Status::internal(format!("ontology is not serializable: {err}")))
+        })
+        .transpose()?;
+    let mut request = extractor_request_with_catalog(case, &known_slots);
+    attach_ontology(&mut request, ontology.as_ref());
+    let prompt_version = extractor_prompt_version(&request);
     let request_hash = value_hash(&request);
     let cache_key = format!(
         "{}_{}_events_{:016x}",
-        EXTRACTOR_PROMPT_VERSION, case.benchmark, request_hash
+        prompt_version, case.benchmark, request_hash
     );
     let (mut response, mut cache_hit, mut latency_ms) = read_or_run_cached_command(
         cache_dir,
         &cache_key,
         "extractor",
-        EXTRACTOR_PROMPT_VERSION,
+        prompt_version,
         &request,
         Some(command),
         "extractor cache miss; pass --extractor-command to fill cache",
@@ -118,6 +128,7 @@ pub(crate) fn prepare_extractor(
         latency_ms,
         cache_key,
         request_hash,
+        prompt_version,
     }))
 }
 

@@ -2,9 +2,9 @@ use crate::{
     add_correction, build_answer_ready_state_context, build_context, build_query_state_context,
     evaluate_retrieval_baseline, evaluate_span_hits_with_admission, lexical_terms, AnswerEmission,
     AnswerSupportContract, ArtifactRecord, BiTemporalQuery, ChunkOptions, ClaimRecord,
-    ContextOptions, CorrectionInput, EdgeInput, EntityInput, EpisodeInput, ManualClaimInput,
-    MemoryId, MemoryScope, MemoryStore, ProfileInput, SlotAliasInput, SpanSearchHit,
-    StateMutationBatch, StateReadSelection,
+    ContextOptions, CorrectionInput, DirectoryEntityInput, EdgeInput, EntityInput, EntityTypeDef,
+    EpisodeInput, ManualClaimInput, MemoryId, MemoryScope, MemoryStore, Ontology, ProfileInput,
+    SlotAliasInput, SpanSearchHit, StateMutationBatch, StateReadSelection, StructuralRuleDef,
 };
 use finch_types::{Status, ZResult};
 use std::collections::HashSet;
@@ -243,6 +243,95 @@ impl MemoryStore {
         let input = serde_json::from_str::<EntityInput>(input_json).map_err(json_status)?;
         let entity = self.add_entity(input, embedding.as_deref())?;
         serde_json::to_string(&entity).map_err(json_status)
+    }
+
+    pub fn seed_entities_json(&self, scope_json: &str, inputs_json: &str) -> ZResult<String> {
+        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
+        let inputs =
+            serde_json::from_str::<Vec<DirectoryEntityInput>>(inputs_json).map_err(json_status)?;
+        let report = self.seed_entities(&scope, inputs)?;
+        serde_json::to_string(&report).map_err(json_status)
+    }
+
+    pub fn resolve_entity_surface_json(
+        &self,
+        scope_json: &str,
+        surface: &str,
+        entity_type: Option<&str>,
+        evidence_json: &str,
+        at_ms: Option<i64>,
+    ) -> ZResult<String> {
+        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
+        let evidence = serde_json::from_str::<Vec<MemoryId>>(evidence_json).map_err(json_status)?;
+        let resolution =
+            self.resolve_entity_surface(&scope, surface, entity_type, &evidence, at_ms)?;
+        serde_json::to_string(&resolution).map_err(json_status)
+    }
+
+    pub fn scan_candidates_json(&self, scope_json: &str, limit: usize) -> ZResult<String> {
+        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
+        let candidates = self.scan_candidates(&scope, limit)?;
+        serde_json::to_string(&candidates).map_err(json_status)
+    }
+
+    pub fn confirm_entity_json(&self, scope_json: &str, id: &str) -> ZResult<String> {
+        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
+        let entity = self.confirm_entity(&scope, &id.to_string())?;
+        serde_json::to_string(&entity).map_err(json_status)
+    }
+
+    pub fn merge_entities_json(
+        &self,
+        scope_json: &str,
+        from: &str,
+        into: &str,
+        at_ms: i64,
+    ) -> ZResult<String> {
+        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
+        let report = self.merge_entities(&scope, &from.to_string(), &into.to_string(), at_ms)?;
+        serde_json::to_string(&report).map_err(json_status)
+    }
+
+    pub fn install_ontology_json(&self, scope_json: &str, ontology_json: &str) -> ZResult<String> {
+        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
+        let ontology = serde_json::from_str::<Ontology>(ontology_json).map_err(json_status)?;
+        self.install_ontology(&scope, &ontology)?;
+        serde_json::to_string(&ontology).map_err(json_status)
+    }
+
+    pub fn ontology_json(&self, scope_json: &str) -> ZResult<String> {
+        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
+        serde_json::to_string(&self.ontology(&scope)?).map_err(json_status)
+    }
+
+    pub fn extend_ontology_json(
+        &self,
+        scope_json: &str,
+        entity_types_json: &str,
+        rules_json: &str,
+    ) -> ZResult<String> {
+        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
+        let entity_types =
+            serde_json::from_str::<Vec<EntityTypeDef>>(entity_types_json).map_err(json_status)?;
+        let rules =
+            serde_json::from_str::<Vec<StructuralRuleDef>>(rules_json).map_err(json_status)?;
+        let ontology = self.extend_ontology(&scope, entity_types, rules)?;
+        serde_json::to_string(&ontology).map_err(json_status)
+    }
+
+    pub fn resolve_predicate_json(
+        &self,
+        scope_json: &str,
+        entity_type: &str,
+        surface: &str,
+    ) -> ZResult<String> {
+        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
+        let resolved = self.resolve_predicate(&scope, entity_type, surface)?;
+        serde_json::to_string(&resolved).map_err(json_status)
+    }
+
+    pub fn core_ontology_json() -> ZResult<String> {
+        serde_json::to_string(&Ontology::core()).map_err(json_status)
     }
 
     pub fn add_edge_json(&self, input_json: &str) -> ZResult<String> {

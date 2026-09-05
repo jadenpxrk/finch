@@ -778,6 +778,11 @@ fn on_change_unsupported_rule_finds_prior_value_through_later_entity_alias() {
                 merge_parent_ids: Vec::new(),
                 split_from_id: None,
                 confidence: Some(1.0),
+                origin: EntityOrigin::Extracted,
+                confirmed: true,
+                external_source: None,
+                external_id: None,
+                merged_into_id: None,
             },
             None,
         )

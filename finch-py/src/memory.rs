@@ -162,6 +162,88 @@ impl PyMemoryStore {
             .map_err(to_py_err)
     }
 
+    fn seed_entities_json(&self, scope_json: &str, inputs_json: &str) -> PyResult<String> {
+        self.inner
+            .seed_entities_json(scope_json, inputs_json)
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (scope_json, surface, entity_type=None, evidence_json="[]", at_ms=None))]
+    fn resolve_entity_surface_json(
+        &self,
+        scope_json: &str,
+        surface: &str,
+        entity_type: Option<&str>,
+        evidence_json: &str,
+        at_ms: Option<i64>,
+    ) -> PyResult<String> {
+        self.inner
+            .resolve_entity_surface_json(scope_json, surface, entity_type, evidence_json, at_ms)
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (scope_json, limit=100))]
+    fn scan_candidates_json(&self, scope_json: &str, limit: usize) -> PyResult<String> {
+        self.inner
+            .scan_candidates_json(scope_json, limit)
+            .map_err(to_py_err)
+    }
+
+    fn confirm_entity_json(&self, scope_json: &str, id: &str) -> PyResult<String> {
+        self.inner
+            .confirm_entity_json(scope_json, id)
+            .map_err(to_py_err)
+    }
+
+    fn merge_entities_json(
+        &self,
+        scope_json: &str,
+        from: &str,
+        into: &str,
+        at_ms: i64,
+    ) -> PyResult<String> {
+        self.inner
+            .merge_entities_json(scope_json, from, into, at_ms)
+            .map_err(to_py_err)
+    }
+
+    fn install_ontology_json(&self, scope_json: &str, ontology_json: &str) -> PyResult<String> {
+        self.inner
+            .install_ontology_json(scope_json, ontology_json)
+            .map_err(to_py_err)
+    }
+
+    fn ontology_json(&self, scope_json: &str) -> PyResult<String> {
+        self.inner.ontology_json(scope_json).map_err(to_py_err)
+    }
+
+    fn extend_ontology_json(
+        &self,
+        scope_json: &str,
+        entity_types_json: &str,
+        rules_json: &str,
+    ) -> PyResult<String> {
+        self.inner
+            .extend_ontology_json(scope_json, entity_types_json, rules_json)
+            .map_err(to_py_err)
+    }
+
+    fn resolve_predicate_json(
+        &self,
+        scope_json: &str,
+        entity_type: &str,
+        surface: &str,
+    ) -> PyResult<String> {
+        self.inner
+            .resolve_predicate_json(scope_json, entity_type, surface)
+            .map_err(to_py_err)
+    }
+
+    #[staticmethod]
+    fn core_ontology_json() -> PyResult<String> {
+        MemoryStore::core_ontology_json().map_err(to_py_err)
+    }
+
     fn add_edge_json(&self, input_json: &str) -> PyResult<String> {
         self.inner.add_edge_json(input_json).map_err(to_py_err)
     }

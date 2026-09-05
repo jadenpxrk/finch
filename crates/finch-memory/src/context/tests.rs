@@ -1,9 +1,9 @@
 use super::*;
 use crate::retrieval::SpanSearchHit;
 use crate::types::{
-    ActorKind, ArtifactKind, ArtifactRecord, ClaimKind, ClaimPolarity, ClaimRecord, MemoryScope,
-    MemoryStatus, ProfileRecord, SlotHistoryRecord, SlotHistoryVersion, SourceType, SpanRecord,
-    StateRecordKind, Visibility,
+    ActorKind, ArtifactKind, ArtifactRecord, ClaimKind, ClaimPolarity, ClaimRecord, EntityOrigin,
+    MemoryScope, MemoryStatus, ProfileRecord, SlotHistoryRecord, SlotHistoryVersion, SourceType,
+    SpanRecord, StateRecordKind, Visibility,
 };
 
 fn hit(id: &str, score: f32, text: &str) -> SpanSearchHit {
@@ -82,6 +82,7 @@ fn claim(
         predicate: Some(predicate.to_string()),
         object_value: object_value.map(str::to_string),
         subject_entity_id: None,
+        subject_entity_type: None,
         slot_id: None,
         slot_facet: None,
         claim_kind: ClaimKind::Fact,
@@ -113,6 +114,11 @@ fn entity(id: &str, canonical_name: &str, aliases: &[&str]) -> EntityRecord {
         merge_parent_ids: Vec::new(),
         split_from_id: None,
         confidence: Some(1.0),
+        origin: EntityOrigin::Extracted,
+        confirmed: true,
+        external_source: None,
+        external_id: None,
+        merged_into_id: None,
     }
 }
 

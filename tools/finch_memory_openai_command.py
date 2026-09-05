@@ -1,4 +1,14 @@
 #!/usr/bin/env python3
+"""Generic OpenAI-backed command for Finch memory-side and scoring-side LLM calls.
+
+Reads one JSON request on stdin and prints one JSON response on stdout.
+
+Environment:
+  OPENAI_API_KEY                        required.
+  FINCH_MEMORY_OPENAI_MODEL             model used when --model is absent.
+  FINCH_MEMORY_OPENAI_REASONING_EFFORT  reasoning effort for gpt-5 models; default "medium".
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -9,6 +19,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from typing import NamedTuple
 
 
 DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"
@@ -18,7 +29,8 @@ def main() -> int:
     load_dotenv()
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "purpose", choices=["reader", "judge", "rerank", "extractor", "state-selector"]
+        "purpose",
+        choices=["reader", "judge", "rerank", "extractor", "state-selector", "triage"],
     )
     parser.add_argument("--model", default=None)
     args = parser.parse_args()
@@ -30,9 +42,9 @@ def main() -> int:
     allowed = (
         ("gpt-4o",)
         if args.purpose == "judge"
-        else ("gpt-4.1-mini", "gpt-4o")
+        else ("gpt-4.1-mini", "gpt-4o", "gpt-5.6-luna")
         if args.purpose == "reader"
-        else ("gpt-4.1-mini",)
+        else ("gpt-4.1-mini", "gpt-5.6-luna")
     )
     if not model.startswith(allowed):
         print(f"model must be one of {allowed} for {args.purpose}", file=sys.stderr)
@@ -51,9 +63,12 @@ def main() -> int:
         schema,
         system_prompt(args.purpose, request),
         user_prompt(args.purpose, request),
+        effort="low" if args.purpose == "triage" else None,
     )
     if parsed is None:
         return 1
+    if args.purpose == "extractor":
+        apply_ontology_post_validation(request, parsed)
     usage = aggregate_usage([raw])
     if usage:
         parsed["_openai_usage"] = usage
@@ -98,9 +113,11 @@ def structured_response(
     system: str,
     user: str,
     schema_name: str | None = None,
+    effort: str | None = None,
 ):
     payload = {
         "model": model,
+        **reasoning_options(model, effort),
         "input": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -144,6 +161,14 @@ def aggregate_usage(raws: list[dict]) -> dict:
     return usage
 
 
+def reasoning_options(model: str, effort: str | None = None) -> dict:
+    if not model.startswith("gpt-5"):
+        return {}
+    effort = effort or os.getenv("FINCH_MEMORY_OPENAI_REASONING_EFFORT", "medium")
+    # Reasoning tokens count against the output cap; too low silently truncates schema arrays.
+    return {"reasoning": {"effort": effort}, "max_output_tokens": 32000}
+
+
 def selected_model(explicit_model: str | None) -> str:
     """Explicit --model, else the generic Finch model. No purpose or request branch."""
     if explicit_model:
@@ -155,7 +180,7 @@ def post_with_retries(http_request):
     for attempt in range(3):
         try:
             with urllib.request.urlopen(
-                http_request, timeout=300, context=ssl_context()
+                http_request, timeout=900, context=ssl_context()
             ) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
@@ -235,6 +260,15 @@ def system_prompt(purpose: str, request: dict | None = None) -> str:
             "Use current for present supported state, timeline for an ordered change history, and set for complete active membership. "
             "Do not select timeline merely because a slot has changed before. "
             "Copy only exact opaque slot_id values from the catalog. "
+            "Return only JSON matching the schema."
+        )
+    if purpose == "triage":
+        return (
+            "Decide whether the supplied text asserts, changes, or removes a durable fact about a "
+            "person, project, vendor, policy, or task. "
+            "Answer yes for such an assertion, including an explicit removal, replacement, or correction of one. "
+            "Answer no for chatter, greetings, acknowledgements, scheduling noise, and questions that assert nothing. "
+            "Judge only the supplied text, across languages and scripts, without world knowledge. "
             "Return only JSON matching the schema."
         )
     if purpose == "extractor":
@@ -380,7 +414,8 @@ def system_prompt(purpose: str, request: dict | None = None) -> str:
             "For explicit deletions, retractions, or stale/unsupported changes, create corrections. "
             "Treat lifecycle extraction as a required coverage pass: an explicit removal, replacement, restoration, or loss of support must not be represented only as a new or negative claim. "
             "Do not infer benchmark answers, tasks, labels, or evaluation criteria. "
-            "Return only JSON matching the schema."
+            + (f"{ONTOLOGY_INSTRUCTIONS} " if request.get("ontology") else "")
+            + "Return only JSON matching the schema."
         )
     return (
         "Judge whether the model answer satisfies the evaluation request. "
@@ -407,6 +442,13 @@ def rendered_events(request: dict) -> list[str]:
 
 
 def user_prompt(purpose: str, request: dict) -> str:
+    if purpose == "triage":
+        return "\n\n".join(
+            [
+                f"Source:\n{request.get('source') or 'unknown'}",
+                f"Text:\n{request.get('text', '')}",
+            ]
+        )
     if purpose == "reader":
         return "\n\n".join(
             [
@@ -620,10 +662,21 @@ def user_prompt(purpose: str, request: dict) -> str:
             if known_slots
             else "Known slots: none"
         )
+        ontology = request.get("ontology")
+        schema_block = (
+            [
+                "Ontology (entity type: predicate:value_type (= aliases)):\n"
+                + ontology_table(ontology),
+                ONTOLOGY_INSTRUCTIONS,
+            ]
+            if ontology
+            else []
+        )
         return "\n\n".join(
             [
                 "Events:\n" + "\n\n---\n\n".join(rendered),
                 known_block,
+                *schema_block,
                 (
                     "Extract atomic facts, preferences, relationships, constraints, events, "
                     "and task states that may be useful later. "
@@ -747,7 +800,9 @@ def schema_for(purpose: str, request: dict | None = None) -> dict:
             return dependency_rule_repair_schema()
         if (request or {}).get("phase") == "verify_dependency_rule_repair":
             return dependency_rule_repair_verifier_schema()
-        return extractor_schema()
+        return extractor_schema(request)
+    if purpose == "triage":
+        return triage_schema()
     return judge_schema()
 
 
@@ -837,7 +892,159 @@ def correction_target_resolver_schema() -> dict:
     }
 
 
-def extractor_schema() -> dict:
+def apply_ontology_post_validation(request: dict, parsed: dict) -> None:
+    """Enforce the installed schema on an ontology-constrained extraction response, in place.
+
+    No-op without an ontology and outside the joint extraction phase, so untyped runs and the
+    repair phases keep the model's response verbatim.
+    """
+    ontology = request.get("ontology")
+    if not ontology or request.get("phase", "extract_records") != "extract_records":
+        return
+    by_type = ontology_index(ontology).predicates_by_type
+    any_surface: dict[str, str] = {}
+    for type_key in sorted(by_type):
+        for surface, canonical in by_type[type_key].items():
+            any_surface.setdefault(surface, canonical)
+
+    kept_claims = []
+    dropped_claims = 0
+    for claim in parsed.get("claims") or []:
+        surface = claim.get("predicate")
+        if surface:
+            type_key = surface_key(claim.get("entity_type") or "")
+            if claim.get("entity_type"):
+                canonical = by_type.get(type_key, {}).get(surface_key(surface))
+                if canonical is None:
+                    dropped_claims += 1
+                    continue
+            else:
+                canonical = any_surface.get(surface_key(surface))
+            if canonical is not None:
+                claim["predicate"] = canonical
+        kept_claims.append(claim)
+    if "claims" in parsed:
+        parsed["claims"] = kept_claims
+    if dropped_claims:
+        parsed["_dropped_claims"] = dropped_claims
+
+    claim_ids = {claim["id"] for claim in kept_claims if claim.get("id")}
+    catalog = {
+        (surface_key(slot.get("subject") or ""), surface_key(slot.get("predicate") or ""))
+        for slot in request.get("known_slots") or []
+    }
+    kept_rules = []
+    dropped_rules = []
+    for rule in parsed.get("rules") or []:
+        trigger_id = rule.get("trigger_claim_id")
+        # The catalog holds canonical predicates; a rule endpoint written with a schema alias has
+        # to be canonicalized before the lookup or it is dropped for naming the same slot.
+        trigger_predicate = canonical_surface(any_surface, rule.get("trigger_predicate"))
+        target_predicate = canonical_surface(any_surface, rule.get("target_predicate"))
+        endpoint = (
+            surface_key(rule.get("trigger_subject") or ""),
+            surface_key(trigger_predicate or ""),
+        )
+        if (trigger_id in claim_ids if trigger_id else False) or endpoint in catalog:
+            if trigger_predicate is not None:
+                rule["trigger_predicate"] = trigger_predicate
+            if target_predicate is not None:
+                rule["target_predicate"] = target_predicate
+            kept_rules.append(rule)
+        else:
+            dropped_rules.append(rule)
+    if "rules" in parsed:
+        parsed["rules"] = kept_rules
+    if dropped_rules:
+        parsed["_dropped_rules"] = len(dropped_rules)
+        parsed["_dropped_rule_records"] = dropped_rules
+
+
+CLAIM_KINDS = [
+    "preference",
+    "fact",
+    "event",
+    "relationship",
+    "constraint",
+    "task_state",
+    "other",
+]
+
+
+class OntologyIndex(NamedTuple):
+    """One walk of the schema: type names, every predicate surface, and the per-type map."""
+
+    entity_types: list[str]
+    predicate_surfaces: list[str]
+    predicates_by_type: dict[str, dict[str, str]]
+
+
+def ontology_index(ontology: dict) -> OntologyIndex:
+    names: set[str] = set()
+    surfaces: set[str] = set()
+    by_type: dict[str, dict[str, str]] = {}
+    for entity_type in ontology.get("entity_types") or []:
+        name = str(entity_type.get("name", ""))
+        if name:
+            names.add(name)
+        # An unnamed type still contributes surfaces, but gets no per-type entry.
+        type_surfaces = by_type.setdefault(surface_key(name), {}) if name else {}
+        for predicate in entity_type.get("predicates") or []:
+            canonical = str(predicate.get("name", ""))
+            if not canonical:
+                continue
+            surfaces.add(canonical)
+            type_surfaces[surface_key(canonical)] = canonical
+            for alias in predicate.get("aliases") or []:
+                if not alias:
+                    continue
+                surfaces.add(str(alias))
+                type_surfaces[surface_key(str(alias))] = canonical
+    return OntologyIndex(sorted(names), sorted(surfaces), by_type)
+
+
+def canonical_surface(any_surface: dict[str, str], value) -> str | None:
+    """The schema's canonical predicate for a surface, or the surface unchanged when off-schema."""
+    if not value:
+        return None
+    return any_surface.get(surface_key(value), value)
+
+
+def surface_key(value: str) -> str:
+    return " ".join(str(value).split()).casefold()
+
+
+def ontology_table(ontology: dict) -> str:
+    lines = []
+    for entity_type in sorted(
+        ontology.get("entity_types") or [], key=lambda entry: str(entry.get("name", ""))
+    ):
+        rendered = []
+        for predicate in sorted(
+            entity_type.get("predicates") or [], key=lambda entry: str(entry.get("name", ""))
+        ):
+            aliases = sorted(str(alias) for alias in predicate.get("aliases") or [] if alias)
+            alias_text = f" (= {', '.join(aliases)})" if aliases else ""
+            rendered.append(
+                f"{predicate.get('name', '')}:{predicate.get('value_type', 'scalar')}{alias_text}"
+            )
+        lines.append(f"- {entity_type.get('name', '')}: " + "; ".join(rendered))
+    return "\n".join(lines)
+
+
+ONTOLOGY_INSTRUCTIONS = (
+    "Use only the entity types and predicates in the supplied schema. "
+    "Set entity_type to the schema type of the claim subject, or null when no type fits. "
+    "Set predicate to a schema predicate or alias; when the fact is real but no schema predicate "
+    "covers it, leave predicate null and put the attribute surface in open_predicate. "
+    "Exactly one of predicate and open_predicate is set on each claim. "
+    "State a rule only when the text itself states the dependency and both endpoints are claims in "
+    "this batch or slots in the known-slot catalog."
+)
+
+
+def extractor_schema(request: dict | None = None) -> dict:
+    ontology = (request or {}).get("ontology")
     claim = {
         "type": "object",
         "additionalProperties": False,
@@ -849,15 +1056,7 @@ def extractor_schema() -> dict:
             "object_value": {"type": ["string", "null"]},
             "claim_kind": {
                 "type": "string",
-                "enum": [
-                    "preference",
-                    "fact",
-                    "event",
-                    "relationship",
-                    "constraint",
-                    "task_state",
-                    "other",
-                ],
+                "enum": CLAIM_KINDS if ontology is None else CLAIM_KINDS[:-1],
             },
             "polarity": {
                 "type": "string",
@@ -893,6 +1092,19 @@ def extractor_schema() -> dict:
             "confidence",
         ],
     }
+    if ontology is not None:
+        entity_types, predicates, _ = ontology_index(ontology)
+        claim["properties"]["entity_type"] = {
+            "type": ["string", "null"],
+            "enum": [*entity_types, None],
+        }
+        claim["properties"]["predicate"] = {
+            "type": ["string", "null"],
+            "enum": [*predicates, None],
+        }
+        # A fact the schema does not cover; the store tags it ontology:open instead of losing it.
+        claim["properties"]["open_predicate"] = {"type": ["string", "null"]}
+        claim["required"] = [*claim["required"], "entity_type", "open_predicate"]
     rule = {
         "type": "object",
         "additionalProperties": False,
@@ -941,6 +1153,11 @@ def extractor_schema() -> dict:
             "confidence",
         ],
     }
+    if ontology is not None:
+        for endpoint in ("trigger_predicate", "target_predicate"):
+            rule["properties"][endpoint] = {"type": "string", "enum": predicates}
+        rule["properties"]["target_match"] = {"type": "string", "enum": ["exact_slot"]}
+        rule["properties"]["activation"] = {"type": "string", "enum": ["on_change"]}
     correction = {
         "type": "object",
         "additionalProperties": False,
@@ -1347,6 +1564,18 @@ def longmemeval_judge_prompt(request: dict) -> str:
         f"Question: {question}\n\nCorrect Answer: {answer}\n\nModel Response: {response}\n\n"
         "Is the model response correct? Answer yes or no only."
     )
+
+
+def triage_schema() -> dict:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "state_bearing": {"type": "boolean"},
+            "reason": {"type": "string"},
+        },
+        "required": ["state_bearing", "reason"],
+    }
 
 
 def judge_schema() -> dict:

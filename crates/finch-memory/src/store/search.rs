@@ -753,7 +753,7 @@ impl MemoryStore {
         ))
     }
 
-    pub(crate) fn claims_by_ids(
+    pub fn claims_by_ids(
         &self,
         scope: &MemoryScope,
         claim_ids: &[MemoryId],

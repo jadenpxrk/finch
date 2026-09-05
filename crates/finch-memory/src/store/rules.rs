@@ -108,7 +108,8 @@ impl MemoryStore {
         Ok(record)
     }
 
-    pub(crate) fn build_rule_record(&self, input: RuleInput) -> ZResult<RuleRecord> {
+    pub(crate) fn build_rule_record(&self, mut input: RuleInput) -> ZResult<RuleRecord> {
+        self.apply_ontology_predicate_to_rule_input(&mut input)?;
         if input.source_span_ids.is_empty() || input.source_episode_ids.is_empty() {
             return Err(Status::invalid_argument(
                 "explicit rule record requires source evidence ids",
@@ -306,6 +307,7 @@ impl MemoryStore {
             rule.target_subject = slot.subject.clone().or(rule.target_subject);
             rule.target_predicate = slot.predicate.clone().or(rule.target_predicate);
         }
+        self.apply_ontology_rule_admission(&mut rule, at_ms)?;
         Ok(rule)
     }
 
@@ -787,6 +789,7 @@ impl MemoryStore {
 
         let mut generated_claims = changed_claims.to_vec();
         let materialization_known_ids = HashSet::new();
+        let ontology = self.ontology(scope)?;
 
         while let Some((trigger, hop, path, parent_trace_ids)) = queue.pop_front() {
             if hop >= max_hops {
@@ -798,6 +801,9 @@ impl MemoryStore {
             let Some(trigger_slot) = claim_slot(&trigger) else {
                 continue;
             };
+            if let Some(ontology) = ontology.as_ref() {
+                self.materialize_structural_rules_for_trigger(scope, ontology, &trigger, at_ms)?;
+            }
             let rules = self
                 .rules_for_trigger_claim(scope, &trigger, usize::MAX, at_ms)?
                 .into_iter()
@@ -1881,6 +1887,7 @@ fn materialize_missing_trigger_state(
         subject_entity_id: current_target
             .and_then(|claim| claim.subject_entity_id.clone())
             .or_else(|| representative.target_subject_entity_id.clone()),
+        subject_entity_type: current_target.and_then(|claim| claim.subject_entity_type.clone()),
         slot_id: Some(target_slot_id.clone()),
         slot_facet: current_target.and_then(|claim| claim.slot_facet.clone()),
         claim_kind: current_target

@@ -82,6 +82,11 @@ pub(super) fn json_vec<T: serde::de::DeserializeOwned>(doc: &Doc, field: &str) -
     serde_json::from_str(&text).map_err(|err| row_error(format!("`{field}` JSON: {err}")))
 }
 
+pub(super) fn json_field<T: serde::de::DeserializeOwned>(doc: &Doc, field: &str) -> ZResult<T> {
+    let text = required_string(doc, field)?;
+    serde_json::from_str(&text).map_err(|err| row_error(format!("`{field}` JSON: {err}")))
+}
+
 pub(super) fn parse_status(value: &str) -> ZResult<MemoryStatus> {
     match value {
         "active" => Ok(MemoryStatus::Active),
@@ -91,6 +96,17 @@ pub(super) fn parse_status(value: &str) -> ZResult<MemoryStatus> {
         "expired" => Ok(MemoryStatus::Expired),
         "redacted" => Ok(MemoryStatus::Redacted),
         other => Err(row_error(format!("unknown status `{other}`"))),
+    }
+}
+
+/// Rows written before the entity registry landed carry no origin; they are extracted by
+/// definition.
+pub(super) fn parse_entity_origin(value: Option<&str>) -> ZResult<EntityOrigin> {
+    match value {
+        None | Some("extracted") => Ok(EntityOrigin::Extracted),
+        Some("directory") => Ok(EntityOrigin::Directory),
+        Some("manual") => Ok(EntityOrigin::Manual),
+        Some(other) => Err(row_error(format!("unknown entity origin `{other}`"))),
     }
 }
 

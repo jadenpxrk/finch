@@ -15,6 +15,7 @@ impl MemoryStore {
         record.source_sequence_no =
             self.source_sequence_no_for_episode_ids(&record.scope, &record.source_episode_ids)?;
         let record_scope = record.scope.clone();
+        self.apply_ontology_predicate_to_claim(&record_scope, &mut record)?;
         let alias_inputs =
             self.admit_bound_claim_slots(&record_scope, std::slice::from_mut(&mut record))?;
         let registry = self.canonical_registry_for_names_at(

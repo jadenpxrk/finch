@@ -1,0 +1,334 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "supports_slot_binding": {
+      "type": "boolean",
+      "enum": [
+        true
+      ]
+    },
+    "supports_identity_extraction": {
+      "type": "boolean",
+      "enum": [
+        true
+      ]
+    },
+    "claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "predicate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "object_value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "claim_kind": {
+            "type": "string",
+            "enum": [
+              "preference",
+              "fact",
+              "event",
+              "relationship",
+              "constraint",
+              "task_state",
+              "other"
+            ]
+          },
+          "polarity": {
+            "type": "string",
+            "enum": [
+              "affirmative",
+              "negative",
+              "uncertain"
+            ]
+          },
+          "derived": {
+            "type": "boolean"
+          },
+          "activation": {
+            "type": "string",
+            "enum": [
+              "active",
+              "conditional"
+            ]
+          },
+          "source_event_ids": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          },
+          "valid_from_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "valid_to_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "confidence": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "subject",
+          "predicate",
+          "object_value",
+          "claim_kind",
+          "polarity",
+          "derived",
+          "activation",
+          "source_event_ids",
+          "valid_from_ms",
+          "valid_to_ms",
+          "confidence"
+        ]
+      }
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger_claim_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger_subject": {
+            "type": "string"
+          },
+          "trigger_predicate": {
+            "type": "string"
+          },
+          "target_claim_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_subject": {
+            "type": "string"
+          },
+          "target_predicate": {
+            "type": "string"
+          },
+          "target_match": {
+            "type": "string",
+            "enum": [
+              "exact_slot",
+              "any_active_slot_for_subject"
+            ]
+          },
+          "activation": {
+            "type": "string",
+            "enum": [
+              "continuous_projection",
+              "on_change"
+            ]
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "derive_value",
+              "mark_unsupported"
+            ]
+          },
+          "value_template": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_event_ids": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          },
+          "valid_from_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "confidence": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "trigger_claim_id",
+          "trigger_subject",
+          "trigger_predicate",
+          "target_claim_id",
+          "target_subject",
+          "target_predicate",
+          "target_match",
+          "activation",
+          "action",
+          "value_template",
+          "value",
+          "source_event_ids",
+          "valid_from_ms",
+          "confidence"
+        ]
+      }
+    },
+    "corrections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operation": {
+            "type": "string",
+            "enum": [
+              "retract",
+              "replace",
+              "tombstone",
+              "restore",
+              "forget",
+              "mark_stale"
+            ]
+          },
+          "target_type": {
+            "type": "string",
+            "enum": [
+              "claim",
+              "span"
+            ]
+          },
+          "target_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "target_selector": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_predicate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "new_value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_event_ids": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          },
+          "effective_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "operation",
+          "target_type",
+          "target_ids",
+          "target_selector",
+          "target_subject",
+          "target_predicate",
+          "new_value",
+          "source_event_ids",
+          "effective_at_ms",
+          "reason"
+        ]
+      }
+    }
+  },
+  "required": [
+    "supports_slot_binding",
+    "supports_identity_extraction",
+    "claims",
+    "rules",
+    "corrections"
+  ]
+}

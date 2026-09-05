@@ -113,6 +113,26 @@ impl MemoryStore {
         )
     }
 
+    /// Runs `work` between a journal begin and commit, rolling the captured before-images back
+    /// when it fails so a crash mid-write is recoverable on reopen.
+    pub(crate) fn journaled<T>(
+        &self,
+        scope: &MemoryScope,
+        work: impl FnOnce() -> ZResult<T>,
+    ) -> ZResult<T> {
+        self.begin_state_mutation_journal(scope)?;
+        match work() {
+            Ok(value) => {
+                self.commit_state_mutation_journal()?;
+                Ok(value)
+            }
+            Err(error) => {
+                self.recover_pending_state_mutation()?;
+                Err(error)
+            }
+        }
+    }
+
     pub(crate) fn commit_state_mutation_journal(&self) -> ZResult<()> {
         remove_journal(&self.path.join(STATE_MUTATION_JOURNAL))
     }
@@ -173,6 +193,7 @@ impl MemoryStore {
             ),
             (SLOTS_COLLECTION, self.slots.as_ref()),
             (SLOT_ALIASES_COLLECTION, self.slot_aliases.as_ref()),
+            (ONTOLOGY_COLLECTION, self.ontologies.as_ref()),
         ]
     }
 }

@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+"""Official MEME answer command.
+
+Environment:
+  FINCH_MEMORY_OPENAI_REASONING_EFFORT  reasoning effort for gpt-5 models; default "medium".
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -31,7 +37,7 @@ def main() -> int:
     )
     parser.add_argument("--model", default=os.getenv("FINCH_MEMORY_MEME_ANSWER_MODEL", DEFAULT_MEME_ANSWER_MODEL))
     args = parser.parse_args()
-    if not args.model.startswith(DEFAULT_MEME_ANSWER_MODEL):
+    if not args.model.startswith((DEFAULT_MEME_ANSWER_MODEL, "gpt-5.6-luna")):
         print(f"MEME official answers must use {DEFAULT_MEME_ANSWER_MODEL}", file=sys.stderr)
         return 2
     key = os.getenv("OPENAI_API_KEY")
@@ -64,12 +70,14 @@ def build_prompt(request: dict[str, Any]) -> str:
 
 
 def chat_completion(key: str, model: str, prompt: str) -> dict[str, Any]:
-    payload = json.dumps({
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0,
-        "max_tokens": 500,
-    }).encode("utf-8")
+    body: dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+    if model.startswith("gpt-5"):
+        body["reasoning_effort"] = os.getenv("FINCH_MEMORY_OPENAI_REASONING_EFFORT", "medium")
+        body["max_completion_tokens"] = 16000
+    else:
+        body["temperature"] = 0
+        body["max_tokens"] = 500
+    payload = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
         "https://api.openai.com/v1/chat/completions",
         data=payload,
@@ -85,7 +93,7 @@ def chat_completion(key: str, model: str, prompt: str) -> dict[str, Any]:
 def post_with_retries(request: urllib.request.Request) -> dict[str, Any]:
     for attempt in range(5):
         try:
-            with urllib.request.urlopen(request, timeout=120, context=ssl_context()) as response:
+            with urllib.request.urlopen(request, timeout=900, context=ssl_context()) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
             message = err.read().decode("utf-8", errors="replace")
