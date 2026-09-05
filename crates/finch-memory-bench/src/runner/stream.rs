@@ -560,8 +560,6 @@ fn run_bench_case_query_output(
             "fused_top": rankings.fused.iter().take(5).collect::<Vec<_>>(),
         })
     });
-    #[allow(unused_mut)]
-    let mut slot_rankings_diag = slot_rankings_diag;
     let vector_state_selections = ranked_state_slot_ids
         .iter()
         .take(config.k)
@@ -617,38 +615,7 @@ fn run_bench_case_query_output(
     } else {
         None
     };
-    // Fast path: when both retrieval modalities name the same top slot and that slot has at
-    // most one temporal state (so no read-view choice exists), the selection is already
-    // determined and the model call adds nothing.
-    let fast_path_enabled = std::env::var("FINCH_MEMORY_SELECTOR_FAST_PATH")
-        .map(|value| value != "0")
-        .unwrap_or(true);
-    let fast_path_selection = if packs_claims(config) && fast_path_enabled {
-        slot_rankings
-            .as_ref()
-            .and_then(|rankings| {
-                let top = rankings.vector.first()?;
-                if rankings.lexical.first() != Some(top) {
-                    return None;
-                }
-                let unambiguous = store
-                    .slot_state_version_count(&scope_for_case(case), top, case.question_time_ms)
-                    .is_ok_and(|versions| versions <= 1);
-                unambiguous.then(|| {
-                    vec![StateReadSelection {
-                        slot_id: top.clone(),
-                        view: StateReadView::Current,
-                        role: StateReadRole::AnswerTarget,
-                    }]
-                })
-            })
-    } else {
-        None
-    };
-    let fast_path_taken = fast_path_selection.is_some();
-    let structured_state_selections = if let Some(selection) = fast_path_selection {
-        selection
-    } else if packs_claims(config) {
+    let structured_state_selections = if packs_claims(config) {
         select_state_slots(store, case, config, &ranked_state_slot_ids)?
     } else {
         Vec::new()
@@ -845,12 +812,7 @@ fn run_bench_case_query_output(
                 support: packed.support.clone(),
                 context: packed,
                 slot_rankings: (mode == "vector")
-                    .then(|| {
-                        slot_rankings_diag.clone().map(|mut diag| {
-                            diag["fast_path"] = serde_json::json!(fast_path_taken);
-                            diag
-                        })
-                    })
+                    .then(|| slot_rankings_diag.clone())
                     .flatten(),
             });
             rows.push(BenchJsonlRow {

@@ -317,8 +317,9 @@ Rejected on this parent; do not rerun or official-score:
   (full history — gating on visible temporal_state alone cost Tracking 6
   points in fastpath v1, 456). v2: **457/694** with 420/1188 reads skipping
   the selector call (Tr 67, Del 70, rest = baseline; within reader/judge
-  rerun noise of 459). Kept: `query_current_state_slot_rankings` +
-  `slot_state_version_count` store APIs, bench gate + `slot_rankings`
+  rerun noise of 459). The gain was MEME-specific, so the fast path is not
+  part of the system: the selector always runs when claims are packed. What
+  remains is `query_current_state_slot_rankings` and the `slot_rankings`
   diagnostics on packed rows. Runs `meme-fastpath-20260823` (v1),
   `meme-fastpath2-20260824` (v2).
 - **Routed extraction (2026-08-24): 42/65 on the 10-episode subset** —

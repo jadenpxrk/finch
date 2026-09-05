@@ -2852,12 +2852,6 @@ fn set_read_over_scalar_history_lists_every_value_the_slot_has_held() {
         .unwrap();
     assert!(current_resolved.members.is_empty());
     assert_eq!(current_resolved.current_value.as_deref(), Some("コメディ"));
-    assert_eq!(
-        store
-            .slot_state_version_count(&scope, &slot_id, Some(40))
-            .unwrap(),
-        3
-    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -88,6 +88,7 @@ pub struct AskResult {
     pub answer: String,
     /// `answer` or `refuse` — exactly what the reader emitted, never re-judged here.
     pub disposition: String,
+    /// Always `false`; retained because the web API contract declares the field.
     pub fast_path: bool,
     pub latency_ms: AskLatency,
 }
@@ -485,37 +486,10 @@ pub fn ask(
     let retrieval_ms = retrieval_started.elapsed().as_millis();
 
     let picker_started = Instant::now();
-    // Same fast path as the benchmark: both modalities agree on a slot with one temporal state,
-    // so the selection is already determined and the model call adds nothing.
-    let fast_path_enabled = std::env::var("FINCH_MEMORY_SELECTOR_FAST_PATH")
-        .map(|value| value != "0")
-        .unwrap_or(true);
-    let fast_path_selection = if fast_path_enabled {
-        rankings.vector.first().and_then(|top| {
-            if rankings.lexical.first() != Some(top) {
-                return None;
-            }
-            store
-                .slot_state_version_count(scope, top, as_of_ms)
-                .is_ok_and(|versions| versions <= 1)
-                .then(|| {
-                    vec![StateReadSelection {
-                        slot_id: top.clone(),
-                        view: StateReadView::Current,
-                        role: StateReadRole::AnswerTarget,
-                    }]
-                })
-        })
+    let structured = if packs_claims(&config) {
+        select_state_slots(store, &case, &config, &rankings.fused)?
     } else {
-        None
-    };
-    let fast_path = fast_path_selection.is_some();
-    let structured = match fast_path_selection {
-        Some(selection) => selection,
-        None if packs_claims(&config) => {
-            select_state_slots(store, &case, &config, &rankings.fused)?
-        }
-        None => Vec::new(),
+        Vec::new()
     };
     let vector_selections = rankings
         .fused
@@ -583,7 +557,7 @@ pub fn ask(
         slots: slot_refs(&projection.resolved_answer_slots()),
         answer,
         disposition: disposition.to_string(),
-        fast_path,
+        fast_path: false,
         latency_ms: AskLatency {
             retrieval: retrieval_ms,
             picker: picker_ms,
