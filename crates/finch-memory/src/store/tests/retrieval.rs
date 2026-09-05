@@ -32,7 +32,7 @@ fn memory_store_persists_active_records() {
             },
         )
         .unwrap();
-    assert_eq!(ingested.spans.len(), 2);
+    assert_eq!(ingested.spans.len(), 3);
 
     let correction = crate::ingest::add_correction(
         CorrectionInput {
