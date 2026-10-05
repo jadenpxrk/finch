@@ -11,20 +11,6 @@ pub(crate) struct SystemColumnOutputs {
 }
 
 impl SystemColumnOutputs {
-    pub(crate) fn new(
-        uid: Vec<String>,
-        row_id: Vec<String>,
-        global_doc_id: Vec<String>,
-        score: Vec<String>,
-    ) -> Self {
-        Self {
-            uid,
-            row_id,
-            global_doc_id,
-            score,
-        }
-    }
-
     pub(crate) fn from_output_fields(output_fields: Option<&[String]>) -> Self {
         let Some(output_fields) = output_fields else {
             return Self::default();
@@ -32,15 +18,22 @@ impl SystemColumnOutputs {
 
         let mut outputs = Self::default();
         for field in output_fields {
-            match field.as_str() {
-                SYS_USER_ID => outputs.uid.push(field.clone()),
-                SYS_LOCAL_ROW_ID => outputs.row_id.push(field.clone()),
-                SYS_GLOBAL_DOC_ID => outputs.global_doc_id.push(field.clone()),
-                SYS_SCORE => outputs.score.push(field.clone()),
-                _ => {}
+            if let Some(names) = outputs.output_names_mut(field) {
+                names.push(field.clone());
             }
         }
         outputs
+    }
+
+    /// Output names for system column `source`; `None` when it is not a system column.
+    pub(crate) fn output_names_mut(&mut self, source: &str) -> Option<&mut Vec<String>> {
+        match source {
+            SYS_USER_ID => Some(&mut self.uid),
+            SYS_LOCAL_ROW_ID => Some(&mut self.row_id),
+            SYS_GLOBAL_DOC_ID => Some(&mut self.global_doc_id),
+            SYS_SCORE => Some(&mut self.score),
+            _ => None,
+        }
     }
 
     pub(crate) fn wants_any(&self) -> bool {
@@ -79,14 +72,7 @@ impl SystemColumnOutputs {
             doc.fields.insert(out_name.clone(), Value::F32(doc.score));
         }
         if !self.row_id.is_empty() {
-            let row_id = row_locator
-                .and_then(|locator| locator.row_id(doc.doc_id))
-                .ok_or_else(|| {
-                    Status::internal(format!(
-                        "failed to resolve segment for doc_id={}",
-                        doc.doc_id
-                    ))
-                })?;
+            let row_id = resolve_row_id(row_locator, doc.doc_id)?;
             for out_name in &self.row_id {
                 doc.fields.insert(out_name.clone(), Value::U64(row_id));
             }
@@ -94,4 +80,11 @@ impl SystemColumnOutputs {
 
         Ok(())
     }
+}
+
+/// Row id of `doc_id`; an internal error when no segment owns it.
+pub(crate) fn resolve_row_id(row_locator: Option<&RowLocator>, doc_id: u64) -> ZResult<u64> {
+    row_locator
+        .and_then(|locator| locator.row_id(doc_id))
+        .ok_or_else(|| Status::internal(format!("failed to resolve segment for doc_id={}", doc_id)))
 }

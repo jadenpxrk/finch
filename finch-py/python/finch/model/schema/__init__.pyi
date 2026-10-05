@@ -27,9 +27,6 @@ class FieldSchema:
         nullable: bool = ...,
         dimension: Optional[int] = ...,
         index_param: Optional[InvertIndexParam] = ...,
-        *,
-        dtype: Optional[DataType] = ...,
-        is_primary: bool = ...,
     ) -> None: ...
 
     def with_invert_index(self, params: InvertIndexParam) -> FieldSchema: ...

@@ -127,14 +127,13 @@ pub fn mips_l2_batch_f32_scalar(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Scatter-pointer batch: vectors at arbitrary (non-contiguous) addresses
-// ---------------------------------------------------------------------------
 
 /// Scalar scatter-pointer L2 batch.
 ///
 /// # Safety
 /// Each `ptrs[i]` must point to at least `dim` readable f32s.
+// SAFETY: caller guarantees each `ptrs[i]` has `dim` readable f32s and `query.len() >= dim`.
 pub unsafe fn l2_scatter_f32_scalar(
     ptrs: &[*const f32],
     query: &[f32],
@@ -151,6 +150,7 @@ pub unsafe fn l2_scatter_f32_scalar(
 ///
 /// # Safety
 /// Each `ptrs[i]` must point to at least `dim` readable f32s.
+// SAFETY: caller guarantees each `ptrs[i]` has `dim` readable f32s and `query.len() >= dim`.
 pub unsafe fn ip_scatter_f32_scalar(
     ptrs: &[*const f32],
     query: &[f32],

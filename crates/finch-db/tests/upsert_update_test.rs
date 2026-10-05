@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── Upsert / Update ───────────────────────────────────────────────────────────
-
 #[test]
 fn test_upsert() {
     let path = temp_dir("upsert");
@@ -108,4 +106,38 @@ fn test_update_nonexistent() {
 
     drop(col);
     std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn test_retried_flush_after_manifest_failure_keeps_upsert_tombstone() {
+    let path = temp_dir("retry_flush_tombstone");
+    let col =
+        Collection::create_and_open(&path, basic_schema(4), CollectionOptions::default()).unwrap();
+    assert!(col
+        .insert(vec![make_doc("p", vec![1.0, 0.0, 0.0, 0.0], "old")])
+        .unwrap()[0]
+        .is_ok());
+    col.flush().unwrap();
+    assert!(col
+        .upsert(vec![make_doc("p", vec![0.0, 1.0, 0.0, 0.0], "new")])
+        .unwrap()[0]
+        .is_ok());
+
+    std::fs::create_dir(path.join("manifest.tmp")).unwrap();
+    assert!(col.flush().is_err(), "manifest failure must fail the flush");
+    std::fs::remove_dir_all(path.join("manifest.tmp")).unwrap();
+    col.flush().unwrap();
+    drop(col);
+
+    let col = Collection::open(&path, CollectionOptions::default()).unwrap();
+    let hits = col
+        .query(VectorQuery::new("emb", vec![1.0, 1.0, 0.0, 0.0], 10))
+        .unwrap();
+    drop(col);
+    std::fs::remove_dir_all(&path).ok();
+    let labels: Vec<_> = hits
+        .iter()
+        .map(|d| (d.pk.clone(), d.get_str("label").map(str::to_string)))
+        .collect();
+    assert_eq!(labels, vec![("p".to_string(), Some("new".to_string()))]);
 }

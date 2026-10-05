@@ -20,21 +20,17 @@ impl WritingSegment {
         };
         let allowlist = plan.allowlist;
         let exact = plan.exact;
-        let needs_eval = filter_expr.is_some() && !exact;
+        let eval_expr = filter_expr.filter(|_| !exact);
 
         let docs_guard = self.docs.read();
         let pos_guard = self.doc_positions.read();
 
-        let expr = filter_expr;
         let cfg = crate::config::global_config();
         let bf_threshold = (self.doc_count() as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
-        let use_bf_by_keys = match allowlist.as_ref() {
-            Some(al) if exact && al.len() <= bf_threshold => true,
-            _ => false,
-        };
-
-        if use_bf_by_keys {
-            let al = allowlist.as_ref().unwrap();
+        if let Some(al) = allowlist
+            .as_ref()
+            .filter(|al| exact && al.len() <= bf_threshold)
+        {
             return Ok(idx.search_by_keys(query, topk, al.iter(), |doc_id| {
                 !delete_bitmap.contains(doc_id)
             }));
@@ -50,9 +46,9 @@ impl WritingSegment {
                     return false;
                 }
             }
-            if !needs_eval {
+            let Some(expr) = eval_expr else {
                 return true;
-            }
+            };
             let Some(pos) = pos_guard.get(&doc_id).copied() else {
                 return false;
             };
@@ -60,7 +56,7 @@ impl WritingSegment {
                 return false;
             };
             let row_id = Some(doc_id.saturating_sub(row_id_base));
-            DocFilterEvaluator::passes(expr.unwrap(), doc, Some(delete_bitmap), row_id)
+            DocFilterEvaluator::passes(expr, doc, Some(delete_bitmap), row_id)
         }))
     }
 
@@ -83,21 +79,17 @@ impl WritingSegment {
         };
         let allowlist = plan.allowlist;
         let exact = plan.exact;
-        let needs_eval = filter_expr.is_some() && !exact;
+        let eval_expr = filter_expr.filter(|_| !exact);
 
         let docs_guard = self.docs.read();
         let pos_guard = self.doc_positions.read();
-        let expr = filter_expr;
 
         let cfg = crate::config::global_config();
         let bf_threshold = (self.doc_count() as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
-        let use_bf_by_keys = match allowlist.as_ref() {
-            Some(al) if exact && al.len() <= bf_threshold => true,
-            _ => false,
-        };
-
-        if use_bf_by_keys {
-            let al = allowlist.as_ref().unwrap();
+        if let Some(al) = allowlist
+            .as_ref()
+            .filter(|al| exact && al.len() <= bf_threshold)
+        {
             return Ok(idx.search_by_keys(query, topk, al.iter(), |doc_id| {
                 !delete_bitmap.contains(doc_id)
             }));
@@ -113,9 +105,9 @@ impl WritingSegment {
                     return false;
                 }
             }
-            if !needs_eval {
+            let Some(expr) = eval_expr else {
                 return true;
-            }
+            };
             let Some(pos) = pos_guard.get(&doc_id).copied() else {
                 return false;
             };
@@ -123,7 +115,7 @@ impl WritingSegment {
                 return false;
             };
             let row_id = Some(doc_id.saturating_sub(row_id_base));
-            DocFilterEvaluator::passes(expr.unwrap(), doc, Some(delete_bitmap), row_id)
+            DocFilterEvaluator::passes(expr, doc, Some(delete_bitmap), row_id)
         }))
     }
 
@@ -146,21 +138,17 @@ impl WritingSegment {
         };
         let allowlist = plan.allowlist;
         let exact = plan.exact;
-        let needs_eval = filter_expr.is_some() && !exact;
+        let eval_expr = filter_expr.filter(|_| !exact);
 
         let docs_guard = self.docs.read();
         let pos_guard = self.doc_positions.read();
-        let expr = filter_expr;
 
         let cfg = crate::config::global_config();
         let bf_threshold = (self.doc_count() as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
-        let use_bf_by_keys = match allowlist.as_ref() {
-            Some(al) if exact && al.len() <= bf_threshold => true,
-            _ => false,
-        };
-
-        if use_bf_by_keys {
-            let al = allowlist.as_ref().unwrap();
+        if let Some(al) = allowlist
+            .as_ref()
+            .filter(|al| exact && al.len() <= bf_threshold)
+        {
             return Ok(idx.search_by_keys(query, topk, al.iter(), |doc_id| {
                 !delete_bitmap.contains(doc_id)
             }));
@@ -176,9 +164,9 @@ impl WritingSegment {
                     return false;
                 }
             }
-            if !needs_eval {
+            let Some(expr) = eval_expr else {
                 return true;
-            }
+            };
             let Some(pos) = pos_guard.get(&doc_id).copied() else {
                 return false;
             };
@@ -186,7 +174,7 @@ impl WritingSegment {
                 return false;
             };
             let row_id = Some(doc_id.saturating_sub(row_id_base));
-            DocFilterEvaluator::passes(expr.unwrap(), doc, Some(delete_bitmap), row_id)
+            DocFilterEvaluator::passes(expr, doc, Some(delete_bitmap), row_id)
         }))
     }
 
@@ -209,21 +197,17 @@ impl WritingSegment {
         };
         let allowlist = plan.allowlist;
         let exact = plan.exact;
-        let needs_eval = filter_expr.is_some() && !exact;
+        let eval_expr = filter_expr.filter(|_| !exact);
 
         let docs_guard = self.docs.read();
         let pos_guard = self.doc_positions.read();
-        let expr = filter_expr;
 
         let cfg = crate::config::global_config();
         let bf_threshold = (self.doc_count() as f64 * cfg.brute_force_by_keys_ratio as f64) as u64;
-        let use_bf_by_keys = match allowlist.as_ref() {
-            Some(al) if exact && al.len() <= bf_threshold => true,
-            _ => false,
-        };
-
-        if use_bf_by_keys {
-            let al = allowlist.as_ref().unwrap();
+        if let Some(al) = allowlist
+            .as_ref()
+            .filter(|al| exact && al.len() <= bf_threshold)
+        {
             return Ok(idx.search_by_keys(query, topk, al.iter(), |doc_id| {
                 !delete_bitmap.contains(doc_id)
             }));
@@ -239,9 +223,9 @@ impl WritingSegment {
                     return false;
                 }
             }
-            if !needs_eval {
+            let Some(expr) = eval_expr else {
                 return true;
-            }
+            };
             let Some(pos) = pos_guard.get(&doc_id).copied() else {
                 return false;
             };
@@ -249,7 +233,7 @@ impl WritingSegment {
                 return false;
             };
             let row_id = Some(doc_id.saturating_sub(row_id_base));
-            DocFilterEvaluator::passes(expr.unwrap(), doc, Some(delete_bitmap), row_id)
+            DocFilterEvaluator::passes(expr, doc, Some(delete_bitmap), row_id)
         }))
     }
 }

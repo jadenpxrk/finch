@@ -7,7 +7,7 @@ from . import common as common
 from . import tool as tool
 from .model import schema as schema
 
-# —— Extensions ——
+# Extensions
 from .extension import (
     ReRanker,
     RrfReRanker,
@@ -27,7 +27,7 @@ from .extension import (
     QwenReRanker,
 )
 
-# —— Typing ——
+# Typing
 from .typing import (
     DataType,
     IndexType,
@@ -38,12 +38,12 @@ from .typing import (
 )
 from .typing.enum import LogLevel, LogType
 
-# —— Core data structures ——
+# Core data structures
 from .model.collection import Collection
 from .model.doc import Doc
 from .model.group_result import GroupResult
 
-# —— Query & index parameters ——
+# Query & index parameters
 from .model import param as param
 from .model.param import (
     AddColumnOption,
@@ -54,7 +54,6 @@ from .model.param import (
     HnswQueryParam,
     IndexOption,
     InvertIndexParam,
-    IvfIndexParam,
     IVFIndexParam,
     IVFQueryParam,
     OptimizeOption,
@@ -62,7 +61,7 @@ from .model.param import (
 )
 from .model.param.vector_query import VectorQuery
 
-# —— Schema & field definitions ——
+# Schema & field definitions
 from .model.schema import CollectionSchema, CollectionStats, FieldSchema, VectorSchema
 from .memory import (
     AnswerEmission,
@@ -82,10 +81,10 @@ from .memory import (
     ValidateAnswerRequest,
 )
 
-# —— tools ——
+# tools
 from .tool import require_module
 
-# —— lifecycle ——
+# lifecycle
 from .finch import create_and_open, init, open
 
 __all__ = [
@@ -124,7 +123,6 @@ __all__ = [
     "HnswIndexParam",
     "FlatIndexParam",
     "IVFIndexParam",
-    "IvfIndexParam",
     "CollectionOption",
     "IndexOption",
     "OptimizeOption",

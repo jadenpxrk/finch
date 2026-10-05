@@ -1,12 +1,12 @@
 //! FLAT (brute-force) dense vector index
 
-use super::{doc_filter_allows, DocFilter, TopkHeap};
+use super::codec::{read_u32, read_u64, read_u8, u64s_to_le};
+use super::{check_query_dim, doc_filter_allows, DocFilter, TopkHeap};
 use crate::metric::{make_metric, Metric};
 use crate::quantizer::{
     bytes_per_vector, distance_to_quantized_with_query_sq_norm, quantize_append,
-    quantize_type_from_u32,
+    quantize_type_from_u32, query_sq_norm,
 };
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use finch_types::{FlatIndexParams, QuantizeType, Status, ZResult};
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -66,6 +66,7 @@ impl<T: Copy> SegmentArray<T> {
                 debug_assert_eq!(raw.len(), expected);
                 let ptr = raw.as_ptr();
                 debug_assert_eq!((ptr as usize) % std::mem::align_of::<T>(), 0);
+                // SAFETY: only `segment_array_*` build `Borrowed`, after checking length, alignment, and LE.
                 unsafe { std::slice::from_raw_parts(ptr as *const T, *len) }
             }
         }
@@ -77,8 +78,8 @@ fn parse_le_u64(bytes: &[u8]) -> ZResult<Vec<u64>> {
         return Err(Status::io_error("invalid u64 segment length"));
     }
     let mut out = Vec::with_capacity(bytes.len() / 8);
-    for chunk in bytes.chunks_exact(8) {
-        out.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+    for chunk in bytes.as_chunks::<8>().0 {
+        out.push(u64::from_le_bytes(*chunk));
     }
     Ok(out)
 }
@@ -88,8 +89,8 @@ fn parse_le_u32(bytes: &[u8]) -> ZResult<Vec<u32>> {
         return Err(Status::io_error("invalid u32 segment length"));
     }
     let mut out = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        out.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+    for chunk in bytes.as_chunks::<4>().0 {
+        out.push(u32::from_le_bytes(*chunk));
     }
     Ok(out)
 }
@@ -167,46 +168,23 @@ pub struct IndexMeta {
 impl IndexMeta {
     pub fn serialize(&self) -> Vec<u8> {
         let mut buf = Vec::new();
-        buf.write_u64::<LittleEndian>(self.dim as u64).unwrap();
-        buf.write_u64::<LittleEndian>(self.count as u64).unwrap();
-        buf.write_u8(self.column_major as u8).unwrap();
-        buf.write_u32::<LittleEndian>(self.quantize as u32).unwrap();
-        buf.write_u32::<LittleEndian>(self.vec_bytes as u32)
-            .unwrap();
-        buf.write_u32::<LittleEndian>(self.storage_kind).unwrap();
+        buf.extend_from_slice(&(self.dim as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.count as u64).to_le_bytes());
+        buf.push(self.column_major as u8);
+        buf.extend_from_slice(&(self.quantize as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.vec_bytes as u32).to_le_bytes());
+        buf.extend_from_slice(&self.storage_kind.to_le_bytes());
         buf
     }
 
     pub fn deserialize(data: &[u8]) -> ZResult<Self> {
         let mut cur = Cursor::new(data);
-        let dim = cur
-            .read_u64::<LittleEndian>()
-            .map_err(|e| Status::io_error(e.to_string()))? as usize;
-        let count = cur
-            .read_u64::<LittleEndian>()
-            .map_err(|e| Status::io_error(e.to_string()))? as usize;
-        let column_major = cur.read_u8().map_err(|e| Status::io_error(e.to_string()))? != 0;
-        // Backward compatible: older metas end here.
-        let quantize = if (cur.position() as usize) + 4 <= data.len() {
-            let raw = cur
-                .read_u32::<LittleEndian>()
-                .map_err(|e| Status::io_error(e.to_string()))?;
-            quantize_type_from_u32(raw)
-        } else {
-            QuantizeType::Undefined
-        };
-        let vec_bytes = if (cur.position() as usize) + 4 <= data.len() {
-            cur.read_u32::<LittleEndian>()
-                .map_err(|e| Status::io_error(e.to_string()))? as usize
-        } else {
-            bytes_per_vector(QuantizeType::Undefined, dim)
-        };
-        let storage_kind = if (cur.position() as usize) + 4 <= data.len() {
-            cur.read_u32::<LittleEndian>()
-                .map_err(|e| Status::io_error(e.to_string()))?
-        } else {
-            0
-        };
+        let dim = read_u64(&mut cur)? as usize;
+        let count = read_u64(&mut cur)? as usize;
+        let column_major = read_u8(&mut cur)? != 0;
+        let quantize = quantize_type_from_u32(read_u32(&mut cur)?);
+        let vec_bytes = read_u32(&mut cur)? as usize;
+        let storage_kind = read_u32(&mut cur)?;
         Ok(IndexMeta {
             dim,
             count,
@@ -304,12 +282,7 @@ impl FlatBuilder {
     }
 
     pub fn dump(&self, storage: &mut dyn StorageWriter) -> ZResult<()> {
-        // Write keys
-        let mut keys_buf = Vec::with_capacity(self.keys.len() * 8);
-        for &k in &self.keys {
-            keys_buf.write_u64::<LittleEndian>(k).unwrap();
-        }
-        storage.write_segment(SEGMENT_KEYS, &keys_buf)?;
+        storage.write_segment(SEGMENT_KEYS, &u64s_to_le(&self.keys))?;
 
         // Write vectors (either raw f32 or quantized bytes)
         let mut vec_buf: Vec<u8> =
@@ -319,7 +292,6 @@ impl FlatBuilder {
         }
         storage.write_segment(SEGMENT_VECTORS, &vec_buf)?;
 
-        // Write meta
         let meta = IndexMeta {
             dim: self.dim,
             count: self.keys.len(),
@@ -376,16 +348,12 @@ impl FlatBinary32Builder {
     }
 
     pub fn dump(&self, storage: &mut dyn StorageWriter) -> ZResult<()> {
-        let mut keys_buf = Vec::with_capacity(self.keys.len() * 8);
-        for &k in &self.keys {
-            keys_buf.write_u64::<LittleEndian>(k).unwrap();
-        }
-        storage.write_segment(SEGMENT_KEYS, &keys_buf)?;
+        storage.write_segment(SEGMENT_KEYS, &u64s_to_le(&self.keys))?;
 
         let mut vec_buf: Vec<u8> = Vec::with_capacity(self.keys.len() * self.dim * 4);
         for v in self.vectors.chunks_exact(self.dim) {
             for &w in v {
-                vec_buf.write_u32::<LittleEndian>(w).unwrap();
+                vec_buf.extend_from_slice(&w.to_le_bytes());
             }
         }
         storage.write_segment(SEGMENT_VECTORS, &vec_buf)?;
@@ -445,16 +413,12 @@ impl FlatBinary64Builder {
     }
 
     pub fn dump(&self, storage: &mut dyn StorageWriter) -> ZResult<()> {
-        let mut keys_buf = Vec::with_capacity(self.keys.len() * 8);
-        for &k in &self.keys {
-            keys_buf.write_u64::<LittleEndian>(k).unwrap();
-        }
-        storage.write_segment(SEGMENT_KEYS, &keys_buf)?;
+        storage.write_segment(SEGMENT_KEYS, &u64s_to_le(&self.keys))?;
 
         let mut vec_buf: Vec<u8> = Vec::with_capacity(self.keys.len() * self.dim * 8);
         for v in self.vectors.chunks_exact(self.dim) {
             for &w in v {
-                vec_buf.write_u64::<LittleEndian>(w).unwrap();
+                vec_buf.extend_from_slice(&w.to_le_bytes());
             }
         }
         storage.write_segment(SEGMENT_VECTORS, &vec_buf)?;
@@ -528,13 +492,7 @@ impl FlatBinary32Searcher {
         topk: usize,
         filter: Option<&dyn DocFilter>,
     ) -> ZResult<Vec<(u64, f32)>> {
-        if query.len() != self.dim {
-            return Err(Status::invalid_argument(format!(
-                "query dim {} != index dim {}",
-                query.len(),
-                self.dim
-            )));
-        }
+        check_query_dim(query.len(), self.dim)?;
 
         let mut heap = TopkHeap::new(topk);
         let vecs = self.vectors.as_slice();
@@ -613,13 +571,7 @@ impl FlatBinary64Searcher {
         topk: usize,
         filter: Option<&dyn DocFilter>,
     ) -> ZResult<Vec<(u64, f32)>> {
-        if query.len() != self.dim {
-            return Err(Status::invalid_argument(format!(
-                "query dim {} != index dim {}",
-                query.len(),
-                self.dim
-            )));
-        }
+        check_query_dim(query.len(), self.dim)?;
 
         let mut heap = TopkHeap::new(topk);
         let vecs = self.vectors.as_slice();
@@ -642,7 +594,57 @@ impl FlatBinary64Searcher {
     }
 }
 
-enum FlatVectorStorage {
+fn merge_topk(mut a: TopkHeap, b: TopkHeap) -> TopkHeap {
+    for (key, dist) in b.into_sorted() {
+        a.push(dist, key);
+    }
+    a
+}
+
+struct QuantizedRows<'a> {
+    raw: &'a [u8],
+    quantize: QuantizeType,
+    stride: usize,
+}
+
+/// Shape of a vector segment: `count` rows of `dim` f32s, or of `vec_bytes` quantized bytes.
+pub(super) struct RowLayout {
+    pub(super) count: usize,
+    pub(super) dim: usize,
+    pub(super) quantize: QuantizeType,
+    pub(super) vec_bytes: usize,
+}
+
+/// Validates a vector segment against `layout`; `label` prefixes the error messages.
+pub(super) fn load_vector_rows(
+    vec_data: SegmentBytes,
+    layout: &RowLayout,
+    label: &str,
+) -> ZResult<FlatVectorStorage> {
+    if layout.quantize == QuantizeType::Undefined {
+        let vectors = segment_array_f32(vec_data)?;
+        if vectors.len() != layout.count * layout.dim {
+            return Err(Status::io_error(format!("{label} vectors length mismatch")));
+        }
+        return Ok(FlatVectorStorage::F32(vectors));
+    }
+    let expected = layout
+        .count
+        .checked_mul(layout.vec_bytes)
+        .ok_or_else(|| Status::io_error(format!("{label} vector segment overflow")))?;
+    if vec_data.as_slice().len() != expected {
+        return Err(Status::io_error(format!(
+            "{label} quantized vector length mismatch"
+        )));
+    }
+    Ok(FlatVectorStorage::Quantized {
+        bytes: vec_data,
+        quantize: layout.quantize,
+        stride: layout.vec_bytes,
+    })
+}
+
+pub(super) enum FlatVectorStorage {
     F32(SegmentArray<f32>),
     Quantized {
         bytes: SegmentBytes,
@@ -674,27 +676,13 @@ impl FlatSearcher {
             return Err(Status::io_error("flat keys length mismatch"));
         }
 
-        let vec_data = storage.read_segment(SEGMENT_VECTORS)?;
-        let vectors = if meta.quantize == QuantizeType::Undefined {
-            let vectors = segment_array_f32(vec_data)?;
-            if vectors.len() != meta.count * meta.dim {
-                return Err(Status::io_error("flat vectors length mismatch"));
-            }
-            FlatVectorStorage::F32(vectors)
-        } else {
-            let expected = meta
-                .count
-                .checked_mul(meta.vec_bytes)
-                .ok_or_else(|| Status::io_error("flat vector segment overflow"))?;
-            if vec_data.as_slice().len() != expected {
-                return Err(Status::io_error("flat quantized vector length mismatch"));
-            }
-            FlatVectorStorage::Quantized {
-                bytes: vec_data,
-                quantize: meta.quantize,
-                stride: meta.vec_bytes,
-            }
+        let layout = RowLayout {
+            count: meta.count,
+            dim: meta.dim,
+            quantize: meta.quantize,
+            vec_bytes: meta.vec_bytes,
         };
+        let vectors = load_vector_rows(storage.read_segment(SEGMENT_VECTORS)?, &layout, "flat")?;
 
         Ok(FlatSearcher {
             keys,
@@ -711,102 +699,107 @@ impl FlatSearcher {
         topk: usize,
         filter: Option<&dyn DocFilter>,
     ) -> ZResult<Vec<(u64, f32)>> {
-        if query.len() != self.dim {
-            return Err(Status::invalid_argument(format!(
-                "query dim {} != index dim {}",
-                query.len(),
-                self.dim
-            )));
-        }
+        check_query_dim(query.len(), self.dim)?;
 
-        let keys = self.keys.as_slice();
         match &self.vectors {
             FlatVectorStorage::F32(vectors) => {
-                let vecs = vectors.as_slice();
-                let dim = self.dim;
-                let count = self.count;
-
                 // Threshold for parallelism: only worth spawning threads for
                 // large scans (rayon overhead ~2-5 µs per task).
                 const PAR_THRESHOLD: usize = 8192;
 
-                if count >= PAR_THRESHOLD && filter.is_none() {
-                    // Parallel: partition rows into chunks, each builds a local
-                    // TopkHeap, then merge. This is the common (no-filter) path.
-                    let chunk_size = (count / rayon::current_num_threads()).max(1024);
-                    let heap = (0..count)
-                        .into_par_iter()
-                        .with_min_len(chunk_size)
-                        .fold(
-                            || TopkHeap::new(topk),
-                            |mut local_heap, i| {
-                                let row = &vecs[i * dim..(i + 1) * dim];
-                                let d = self.metric.distance(row, query);
-                                local_heap.push(d, keys[i]);
-                                local_heap
-                            },
-                        )
-                        .reduce(
-                            || TopkHeap::new(topk),
-                            |mut a, b| {
-                                for (key, dist) in b.into_sorted() {
-                                    a.push(dist, key);
-                                }
-                                a
-                            },
-                        );
-                    return Ok(heap.into_sorted());
+                if self.count >= PAR_THRESHOLD && filter.is_none() {
+                    return Ok(self.par_scan_f32(vectors.as_slice(), query, topk));
                 }
-
-                // Sequential path (small index or filter present)
-                let mut dists = vec![0.0f32; count];
-                self.metric
-                    .batch_distance(vecs, query, count, dim, &mut dists);
-                let mut heap = TopkHeap::new(topk);
-                for (i, &d) in dists.iter().enumerate() {
-                    let key = keys[i];
-                    let allowed = doc_filter_allows(filter, key)?;
-                    if allowed {
-                        heap.push(d, key);
-                    }
-                }
-                Ok(heap.into_sorted())
+                self.scan_f32(vectors.as_slice(), query, topk, filter)
             }
             FlatVectorStorage::Quantized {
                 bytes,
                 quantize,
                 stride,
             } => {
-                let mt = self.metric.metric_type();
-                let q2 = if matches!(
-                    mt,
-                    finch_types::MetricType::Cosine | finch_types::MetricType::MipsL2
-                ) {
-                    query.iter().take(self.dim).map(|v| v * v).sum::<f32>()
-                } else {
-                    0.0
+                let rows = QuantizedRows {
+                    raw: bytes.as_slice(),
+                    quantize: *quantize,
+                    stride: *stride,
                 };
-                let raw = bytes.as_slice();
-                let mut heap = TopkHeap::new(topk);
-                for (i, &key) in keys.iter().enumerate().take(self.count) {
-                    let allowed = doc_filter_allows(filter, key)?;
-                    if !allowed {
-                        continue;
-                    }
-                    let off = i * (*stride);
-                    let d = distance_to_quantized_with_query_sq_norm(
-                        mt,
-                        query,
-                        q2,
-                        &raw[off..off + *stride],
-                        self.dim,
-                        *quantize,
-                    );
-                    heap.push(d, key);
-                }
-                Ok(heap.into_sorted())
+                self.scan_quantized(&rows, query, topk, filter)
             }
         }
+    }
+
+    /// Unfiltered parallel scan: each chunk builds a local TopkHeap, then they merge.
+    fn par_scan_f32(&self, vecs: &[f32], query: &[f32], topk: usize) -> Vec<(u64, f32)> {
+        let keys = self.keys.as_slice();
+        let dim = self.dim;
+        let count = self.count;
+        let chunk_size = (count / rayon::current_num_threads()).max(1024);
+        let heap = (0..count)
+            .into_par_iter()
+            .with_min_len(chunk_size)
+            .fold(
+                || TopkHeap::new(topk),
+                |mut local_heap, i| {
+                    let row = &vecs[i * dim..(i + 1) * dim];
+                    let d = self.metric.distance(row, query);
+                    local_heap.push(d, keys[i]);
+                    local_heap
+                },
+            )
+            .reduce(|| TopkHeap::new(topk), merge_topk);
+        heap.into_sorted()
+    }
+
+    fn scan_f32(
+        &self,
+        vecs: &[f32],
+        query: &[f32],
+        topk: usize,
+        filter: Option<&dyn DocFilter>,
+    ) -> ZResult<Vec<(u64, f32)>> {
+        let keys = self.keys.as_slice();
+        let count = self.count;
+        let mut dists = vec![0.0f32; count];
+        self.metric
+            .batch_distance(vecs, query, count, self.dim, &mut dists);
+        let mut heap = TopkHeap::new(topk);
+        for (i, &d) in dists.iter().enumerate() {
+            let key = keys[i];
+            let allowed = doc_filter_allows(filter, key)?;
+            if allowed {
+                heap.push(d, key);
+            }
+        }
+        Ok(heap.into_sorted())
+    }
+
+    fn scan_quantized(
+        &self,
+        rows: &QuantizedRows<'_>,
+        query: &[f32],
+        topk: usize,
+        filter: Option<&dyn DocFilter>,
+    ) -> ZResult<Vec<(u64, f32)>> {
+        let mt = self.metric.metric_type();
+        let q2 = query_sq_norm(mt, query, self.dim);
+        let (raw, stride) = (rows.raw, rows.stride);
+        let mut heap = TopkHeap::new(topk);
+        for (i, &key) in self.keys.as_slice().iter().enumerate().take(self.count) {
+            let allowed = doc_filter_allows(filter, key)?;
+            if !allowed {
+                continue;
+            }
+            let off = i * stride;
+            let d = distance_to_quantized_with_query_sq_norm(
+                mt,
+                query,
+                q2,
+                &raw[off..off + stride],
+                self.dim,
+                rows.quantize,
+            );
+            heap.push(d, key);
+        }
+        Ok(heap.into_sorted())
     }
 
     pub fn search_by_keys(

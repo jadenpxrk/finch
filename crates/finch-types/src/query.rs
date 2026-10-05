@@ -37,6 +37,12 @@ pub struct QueryParams {
     /// Refiner scale factor. When `use_refiner=true` and `refiner_k` is not set,
     /// finch may derive `refiner_k = ceil(topk * refiner_scale_factor)`.
     pub refiner_scale_factor: Option<f32>,
+    /// HNSW upper-level beam width; `None` descends greedily.
+    #[serde(default)]
+    pub hnsw_upper_ef: Option<u32>,
+    /// Level-1 routing points that seed the HNSW level-0 beam; `None` uses 24, `1` one entry.
+    #[serde(default)]
+    pub hnsw_l0_seeds: Option<u32>,
 }
 
 impl QueryParams {
@@ -82,8 +88,6 @@ pub struct VectorQuery {
     /// Name of the vector field to search
     pub field_name: String,
     /// Use an existing document (by primary key) as the query vector source.
-    ///
-    /// This matches the "query by id" behavior supported by the reference API.
     #[serde(default)]
     pub id: Option<String>,
     /// Dense query vector (raw f32 bytes or f32 slice)
@@ -277,7 +281,7 @@ pub struct CollectionOptions {
     pub enable_mmap: bool,
     /// Optional storage mode for vector index files.
     ///
-    /// - `None`: use legacy `enable_mmap` behavior
+    /// - `None`: `enable_mmap` decides
     /// - `Some(Mmap|Memory)`: overrides `enable_mmap` for index loading
     /// - `Some(BufferPool)`: currently unsupported for vector indexes
     /// - `Some(None)`: treated like unset

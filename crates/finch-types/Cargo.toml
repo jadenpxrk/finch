@@ -2,6 +2,7 @@
 name = "finch-types"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 half.workspace = true

@@ -1,12 +1,10 @@
 mod common;
 use common::*;
 
-// ── Index auto-built on flush (no explicit create_index) ─────────────────────
-
 #[test]
 fn test_index_auto_built_on_flush() {
     let path = temp_dir("auto_idx");
-    // Schema has no explicit index params — assign_default_index_params adds Flat
+    // Schema has no explicit index params: assign_default_index_params adds Flat
     let schema = CollectionSchema::new("test")
         .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4));
 
@@ -18,7 +16,7 @@ fn test_index_auto_built_on_flush() {
     ])
     .unwrap();
 
-    // Flush — should auto-build Flat index from default schema params
+    // Flush: should auto-build Flat index from default schema params
     col.flush().unwrap();
 
     // Schema should record the default index params

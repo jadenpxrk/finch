@@ -15,7 +15,6 @@ impl DocFilterEvaluator {
         delete_bitmap: Option<&RoaringTreemap>,
         row_id: Option<u64>,
     ) -> bool {
-        // Check delete first
         if let Some(bitmap) = delete_bitmap {
             if bitmap.contains(doc.doc_id) {
                 return false;
@@ -36,7 +35,6 @@ impl DocFilterEvaluator {
         for doc_id in candidates.iter() {
             let doc_id_u64 = doc_id as u64;
 
-            // Check delete
             if let Some(bitmap) = delete_bitmap {
                 if bitmap.contains(doc_id_u64) {
                     continue;
@@ -107,222 +105,186 @@ fn eval_expr(filter: &FilterExpr, doc: &Doc, row_id: Option<u64>) -> Truth {
     match filter {
         FilterExpr::AlwaysTrue => Truth::True,
         FilterExpr::AlwaysFalse => Truth::False,
-        FilterExpr::Compare { field, op, value } => {
-            if value.is_null() {
-                return Truth::Unknown;
-            }
-
-            match field.as_str() {
-                SYS_USER_ID => match value {
-                    Value::String(rhs) => {
-                        truth_from_bool(compare_str(doc.pk.as_str(), op, rhs.as_str()))
-                    }
-                    _ => Truth::False,
-                },
-                SYS_GLOBAL_DOC_ID => match value {
-                    Value::U64(rhs) => truth_from_bool(compare_u64(doc.doc_id, op, *rhs)),
-                    Value::U32(rhs) => truth_from_bool(compare_u64(doc.doc_id, op, *rhs as u64)),
-                    Value::I64(rhs) if *rhs >= 0 => {
-                        truth_from_bool(compare_u64(doc.doc_id, op, *rhs as u64))
-                    }
-                    Value::I32(rhs) if *rhs >= 0 => {
-                        truth_from_bool(compare_u64(doc.doc_id, op, *rhs as u64))
-                    }
-                    _ => Truth::False,
-                },
-                SYS_LOCAL_ROW_ID => {
-                    let Some(row_id) = row_id else {
-                        return Truth::Unknown;
-                    };
-                    match value {
-                        Value::U64(rhs) => truth_from_bool(compare_u64(row_id, op, *rhs)),
-                        Value::U32(rhs) => truth_from_bool(compare_u64(row_id, op, *rhs as u64)),
-                        Value::I64(rhs) if *rhs >= 0 => {
-                            truth_from_bool(compare_u64(row_id, op, *rhs as u64))
-                        }
-                        Value::I32(rhs) if *rhs >= 0 => {
-                            truth_from_bool(compare_u64(row_id, op, *rhs as u64))
-                        }
-                        _ => Truth::False,
-                    }
-                }
-                _ => {
-                    let doc_val = doc.fields.get(field);
-                    match doc_val {
-                        None | Some(Value::Null) => Truth::Unknown,
-                        Some(v) => truth_from_bool(compare_values(v, op, value)),
-                    }
-                }
-            }
-        }
+        FilterExpr::Compare { field, op, value } => eval_compare(field, op, value, doc, row_id),
         FilterExpr::And(a, b) => truth_and(eval_expr(a, doc, row_id), eval_expr(b, doc, row_id)),
         FilterExpr::Or(a, b) => truth_or(eval_expr(a, doc, row_id), eval_expr(b, doc, row_id)),
         FilterExpr::Not(inner) => truth_not(eval_expr(inner, doc, row_id)),
-        FilterExpr::IsNull(field) => match field.as_str() {
-            SYS_USER_ID | SYS_GLOBAL_DOC_ID => Truth::False,
-            SYS_LOCAL_ROW_ID => {
-                if row_id.is_some() {
-                    Truth::False
-                } else {
-                    Truth::Unknown
-                }
-            }
-            _ => {
-                if doc.fields.get(field).map(|v| v.is_null()).unwrap_or(true) {
-                    Truth::True
-                } else {
-                    Truth::False
-                }
-            }
-        },
-        FilterExpr::IsNotNull(field) => match field.as_str() {
-            SYS_USER_ID | SYS_GLOBAL_DOC_ID => Truth::True,
-            SYS_LOCAL_ROW_ID => {
-                if row_id.is_some() {
-                    Truth::True
-                } else {
-                    Truth::Unknown
-                }
-            }
-            _ => {
-                if doc.fields.get(field).map(|v| !v.is_null()).unwrap_or(false) {
-                    Truth::True
-                } else {
-                    Truth::False
-                }
-            }
-        },
+        FilterExpr::IsNull(field) => eval_is_null(field, doc, row_id),
+        FilterExpr::IsNotNull(field) => truth_not(eval_is_null(field, doc, row_id)),
         FilterExpr::ArrayLengthCompare { field, op, len } => {
-            let Some(v) = doc.fields.get(field) else {
-                return Truth::Unknown;
-            };
-            if v.is_null() {
-                return Truth::Unknown;
-            }
-            let actual_len: Option<u32> = match v {
-                Value::ArrayBinary(items) => Some(items.len() as u32),
-                Value::ArrayString(items) => Some(items.len() as u32),
-                Value::ArrayBool(items) => Some(items.len() as u32),
-                Value::ArrayI32(items) => Some(items.len() as u32),
-                Value::ArrayI64(items) => Some(items.len() as u32),
-                Value::ArrayU32(items) => Some(items.len() as u32),
-                Value::ArrayU64(items) => Some(items.len() as u32),
-                Value::ArrayF32(items) => Some(items.len() as u32),
-                Value::ArrayF64(items) => Some(items.len() as u32),
-                _ => None,
-            };
-            let Some(actual) = actual_len else {
-                return Truth::False;
-            };
-            if compare_u32(actual, op, *len) {
-                Truth::True
-            } else {
-                Truth::False
-            }
+            eval_array_length(field, op, *len, doc)
         }
         FilterExpr::InList {
             field,
             values,
             negated,
-        } => {
-            let doc_val: Value = match field.as_str() {
-                SYS_USER_ID => Value::String(doc.pk.clone()),
-                SYS_GLOBAL_DOC_ID => Value::U64(doc.doc_id),
-                SYS_LOCAL_ROW_ID => {
-                    let Some(row_id) = row_id else {
-                        return Truth::Unknown;
-                    };
-                    Value::U64(row_id)
-                }
-                _ => {
-                    let Some(v) = doc.fields.get(field) else {
-                        return Truth::Unknown;
-                    };
-                    if v.is_null() {
-                        return Truth::Unknown;
-                    }
-                    v.clone()
-                }
-            };
-            let mut has_null = false;
-            for v in values {
-                if v.is_null() {
-                    has_null = true;
-                    continue;
-                }
-                if compare_values(&doc_val, &CompareOp::Equal, v) {
-                    return if *negated { Truth::False } else { Truth::True };
-                }
-            }
+        } => eval_in_list(field, values, *negated, doc, row_id),
+        FilterExpr::HasPrefix { field, prefix } => string_operand(field, doc)
+            .map_or(Truth::Unknown, |v| {
+                truth_from_bool(v.starts_with(prefix.as_str()))
+            }),
+        FilterExpr::HasSuffix { field, suffix } => string_operand(field, doc)
+            .map_or(Truth::Unknown, |v| {
+                truth_from_bool(v.ends_with(suffix.as_str()))
+            }),
+        FilterExpr::LikePattern { field, pattern } => string_operand(field, doc)
+            .map_or(Truth::Unknown, |v| {
+                truth_from_bool(sql_like_match(v, pattern))
+            }),
+        FilterExpr::ContainAll { field, values } => array_operand(field, doc)
+            .map_or(Truth::Unknown, |v| {
+                truth_from_bool(values.iter().all(|needle| array_contains(v, needle)))
+            }),
+        FilterExpr::ContainAny { field, values } => array_operand(field, doc)
+            .map_or(Truth::Unknown, |v| {
+                truth_from_bool(values.iter().any(|needle| array_contains(v, needle)))
+            }),
+    }
+}
 
-            let base = if has_null {
-                Truth::Unknown
-            } else {
+#[inline]
+fn eval_compare(
+    field: &str,
+    op: &CompareOp,
+    value: &Value,
+    doc: &Doc,
+    row_id: Option<u64>,
+) -> Truth {
+    if value.is_null() {
+        return Truth::Unknown;
+    }
+
+    match field {
+        SYS_USER_ID => match value {
+            Value::String(rhs) => truth_from_bool(compare_ord(doc.pk.as_str(), op, rhs.as_str())),
+            _ => Truth::False,
+        },
+        SYS_GLOBAL_DOC_ID => compare_system_u64(doc.doc_id, op, value),
+        SYS_LOCAL_ROW_ID => match row_id {
+            Some(row_id) => compare_system_u64(row_id, op, value),
+            None => Truth::Unknown,
+        },
+        _ => match doc.fields.get(field) {
+            None | Some(Value::Null) => Truth::Unknown,
+            Some(v) => truth_from_bool(compare_values(v, op, value)),
+        },
+    }
+}
+
+/// Compares a u64 system column against a non-negative integer literal.
+#[inline]
+fn compare_system_u64(actual: u64, op: &CompareOp, value: &Value) -> Truth {
+    let rhs = match value {
+        Value::U64(rhs) => *rhs,
+        Value::U32(rhs) => *rhs as u64,
+        Value::I64(rhs) if *rhs >= 0 => *rhs as u64,
+        Value::I32(rhs) if *rhs >= 0 => *rhs as u64,
+        _ => return Truth::False,
+    };
+    truth_from_bool(compare_ord(&actual, op, &rhs))
+}
+
+#[inline]
+fn eval_is_null(field: &str, doc: &Doc, row_id: Option<u64>) -> Truth {
+    match field {
+        SYS_USER_ID | SYS_GLOBAL_DOC_ID => Truth::False,
+        SYS_LOCAL_ROW_ID => {
+            if row_id.is_some() {
                 Truth::False
-            };
-            if *negated {
-                truth_not(base)
             } else {
-                base
+                Truth::Unknown
             }
         }
-        FilterExpr::HasPrefix { field, prefix } => {
-            let s = match field.as_str() {
-                SYS_USER_ID => Some(doc.pk.as_str()),
-                _ => doc.fields.get(field).and_then(|v| v.as_str()),
-            };
-            match s {
-                None => Truth::Unknown,
-                Some(v) => truth_from_bool(v.starts_with(prefix.as_str())),
-            }
+        _ => truth_from_bool(doc.fields.get(field).map(|v| v.is_null()).unwrap_or(true)),
+    }
+}
+
+#[inline]
+fn eval_array_length(field: &str, op: &CompareOp, len: u32, doc: &Doc) -> Truth {
+    let Some(v) = doc.fields.get(field) else {
+        return Truth::Unknown;
+    };
+    if v.is_null() {
+        return Truth::Unknown;
+    }
+    let Some(actual) = array_len(v) else {
+        return Truth::False;
+    };
+    truth_from_bool(compare_ord(&actual, op, &len))
+}
+
+#[inline]
+fn array_len(v: &Value) -> Option<u32> {
+    match v {
+        Value::ArrayBinary(items) => Some(items.len() as u32),
+        Value::ArrayString(items) => Some(items.len() as u32),
+        Value::ArrayBool(items) => Some(items.len() as u32),
+        Value::ArrayI32(items) => Some(items.len() as u32),
+        Value::ArrayI64(items) => Some(items.len() as u32),
+        Value::ArrayU32(items) => Some(items.len() as u32),
+        Value::ArrayU64(items) => Some(items.len() as u32),
+        Value::ArrayF32(items) => Some(items.len() as u32),
+        Value::ArrayF64(items) => Some(items.len() as u32),
+        _ => None,
+    }
+}
+
+#[inline]
+fn eval_in_list(
+    field: &str,
+    values: &[Value],
+    negated: bool,
+    doc: &Doc,
+    row_id: Option<u64>,
+) -> Truth {
+    let Some(doc_val) = in_list_operand(field, doc, row_id) else {
+        return Truth::Unknown;
+    };
+    let mut has_null = false;
+    for v in values {
+        if v.is_null() {
+            has_null = true;
+            continue;
         }
-        FilterExpr::HasSuffix { field, suffix } => {
-            let s = match field.as_str() {
-                SYS_USER_ID => Some(doc.pk.as_str()),
-                _ => doc.fields.get(field).and_then(|v| v.as_str()),
-            };
-            match s {
-                None => Truth::Unknown,
-                Some(v) => truth_from_bool(v.ends_with(suffix.as_str())),
-            }
-        }
-        FilterExpr::LikePattern { field, pattern } => {
-            let s = match field.as_str() {
-                SYS_USER_ID => Some(doc.pk.as_str()),
-                _ => doc.fields.get(field).and_then(|v| v.as_str()),
-            };
-            match s {
-                None => Truth::Unknown,
-                Some(v) => truth_from_bool(sql_like_match(v, pattern)),
-            }
-        }
-        FilterExpr::ContainAll { field, values } => {
-            let doc_val = doc.fields.get(field);
-            match doc_val {
-                None | Some(Value::Null) => Truth::Unknown,
-                Some(v) => {
-                    if values.iter().all(|needle| array_contains(v, needle)) {
-                        Truth::True
-                    } else {
-                        Truth::False
-                    }
-                }
-            }
-        }
-        FilterExpr::ContainAny { field, values } => {
-            let doc_val = doc.fields.get(field);
-            match doc_val {
-                None | Some(Value::Null) => Truth::Unknown,
-                Some(v) => {
-                    if values.iter().any(|needle| array_contains(v, needle)) {
-                        Truth::True
-                    } else {
-                        Truth::False
-                    }
-                }
-            }
+        if compare_values(&doc_val, &CompareOp::Equal, v) {
+            return if negated { Truth::False } else { Truth::True };
         }
     }
+
+    let base = if has_null {
+        Truth::Unknown
+    } else {
+        Truth::False
+    };
+    if negated {
+        truth_not(base)
+    } else {
+        base
+    }
+}
+
+/// Value an IN list is matched against; `None` when missing or NULL.
+#[inline]
+fn in_list_operand(field: &str, doc: &Doc, row_id: Option<u64>) -> Option<Value> {
+    match field {
+        SYS_USER_ID => Some(Value::String(doc.pk.clone())),
+        SYS_GLOBAL_DOC_ID => Some(Value::U64(doc.doc_id)),
+        SYS_LOCAL_ROW_ID => row_id.map(Value::U64),
+        _ => doc.fields.get(field).filter(|v| !v.is_null()).cloned(),
+    }
+}
+
+#[inline]
+fn string_operand<'a>(field: &str, doc: &'a Doc) -> Option<&'a str> {
+    match field {
+        SYS_USER_ID => Some(doc.pk.as_str()),
+        _ => doc.fields.get(field).and_then(|v| v.as_str()),
+    }
+}
+
+#[inline]
+fn array_operand<'a>(field: &str, doc: &'a Doc) -> Option<&'a Value> {
+    doc.fields.get(field).filter(|v| !matches!(v, Value::Null))
 }
 
 fn array_contains(array: &Value, needle: &Value) -> bool {
@@ -368,44 +330,25 @@ fn sql_like_match(text: &str, pattern: &str) -> bool {
     dp[0][0] = true;
 
     for i in 0..=m {
-        for j in 0..=n {
-            if !dp[i][j] || j == n {
+        for j in 0..n {
+            if !dp[i][j] {
                 continue;
             }
-
-            let pj = p[j];
-            match pj {
-                '%' => {
-                    // Match empty.
-                    dp[i][j + 1] = true;
-                    // Match one char.
-                    if i < m {
-                        dp[i + 1][j] = true;
-                    }
-                }
-                '_' => {
-                    if i < m {
-                        dp[i + 1][j + 1] = true;
-                    }
-                }
-                '\\' => {
-                    if j + 1 < n {
-                        let lit = p[j + 1];
-                        if i < m && t[i] == lit {
-                            dp[i + 1][j + 2] = true;
-                        }
-                    } else {
-                        // Trailing '\' — treat as matching literal '\' if present.
-                        if i < m && t[i] == '\\' {
-                            dp[i + 1][j + 1] = true;
-                        }
-                    }
-                }
-                lit => {
-                    if i < m && t[i] == lit {
-                        dp[i + 1][j + 1] = true;
-                    }
-                }
+            // `%` matches empty.
+            if p[j] == '%' {
+                dp[i][j + 1] = true;
+            }
+            // Every other transition consumes one text char.
+            if i == m {
+                continue;
+            }
+            match p[j] {
+                '%' => dp[i + 1][j] = true,
+                '_' => dp[i + 1][j + 1] = true,
+                '\\' if j + 1 < n => dp[i + 1][j + 2] |= t[i] == p[j + 1],
+                // Trailing '\': treat as matching literal '\' if present.
+                '\\' => dp[i + 1][j + 1] |= t[i] == '\\',
+                lit => dp[i + 1][j + 1] |= t[i] == lit,
             }
         }
     }
@@ -416,25 +359,18 @@ fn sql_like_match(text: &str, pattern: &str) -> bool {
 fn compare_values(a: &Value, op: &CompareOp, b: &Value) -> bool {
     // Exact integer comparisons (avoid `f64` precision loss for large integers).
     if let (Some(ia), Some(ib)) = (to_i128(a), to_i128(b)) {
-        return compare_i128(ia, op, ib);
+        return compare_ord(&ia, op, &ib);
     }
 
     // Float comparisons (best-effort for cross-float variants; schema-aware
     // filter normalization ensures the common path compares same-width floats).
     if let (Some(fa), Some(fb)) = (to_f64(a), to_f64(b)) {
-        return compare_f64(fa, op, fb);
+        return compare_ord(&fa, op, &fb);
     }
 
     // String comparison
     if let (Some(sa), Some(sb)) = (a.as_str(), b.as_str()) {
-        return match op {
-            CompareOp::Equal => sa == sb,
-            CompareOp::NotEqual => sa != sb,
-            CompareOp::LessThan => sa < sb,
-            CompareOp::LessEqual => sa <= sb,
-            CompareOp::GreaterThan => sa > sb,
-            CompareOp::GreaterEqual => sa >= sb,
-        };
+        return compare_ord(sa, op, sb);
     }
 
     // Bool comparison
@@ -448,64 +384,14 @@ fn compare_values(a: &Value, op: &CompareOp, b: &Value) -> bool {
 
     // Bytes comparison (lexicographic).
     if let (Value::Bytes(ba), Value::Bytes(bb)) = (a, b) {
-        return match op {
-            CompareOp::Equal => ba.as_slice() == bb.as_slice(),
-            CompareOp::NotEqual => ba.as_slice() != bb.as_slice(),
-            CompareOp::LessThan => ba.as_slice() < bb.as_slice(),
-            CompareOp::LessEqual => ba.as_slice() <= bb.as_slice(),
-            CompareOp::GreaterThan => ba.as_slice() > bb.as_slice(),
-            CompareOp::GreaterEqual => ba.as_slice() >= bb.as_slice(),
-        };
+        return compare_ord(ba.as_slice(), op, bb.as_slice());
     }
 
     false
 }
 
-fn compare_f64(a: f64, op: &CompareOp, b: f64) -> bool {
-    match op {
-        CompareOp::Equal => a == b,
-        CompareOp::NotEqual => a != b,
-        CompareOp::LessThan => a < b,
-        CompareOp::LessEqual => a <= b,
-        CompareOp::GreaterThan => a > b,
-        CompareOp::GreaterEqual => a >= b,
-    }
-}
-
-fn compare_u32(a: u32, op: &CompareOp, b: u32) -> bool {
-    match op {
-        CompareOp::Equal => a == b,
-        CompareOp::NotEqual => a != b,
-        CompareOp::LessThan => a < b,
-        CompareOp::LessEqual => a <= b,
-        CompareOp::GreaterThan => a > b,
-        CompareOp::GreaterEqual => a >= b,
-    }
-}
-
-fn compare_u64(a: u64, op: &CompareOp, b: u64) -> bool {
-    match op {
-        CompareOp::Equal => a == b,
-        CompareOp::NotEqual => a != b,
-        CompareOp::LessThan => a < b,
-        CompareOp::LessEqual => a <= b,
-        CompareOp::GreaterThan => a > b,
-        CompareOp::GreaterEqual => a >= b,
-    }
-}
-
-fn compare_str(a: &str, op: &CompareOp, b: &str) -> bool {
-    match op {
-        CompareOp::Equal => a == b,
-        CompareOp::NotEqual => a != b,
-        CompareOp::LessThan => a < b,
-        CompareOp::LessEqual => a <= b,
-        CompareOp::GreaterThan => a > b,
-        CompareOp::GreaterEqual => a >= b,
-    }
-}
-
-fn compare_i128(a: i128, op: &CompareOp, b: i128) -> bool {
+#[inline]
+fn compare_ord<T: PartialOrd + ?Sized>(a: &T, op: &CompareOp, b: &T) -> bool {
     match op {
         CompareOp::Equal => a == b,
         CompareOp::NotEqual => a != b,
@@ -546,7 +432,8 @@ fn to_f32(v: &Value) -> Option<f32> {
     }
 }
 
-fn to_f64(v: &Value) -> Option<f64> {
+#[inline]
+pub(crate) fn to_f64(v: &Value) -> Option<f64> {
     match v {
         Value::I8(x) => Some(*x as f64),
         Value::I16(x) => Some(*x as f64),
@@ -569,7 +456,7 @@ mod tests {
     use crate::sqlengine::parser::parse_filter;
 
     #[test]
-    fn test_like_escape_semantics_match_reference() {
+    fn test_like_escape_semantics() {
         let mut doc = Doc::new("a");
         doc.doc_id = 1;
         doc.fields

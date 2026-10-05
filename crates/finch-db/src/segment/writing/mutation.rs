@@ -1,79 +1,120 @@
 use super::*;
 
 impl WritingSegment {
+    /// Fails where `insert` would reject a value of `doc`, so a caller can refuse the doc
+    /// before logging it.
+    pub fn check_insert(&self, doc: &Doc) -> ZResult<()> {
+        // Sorted so the reported field does not depend on hash order.
+        let mut indexed: Vec<_> = self.invert_indexes.iter().collect();
+        indexed.sort_by_key(|(field_name, _)| *field_name);
+        for (field_name, idx) in indexed {
+            if let Some(val) = doc.fields.get(field_name).filter(|v| !v.is_null()) {
+                idx.check_value(val)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn insert(&mut self, doc_id: u64, mut doc: Doc) -> ZResult<()> {
         doc.doc_id = doc_id;
 
-        // WAL idempotency: if the same doc_id is replayed, make
-        // the insert effectively idempotent by removing prior index entries.
-        let old_doc: Option<Doc> = {
-            let pos_guard = self.doc_positions.read();
-            match pos_guard.get(&doc_id).copied() {
-                None => None,
-                Some(pos) => {
-                    let docs_guard = self.docs.read();
-                    docs_guard.get(pos).map(|(_, d)| d.clone())
-                }
-            }
-        };
-
-        if let Some(old) = &old_doc {
-            for (field_name, idx) in &self.invert_indexes {
-                match old.fields.get(field_name) {
-                    Some(v) if !v.is_null() => {
-                        let _ = idx.delete(old.doc_id, v);
-                        let _ = idx.delete_nonnull_marker(old.doc_id);
-                    }
-                    _ => {
-                        let _ = idx.delete_null_marker(old.doc_id);
-                    }
-                }
-            }
+        // WAL replay can repeat a doc_id; drop the earlier copy's index entries first.
+        if let Some(old) = self.get_doc(doc_id) {
+            self.remove_invert_entries(&old)?;
         }
 
+        if let Err(e) = self.index_doc(&doc) {
+            self.remove_vectors(doc_id);
+            self.remove_invert_entries(&doc)?;
+            return Err(e);
+        }
+
+        // The row goes in after the indexes so a failed insert never leaves one behind.
         self.forward_store.insert(doc_id, &doc)?;
-
-        // Update invert indexes
-        for (field_name, idx) in &self.invert_indexes {
-            match doc.fields.get(field_name) {
-                Some(val) if !val.is_null() => {
-                    idx.insert_nonnull_marker(doc_id)?;
-                    idx.insert(doc_id, val)?;
-                }
-                _ => {
-                    idx.insert_null_marker(doc_id)?;
-                }
-            };
-        }
-
-        // Update in-memory vector indexes (writing segment uses flat vector stores).
-        for (field, idx) in self.dense_indexes.iter_mut() {
-            if let Some(v) = doc.get_vec_f32(field) {
-                let _ = idx.add(doc_id, v);
-            }
-        }
-        for (field, idx) in self.binary32_indexes.iter_mut() {
-            if let Some(v) = doc.get_vec_u32(field) {
-                let _ = idx.add(doc_id, v);
-            }
-        }
-        for (field, idx) in self.binary64_indexes.iter_mut() {
-            if let Some(v) = doc.get_vec_u64(field) {
-                let _ = idx.add(doc_id, v);
-            }
-        }
-        for (field, idx) in self.sparse_indexes.iter_mut() {
-            if let Some((indices, values)) = doc.get_sparse_f32(field) {
-                let sv = SparseVector::new(indices.to_vec(), values.to_vec());
-                let _ = idx.add(doc_id, &sv);
-            }
-        }
 
         // Track range
         self.min_doc_id.fetch_min(doc_id, Ordering::Relaxed);
         self.max_doc_id.fetch_max(doc_id, Ordering::Relaxed);
 
-        // Replace existing entry (upsert/update) rather than appending a duplicate
+        self.store_doc(doc_id, doc);
+        Ok(())
+    }
+
+    fn index_doc(&mut self, doc: &Doc) -> ZResult<()> {
+        for (field_name, idx) in &mut self.invert_indexes {
+            match doc.fields.get(field_name) {
+                Some(val) if !val.is_null() => {
+                    idx.insert_nonnull_marker(doc.doc_id)?;
+                    idx.insert(doc.doc_id, val)?;
+                }
+                _ => {
+                    idx.insert_null_marker(doc.doc_id)?;
+                }
+            };
+        }
+        self.add_vectors(doc.doc_id, doc)
+    }
+
+    fn remove_invert_entries(&mut self, old: &Doc) -> ZResult<()> {
+        for (field_name, idx) in &mut self.invert_indexes {
+            match old.fields.get(field_name) {
+                Some(v) if !v.is_null() => {
+                    idx.delete(old.doc_id, v)?;
+                    idx.delete_nonnull_marker(old.doc_id)?;
+                }
+                _ => {
+                    idx.delete_null_marker(old.doc_id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Writing segments keep flat in-memory vector stores.
+    fn add_vectors(&mut self, doc_id: u64, doc: &Doc) -> ZResult<()> {
+        for (field, idx) in self.dense_indexes.iter_mut() {
+            if let Some(v) = doc.get_vec_f32(field) {
+                idx.add(doc_id, v)?;
+            }
+        }
+        for (field, idx) in self.binary32_indexes.iter_mut() {
+            if let Some(v) = doc.get_vec_u32(field) {
+                idx.add(doc_id, v)?;
+            }
+        }
+        for (field, idx) in self.binary64_indexes.iter_mut() {
+            if let Some(v) = doc.get_vec_u64(field) {
+                idx.add(doc_id, v)?;
+            }
+        }
+        for (field, idx) in self.sparse_indexes.iter_mut() {
+            if let Some((indices, values)) =
+                doc.get_sparse_f32(field).filter(|(i, _)| !i.is_empty())
+            {
+                let sv = SparseVector::new(indices.to_vec(), values.to_vec());
+                idx.add(doc_id, &sv)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_vectors(&mut self, doc_id: u64) {
+        for idx in self.dense_indexes.values_mut() {
+            idx.remove(doc_id);
+        }
+        for idx in self.binary32_indexes.values_mut() {
+            idx.remove(doc_id);
+        }
+        for idx in self.binary64_indexes.values_mut() {
+            idx.remove(doc_id);
+        }
+        for idx in self.sparse_indexes.values_mut() {
+            idx.remove(doc_id);
+        }
+    }
+
+    // Replace existing entry (upsert/update) rather than appending a duplicate
+    fn store_doc(&self, doc_id: u64, doc: Doc) {
         let mut docs = self.docs.write();
         let mut pos_map = self.doc_positions.write();
         if let Some(pos) = pos_map.get(&doc_id).copied() {
@@ -84,43 +125,19 @@ impl WritingSegment {
                 pos_map.insert(doc_id, docs.len());
                 docs.push((doc_id, doc));
             }
-            // doc_count unchanged — same doc replaced
+            // doc_count unchanged: same doc replaced
         } else {
             self.doc_count.fetch_add(1, Ordering::Relaxed);
             pos_map.insert(doc_id, docs.len());
             docs.push((doc_id, doc));
         }
-        Ok(())
     }
 
     pub fn upsert(&mut self, doc_id: u64, doc: Doc, old_doc: Option<Doc>) -> ZResult<()> {
         // Remove old invert index entries
         if let Some(old) = old_doc {
-            for (field_name, idx) in &self.invert_indexes {
-                match old.fields.get(field_name) {
-                    Some(val) if !val.is_null() => {
-                        let _ = idx.delete(old.doc_id, val);
-                        let _ = idx.delete_nonnull_marker(old.doc_id);
-                    }
-                    _ => {
-                        let _ = idx.delete_null_marker(old.doc_id);
-                    }
-                }
-            }
-
-            // Remove old vector entries (writing segment keeps flat vector stores in memory).
-            for idx in self.dense_indexes.values_mut() {
-                idx.remove(doc_id);
-            }
-            for idx in self.binary32_indexes.values_mut() {
-                idx.remove(doc_id);
-            }
-            for idx in self.binary64_indexes.values_mut() {
-                idx.remove(doc_id);
-            }
-            for idx in self.sparse_indexes.values_mut() {
-                idx.remove(doc_id);
-            }
+            self.remove_invert_entries(&old)?;
+            self.remove_vectors(doc_id);
         }
         self.insert(doc_id, doc)
     }
@@ -187,59 +204,38 @@ impl WritingSegment {
         let plan = self
             .invert_prefilter_plan(expr)
             .unwrap_or_else(|_| InvertPrefilterPlan::none());
-        let allowlist = plan.allowlist;
-        let exact = plan.exact;
-        let needs_eval = !exact;
         let row_id_base = self.min_doc_id.load(Ordering::Relaxed);
 
         let docs_guard = self.docs.read();
         let pos_guard = self.doc_positions.read();
 
-        let mut out: Vec<u64> = Vec::new();
-
-        if let Some(al) = allowlist.as_ref() {
-            for doc_id in al.iter() {
-                if deleted.contains(doc_id) {
-                    continue;
-                }
-                if !needs_eval {
-                    out.push(doc_id);
-                    if out.len() >= limit {
-                        break;
-                    }
-                    continue;
-                }
-                let Some(pos) = pos_guard.get(&doc_id).copied() else {
-                    continue;
-                };
-                let Some((_, doc)) = docs_guard.get(pos) else {
-                    continue;
-                };
-                let row_id = Some(doc_id.saturating_sub(row_id_base));
-                if DocFilterEvaluator::passes(expr, doc, Some(deleted), row_id) {
-                    out.push(doc_id);
-                    if out.len() >= limit {
-                        break;
-                    }
-                }
-            }
-            return out;
+        let Some(al) = plan.allowlist.as_ref() else {
+            // No allowlist: fall back to full scan.
+            return full_scan_ids(&docs_guard, expr, deleted, row_id_base, limit);
+        };
+        if plan.exact {
+            return take_live_ids(al.iter(), deleted, limit);
         }
 
-        // No allowlist — fall back to full scan.
-        for (doc_id, doc) in docs_guard.iter() {
-            if deleted.contains(*doc_id) {
+        let mut out: Vec<u64> = Vec::new();
+        for doc_id in al.iter() {
+            if deleted.contains(doc_id) {
                 continue;
             }
+            let Some(pos) = pos_guard.get(&doc_id).copied() else {
+                continue;
+            };
+            let Some((_, doc)) = docs_guard.get(pos) else {
+                continue;
+            };
             let row_id = Some(doc_id.saturating_sub(row_id_base));
             if DocFilterEvaluator::passes(expr, doc, Some(deleted), row_id) {
-                out.push(*doc_id);
+                out.push(doc_id);
                 if out.len() >= limit {
                     break;
                 }
             }
         }
-
         out
     }
 
@@ -263,4 +259,27 @@ impl WritingSegment {
         }
         Some((&idx.keys, &idx.vectors, idx.dim))
     }
+}
+
+fn full_scan_ids(
+    docs: &[(u64, Doc)],
+    expr: &FilterExpr,
+    deleted: &roaring::RoaringTreemap,
+    row_id_base: u64,
+    limit: usize,
+) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for (doc_id, doc) in docs.iter() {
+        if deleted.contains(*doc_id) {
+            continue;
+        }
+        let row_id = Some(doc_id.saturating_sub(row_id_base));
+        if DocFilterEvaluator::passes(expr, doc, Some(deleted), row_id) {
+            out.push(*doc_id);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
 }

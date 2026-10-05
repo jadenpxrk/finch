@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const MAX_IN_LIST_LEN: usize = 20_000;
+
 pub(super) fn convert_function_expr(func: &sqlparser::ast::Function) -> ZResult<FilterExpr> {
     let name = func.name.to_string().to_ascii_lowercase();
     let args = extract_function_args(func)?;
@@ -31,26 +33,19 @@ pub(super) fn convert_function_expr(func: &sqlparser::ast::Function) -> ZResult<
     }
 }
 
-pub(super) fn extract_function_args<'a>(
-    func: &'a sqlparser::ast::Function,
-) -> ZResult<Vec<&'a Expr>> {
+pub(super) fn extract_function_args(func: &sqlparser::ast::Function) -> ZResult<Vec<&Expr>> {
     use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
 
-    match &func.args {
-        FunctionArguments::List(list) => {
-            let mut out = Vec::with_capacity(list.args.len());
-            for arg in &list.args {
-                match arg {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => out.push(e),
-                    _ => {
-                        return Err(Status::invalid_argument("syntax error"));
-                    }
-                }
-            }
-            Ok(out)
-        }
-        _ => Err(Status::invalid_argument("syntax error")),
-    }
+    let FunctionArguments::List(list) = &func.args else {
+        return Err(Status::invalid_argument("syntax error"));
+    };
+    list.args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Ok(e),
+            _ => Err(Status::invalid_argument("syntax error")),
+        })
+        .collect()
 }
 
 pub(super) fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
@@ -59,108 +54,139 @@ pub(super) fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr,
-        } => {
-            // the SQL dialect does not support a general
-            // unary `NOT` operator; negation is only supported via:
-            // - `NOT IN`
-            // - `NOT CONTAIN_*`
-            // - `IS NOT NULL`
-            //
-            // We still accept unary NOT here only for the internal rewrite of
-            // `field NOT CONTAIN_* (...)` into `NOT contain_*(field, ...)`.
-            let allowed = matches!(
-                expr.as_ref(),
-                Expr::Function(func)
-                    if matches!(
-                        func.name.to_string().to_ascii_lowercase().as_str(),
-                        "contain_all" | "contain_any"
-                    )
-            );
-            if !allowed {
-                return Err(Status::invalid_argument("syntax error"));
-            }
-            Ok(FilterExpr::Not(Box::new(convert_expr(expr)?)))
-        }
-        Expr::IsNull(e) => {
-            let Expr::Identifier(_) = e.as_ref() else {
-                // only permits `ID IS NULL`.
-                return Err(Status::invalid_argument("syntax error"));
-            };
-            let field = extract_field_name(e)?;
-            Ok(FilterExpr::IsNull(field))
-        }
-        Expr::IsNotNull(e) => {
-            let Expr::Identifier(_) = e.as_ref() else {
-                // only permits `ID IS NOT NULL`.
-                return Err(Status::invalid_argument("syntax error"));
-            };
-            let field = extract_field_name(e)?;
-            Ok(FilterExpr::IsNotNull(field))
-        }
+        } => convert_not_expr(expr),
+        // only permits `ID IS NULL`.
+        Expr::IsNull(e) => Ok(FilterExpr::IsNull(extract_identifier_operand(e)?)),
+        // only permits `ID IS NOT NULL`.
+        Expr::IsNotNull(e) => Ok(FilterExpr::IsNotNull(extract_identifier_operand(e)?)),
         Expr::Like {
             expr,
             pattern,
             negated,
+            escape_char,
             ..
-        } => {
-            if *negated {
-                // upstream grammar does not support `NOT LIKE`.
-                return Err(Status::invalid_argument("syntax error"));
-            }
-            let Expr::Identifier(_) = expr.as_ref() else {
-                // treat non-identifier LIKE operands as syntax errors.
-                // Example: `array_length(tags) like '%'`.
-                return Err(Status::invalid_argument("syntax error"));
-            };
-            let field = extract_field_name(expr)?;
-            let pat = match pattern.as_ref() {
-                Expr::Value(SqlValue::SingleQuotedString(p))
-                | Expr::Value(SqlValue::DoubleQuotedString(p)) => p.clone(),
-                _ => {
-                    return Err(Status::invalid_argument(
-                        "LIKE pattern must be a string literal",
-                    ));
-                }
-            };
-
-            let like_expr = like_pattern_to_filter_expr(field, pat);
-            Ok(like_expr)
-        }
+        } => convert_like_expr(expr, pattern, *negated, escape_char.as_deref()),
         Expr::InList {
             expr,
             list,
             negated,
-        } => {
-            let Expr::Identifier(_) = expr.as_ref() else {
-                // only permits `ID [NOT] IN (...)`.
-                return Err(Status::invalid_argument("syntax error"));
-            };
-            let field = extract_field_name(expr)?;
-            const MAX_IN_LIST_LEN: usize = 20_000; // MAX_IN_LIST_LEN
-                                                   // `IN ()` is a syntax error (in_value_expr_list is non-empty).
-            if list.is_empty() {
-                return Err(Status::invalid_argument("syntax error"));
-            }
-            if list.len() > MAX_IN_LIST_LEN {
-                return Err(Status::invalid_argument(format!(
-                    "In rel expr only support list size no more than {}",
-                    MAX_IN_LIST_LEN
-                )));
-            }
-            let mut values = Vec::with_capacity(list.len());
-            for v in list {
-                values.push(convert_value(v)?);
-            }
-            Ok(FilterExpr::InList {
-                field,
-                values,
-                negated: *negated,
-            })
-        }
+        } => convert_in_list_expr(expr, list, *negated),
         Expr::Function(func) => convert_function_expr(func),
         Expr::Nested(inner) => convert_expr(inner),
         _ => Err(Status::invalid_argument("syntax error")),
     }
+}
+
+/// Field name of an operand that must be a bare identifier.
+fn extract_identifier_operand(expr: &Expr) -> ZResult<String> {
+    let Expr::Identifier(_) = expr else {
+        return Err(Status::invalid_argument("syntax error"));
+    };
+    extract_field_name(expr)
+}
+
+fn convert_not_expr(expr: &Expr) -> ZResult<FilterExpr> {
+    // the SQL dialect does not support a general
+    // unary `NOT` operator; negation is only supported via:
+    // - `NOT IN`
+    // - `NOT CONTAIN_*`
+    // - `IS NOT NULL`
+    //
+    // We still accept unary NOT here only for the internal rewrite of
+    // `field NOT CONTAIN_* (...)` into `NOT contain_*(field, ...)`.
+    let Expr::Function(func) = expr else {
+        return Err(Status::invalid_argument("syntax error"));
+    };
+    let name = func.name.to_string().to_ascii_lowercase();
+    if !matches!(name.as_str(), "contain_all" | "contain_any") {
+        return Err(Status::invalid_argument("syntax error"));
+    }
+    Ok(FilterExpr::Not(Box::new(convert_expr(expr)?)))
+}
+
+fn convert_like_expr(
+    expr: &Expr,
+    pattern: &Expr,
+    negated: bool,
+    escape: Option<&str>,
+) -> ZResult<FilterExpr> {
+    if negated {
+        // The filter grammar has no `NOT LIKE`.
+        return Err(Status::invalid_argument("syntax error"));
+    }
+    // treat non-identifier LIKE operands as syntax errors.
+    // Example: `array_length(tags) like '%'`.
+    let field = extract_identifier_operand(expr)?;
+    let pat = match pattern {
+        Expr::Value(SqlValue::SingleQuotedString(p))
+        | Expr::Value(SqlValue::DoubleQuotedString(p)) => p.clone(),
+        _ => {
+            return Err(Status::invalid_argument(
+                "LIKE pattern must be a string literal",
+            ));
+        }
+    };
+    Ok(like_pattern_to_filter_expr(
+        field,
+        rewrite_like_escape(&pat, escape)?,
+    ))
+}
+
+/// Rewrites a pattern with a custom `ESCAPE` character into the backslash form the matchers use.
+fn rewrite_like_escape(pattern: &str, escape: Option<&str>) -> ZResult<String> {
+    let Some(escape) = escape.filter(|e| *e != "\\") else {
+        return Ok(pattern.to_string());
+    };
+    let mut escape_chars = escape.chars();
+    let (Some(esc), None) = (escape_chars.next(), escape_chars.next()) else {
+        return Err(Status::invalid_argument(
+            "LIKE ESCAPE must be a single character",
+        ));
+    };
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c == esc {
+            let Some(next) = chars.next() else {
+                return Err(Status::invalid_argument(
+                    "LIKE pattern must not end with the escape character",
+                ));
+            };
+            out.push('\\');
+            out.push(next);
+        } else {
+            // Without backslash as the escape, a backslash is an ordinary character.
+            if c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+fn convert_in_list_expr(expr: &Expr, list: &[Expr], negated: bool) -> ZResult<FilterExpr> {
+    // only permits `ID [NOT] IN (...)`.
+    let field = extract_identifier_operand(expr)?;
+    // `IN ()` is a syntax error (in_value_expr_list is non-empty).
+    if list.is_empty() {
+        return Err(Status::invalid_argument("syntax error"));
+    }
+    if list.len() > MAX_IN_LIST_LEN {
+        return Err(Status::invalid_argument(format!(
+            "In rel expr only support list size no more than {}",
+            MAX_IN_LIST_LEN
+        )));
+    }
+    let mut values = Vec::with_capacity(list.len());
+    for v in list {
+        values.push(convert_value(v)?);
+    }
+    Ok(FilterExpr::InList {
+        field,
+        values,
+        negated,
+    })
 }
 
 pub(super) fn convert_binary_op(
@@ -193,7 +219,7 @@ pub(super) fn try_extract_array_length_field(expr: &Expr) -> ZResult<Option<Stri
     let Expr::Function(func) = expr else {
         return Ok(None);
     };
-    if func.name.to_string().to_ascii_lowercase() != "array_length" {
+    if !func.name.to_string().eq_ignore_ascii_case("array_length") {
         return Ok(None);
     }
 
@@ -316,33 +342,7 @@ pub(super) fn extract_field_name(expr: &Expr) -> ZResult<String> {
 pub(super) fn convert_value(expr: &Expr) -> ZResult<Value> {
     match expr {
         Expr::Value(v) => match v {
-            SqlValue::Number(n, _) => {
-                // lexer:
-                // - INT tokens: digits with optional leading '-'
-                // - FLOAT tokens: decimal and/or scientific notation, optionally suffixed with 'D'/'F'
-                let is_float = n.contains('.')
-                    || n.contains('e')
-                    || n.contains('E')
-                    || matches!(n.chars().last(), Some('d' | 'D' | 'f' | 'F'));
-
-                if is_float {
-                    let stripped = n
-                        .strip_suffix('d')
-                        .or_else(|| n.strip_suffix('D'))
-                        .or_else(|| n.strip_suffix('f'))
-                        .or_else(|| n.strip_suffix('F'))
-                        .unwrap_or(n);
-                    stripped
-                        .parse::<f64>()
-                        .map(Value::F64)
-                        .map_err(|_| Status::invalid_argument(format!("invalid number: {}", n)))
-                } else {
-                    n.parse::<i64>()
-                        .map(Value::I64)
-                        .or_else(|_| n.parse::<u64>().map(Value::U64))
-                        .map_err(|_| Status::invalid_argument(format!("invalid integer: {}", n)))
-                }
-            }
+            SqlValue::Number(n, _) => convert_number(n),
             SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => {
                 // treat \" and \' inside SQL strings as escaped quotes.
                 let s = s.replace("\\\"", "\"").replace("\\'", "'");
@@ -373,6 +373,34 @@ pub(super) fn convert_value(expr: &Expr) -> ZResult<Value> {
             expr
         ))),
     }
+}
+
+fn convert_number(n: &str) -> ZResult<Value> {
+    // lexer:
+    // - INT tokens: digits with optional leading '-'
+    // - FLOAT tokens: decimal and/or scientific notation, optionally suffixed with 'D'/'F'
+    let is_float = n.contains('.')
+        || n.contains('e')
+        || n.contains('E')
+        || matches!(n.chars().last(), Some('d' | 'D' | 'f' | 'F'));
+
+    if !is_float {
+        return n
+            .parse::<i64>()
+            .map(Value::I64)
+            .or_else(|_| n.parse::<u64>().map(Value::U64))
+            .map_err(|_| Status::invalid_argument(format!("invalid integer: {}", n)));
+    }
+    let stripped = n
+        .strip_suffix('d')
+        .or_else(|| n.strip_suffix('D'))
+        .or_else(|| n.strip_suffix('f'))
+        .or_else(|| n.strip_suffix('F'))
+        .unwrap_or(n);
+    stripped
+        .parse::<f64>()
+        .map(Value::F64)
+        .map_err(|_| Status::invalid_argument(format!("invalid number: {}", n)))
 }
 
 pub(super) fn like_pattern_to_filter_expr(field: String, pattern: String) -> FilterExpr {
@@ -411,7 +439,7 @@ pub(super) fn like_pattern_to_filter_expr(field: String, pattern: String) -> Fil
                     out.push(bytes[i + 1]);
                     i += 2;
                 } else {
-                    // Trailing '\' — keep it literally.
+                    // Trailing '\': keep it literally.
                     out.push(b'\\');
                     i += 1;
                 }

@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── Query correctness after optimize + index ──────────────────────────────────
-
 #[test]
 fn test_query_after_optimize_with_index() {
     let path = temp_dir("opt_index");

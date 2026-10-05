@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import shutil
 import tempfile
 import unittest
@@ -11,7 +10,7 @@ class TestSqlQueryAndSystemColumns(unittest.TestCase):
     def setUpClass(cls) -> None:
         import finch
 
-        # reference parity: init is a one-shot global initializer.
+        # init is a one-shot global initializer.
         try:
             finch.init()
         except RuntimeError:

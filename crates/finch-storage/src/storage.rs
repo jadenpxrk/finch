@@ -16,8 +16,6 @@ pub trait StorageSegment: Send + Sync {
     fn delete(&mut self, segment_id: &str) -> ZResult<()>;
 }
 
-// ── File Storage ──────────────────────────────────────────────────────────────
-
 /// File-system backed storage (one file per segment in a directory)
 pub struct FileStorage {
     base_path: PathBuf,
@@ -103,8 +101,6 @@ impl StorageSegment for FileStorage {
     }
 }
 
-// ── Memory Storage ────────────────────────────────────────────────────────────
-
 /// In-memory storage (for testing and writing segments)
 pub struct MemStorage {
     map: HashMap<String, Vec<u8>>,
@@ -166,8 +162,6 @@ impl StorageSegment for MemStorage {
     }
 }
 
-// ── Mmap Storage (read-only) ──────────────────────────────────────────────────
-
 /// Memory-mapped file storage (read-only after open)
 pub struct MmapStorage {
     base_path: PathBuf,
@@ -183,17 +177,19 @@ impl MmapStorage {
 
 impl StorageSegment for MmapStorage {
     fn read(&self, segment_id: &str) -> ZResult<Vec<u8>> {
-        // For mmap, we return a copy. True zero-copy would need different API.
+        // Returns a copy; `get_mmap` gives zero-copy access.
         let path = self.base_path.join(segment_id);
-        let file = fs::File::open(&path).map_err(|e| {
+        let mut file = fs::File::open(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 Status::not_found(format!("segment '{}' not found", segment_id))
             } else {
                 Status::io_error(e.to_string())
             }
         })?;
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| Status::io_error(e.to_string()))?;
-        Ok(mmap.to_vec())
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut data)
+            .map_err(|e| Status::io_error(e.to_string()))?;
+        Ok(data)
     }
 
     fn write(&mut self, _segment_id: &str, _data: &[u8]) -> ZResult<()> {
@@ -222,5 +218,6 @@ impl StorageSegment for MmapStorage {
 /// Get a zero-copy mmap slice for a segment file
 pub fn get_mmap(path: impl AsRef<Path>) -> ZResult<Mmap> {
     let file = fs::File::open(path.as_ref()).map_err(|e| Status::io_error(e.to_string()))?;
+    // SAFETY: segment files are written once and not modified while mapped.
     unsafe { Mmap::map(&file) }.map_err(|e| Status::io_error(e.to_string()))
 }

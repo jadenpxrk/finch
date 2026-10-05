@@ -140,7 +140,6 @@ fn test_parquet_forward_store_eager_mode_survives_file_deletion() {
     )
     .unwrap();
 
-    // Delete the backing Parquet file.
     std::fs::remove_file(&path).unwrap();
 
     // Buffered mode loads row groups on-demand and should now fail.

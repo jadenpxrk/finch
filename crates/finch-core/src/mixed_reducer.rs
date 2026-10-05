@@ -5,7 +5,7 @@ use finch_types::MetricType;
 
 #[derive(Debug, Clone)]
 pub struct RrfReducer {
-    /// RRF "rank constant" (aka k). Zvec uses 60 by default.
+    /// RRF rank constant `k`. The default is 60.
     pub rank_constant: u32,
 }
 
@@ -18,7 +18,7 @@ impl Default for RrfReducer {
 impl RrfReducer {
     #[inline]
     fn rrf_score(&self, rank0: usize) -> f32 {
-        // Matches finch-py/zvec formula: 1 / (k + rank + 1).
+        // rank0 is zero-based, so the + 1 gives the 1 / (k + rank) of one-based ranks.
         1.0 / ((self.rank_constant as f32) + (rank0 as f32) + 1.0)
     }
 
@@ -27,9 +27,7 @@ impl RrfReducer {
     /// `lists` must be ordered best-to-worst (rank 0 is best).
     pub fn fuse<K: Eq + Hash + Clone>(&self, lists: &[Vec<K>]) -> Vec<(K, f32)> {
         let mut scores: HashMap<K, f32> = HashMap::new();
-        // Deterministic tie-breaker: preserve the "first time seen" ordering across
-        // list iteration. This matches Python dict insertion order semantics used by
-        // zvec/finch-py rerankers.
+        // Ties keep the order in which keys first appear, so equal scores sort the same every run.
         let mut first_seen: HashMap<K, u64> = HashMap::new();
         let mut ordinal: u64 = 0;
         for list in lists {
@@ -65,7 +63,7 @@ pub struct WeightedReducer {
 }
 
 impl WeightedReducer {
-    /// Match finch-py/zvec normalization.
+    /// Maps a raw distance or similarity into [0, 1], where higher is better.
     pub fn normalize_score(&self, score: f32) -> f32 {
         match self.metric {
             MetricType::L2 => 1.0 - 2.0 * score.atan() / std::f32::consts::PI,

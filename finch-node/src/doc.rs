@@ -1,7 +1,10 @@
-use half::f16;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use std::collections::HashMap;
+
+mod typed_value;
+
+use typed_value::json_to_typed_value;
 
 #[napi(object)]
 pub struct DocObject {
@@ -22,7 +25,8 @@ pub(crate) fn docobject_to_doc(
                 "doc validate failed: field[{k}] does not exist in collection's schema"
             )));
         };
-        let val = json_to_typed_value(v, fs.data_type)?;
+        let val = json_to_typed_value(v, fs.data_type)
+            .map_err(|e| napi::Error::new(e.status, format!("field[{k}]: {}", e.reason)))?;
         doc.fields.insert(k, val);
     }
     Ok(doc)
@@ -90,12 +94,11 @@ impl TryFrom<VectorQueryOptions> for finch_types::VectorQuery {
             query_vector.clear();
             query_vector_u64 = v
                 .iter()
-                .map(|s| {
-                    s.parse::<u64>().map_err(|_| {
-                        napi::Error::from_reason("queryVectorU64 contains an invalid u64 string")
-                    })
-                })
-                .collect::<Result<Vec<u64>>>()?;
+                .map(|s| s.parse::<u64>())
+                .collect::<std::result::Result<Vec<u64>, _>>()
+                .map_err(|_| {
+                    napi::Error::from_reason("queryVectorU64 contains an invalid u64 string")
+                })?;
         } else if let Some(v) = opts.query_vector_u32.filter(|v| !v.is_empty()) {
             query_vector.clear();
             query_vector_u32 = v;
@@ -129,516 +132,10 @@ impl TryFrom<VectorQueryOptions> for finch_types::VectorQuery {
                 use_refiner: opts.use_refiner.unwrap_or(false),
                 refiner_k: opts.refiner_k,
                 refiner_scale_factor: opts.refiner_scale_factor.map(|x| x as f32),
+                hnsw_upper_ef: None,
+                hnsw_l0_seeds: None,
             },
         })
-    }
-}
-
-fn json_to_typed_value(
-    v: serde_json::Value,
-    dt: finch_types::DataType,
-) -> Result<finch_types::Value> {
-    use finch_types::{DataType as D, Value as V};
-
-    fn err(expected: &str) -> napi::Error {
-        napi::Error::from_reason(format!("invalid value: expected {expected}"))
-    }
-
-    fn num_i64(v: &serde_json::Value) -> Option<i64> {
-        match v {
-            serde_json::Value::Number(n) => n.as_i64(),
-            _ => None,
-        }
-    }
-
-    fn num_u64(v: &serde_json::Value) -> Option<u64> {
-        match v {
-            serde_json::Value::Number(n) => n.as_u64(),
-            _ => None,
-        }
-    }
-
-    fn num_f64(v: &serde_json::Value) -> Option<f64> {
-        match v {
-            serde_json::Value::Number(n) => n.as_f64(),
-            _ => None,
-        }
-    }
-
-    fn parse_u64_str(s: &str) -> Result<u64> {
-        s.parse::<u64>()
-            .map_err(|_| napi::Error::from_reason("invalid u64 string"))
-    }
-
-    fn parse_i64_str(s: &str) -> Result<i64> {
-        s.parse::<i64>()
-            .map_err(|_| napi::Error::from_reason("invalid i64 string"))
-    }
-
-    fn parse_u32_str(s: &str) -> Result<u32> {
-        s.parse::<u32>()
-            .map_err(|_| napi::Error::from_reason("invalid u32 string"))
-    }
-
-    fn parse_i32_str(s: &str) -> Result<i32> {
-        s.parse::<i32>()
-            .map_err(|_| napi::Error::from_reason("invalid i32 string"))
-    }
-
-    if matches!(v, serde_json::Value::Null) {
-        return Ok(V::Null);
-    }
-
-    match dt {
-        D::Bool => match v {
-            serde_json::Value::Bool(b) => Ok(V::Bool(b)),
-            _ => Err(err("bool")),
-        },
-        D::String => match v {
-            serde_json::Value::String(s) => Ok(V::String(s)),
-            _ => Err(err("string")),
-        },
-        D::Int8 => match v {
-            serde_json::Value::Number(_) => {
-                let Some(x) = num_i64(&v) else {
-                    return Err(err("int8"));
-                };
-                if x < i8::MIN as i64 || x > i8::MAX as i64 {
-                    return Err(napi::Error::from_reason("int8 out of range"));
-                }
-                Ok(V::I8(x as i8))
-            }
-            serde_json::Value::String(s) => {
-                let x = parse_i64_str(&s)?;
-                if x < i8::MIN as i64 || x > i8::MAX as i64 {
-                    return Err(napi::Error::from_reason("int8 out of range"));
-                }
-                Ok(V::I8(x as i8))
-            }
-            _ => Err(err("int8")),
-        },
-        D::Int16 => match v {
-            serde_json::Value::Number(_) => {
-                let Some(x) = num_i64(&v) else {
-                    return Err(err("int16"));
-                };
-                if x < i16::MIN as i64 || x > i16::MAX as i64 {
-                    return Err(napi::Error::from_reason("int16 out of range"));
-                }
-                Ok(V::I16(x as i16))
-            }
-            serde_json::Value::String(s) => {
-                let x = parse_i64_str(&s)?;
-                if x < i16::MIN as i64 || x > i16::MAX as i64 {
-                    return Err(napi::Error::from_reason("int16 out of range"));
-                }
-                Ok(V::I16(x as i16))
-            }
-            _ => Err(err("int16")),
-        },
-        D::Int32 => match v {
-            serde_json::Value::Number(_) => {
-                let Some(x) = num_i64(&v) else {
-                    return Err(err("int32"));
-                };
-                if x < i32::MIN as i64 || x > i32::MAX as i64 {
-                    return Err(napi::Error::from_reason("int32 out of range"));
-                }
-                Ok(V::I32(x as i32))
-            }
-            serde_json::Value::String(s) => Ok(V::I32(parse_i32_str(&s)?)),
-            _ => Err(err("int32")),
-        },
-        D::Int64 => match v {
-            serde_json::Value::Number(_) => {
-                let Some(x) = num_i64(&v) else {
-                    return Err(err("int64"));
-                };
-                Ok(V::I64(x))
-            }
-            serde_json::Value::String(s) => Ok(V::I64(parse_i64_str(&s)?)),
-            _ => Err(err("int64")),
-        },
-        D::Uint8 => match v {
-            serde_json::Value::Number(_) => {
-                let Some(x) = num_u64(&v) else {
-                    return Err(err("uint8"));
-                };
-                if x > u8::MAX as u64 {
-                    return Err(napi::Error::from_reason("uint8 out of range"));
-                }
-                Ok(V::U8(x as u8))
-            }
-            serde_json::Value::String(s) => {
-                let x = parse_u64_str(&s)?;
-                if x > u8::MAX as u64 {
-                    return Err(napi::Error::from_reason("uint8 out of range"));
-                }
-                Ok(V::U8(x as u8))
-            }
-            _ => Err(err("uint8")),
-        },
-        D::Uint16 => match v {
-            serde_json::Value::Number(_) => {
-                let Some(x) = num_u64(&v) else {
-                    return Err(err("uint16"));
-                };
-                if x > u16::MAX as u64 {
-                    return Err(napi::Error::from_reason("uint16 out of range"));
-                }
-                Ok(V::U16(x as u16))
-            }
-            serde_json::Value::String(s) => {
-                let x = parse_u64_str(&s)?;
-                if x > u16::MAX as u64 {
-                    return Err(napi::Error::from_reason("uint16 out of range"));
-                }
-                Ok(V::U16(x as u16))
-            }
-            _ => Err(err("uint16")),
-        },
-        D::Uint32 => match v {
-            serde_json::Value::Number(_) => {
-                let Some(x) = num_u64(&v) else {
-                    return Err(err("uint32"));
-                };
-                if x > u32::MAX as u64 {
-                    return Err(napi::Error::from_reason("uint32 out of range"));
-                }
-                Ok(V::U32(x as u32))
-            }
-            serde_json::Value::String(s) => Ok(V::U32(parse_u32_str(&s)?)),
-            _ => Err(err("uint32")),
-        },
-        D::Uint64 => match v {
-            serde_json::Value::Number(_) => {
-                let Some(x) = num_u64(&v) else {
-                    return Err(err("uint64"));
-                };
-                Ok(V::U64(x))
-            }
-            serde_json::Value::String(s) => Ok(V::U64(parse_u64_str(&s)?)),
-            _ => Err(err("uint64 (number or decimal string)")),
-        },
-        D::Float16 => match v {
-            serde_json::Value::Number(_) => {
-                let Some(x) = num_f64(&v) else {
-                    return Err(err("float16"));
-                };
-                Ok(V::F16(f16::from_f32(x as f32)))
-            }
-            _ => Err(err("float16")),
-        },
-        D::Float32 => match v {
-            serde_json::Value::Number(_) => {
-                let Some(x) = num_f64(&v) else {
-                    return Err(err("float32"));
-                };
-                Ok(V::F32(x as f32))
-            }
-            _ => Err(err("float32")),
-        },
-        D::Float64 => match v {
-            serde_json::Value::Number(_) => {
-                let Some(x) = num_f64(&v) else {
-                    return Err(err("float64"));
-                };
-                Ok(V::F64(x))
-            }
-            _ => Err(err("float64")),
-        },
-        D::Bytes | D::Binary => match v {
-            // Finch will normalize string -> bytes for binary fields before validation.
-            serde_json::Value::String(s) => Ok(V::String(s)),
-            serde_json::Value::Array(items) => {
-                let mut out: Vec<u8> = Vec::with_capacity(items.len());
-                for it in items {
-                    let Some(x) = it.as_u64() else {
-                        return Err(err("bytes (u8 array)"));
-                    };
-                    if x > u8::MAX as u64 {
-                        return Err(napi::Error::from_reason("byte out of range"));
-                    }
-                    out.push(x as u8);
-                }
-                Ok(V::Bytes(out))
-            }
-            _ => Err(err("bytes (string or u8 array)")),
-        },
-
-        // Vectors
-        D::VectorBinary32 => match v {
-            serde_json::Value::Array(items) => {
-                let mut out: Vec<u32> = Vec::with_capacity(items.len());
-                for it in items {
-                    let Some(x) = it.as_u64() else {
-                        return Err(err("vector_binary32 (u32 array)"));
-                    };
-                    if x > u32::MAX as u64 {
-                        return Err(napi::Error::from_reason("u32 out of range"));
-                    }
-                    out.push(x as u32);
-                }
-                Ok(V::VecU32(out))
-            }
-            _ => Err(err("vector_binary32 (u32 array)")),
-        },
-        D::VectorBinary64 => match v {
-            serde_json::Value::Array(items) => {
-                let mut out: Vec<u64> = Vec::with_capacity(items.len());
-                for it in items {
-                    match it {
-                        serde_json::Value::String(s) => out.push(parse_u64_str(&s)?),
-                        serde_json::Value::Number(n) => {
-                            let Some(x) = n.as_u64() else {
-                                return Err(err("vector_binary64 (u64 array)"));
-                            };
-                            out.push(x);
-                        }
-                        _ => return Err(err("vector_binary64 (u64 array)")),
-                    }
-                }
-                Ok(V::VecU64(out))
-            }
-            _ => Err(err("vector_binary64 (u64 array)")),
-        },
-
-        // Dense vectors: for Node ergonomics, accept number arrays and store as VecF32.
-        D::VectorFp16
-        | D::VectorFp32
-        | D::VectorFp64
-        | D::VectorInt4
-        | D::VectorInt8
-        | D::VectorInt16
-        | D::VectorBool
-        | D::VectorInt32
-        | D::VectorInt64
-        | D::VectorUint32
-        | D::VectorUint64 => match v {
-            serde_json::Value::Array(items) => {
-                let mut out: Vec<f32> = Vec::with_capacity(items.len());
-                for it in items {
-                    let Some(x) = it.as_f64() else {
-                        return Err(err("vector (number array)"));
-                    };
-                    out.push(x as f32);
-                }
-                Ok(V::VecF32(out))
-            }
-            _ => Err(err("vector (number array)")),
-        },
-
-        // Sparse vectors: accept either {index: value, ...} map or {"indices":[...],"values":[...]} shape.
-        D::SparseFp16 | D::SparseFp32 => match v {
-            serde_json::Value::Object(map) => {
-                if let (Some(idx_v), Some(val_v)) = (map.get("indices"), map.get("values")) {
-                    let serde_json::Value::Array(idxs) = idx_v else {
-                        return Err(err("sparse.indices (u32[])"));
-                    };
-                    let serde_json::Value::Array(vals) = val_v else {
-                        return Err(err("sparse.values (number[])"));
-                    };
-                    if idxs.len() != vals.len() {
-                        return Err(napi::Error::from_reason(
-                            "sparse indices/values length mismatch",
-                        ));
-                    }
-                    let mut indices: Vec<u32> = Vec::with_capacity(idxs.len());
-                    let mut values: Vec<f32> = Vec::with_capacity(vals.len());
-                    for (i, x) in idxs.iter().enumerate() {
-                        let Some(ix) = x.as_u64() else {
-                            return Err(err("sparse.indices (u32[])"));
-                        };
-                        if ix > u32::MAX as u64 {
-                            return Err(napi::Error::from_reason("sparse index out of range"));
-                        }
-                        let Some(vx) = vals[i].as_f64() else {
-                            return Err(err("sparse.values (number[])"));
-                        };
-                        indices.push(ix as u32);
-                        values.push(vx as f32);
-                    }
-                    Ok(V::SparseF32 { indices, values })
-                } else {
-                    // Map form: {"1": 0.5, "2": 1.0}
-                    let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(map.len());
-                    for (k, vv) in map {
-                        let idx = k
-                            .parse::<u32>()
-                            .map_err(|_| err("sparse index key (u32 string)"))?;
-                        let Some(val) = vv.as_f64() else {
-                            return Err(err("sparse value (number)"));
-                        };
-                        pairs.push((idx, val as f32));
-                    }
-                    pairs.sort_by_key(|(i, _)| *i);
-                    let (indices, values): (Vec<u32>, Vec<f32>) = pairs.into_iter().unzip();
-                    Ok(V::SparseF32 { indices, values })
-                }
-            }
-            _ => Err(err("sparse vector object")),
-        },
-
-        // Arrays
-        D::ArrayBool => match v {
-            serde_json::Value::Array(items) => {
-                let mut out: Vec<bool> = Vec::with_capacity(items.len());
-                for it in items {
-                    let Some(b) = it.as_bool() else {
-                        return Err(err("bool[]"));
-                    };
-                    out.push(b);
-                }
-                Ok(V::ArrayBool(out))
-            }
-            _ => Err(err("bool[]")),
-        },
-        D::ArrayString => match v {
-            serde_json::Value::Array(items) => {
-                let mut out: Vec<String> = Vec::with_capacity(items.len());
-                for it in items {
-                    let Some(s) = it.as_str() else {
-                        return Err(err("string[]"));
-                    };
-                    out.push(s.to_string());
-                }
-                Ok(V::ArrayString(out))
-            }
-            _ => Err(err("string[]")),
-        },
-        D::ArrayInt32 => match v {
-            serde_json::Value::Array(items) => {
-                let mut out: Vec<i32> = Vec::with_capacity(items.len());
-                for it in items {
-                    let Some(x) = it.as_i64() else {
-                        return Err(err("i32[]"));
-                    };
-                    if x < i32::MIN as i64 || x > i32::MAX as i64 {
-                        return Err(napi::Error::from_reason("i32 out of range"));
-                    }
-                    out.push(x as i32);
-                }
-                Ok(V::ArrayI32(out))
-            }
-            _ => Err(err("i32[]")),
-        },
-        D::ArrayInt64 => match v {
-            serde_json::Value::Array(items) => {
-                let mut out: Vec<i64> = Vec::with_capacity(items.len());
-                for it in items {
-                    let Some(x) = it.as_i64() else {
-                        return Err(err("i64[]"));
-                    };
-                    out.push(x);
-                }
-                Ok(V::ArrayI64(out))
-            }
-            _ => Err(err("i64[]")),
-        },
-        D::ArrayUint32 => match v {
-            serde_json::Value::Array(items) => {
-                let mut out: Vec<u32> = Vec::with_capacity(items.len());
-                for it in items {
-                    match it {
-                        serde_json::Value::String(s) => out.push(parse_u32_str(&s)?),
-                        serde_json::Value::Number(n) => {
-                            let Some(x) = n.as_u64() else {
-                                return Err(err("u32[]"));
-                            };
-                            if x > u32::MAX as u64 {
-                                return Err(napi::Error::from_reason("u32 out of range"));
-                            }
-                            out.push(x as u32);
-                        }
-                        _ => return Err(err("u32[]")),
-                    }
-                }
-                Ok(V::ArrayU32(out))
-            }
-            _ => Err(err("u32[]")),
-        },
-        D::ArrayUint64 => match v {
-            serde_json::Value::Array(items) => {
-                let mut out: Vec<u64> = Vec::with_capacity(items.len());
-                for it in items {
-                    match it {
-                        serde_json::Value::String(s) => out.push(parse_u64_str(&s)?),
-                        serde_json::Value::Number(n) => {
-                            let Some(x) = n.as_u64() else {
-                                return Err(err("u64[]"));
-                            };
-                            out.push(x);
-                        }
-                        _ => return Err(err("u64[]")),
-                    }
-                }
-                Ok(V::ArrayU64(out))
-            }
-            _ => Err(err("u64[]")),
-        },
-        D::ArrayFp32 => match v {
-            serde_json::Value::Array(items) => {
-                let mut out: Vec<f32> = Vec::with_capacity(items.len());
-                for it in items {
-                    let Some(x) = it.as_f64() else {
-                        return Err(err("f32[]"));
-                    };
-                    out.push(x as f32);
-                }
-                Ok(V::ArrayF32(out))
-            }
-            _ => Err(err("f32[]")),
-        },
-        D::ArrayFp64 => match v {
-            serde_json::Value::Array(items) => {
-                let mut out: Vec<f64> = Vec::with_capacity(items.len());
-                for it in items {
-                    let Some(x) = it.as_f64() else {
-                        return Err(err("f64[]"));
-                    };
-                    out.push(x);
-                }
-                Ok(V::ArrayF64(out))
-            }
-            _ => Err(err("f64[]")),
-        },
-        D::ArrayBinary => match v {
-            // Finch will normalize ArrayString -> ArrayBinary before validation.
-            serde_json::Value::Array(items) => {
-                // Accept string[] for convenience.
-                if items.iter().all(|x| x.is_string()) {
-                    let out = items
-                        .into_iter()
-                        .map(|x| x.as_str().unwrap_or_default().to_string())
-                        .collect::<Vec<_>>();
-                    return Ok(V::ArrayString(out));
-                }
-                // Accept u8[][].
-                let mut out: Vec<Vec<u8>> = Vec::with_capacity(items.len());
-                for it in items {
-                    let serde_json::Value::Array(bytes) = it else {
-                        return Err(err("array_binary (string[] or u8[][])"));
-                    };
-                    let mut one: Vec<u8> = Vec::with_capacity(bytes.len());
-                    for b in bytes {
-                        let Some(x) = b.as_u64() else {
-                            return Err(err("array_binary element (u8[])"));
-                        };
-                        if x > u8::MAX as u64 {
-                            return Err(napi::Error::from_reason("byte out of range"));
-                        }
-                        one.push(x as u8);
-                    }
-                    out.push(one);
-                }
-                Ok(V::ArrayBinary(out))
-            }
-            _ => Err(err("array_binary")),
-        },
-
-        _ => Err(napi::Error::from_reason(format!(
-            "unsupported field data type for Node doc conversion: {dt:?}"
-        ))),
     }
 }
 
@@ -665,7 +162,7 @@ fn value_to_json(v: finch_types::Value) -> serde_json::Value {
         V::I8(x) => serde_json::json!(x),
         V::I16(x) => serde_json::json!(x),
         V::I32(x) => serde_json::json!(x),
-        V::I64(x) => serde_json::json!(x),
+        V::I64(x) => i64_to_json(x),
         V::U8(x) => serde_json::json!(x),
         V::U16(x) => serde_json::json!(x),
         V::U32(x) => serde_json::json!(x),
@@ -684,7 +181,7 @@ fn value_to_json(v: finch_types::Value) -> serde_json::Value {
         V::VecI8(v) => serde_json::json!(v),
         V::VecI16(v) => serde_json::json!(v),
         V::VecI32(v) => serde_json::json!(v),
-        V::VecI64(v) => serde_json::json!(v),
+        V::VecI64(v) => v.into_iter().map(i64_to_json).collect(),
         V::VecU32(v) => serde_json::json!(v),
         // u64 vectors are encoded as decimal strings to avoid JS precision loss.
         V::VecU64(v) => serde_json::json!(v.into_iter().map(|x| x.to_string()).collect::<Vec<_>>()),
@@ -710,7 +207,7 @@ fn value_to_json(v: finch_types::Value) -> serde_json::Value {
         // Array types
         V::ArrayBinary(v) => serde_json::json!(v),
         V::ArrayI32(v) => serde_json::json!(v),
-        V::ArrayI64(v) => serde_json::json!(v),
+        V::ArrayI64(v) => v.into_iter().map(i64_to_json).collect(),
         V::ArrayU32(v) => serde_json::json!(v),
         // u64 arrays are encoded as decimal strings to avoid JS precision loss.
         V::ArrayU64(v) => {
@@ -720,6 +217,16 @@ fn value_to_json(v: finch_types::Value) -> serde_json::Value {
         V::ArrayF32(v) => serde_json::json!(v),
         V::ArrayF64(v) => serde_json::json!(v),
         V::ArrayString(v) => serde_json::json!(v),
+    }
+}
+
+// JS numbers are exact only up to 2^53 - 1, so larger magnitudes go out as decimal strings like u64.
+fn i64_to_json(x: i64) -> serde_json::Value {
+    const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
+    if (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&x) {
+        serde_json::json!(x)
+    } else {
+        serde_json::Value::String(x.to_string())
     }
 }
 
@@ -777,5 +284,87 @@ mod tests {
         assert!(
             matches!(doc.fields.get("emb"), Some(finch_types::Value::VecF32(v)) if v == &vec![1.0, 2.0])
         );
+    }
+    #[test]
+    fn test_int64_beyond_2_pow_53_round_trips_exactly() {
+        let schema = finch_types::CollectionSchema::new("test")
+            .with_field(finch_types::FieldSchema::new(
+                "id",
+                finch_types::DataType::Int64,
+            ))
+            .with_field(finch_types::FieldSchema::new(
+                "ids",
+                finch_types::DataType::ArrayInt64,
+            ));
+        let big = "9007199254740993";
+        let fields = HashMap::from([
+            ("id".to_string(), serde_json::json!(big)),
+            ("ids".to_string(), serde_json::json!([big, 7])),
+        ]);
+        let obj = DocObject {
+            pk: "d0".to_string(),
+            score: None,
+            fields,
+        };
+
+        let out = DocObject::from(docobject_to_doc(obj, &schema).expect("doc conversion"));
+        assert_eq!(out.fields.get("id").unwrap(), big);
+        assert_eq!(out.fields.get("ids").unwrap(), &serde_json::json!([big, 7]));
+    }
+
+    #[test]
+    fn test_large_js_number_is_rejected_for_64_bit_integer_fields() {
+        // napi hands integers outside the i32/u32 range to Rust as f64-backed JSON numbers.
+        let schema = finch_types::CollectionSchema::new("test")
+            .with_field(finch_types::FieldSchema::new(
+                "id",
+                finch_types::DataType::Int64,
+            ))
+            .with_field(finch_types::FieldSchema::new(
+                "uid",
+                finch_types::DataType::Uint64,
+            ));
+        let rounded = serde_json::Number::from_f64(9_007_199_254_740_992.0).unwrap();
+        for field in ["id", "uid"] {
+            let obj = DocObject {
+                pk: "d0".to_string(),
+                score: None,
+                fields: HashMap::from([(
+                    field.to_string(),
+                    serde_json::Value::Number(rounded.clone()),
+                )]),
+            };
+            assert!(docobject_to_doc(obj, &schema).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn test_integer_vector_rejects_values_f32_cannot_hold_and_names_the_field() {
+        let schema = finch_types::CollectionSchema::new("test").with_field(
+            finch_types::FieldSchema::new("ids", finch_types::DataType::VectorInt32)
+                .with_dimension(2),
+        );
+        let convert = |values: serde_json::Value| {
+            docobject_to_doc(
+                DocObject {
+                    pk: "d0".to_string(),
+                    score: None,
+                    fields: HashMap::from([("ids".to_string(), values)]),
+                },
+                &schema,
+            )
+        };
+
+        let doc = convert(serde_json::json!([16_777_216, -3])).expect("exact values convert");
+        assert!(
+            matches!(doc.fields.get("ids"), Some(finch_types::Value::VecF32(v)) if v == &vec![16_777_216.0, -3.0])
+        );
+        for bad in [
+            serde_json::json!([16_777_217, 1]),
+            serde_json::json!([1.5, 1]),
+        ] {
+            let err = convert(bad).expect_err("inexact value must be rejected");
+            assert!(err.reason.contains("field[ids]"), "{}", err.reason);
+        }
     }
 }

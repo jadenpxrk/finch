@@ -1,5 +1,6 @@
 //! Writing (mutable) segment: accepts inserts until full, then dumps to disk
 
+use super::prefilter::{max_range_hits, plan_for, take_live_ids, InvertPrefilterPlan};
 use crate::invert::InvertIndex;
 use crate::sqlengine::executor::DocFilterEvaluator;
 use crate::sqlengine::parser::FilterExpr;
@@ -9,29 +10,12 @@ use finch_core::metric::{make_metric, Metric};
 use finch_core::quantizer::{bytes_per_vector, distance_to_quantized, quantize_append};
 use finch_storage::MemoryForwardStore;
 use finch_types::{
-    CollectionSchema, DataType, Doc, InvertIndexParams, MetricType, QuantizeType, Status, Value,
-    ZResult,
+    CollectionSchema, DataType, Doc, InvertIndexParams, MetricType, QuantizeType, Status, ZResult,
 };
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-
-#[derive(Debug, Clone)]
-struct InvertPrefilterPlan {
-    allowlist: Option<roaring::RoaringTreemap>,
-    exact: bool,
-}
-
-impl InvertPrefilterPlan {
-    fn none() -> Self {
-        InvertPrefilterPlan {
-            allowlist: None,
-            exact: false,
-        }
-    }
-}
 
 /// Metadata describing an inverted index persisted in a segment directory.
 #[derive(Debug, Clone)]

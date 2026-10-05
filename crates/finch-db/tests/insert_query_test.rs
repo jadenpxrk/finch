@@ -1,9 +1,11 @@
 mod common;
 use common::*;
 
-// ── Insert / Query ─────────────────────────────────────────────────────────────
-
-#[path = "insert_query_test/part_01.rs"]
-mod part_01;
-#[path = "insert_query_test/part_02.rs"]
-mod part_02;
+#[path = "insert_query_test/sql_queries.rs"]
+mod sql_queries;
+#[path = "insert_query_test/system_columns.rs"]
+mod system_columns;
+#[path = "insert_query_test/vector_dtypes.rs"]
+mod vector_dtypes;
+#[path = "insert_query_test/write_validation.rs"]
+mod write_validation;

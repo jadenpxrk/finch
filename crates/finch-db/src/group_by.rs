@@ -2,11 +2,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use finch_types::{
-    CollectionSchema, Doc, GroupResult, Status, Value, VectorQuery, ZResult, SYS_GLOBAL_DOC_ID,
+    CollectionSchema, Doc, GroupResult, Value, VectorQuery, ZResult, SYS_GLOBAL_DOC_ID,
     SYS_LOCAL_ROW_ID, SYS_USER_ID,
 };
+use half::f16;
 
 use crate::row_locator::RowLocator;
+use crate::sql_query::require_orderable_scalar_field;
+use crate::system_projection::resolve_row_id;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum GroupByKind {
@@ -51,21 +54,11 @@ impl GroupByPlan {
     ) -> ZResult<(Self, VectorQuery)> {
         let kind = GroupByKind::for_field(&group_by_field);
         if matches!(kind, GroupByKind::SchemaScalar) {
-            let Some(group_field_schema) = schema.get_field(&group_by_field) else {
-                return Err(Status::invalid_argument(format!(
-                    "{group_by_field} not defined in schema"
-                )));
-            };
-            if group_field_schema.data_type.is_vector() {
-                return Err(Status::invalid_argument(format!(
-                    "{group_by_field} not defined in schema"
-                )));
-            }
-            if group_field_schema.data_type.is_array() {
-                return Err(Status::invalid_argument(
-                    "group by fields should not be array data type",
-                ));
-            }
+            require_orderable_scalar_field(
+                schema,
+                &group_by_field,
+                "group by fields should not be array data type",
+            )?;
         }
 
         base_query.topk = group_limit
@@ -140,7 +133,13 @@ impl GroupByPlan {
                 d.doc_id = 0;
             }
 
-            let key = format!("{:?}", &group_val);
+            // Signed zeros compare equal in filters, so they share one group key.
+            let key = match group_val {
+                Value::F16(v) if v.to_f32() == 0.0 => format!("{:?}", Value::F16(f16::ZERO)),
+                Value::F32(0.0) => format!("{:?}", Value::F32(0.0)),
+                Value::F64(0.0) => format!("{:?}", Value::F64(0.0)),
+                _ => format!("{:?}", &group_val),
+            };
             if !groups.contains_key(&key) {
                 if order.len() >= self.group_limit {
                     continue;
@@ -174,21 +173,16 @@ impl GroupByPlan {
         Ok(output)
     }
 
+    pub(crate) fn is_filled(&self, groups: &[GroupResult]) -> bool {
+        groups.len() == self.group_limit
+            && groups.iter().all(|g| g.docs.len() == self.docs_per_group)
+    }
+
     fn group_value(&self, doc: &Doc, row_locator: Option<&RowLocator>) -> ZResult<Value> {
         match self.kind {
             GroupByKind::SystemUid => Ok(Value::String(doc.pk.clone())),
             GroupByKind::SystemGlobalDocId => Ok(Value::U64(doc.doc_id)),
-            GroupByKind::SystemRowId => {
-                let row_id = row_locator
-                    .and_then(|locator| locator.row_id(doc.doc_id))
-                    .ok_or_else(|| {
-                        Status::internal(format!(
-                            "failed to resolve segment for doc_id={}",
-                            doc.doc_id
-                        ))
-                    })?;
-                Ok(Value::U64(row_id))
-            }
+            GroupByKind::SystemRowId => Ok(Value::U64(resolve_row_id(row_locator, doc.doc_id)?)),
             GroupByKind::SchemaScalar => Ok(doc
                 .fields
                 .get(&self.group_by_field)

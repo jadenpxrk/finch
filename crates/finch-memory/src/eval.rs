@@ -37,31 +37,36 @@ impl BaselineDelta {
     }
 }
 
+/// The three ranked hit lists a retrieval baseline compares.
+pub struct RetrievalBaselineHits<'a> {
+    pub vector: &'a [SpanSearchHit],
+    pub keyword: &'a [SpanSearchHit],
+    pub hybrid: &'a [SpanSearchHit],
+}
+
 pub fn evaluate_retrieval_baseline(
-    vector_hits: &[SpanSearchHit],
-    keyword_hits: &[SpanSearchHit],
-    hybrid_hits: &[SpanSearchHit],
+    hits: &RetrievalBaselineHits<'_>,
     relevant_span_ids: &[String],
     required_exact_tokens: &[String],
     stale_or_inadmissible_span_ids: &[String],
     k: usize,
 ) -> RetrievalBaselineReport {
     let vector = evaluate_span_hits_with_admission(
-        vector_hits,
+        hits.vector,
         relevant_span_ids,
         required_exact_tokens,
         stale_or_inadmissible_span_ids,
         k,
     );
     let keyword = evaluate_span_hits_with_admission(
-        keyword_hits,
+        hits.keyword,
         relevant_span_ids,
         required_exact_tokens,
         stale_or_inadmissible_span_ids,
         k,
     );
     let hybrid = evaluate_span_hits_with_admission(
-        hybrid_hits,
+        hits.hybrid,
         relevant_span_ids,
         required_exact_tokens,
         stale_or_inadmissible_span_ids,
@@ -292,9 +297,11 @@ mod tests {
         let keyword_hits = vec![hit("gold")];
         let hybrid_hits = vec![hit("gold")];
         let report = evaluate_retrieval_baseline(
-            &vector_hits,
-            &keyword_hits,
-            &hybrid_hits,
+            &RetrievalBaselineHits {
+                vector: &vector_hits,
+                keyword: &keyword_hits,
+                hybrid: &hybrid_hits,
+            },
             &["gold".to_string()],
             &["gold".to_string()],
             &[],

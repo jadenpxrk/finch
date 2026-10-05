@@ -1,4 +1,9 @@
 use super::*;
+use arrow::datatypes::{
+    ArrowPrimitiveType, BinaryType, ByteArrayType, Float32Type, Float64Type, Int32Type, Int64Type,
+    Utf8Type,
+};
+use std::ops::Range;
 
 pub struct MemoryForwardStore {
     collection_schema: CollectionSchema,
@@ -110,13 +115,8 @@ impl MemoryForwardStore {
             // a present-but-empty vector.
             let bytes = doc
                 .get_sparse_f32(field_name)
-                .and_then(|(indices, values)| {
-                    if indices.is_empty() || values.is_empty() {
-                        None
-                    } else {
-                        Some(encode_sparse_f32(indices, values))
-                    }
-                });
+                .filter(|(indices, values)| !indices.is_empty() && !values.is_empty())
+                .map(|(indices, values)| encode_sparse_f32(indices, values));
             if let Some(b) = &bytes {
                 self.approx_bytes += b.len();
             }
@@ -151,38 +151,34 @@ impl MemoryForwardStore {
 
         Ok(ids
             .iter()
-            .map(|&id| {
-                id_to_pos.get(&id).map(|&pos| {
-                    let mut doc = Doc::new(self.pks[pos].clone());
-                    doc.doc_id = id;
-                    for (field_name, values) in &self.scalar_fields {
-                        if let Some(Some(val)) = values.get(pos) {
-                            doc.fields.insert(field_name.clone(), val.clone());
-                        }
-                    }
-                    for (field_name, values) in &self.vector_fields {
-                        if let Some(Some(vec)) = values.get(pos) {
-                            doc.fields
-                                .insert(field_name.clone(), Value::VecF32(vec.clone()));
-                        }
-                    }
-                    for (field_name, values) in &self.sparse_vector_fields {
-                        if let Some(Some(bytes)) = values.get(pos) {
-                            if let Ok((indices, vals)) = decode_sparse_f32(bytes) {
-                                doc.fields.insert(
-                                    field_name.clone(),
-                                    Value::SparseF32 {
-                                        indices,
-                                        values: vals,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    doc
-                })
-            })
+            .map(|&id| id_to_pos.get(&id).map(|&pos| self.doc_at(pos, id)))
             .collect())
+    }
+
+    fn doc_at(&self, pos: usize, doc_id: u64) -> Doc {
+        let mut doc = Doc::new(self.pks[pos].clone());
+        doc.doc_id = doc_id;
+        for (field_name, values) in &self.scalar_fields {
+            if let Some(Some(val)) = values.get(pos) {
+                doc.fields.insert(field_name.clone(), val.clone());
+            }
+        }
+        for (field_name, values) in &self.vector_fields {
+            if let Some(Some(vec)) = values.get(pos) {
+                doc.fields
+                    .insert(field_name.clone(), Value::VecF32(vec.clone()));
+            }
+        }
+        for (field_name, values) in &self.sparse_vector_fields {
+            let Some(Some(bytes)) = values.get(pos) else {
+                continue;
+            };
+            if let Ok((indices, values)) = decode_sparse_f32(bytes) {
+                doc.fields
+                    .insert(field_name.clone(), Value::SparseF32 { indices, values });
+            }
+        }
+        doc
     }
 
     /// Flush to Arrow IPC file (stores both scalar and vector fields)
@@ -325,7 +321,6 @@ impl MemoryForwardStore {
         start: usize,
         end: usize,
     ) -> ZResult<RecordBatch> {
-        let n = end - start;
         let mut columns: Vec<Arc<dyn Array>> = Vec::new();
 
         // doc_id column
@@ -339,457 +334,37 @@ impl MemoryForwardStore {
             .collect();
         columns.push(Arc::new(pk_arr));
 
-        // Scalar field columns
         for field in self.collection_schema.scalar_fields() {
-            let col_values = self
-                .scalar_fields
-                .get(&field.name)
-                .map(|v| v.as_slice())
-                .unwrap_or(&[]);
-
-            let (_arrow_dt, arr): (ArrowType, Arc<dyn Array>) = match &field.data_type {
-                DataType::Int8 => {
-                    let v: Int8Array = (start..end)
-                        .map(|i| {
-                            col_values.get(i).and_then(|v| {
-                                if let Some(Value::I8(x)) = v {
-                                    Some(*x)
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .collect();
-                    (ArrowType::Int8, Arc::new(v))
-                }
-                DataType::Int16 => {
-                    let v: Int16Array = (start..end)
-                        .map(|i| {
-                            col_values.get(i).and_then(|v| {
-                                if let Some(Value::I16(x)) = v {
-                                    Some(*x)
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .collect();
-                    (ArrowType::Int16, Arc::new(v))
-                }
-                DataType::Int32 => {
-                    let v: Int32Array = (start..end)
-                        .map(|i| {
-                            col_values
-                                .get(i)
-                                .and_then(|v| v.as_ref()?.as_i64().map(|x| x as i32))
-                        })
-                        .collect();
-                    (ArrowType::Int32, Arc::new(v))
-                }
-                DataType::Int64 => {
-                    let v: Int64Array = (start..end)
-                        .map(|i| col_values.get(i).and_then(|v| v.as_ref()?.as_i64()))
-                        .collect();
-                    (ArrowType::Int64, Arc::new(v))
-                }
-                DataType::Uint8 => {
-                    let v: UInt8Array = (start..end)
-                        .map(|i| {
-                            col_values.get(i).and_then(|v| {
-                                if let Some(Value::U8(x)) = v {
-                                    Some(*x)
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .collect();
-                    (ArrowType::UInt8, Arc::new(v))
-                }
-                DataType::Uint16 => {
-                    let v: UInt16Array = (start..end)
-                        .map(|i| {
-                            col_values.get(i).and_then(|v| {
-                                if let Some(Value::U16(x)) = v {
-                                    Some(*x)
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .collect();
-                    (ArrowType::UInt16, Arc::new(v))
-                }
-                DataType::Float32 => {
-                    let v: Float32Array = (start..end)
-                        .map(|i| col_values.get(i).and_then(|v| v.as_ref()?.as_f32()))
-                        .collect();
-                    (ArrowType::Float32, Arc::new(v))
-                }
-                DataType::Float64 => {
-                    let v: Float64Array = (start..end)
-                        .map(|i| col_values.get(i).and_then(|v| v.as_ref()?.as_f64()))
-                        .collect();
-                    (ArrowType::Float64, Arc::new(v))
-                }
-                DataType::Float16 => {
-                    let v: Float16Array = (start..end)
-                        .map(|i| {
-                            col_values.get(i).and_then(|v| {
-                                if let Some(Value::F16(x)) = v {
-                                    Some(*x)
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .collect();
-                    (ArrowType::Float16, Arc::new(v))
-                }
-                DataType::String => {
-                    let v: StringArray = (start..end)
-                        .map(|i| col_values.get(i).and_then(|v| v.as_ref()?.as_str()))
-                        .collect();
-                    (ArrowType::Utf8, Arc::new(v))
-                }
-                DataType::ArrayString => {
-                    let dt = data_type_to_arrow(&field.data_type).unwrap_or(ArrowType::Null);
-                    let mut b = ListBuilder::new(StringBuilder::new());
-                    for i in start..end {
-                        match col_values.get(i).and_then(|v| v.as_ref()) {
-                            Some(Value::ArrayString(items)) => {
-                                for s in items {
-                                    b.values().append_value(s.as_str());
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    (dt, Arc::new(b.finish()))
-                }
-                DataType::ArrayBinary => {
-                    let dt = data_type_to_arrow(&field.data_type).unwrap_or(ArrowType::Null);
-                    let mut b = ListBuilder::new(BinaryBuilder::new());
-                    for i in start..end {
-                        match col_values.get(i).and_then(|v| v.as_ref()) {
-                            Some(Value::ArrayBinary(items)) => {
-                                for bytes in items {
-                                    b.values().append_value(bytes.as_slice());
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    (dt, Arc::new(b.finish()))
-                }
-                DataType::ArrayBool => {
-                    let dt = data_type_to_arrow(&field.data_type).unwrap_or(ArrowType::Null);
-                    let mut b = ListBuilder::new(BooleanBuilder::new());
-                    for i in start..end {
-                        match col_values.get(i).and_then(|v| v.as_ref()) {
-                            Some(Value::ArrayBool(items)) => {
-                                for &x in items {
-                                    b.values().append_value(x);
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    (dt, Arc::new(b.finish()))
-                }
-                DataType::ArrayInt32 => {
-                    let dt = data_type_to_arrow(&field.data_type).unwrap_or(ArrowType::Null);
-                    let mut b = ListBuilder::new(Int32Builder::new());
-                    for i in start..end {
-                        match col_values.get(i).and_then(|v| v.as_ref()) {
-                            Some(Value::ArrayI32(items)) => {
-                                for &x in items {
-                                    b.values().append_value(x);
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    (dt, Arc::new(b.finish()))
-                }
-                DataType::ArrayInt64 => {
-                    let dt = data_type_to_arrow(&field.data_type).unwrap_or(ArrowType::Null);
-                    let mut b = ListBuilder::new(Int64Builder::new());
-                    for i in start..end {
-                        match col_values.get(i).and_then(|v| v.as_ref()) {
-                            Some(Value::ArrayI64(items)) => {
-                                for &x in items {
-                                    b.values().append_value(x);
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    (dt, Arc::new(b.finish()))
-                }
-                DataType::ArrayUint32 => {
-                    let dt = data_type_to_arrow(&field.data_type).unwrap_or(ArrowType::Null);
-                    let mut b = ListBuilder::new(UInt32Builder::new());
-                    for i in start..end {
-                        match col_values.get(i).and_then(|v| v.as_ref()) {
-                            Some(Value::ArrayU32(items)) => {
-                                for &x in items {
-                                    b.values().append_value(x);
-                                }
-                                b.append(true);
-                            }
-                            Some(Value::ArrayI32(items)) => {
-                                if items.iter().all(|&x| x >= 0) {
-                                    for &x in items {
-                                        b.values().append_value(x as u32);
-                                    }
-                                    b.append(true);
-                                } else {
-                                    b.append(false);
-                                }
-                            }
-                            Some(Value::ArrayI64(items)) => {
-                                if items.iter().all(|&x| x >= 0 && x <= u32::MAX as i64) {
-                                    for &x in items {
-                                        b.values().append_value(x as u32);
-                                    }
-                                    b.append(true);
-                                } else {
-                                    b.append(false);
-                                }
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    (dt, Arc::new(b.finish()))
-                }
-                DataType::ArrayUint64 => {
-                    let dt = data_type_to_arrow(&field.data_type).unwrap_or(ArrowType::Null);
-                    let mut b = ListBuilder::new(UInt64Builder::new());
-                    for i in start..end {
-                        match col_values.get(i).and_then(|v| v.as_ref()) {
-                            Some(Value::ArrayU64(items)) => {
-                                for &x in items {
-                                    b.values().append_value(x);
-                                }
-                                b.append(true);
-                            }
-                            Some(Value::ArrayI32(items)) => {
-                                if items.iter().all(|&x| x >= 0) {
-                                    for &x in items {
-                                        b.values().append_value(x as u64);
-                                    }
-                                    b.append(true);
-                                } else {
-                                    b.append(false);
-                                }
-                            }
-                            Some(Value::ArrayI64(items)) => {
-                                if items.iter().all(|&x| x >= 0) {
-                                    for &x in items {
-                                        b.values().append_value(x as u64);
-                                    }
-                                    b.append(true);
-                                } else {
-                                    b.append(false);
-                                }
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    (dt, Arc::new(b.finish()))
-                }
-                DataType::ArrayFp32 => {
-                    let dt = data_type_to_arrow(&field.data_type).unwrap_or(ArrowType::Null);
-                    let mut b = ListBuilder::new(Float32Builder::new());
-                    for i in start..end {
-                        match col_values.get(i).and_then(|v| v.as_ref()) {
-                            Some(Value::ArrayF32(items)) => {
-                                for &x in items {
-                                    b.values().append_value(x);
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    (dt, Arc::new(b.finish()))
-                }
-                DataType::ArrayFp64 => {
-                    let dt = data_type_to_arrow(&field.data_type).unwrap_or(ArrowType::Null);
-                    let mut b = ListBuilder::new(Float64Builder::new());
-                    for i in start..end {
-                        match col_values.get(i).and_then(|v| v.as_ref()) {
-                            Some(Value::ArrayF64(items)) => {
-                                for &x in items {
-                                    b.values().append_value(x);
-                                }
-                                b.append(true);
-                            }
-                            _ => b.append(false),
-                        }
-                    }
-                    (dt, Arc::new(b.finish()))
-                }
-                DataType::Bool => {
-                    let v: BooleanArray = (start..end)
-                        .map(|i| {
-                            col_values.get(i).and_then(|v| {
-                                if let Some(Value::Bool(b)) = v {
-                                    Some(*b)
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .collect();
-                    (ArrowType::Boolean, Arc::new(v))
-                }
-                DataType::Uint32 => {
-                    let v: UInt32Array = (start..end)
-                        .map(|i| {
-                            col_values
-                                .get(i)
-                                .and_then(|v| v.as_ref()?.as_i64().map(|x| x as u32))
-                        })
-                        .collect();
-                    (ArrowType::UInt32, Arc::new(v))
-                }
-                DataType::Uint64 => {
-                    let v: UInt64Array = (start..end)
-                        .map(|i| {
-                            col_values
-                                .get(i)
-                                .and_then(|v| v.as_ref()?.as_i64().map(|x| x as u64))
-                        })
-                        .collect();
-                    (ArrowType::UInt64, Arc::new(v))
-                }
-                DataType::Bytes | DataType::Binary => {
-                    let mut b = BinaryBuilder::new();
-                    for i in start..end {
-                        match col_values.get(i).and_then(|v| v.as_ref()) {
-                            Some(Value::Bytes(bytes)) => b.append_value(bytes.as_slice()),
-                            _ => b.append_null(),
-                        }
-                    }
-                    (ArrowType::Binary, Arc::new(b.finish()))
-                }
-                _ => {
-                    let dt = data_type_to_arrow(&field.data_type).unwrap_or(ArrowType::Null);
-                    let arr = arrow::array::new_null_array(&dt, n);
-                    (dt, arr)
-                }
-            };
-            columns.push(arr);
+            let rows = column_rows(&self.scalar_fields, &field.name);
+            columns.push(scalar_column(field.data_type, rows, start..end));
         }
 
-        // Vector field columns — stored as LargeBinary (dtype-dependent raw bytes).
+        // Vector field columns: stored as LargeBinary (dtype-dependent raw bytes).
         for field in self.collection_schema.vector_fields() {
-            match field.data_type {
+            let column = match field.data_type {
                 dt if is_persisted_dense_vector(dt) => {
-                    let col_values = self
-                        .vector_fields
-                        .get(&field.name)
-                        .map(|v| v.as_slice())
-                        .unwrap_or(&[]);
-
-                    let mut builder = LargeBinaryBuilder::new();
-                    for i in start..end {
-                        match col_values.get(i).and_then(|v| v.as_ref()) {
-                            Some(vec) => {
-                                // SAFETY: f32 is plain-old-data, converting to bytes is safe
-                                let bytes: &[u8] = unsafe {
-                                    std::slice::from_raw_parts(
-                                        vec.as_ptr() as *const u8,
-                                        vec.len() * std::mem::size_of::<f32>(),
-                                    )
-                                };
-                                builder.append_value(bytes);
-                            }
-                            None => builder.append_null(),
-                        }
-                    }
-                    columns.push(Arc::new(builder.finish()));
+                    raw_words_column(column_rows(&self.vector_fields, &field.name), start..end)
                 }
-                DataType::VectorBinary32 => {
-                    let col_values = self
-                        .binary_vector_fields_u32
-                        .get(&field.name)
-                        .map(|v| v.as_slice())
-                        .unwrap_or(&[]);
-
-                    let mut builder = LargeBinaryBuilder::new();
-                    for i in start..end {
-                        match col_values.get(i).and_then(|v| v.as_ref()) {
-                            Some(vec) => {
-                                // SAFETY: u32 is plain-old-data, converting to bytes is safe
-                                let bytes: &[u8] = unsafe {
-                                    std::slice::from_raw_parts(
-                                        vec.as_ptr() as *const u8,
-                                        vec.len() * std::mem::size_of::<u32>(),
-                                    )
-                                };
-                                builder.append_value(bytes);
-                            }
-                            None => builder.append_null(),
-                        }
-                    }
-                    columns.push(Arc::new(builder.finish()));
-                }
-                DataType::VectorBinary64 => {
-                    let col_values = self
-                        .binary_vector_fields_u64
-                        .get(&field.name)
-                        .map(|v| v.as_slice())
-                        .unwrap_or(&[]);
-
-                    let mut builder = LargeBinaryBuilder::new();
-                    for i in start..end {
-                        match col_values.get(i).and_then(|v| v.as_ref()) {
-                            Some(vec) => {
-                                // SAFETY: u64 is plain-old-data, converting to bytes is safe
-                                let bytes: &[u8] = unsafe {
-                                    std::slice::from_raw_parts(
-                                        vec.as_ptr() as *const u8,
-                                        vec.len() * std::mem::size_of::<u64>(),
-                                    )
-                                };
-                                builder.append_value(bytes);
-                            }
-                            None => builder.append_null(),
-                        }
-                    }
-                    columns.push(Arc::new(builder.finish()));
-                }
-                _ => {}
-            }
+                DataType::VectorBinary32 => raw_words_column(
+                    column_rows(&self.binary_vector_fields_u32, &field.name),
+                    start..end,
+                ),
+                DataType::VectorBinary64 => raw_words_column(
+                    column_rows(&self.binary_vector_fields_u64, &field.name),
+                    start..end,
+                ),
+                _ => continue,
+            };
+            columns.push(column);
         }
 
-        // Sparse vector field columns — stored as LargeBinary (serialized sparse bytes)
+        // Sparse vector field columns: stored as LargeBinary (serialized sparse bytes)
         for field in self.collection_schema.vector_fields() {
             if !matches!(field.data_type, DataType::SparseFp32 | DataType::SparseFp16) {
                 continue;
             }
-            let col_values = self
-                .sparse_vector_fields
-                .get(&field.name)
-                .map(|v| v.as_slice())
-                .unwrap_or(&[]);
-
-            let mut builder = LargeBinaryBuilder::new();
-            for i in start..end {
-                match col_values.get(i).and_then(|v| v.as_ref()) {
-                    Some(bytes) => builder.append_value(bytes.as_slice()),
-                    None => builder.append_null(),
-                }
-            }
-            columns.push(Arc::new(builder.finish()));
+            let rows = column_rows(&self.sparse_vector_fields, &field.name);
+            columns.push(large_binary_column(rows, start..end));
         }
 
         RecordBatch::try_new(schema, columns).map_err(|e| Status::io_error(e.to_string()))
@@ -810,4 +385,280 @@ impl MemoryForwardStore {
             .map(|&id| id_to_pos.get(&id).map(|&pos| self.pks[pos].clone()))
             .collect())
     }
+}
+
+fn column_rows<'a, T>(columns: &'a HashMap<String, Vec<Option<T>>>, name: &str) -> &'a [Option<T>] {
+    columns.get(name).map(|v| v.as_slice()).unwrap_or(&[])
+}
+
+fn scalar_column(
+    data_type: DataType,
+    rows: &[Option<Value>],
+    range: Range<usize>,
+) -> Arc<dyn Array> {
+    match data_type {
+        DataType::Int8 => primitive_column::<Int8Array, _>(rows, range, |v| match v {
+            Value::I8(x) => Some(*x),
+            _ => None,
+        }),
+        DataType::Int16 => primitive_column::<Int16Array, _>(rows, range, |v| match v {
+            Value::I16(x) => Some(*x),
+            _ => None,
+        }),
+        DataType::Int32 => {
+            primitive_column::<Int32Array, _>(rows, range, |v| v.as_i64().map(|x| x as i32))
+        }
+        DataType::Int64 => primitive_column::<Int64Array, _>(rows, range, Value::as_i64),
+        DataType::Uint8 => primitive_column::<UInt8Array, _>(rows, range, |v| match v {
+            Value::U8(x) => Some(*x),
+            _ => None,
+        }),
+        DataType::Uint16 => primitive_column::<UInt16Array, _>(rows, range, |v| match v {
+            Value::U16(x) => Some(*x),
+            _ => None,
+        }),
+        DataType::Float32 => primitive_column::<Float32Array, _>(rows, range, Value::as_f32),
+        DataType::Float64 => primitive_column::<Float64Array, _>(rows, range, Value::as_f64),
+        DataType::Float16 => primitive_column::<Float16Array, _>(rows, range, |v| match v {
+            Value::F16(x) => Some(*x),
+            _ => None,
+        }),
+        DataType::String => primitive_column::<StringArray, _>(rows, range, Value::as_str),
+        DataType::Bool => primitive_column::<BooleanArray, _>(rows, range, |v| match v {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }),
+        DataType::Uint32 => {
+            primitive_column::<UInt32Array, _>(rows, range, |v| v.as_i64().map(|x| x as u32))
+        }
+        DataType::Uint64 => {
+            primitive_column::<UInt64Array, _>(rows, range, |v| v.as_i64().map(|x| x as u64))
+        }
+        DataType::Bytes | DataType::Binary => bytes_column(rows, range),
+        DataType::ArrayString
+        | DataType::ArrayBinary
+        | DataType::ArrayBool
+        | DataType::ArrayInt32
+        | DataType::ArrayInt64
+        | DataType::ArrayUint32
+        | DataType::ArrayUint64
+        | DataType::ArrayFp32
+        | DataType::ArrayFp64 => list_column(data_type, rows, range),
+        _ => null_column(data_type, range),
+    }
+}
+
+fn list_column(data_type: DataType, rows: &[Option<Value>], range: Range<usize>) -> Arc<dyn Array> {
+    match data_type {
+        DataType::ArrayString => byte_list_column::<Utf8Type, _>(rows, range, |v| match v {
+            Value::ArrayString(items) => Some(items.as_slice()),
+            _ => None,
+        }),
+        DataType::ArrayBinary => byte_list_column::<BinaryType, _>(rows, range, |v| match v {
+            Value::ArrayBinary(items) => Some(items.as_slice()),
+            _ => None,
+        }),
+        DataType::ArrayBool => bool_list_column(rows, range),
+        DataType::ArrayInt32 => primitive_list_column::<Int32Type>(rows, range, |v| match v {
+            Value::ArrayI32(items) => Some(items.as_slice()),
+            _ => None,
+        }),
+        DataType::ArrayInt64 => primitive_list_column::<Int64Type>(rows, range, |v| match v {
+            Value::ArrayI64(items) => Some(items.as_slice()),
+            _ => None,
+        }),
+        DataType::ArrayUint32 => u32_list_column(rows, range),
+        DataType::ArrayUint64 => u64_list_column(rows, range),
+        DataType::ArrayFp32 => primitive_list_column::<Float32Type>(rows, range, |v| match v {
+            Value::ArrayF32(items) => Some(items.as_slice()),
+            _ => None,
+        }),
+        DataType::ArrayFp64 => primitive_list_column::<Float64Type>(rows, range, |v| match v {
+            Value::ArrayF64(items) => Some(items.as_slice()),
+            _ => None,
+        }),
+        _ => null_column(data_type, range),
+    }
+}
+
+fn null_column(data_type: DataType, range: Range<usize>) -> Arc<dyn Array> {
+    let dt = data_type_to_arrow(&data_type).unwrap_or(ArrowType::Null);
+    arrow::array::new_null_array(&dt, range.len())
+}
+
+fn primitive_column<'a, A, T>(
+    rows: &'a [Option<Value>],
+    range: Range<usize>,
+    get: impl Fn(&'a Value) -> Option<T>,
+) -> Arc<dyn Array>
+where
+    A: FromIterator<Option<T>> + Array + 'static,
+{
+    let arr: A = range
+        .map(|i| rows.get(i).and_then(|v| get(v.as_ref()?)))
+        .collect();
+    Arc::new(arr)
+}
+
+fn bytes_column(rows: &[Option<Value>], range: Range<usize>) -> Arc<dyn Array> {
+    let mut b = BinaryBuilder::new();
+    for i in range {
+        match rows.get(i).and_then(|v| v.as_ref()) {
+            Some(Value::Bytes(bytes)) => b.append_value(bytes.as_slice()),
+            _ => b.append_null(),
+        }
+    }
+    Arc::new(b.finish())
+}
+
+fn primitive_list_column<'a, P: ArrowPrimitiveType>(
+    rows: &'a [Option<Value>],
+    range: Range<usize>,
+    items_of: impl Fn(&'a Value) -> Option<&'a [P::Native]>,
+) -> Arc<dyn Array> {
+    let mut b = ListBuilder::new(PrimitiveBuilder::<P>::new());
+    for i in range {
+        match rows.get(i).and_then(|v| items_of(v.as_ref()?)) {
+            Some(items) => {
+                for &x in items {
+                    b.values().append_value(x);
+                }
+                b.append(true);
+            }
+            None => b.append(false),
+        }
+    }
+    Arc::new(b.finish())
+}
+
+fn byte_list_column<'a, T: ByteArrayType, V: AsRef<T::Native> + 'a>(
+    rows: &'a [Option<Value>],
+    range: Range<usize>,
+    items_of: impl Fn(&'a Value) -> Option<&'a [V]>,
+) -> Arc<dyn Array> {
+    let mut b = ListBuilder::new(GenericByteBuilder::<T>::new());
+    for i in range {
+        match rows.get(i).and_then(|v| items_of(v.as_ref()?)) {
+            Some(items) => {
+                for item in items {
+                    b.values().append_value(item);
+                }
+                b.append(true);
+            }
+            None => b.append(false),
+        }
+    }
+    Arc::new(b.finish())
+}
+
+fn bool_list_column(rows: &[Option<Value>], range: Range<usize>) -> Arc<dyn Array> {
+    let mut b = ListBuilder::new(BooleanBuilder::new());
+    for i in range {
+        match rows.get(i).and_then(|v| v.as_ref()) {
+            Some(Value::ArrayBool(items)) => {
+                for &x in items {
+                    b.values().append_value(x);
+                }
+                b.append(true);
+            }
+            _ => b.append(false),
+        }
+    }
+    Arc::new(b.finish())
+}
+
+// Signed arrays are kept only when every item fits in u32; otherwise the row is null.
+fn u32_list_column(rows: &[Option<Value>], range: Range<usize>) -> Arc<dyn Array> {
+    let mut b = ListBuilder::new(UInt32Builder::new());
+    for i in range {
+        match rows.get(i).and_then(|v| v.as_ref()) {
+            Some(Value::ArrayU32(items)) => {
+                for &x in items {
+                    b.values().append_value(x);
+                }
+                b.append(true);
+            }
+            Some(Value::ArrayI32(items)) if items.iter().all(|&x| x >= 0) => {
+                for &x in items {
+                    b.values().append_value(x as u32);
+                }
+                b.append(true);
+            }
+            Some(Value::ArrayI64(items))
+                if items.iter().all(|&x| x >= 0 && x <= u32::MAX as i64) =>
+            {
+                for &x in items {
+                    b.values().append_value(x as u32);
+                }
+                b.append(true);
+            }
+            _ => b.append(false),
+        }
+    }
+    Arc::new(b.finish())
+}
+
+// Signed arrays are kept only when every item is non-negative; otherwise the row is null.
+fn u64_list_column(rows: &[Option<Value>], range: Range<usize>) -> Arc<dyn Array> {
+    let mut b = ListBuilder::new(UInt64Builder::new());
+    for i in range {
+        match rows.get(i).and_then(|v| v.as_ref()) {
+            Some(Value::ArrayU64(items)) => {
+                for &x in items {
+                    b.values().append_value(x);
+                }
+                b.append(true);
+            }
+            Some(Value::ArrayI32(items)) if items.iter().all(|&x| x >= 0) => {
+                for &x in items {
+                    b.values().append_value(x as u64);
+                }
+                b.append(true);
+            }
+            Some(Value::ArrayI64(items)) if items.iter().all(|&x| x >= 0) => {
+                for &x in items {
+                    b.values().append_value(x as u64);
+                }
+                b.append(true);
+            }
+            _ => b.append(false),
+        }
+    }
+    Arc::new(b.finish())
+}
+
+/// Vector element types without padding, so every byte of their storage is initialized.
+trait VectorWord: Copy {}
+impl VectorWord for f32 {}
+impl VectorWord for u32 {}
+impl VectorWord for u64 {}
+
+fn raw_words_column<T: VectorWord>(rows: &[Option<Vec<T>>], range: Range<usize>) -> Arc<dyn Array> {
+    let mut builder = LargeBinaryBuilder::new();
+    for i in range {
+        let Some(vec) = rows.get(i).and_then(|v| v.as_ref()) else {
+            builder.append_null();
+            continue;
+        };
+        // SAFETY: the view covers exactly `vec`'s padding-free words; u8 has no alignment or validity rules.
+        let bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                vec.as_ptr() as *const u8,
+                vec.len() * std::mem::size_of::<T>(),
+            )
+        };
+        builder.append_value(bytes);
+    }
+    Arc::new(builder.finish())
+}
+
+fn large_binary_column(rows: &[Option<Vec<u8>>], range: Range<usize>) -> Arc<dyn Array> {
+    let mut builder = LargeBinaryBuilder::new();
+    for i in range {
+        match rows.get(i).and_then(|v| v.as_ref()) {
+            Some(bytes) => builder.append_value(bytes.as_slice()),
+            None => builder.append_null(),
+        }
+    }
+    Arc::new(builder.finish())
 }

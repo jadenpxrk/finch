@@ -13,8 +13,13 @@ pub(crate) fn wal_path_for_writing_segment(
     collection_path.join(format!("wal_{}.log", writing_segment_id))
 }
 
-pub(crate) fn legacy_wal_path(collection_path: &Path) -> PathBuf {
-    collection_path.join("wal.log")
+// Generation 0 has no suffix; field names cannot contain '.', so names never collide.
+pub(crate) fn vector_index_path(seg_dir: &Path, field: &str, generation: u32) -> PathBuf {
+    if generation == 0 {
+        seg_dir.join(format!("idx_{field}"))
+    } else {
+        seg_dir.join(format!("idx_{field}.{generation}"))
+    }
 }
 
 pub(crate) fn effective_forward_file_format(options: &CollectionOptions) -> FileFormat {
@@ -97,8 +102,7 @@ pub(crate) fn forward_path_for_segment(seg_path: &Path, preferred: FileFormat) -
     }
 }
 
-/// Versioned id_map directory path. Suffix 0 uses the legacy "id_map" name
-/// for backward compatibility; subsequent checkpoints use "id_map_{suffix}".
+/// Id-map directory for a manifest suffix: `id_map` for suffix 0, else `id_map_{suffix}`.
 pub(crate) fn id_map_path_for_suffix(base: &Path, suffix: u32) -> PathBuf {
     if suffix == 0 {
         base.join("id_map")
@@ -138,6 +142,34 @@ pub(crate) fn cleanup_old_id_map_checkpoints(base: &Path, active_path: &Path, ke
     let _ = fs::File::open(base).and_then(|d| d.sync_all());
 }
 
+/// Removes the per-process copies that releases before frozen invert files and id-map
+/// checkpoint files made for read-only opens, which a killed process leaves behind.
+pub(crate) fn remove_stale_read_only_copies(base: &Path) -> ZResult<()> {
+    let io = |p: &Path, e: std::io::Error| Status::io_error(format!("{:?}: {}", p, e));
+    let mut dirs = vec![base.to_path_buf()];
+    for entry in fs::read_dir(base).map_err(|e| io(base, e))? {
+        let path = entry.map_err(|e| io(base, e))?.path();
+        let is_seg = path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("seg_"));
+        if is_seg && path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    for dir in dirs {
+        for entry in fs::read_dir(&dir).map_err(|e| io(&dir, e))? {
+            let path = entry.map_err(|e| io(&dir, e))?.path();
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            let is_copy =
+                name.is_some_and(|n| n.starts_with("id_map_ro_") || n.starts_with("invert_ro_"));
+            if is_copy && path.is_dir() {
+                fs::remove_dir_all(&path).map_err(|e| io(&path, e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Acquire a process-level lock on the collection directory.
 /// Read-only opens use shared lock; read-write opens use exclusive lock.
 pub(crate) fn acquire_file_lock(path: &Path, read_only: bool) -> ZResult<fs::File> {
@@ -146,6 +178,7 @@ pub(crate) fn acquire_file_lock(path: &Path, read_only: bool) -> ZResult<fs::Fil
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&lock_path)
         .map_err(|e| Status::io_error(format!("cannot open lock file: {}", e)))?;
     if read_only {

@@ -7,6 +7,8 @@ use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::sorted_file::sync_dir;
+
 pub struct DeleteStore {
     bitmap: Arc<RoaringTreemap>,
     base_path: PathBuf,
@@ -55,7 +57,8 @@ impl DeleteStore {
         self.bitmap.contains(doc_id)
     }
 
-    pub fn snapshot(&mut self) -> ZResult<u32> {
+    /// Writes the bitmap under the next suffix; call `commit_snapshot` once the manifest names it.
+    pub fn snapshot(&self) -> ZResult<u32> {
         let new_suffix = self.path_suffix + 1;
         let path = self.base_path.join(format!("delete_{}.bitmap", new_suffix));
         let file = fs::File::create(&path).map_err(|e| Status::io_error(e.to_string()))?;
@@ -66,11 +69,18 @@ impl DeleteStore {
         writer
             .flush()
             .map_err(|e| Status::io_error(e.to_string()))?;
-        let _ = writer.get_ref().sync_all();
-        let _ = fs::File::open(&self.base_path).and_then(|d| d.sync_all());
-        self.path_suffix = new_suffix;
-        self.modified_since_last_snapshot = false;
+        writer
+            .get_ref()
+            .sync_all()
+            .map_err(|e| Status::io_error(e.to_string()))?;
+        sync_dir(&self.base_path)?;
         Ok(new_suffix)
+    }
+
+    // Until the manifest commits, the WAL is the only durable copy of new tombstones, so the store stays dirty.
+    pub fn commit_snapshot(&mut self, suffix: u32) {
+        self.path_suffix = suffix;
+        self.modified_since_last_snapshot = false;
     }
 
     /// Persist the current bitmap without advancing suffix.
@@ -87,8 +97,11 @@ impl DeleteStore {
         writer
             .flush()
             .map_err(|e| Status::io_error(e.to_string()))?;
-        let _ = writer.get_ref().sync_all();
-        let _ = fs::File::open(&self.base_path).and_then(|d| d.sync_all());
+        writer
+            .get_ref()
+            .sync_all()
+            .map_err(|e| Status::io_error(e.to_string()))?;
+        sync_dir(&self.base_path)?;
         Ok(self.path_suffix)
     }
 

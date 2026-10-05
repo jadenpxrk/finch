@@ -1,504 +1,406 @@
-# Finch Architecture (Overview)
-
-This document is a **what/how** overview of Finch’s architecture: how the codebase is decomposed, how data moves through the system, and what the key runtime/persistence invariants are.
-
-For deeper **why/tradeoff** writeups, see `docs/architecture-case-study.md`.
-
----
-
-## Big picture
-
-Finch is a **library-first** vector database:
-
-- The top-level API is `finch_db::Collection` (`crates/finch-db/src/collection.rs`).
-- A “database” is a **directory on disk** (the collection path).
-- Finch supports:
-  - dense + sparse vector recall (FLAT / IVF / HNSW families),
-  - SQL-ish scalar filters (with an inverted-index accelerator),
-  - durability and crash recovery (WAL + manifest/versioning),
-  - Python and Node bindings (no separate server required).
-
-At runtime a collection is the combination of:
-
-- a **mutable writing segment** (in-memory forward store + in-memory vector search for recent writes),
-- zero or more **persisted segments** (immutable forward stores + on-disk vector indexes),
-- a **primary-key → doc_id** mapping (fjall LSM-tree),
-- a **delete bitmap** (Roaring bitmap snapshot files),
-- a **manifest** describing the current version (schema + segment set + suffix pointers).
-
----
-
-## Workspace layout (Rust + bindings)
-
-Finch is a Cargo workspace (`finch/Cargo.toml`) with a deliberate dependency direction:
-
-- `crates/finch-types`: public types and validation (schema, query params, errors/status, config).
-- `crates/finch-proto`: protobuf-based encoding/decoding for persisted metadata (manifests).
-- `crates/finch-storage`: forward-store and Arrow/Parquet glue (Arrow IPC + optional mmap).
-- `crates/finch-core`: vector index algorithms and quantization (FLAT / IVF / HNSW, dense/sparse).
-- `crates/finch-db`: database semantics (collections, segments, WAL, versioning, SQL-ish engine, index lifecycle).
-- `finch-py`: Python bindings (pyo3) exposing a stable surface around `finch-db`.
-- `finch-node`: Node.js bindings (napi) exposing a stable surface around `finch-db`.
-
-Rule of thumb:
-
-- `finch-core` knows how to *build/search an index* given `StorageReader/Writer` and typed params.
-- `finch-db` knows *when* to build/rebuild indexes and how to make that durable and query-correct.
-
----
-
-## Core domain concepts
-
-### Doc, pk, and doc_id
-
-`finch-types` defines `Doc` and `CollectionSchema`.
-
-- `pk` (primary key) is the stable external identifier.
-- `doc_id` is Finch’s internal global identifier used for:
-  - segment membership,
-  - deletes/tombstones,
-  - persisted index keys.
-
-Finch intentionally treats `doc_id` as an internal execution key; user-visible projections are controlled by query options and system/virtual columns (see “System columns” below and `docs/architecture-case-study.md` §6.42).
-
-### System/virtual columns
-
-Finch exposes a small set of built-in “system columns” that can be referenced at the query/filter boundary, even though they are not user-defined schema fields (`crates/finch-types/src/system_columns.rs`):
-
-- `_finch_uid_`: primary key (string)
-- `_finch_g_doc_id_`: global doc id (uint64)
-- `_finch_row_id_`: segment-local row id (uint64)
-- `_finch_score`: vector score/distance (float32; produced by recall, output-only)
-
-Architecturally, these are handled as **virtual columns**: they are evaluated/injected at query time rather than stored as user fields. The full semantics and binding implications are documented in `docs/architecture-case-study.md` (§6.42–§6.44).
-
-### Segments (writing vs persisted)
-
-Segments are the unit of persistence/immutability.
-
-- Writing segment (`crates/finch-db/src/segment/writing.rs`)
-  - Accepts inserts/updates/deletes.
-  - Stores a forward store in memory (`finch-storage`), plus in-memory indexes for fast recall of recent writes.
-  - Produces a `WrittenSegmentMeta` when dumped.
-
-- Persisted segment (`crates/finch-db/src/segment/persisted.rs`)
-  - Immutable.
-  - Forward store is opened as `MmapForwardStore` (mmap or buffered depending on options).
-  - Vector indexes are loaded per vector field as `VectorIndex` (HNSW/IVF/FLAT/…).
-  - Scalar filter acceleration uses read-only inverted indexes (fjall).
-
-### Forward store
-
-The “forward store” is the columnar storage for all document fields (scalar and vector payload columns).
-
-- Implemented in `crates/finch-storage/src/forward.rs`.
-- Persisted segments are stored as Arrow IPC by default (optionally Parquet).
-- Persisted forward stores are opened through `MmapForwardStore`, which:
-  - for Arrow IPC: uses `mmap` when enabled for near zero-copy reads of record-batch buffers,
-  - for Parquet: can use either a bounded row-group cache (`Buffered`) or an eager full-file read (`Eager`) depending on `CollectionOptions.forward_storage`.
-
-Vector payloads live in deterministic Arrow IPC columns:
-
-- dense numeric vectors: `__vec__{field}` stored as `LargeBinary` containing **little-endian f32** payload bytes (Finch normalizes fp16/fp64/int* dense vectors to canonical f32-on-write before persistence)
-- sparse: `__svec__{field}`
-- binary: `__bvec32__{field}` / `__bvec64__{field}`
-
-Two internal “identity” columns are always present in the persisted forward store schema:
-
-- `__doc_id__` (u64, non-null)
-- `__pk__` (utf8, non-null)
-
-Key invariant: `__doc_id__` must be strictly increasing within a record batch, and record batches/row-groups must be ordered and non-overlapping. Finch relies on this for fast doc-id lookups and stable row-id derivation (e.g. `_finch_row_id_` can be computed as a row index via `row_index_of_doc_id`).
-
-### Indexes
-
-There are two distinct “index” families:
-
-1) **Vector recall indexes** (`crates/finch-core`, built/managed by `crates/finch-db/src/index/builder.rs`)
-   - FLAT / IVF / HNSW (dense), plus sparse variants.
-   - Persisted on disk under `seg_{id}/idx_{field}/...` as algorithm-specific segment files (e.g. `HNSW_*`).
-
-2) **Inverted indexes for scalar filtering** (`crates/finch-db/src/invert.rs`)
-   - Per-field fjall keyspaces under `seg_{id}/{field}_invert`.
-   - Ordered key encoding is used to support efficient prefix/range scans when enabled.
-
-#### Vector index persistence model
-
-Vector indexes in `finch-core` are persisted as **named segments** (one file per segment) using the `StorageReader/StorageWriter` abstraction. Concretely, `finch-db` builds these under `seg_{id}/idx_{vector_field}/` and loads them through `FileStorageReader` which can `mmap` the segment files for read sharing across processes (`crates/finch-db/src/index/builder.rs`, `crates/finch-db/src/segment/persisted.rs`).
-
-Examples of persisted segment names (non-exhaustive; see each algorithm module):
-
-- Dense HNSW (`crates/finch-core/src/algorithm/hnsw/mod.rs`): `HNSW_KEYS`, `HNSW_VECTORS`, `HNSW_L0_NEIGHBORS`, `HNSW_UPPER_NEIGHBORS`, `HNSW_LEVELS`, `HNSW_META`
-- Sparse HNSW (`crates/finch-core/src/algorithm/hnsw_sparse/mod.rs`): `HNSW_SPARSE_KEYS`, `HNSW_SPARSE_VECTORS`, `HNSW_SPARSE_OFFSETS`, `HNSW_SPARSE_L0`, `HNSW_SPARSE_UPPER`, `HNSW_SPARSE_LEVELS`, `HNSW_SPARSE_META`
-- IVF (`crates/finch-core/src/algorithm/ivf/mod.rs`): `IVF_CENTROIDS`, `IVF_LISTS`, `IVF_VECTORS`, `IVF_KEYS`, `IVF_META` (and optional composite segments like `IVF_L1_CENTROIDS`, `IVF_L1_OFFSETS`)
-- Flat: a `META` segment disambiguates dense vs binary flat storage kinds when loading (`IndexMeta.storage_kind`)
-
-### Versioning and crash safety
-
-Finch uses two layers for durability:
-
-- **WAL** (`crates/finch-db/src/wal.rs`): appends JSON-encoded `WalEntry` records to a binary record file (legacy JSONL supported).
-  - Replay is conservative: it **stops at the first malformed/truncated record**.
-- **Manifest-based versioning** (`crates/finch-db/src/version.rs`):
-  - A manifest is written to `manifest.tmp`, fsynced, then atomically renamed to `manifest.{id}`.
-  - The collection directory is synced after rename for durability.
-  - Only the newest manifest is kept (rolling behavior).
-
-Additionally:
-
-- Deletes are persisted via a **roaring bitmap snapshot** (`crates/finch-db/src/delete_store.rs`, `delete_{suffix}.bitmap`).
-- Primary key mapping is in fjall, and Finch can create **snapshot directories** to get a point-in-time copy (`crates/finch-db/src/id_map.rs`, `id_map_{suffix}`).
-
-The manifest records suffix pointers (id-map suffix and delete-bitmap suffix) so recovery can reopen the correct snapshots.
-
-Implementation detail: manifests are encoded with protobuf via `finch-proto` and can also decode legacy JSON manifests for backward compatibility (`crates/finch-proto/src/manifest.rs`).
-
-Finch uses the same “write temp → fsync → rename → sync dir” pattern in other persistence layers as well (e.g. vector index segment writes via `finch-storage`’s `FileStorage` and forward-store dumps to Arrow/Parquet).
-
-### Manifest commit protocol
-
-Storage-changing paths follow the same small commit shape:
-
-1. **Prepare disk artifacts first.**
-   Build the next writing segment, rewritten segment directories, forward stores, id-map/delete snapshots, and index files before the manifest points at them.
-2. **Commit the manifest.**
-   `VersionManager::flush` writes and atomically publishes the new manifest.
-3. **Publish in-memory state.**
-   After the manifest commit succeeds, Finch swaps in the new writing segment, persisted segment list, and loaded index handles.
-4. **Clean up old files best-effort.**
-   Old segment/index/WAL/snapshot files are removed only after the manifest no longer needs them.
-
-This protocol is implemented by `Collection::commit_manifest_with_prepared`
-(`crates/finch-db/src/collection/commit.rs`) and used by flush, column DDL,
-index DDL, and optimize. It is deliberately not a general transaction layer:
-crashes before manifest commit leave ignored prepared files; crashes after
-manifest commit leave ignored old files. Reopen trusts the manifest.
-
----
-
-## On-disk layout (collection directory)
-
-The collection path is a directory with a predictable layout (names are referenced in `crates/finch-db/src/collection.rs` and `crates/finch-db/src/version.rs`):
-
-```text
-<collection>/
-  LOCK                       # process-level file lock (shared read / exclusive write)
-  manifest.<n>               # current manifest (rolling)
-  delete_<suffix>.bitmap     # delete bitmap snapshots
-  id_map/                    # fjall pk->doc_id mapping (legacy suffix 0)
-  id_map_<suffix>/           # newer fjall snapshots
-  wal_<writing_seg_id>.log   # write-ahead log for the active writing segment
-  seg_<id>/
-    forward.arrow|forward.parquet
-                              # forward store for this persisted segment
-    <field>_invert/          # optional per-field inverted index (fjall)
-    idx_<vector_field>/      # optional per-field vector index directory (algorithm-specific segments)
-      ...                    # e.g. HNSW_KEYS, HNSW_META, IVF_*, etc.
-```
-
-The exact set of files under `idx_<vector_field>/` is owned by the algorithm implementation in `finch-core`.
-
----
-
-## Write path (insert / upsert / update / delete)
-
-At a high level (`crates/finch-db/src/collection.rs`):
-
-1) Validate and normalize inputs against `CollectionSchema`.
-2) Allocate/resolve `doc_id` and update the `id_map` (pk → current doc_id).
-3) Append a WAL record for the mutation.
-4) Apply the mutation to the writing segment (forward store + in-memory structures).
-5) For replacements (update/upsert), tombstone the prior doc_id in the delete bitmap.
-
-### What’s in the writing segment (and why it matters)
-
-The writing segment is not just a buffer for persistence; it is also queryable:
-
-- Forward store: `MemoryForwardStore` (append-only, schema-shaped, holds scalar + vector payloads).
-- Inverted indexes: for fields with `IndexParams::Invert`, Finch opens writable fjall instances under the writing segment directory (`seg_{writing_id}/{field}_invert`) so filter acceleration works even before flush.
-- In-memory vector recall: Finch maintains per-vector-field in-memory “flat” indexes so recent writes participate in recall immediately:
-  - dense vectors: store f32 vectors and (optionally) quantized bytes (so approximate search can be refined exactly),
-  - binary vectors: store u32/u64 word rows and use Hamming distance,
-  - sparse vectors: store sparse vectors and compute inner-product over sparse representations.
-
-This is why a collection can answer queries before any persisted segments exist.
-
-When the writing segment is flushed:
-
-- the writing segment dumps to a new `seg_<id>/forward.arrow` (or `forward.parquet`),
-- the delete bitmap may be snapshotted (advancing `delete_suffix`),
-- the id_map is checkpointed (advancing `id_map_suffix`),
-- the manifest is updated atomically to include the new persisted segment and updated suffix pointers,
-- the WAL is rotated to a fresh file for the next writing segment.
-
-Two subtle but important ordering constraints in the flush path:
-
-- delete bitmap and id_map checkpoints are updated **before** the manifest is committed, so after a crash the manifest’s suffix pointers can be reopened without divergence.
-- invert indexes are writable only in the writing segment; Finch explicitly drops those writable handles before opening the same on-disk paths read-only for the newly persisted segment (fjall database locks).
-- read-only opens inspect the active WAL and fail with a recovery-required error if entries are pending; callers must open read-write once to replay WAL state.
-
-### Write path diagram
+# Finch Architecture
+
+## 1. What Finch is
+
+Finch is a vector database that runs inside your process. There is no server. A collection is
+one directory on disk. It holds documents, and each document has a primary key, scalar fields,
+and dense or sparse vector fields. A collection answers vector queries, SQL-like filters, and
+`SELECT` statements. The memory layer for agents sits on top of the database and stores its data
+in ordinary collections.
 
 ```mermaid
-sequenceDiagram
-  participant Client
-  participant Collection as finch-db: Collection
-  participant WAL as WAL
-  participant IdMap as fjall id_map
-  participant WS as WritingSegment (mem)
-  participant Delete as delete bitmap
-  participant Disk as seg_N + manifest
-
-  Client->>Collection: insert/upsert/update/delete
-  Collection->>IdMap: pk -> doc_id mapping
-  Collection->>WAL: append(WalEntry)
-  Collection->>WS: apply mutation
-  Collection->>Delete: mark tombstones (if needed)
-
-  Client->>Collection: flush/optimize
-  Collection->>Disk: dump writing segment -> seg_N/forward.*
-  Collection->>Disk: snapshot delete bitmap (delete_suffix)
-  Collection->>Disk: checkpoint id_map (id_map_suffix)
-  Collection->>Disk: write manifest.tmp -> rename manifest.N -> sync dir
-  Collection->>WAL: switch_to(wal_next.log)
+flowchart BT
+  types[finch-types: schema, document, query, errors]
+  proto[finch-proto: manifest codec]
+  storage[finch-storage: forward store files]
+  core[finch-core: vector indexes and quantizers]
+  db[finch-db: collections, segments, WAL, filters]
+  memory[finch-memory: agent memory layer]
+  py[finch-py: Python binding]
+  node[finch-node: Node.js binding]
+  proto --> types
+  storage --> types
+  core --> types
+  db --> proto
+  db --> storage
+  db --> core
+  memory --> db
+  py --> db
+  py --> memory
+  node --> db
+  node --> memory
 ```
 
----
+An arrow points from a crate to a crate it depends on.
 
-## Read path (vector query / filter-only / SQL)
-
-Finch supports two query fronts:
-
-- `Collection::query(VectorQuery)` for structured vector search requests.
-- `Collection::query_sql(sql)` for a small SQL-ish dialect (projection + filter + vector literal forms).
-
-Regardless of entrypoint, the engine normalizes into a small set of operations:
-
-1) Parse + validate filter expression (`crates/finch-db/src/sqlengine/parser.rs`).
-2) Build a candidate-set strategy:
-   - persisted segments can use **invert-index prefilter** (bitmap allowlist) and/or forward scan,
-   - vector recall can use a vector index if available, otherwise brute force.
-3) Execute per-segment:
-   - persisted segments: vector-index search or brute force over forward store doc_ids,
-   - writing segment: in-memory search over recent docs.
-4) Merge and post-process:
-   - optional refinement for approximate indexes (pull bigger candidate sets per segment),
-   - optional radius post-filter,
-   - projection (output fields, system/virtual columns, optional vector inclusion).
-
-### Vector recall execution (dense, sparse, binary)
-
-Finch treats “vector recall” as per-segment top-k retrieval plus a global merge:
-
-- **Dense numeric vectors** (fp32/fp16/int8/int4 families)
-  - Indexed path: HNSW / IVF / FLAT searchers in `finch-core`.
-  - Linear path: brute-force distance over vectors read from the forward store.
-  - Quantization: when an index stores quantized vectors (e.g. fp16/int8/int4), recall distances may be approximate. If `QueryParams.use_refiner=true`, Finch expands the candidate set (via `refiner_k` or a derived default) and recomputes **exact** distances from f32 vectors fetched from storage, then reranks.
-
-- **Sparse vectors** (fp32/fp16 sparse)
-  - Indexed path: sparse FLAT or sparse HNSW.
-  - Persisted encoding: sparse vectors are stored in the forward store as serialized bytes so persisted segments can build/query sparse indexes after flush/reopen.
-  - Searchers are intentionally mmap-friendly: sparse HNSW computes inner products directly over encoded bytes for candidates (no “decode all vectors on load” step).
-
-- **Binary vectors** (`VectorBinary32` / `VectorBinary64`)
-  - Metric is Hamming distance.
-  - Indexed path is flat binary search (the on-disk “flat” index includes a `META` segment indicating whether it is dense f32 vs binary32 vs binary64).
-
-Per-query knobs are carried in `finch-types::QueryParams`:
-
-- `ef` (HNSW) and `n_probe` (IVF) override index-time defaults.
-- `bf_pks` requests “brute force by keys”: resolve those PKs to doc_ids and compute exact distances only over that candidate set.
-- `radius` applies as a post-filter on the distance/score used for ranking (lower is better).
-- `is_linear` forces brute force even if an index exists.
-
-### Filter pipeline (dialect → AST → exact semantics)
-
-Finch treats its filter syntax as a **dialect** with a stable error surface. The pipeline is:
-
-1) **Dialect shaping / rejection**: pre-scan the input to reject constructs Finch does not support (e.g. backticks, `==`, invalid `IN ()`, function-call forms of `contain_any(...)`). This prevents `sqlparser` from accepting richer SQL and changing which errors users see.
-2) **Parse**: Finch uses `sqlparser` (MySQL dialect) to parse `WHERE` expressions into an AST, then converts it to Finch’s `FilterExpr` tree.
-3) **Schema-aware normalization** (`crates/finch-db/src/sqlengine/normalize.rs`): coerce numeric literals into the field’s exact storage type (avoid `f64` precision loss for integers and width-mismatch surprises for floats).
-4) **Validation + rewrites** (`crates/finch-db/src/sqlengine/parser.rs`): validate operator/field compatibility and apply analyzer-style simplifications (e.g. fold `field = v OR field = w` into `IN (v, w)`).
-5) **Execution** (`crates/finch-db/src/sqlengine/executor.rs`): evaluate with SQL-ish three-valued logic (missing/NULL → `Unknown`, which is treated as non-matching at the top level).
-
-### SQL SELECT surface (separate from filter parsing)
-
-Finch’s `query_sql` path uses a small Rust-native `SELECT` parser (`crates/finch-db/src/sqlengine/query.rs`) rather than delegating fully to `sqlparser`. One key reason: Finch supports vector literals/matrix literals as part of SQL queries and needs schema-aware extraction of a single “vector condition” (which must not appear under `OR`).
-
-### Filter semantics
-
-Finch’s filter executor (`crates/finch-db/src/sqlengine/executor.rs`) uses SQL-ish three-valued logic:
-
-- predicates on missing/NULL evaluate to `Unknown`,
-- top-level `Unknown` is treated as non-matching,
-- `NOT Unknown` stays `Unknown`.
-
-This matters for correctness and for invert-index prefiltering, where “exact” vs “allowlist-only” plans are tracked.
-
-### Inverted-index prefilter planning (persisted and writing segments)
-
-Both persisted and writing segments can turn a `FilterExpr` into an **allowlist bitmap** using inverted-index lookups when possible. The planner tracks:
-
-- `allowlist: Option<RoaringTreemap>`: candidate doc_ids
-- `exact: bool`: whether the entire expression was translated to invert lookups (so no forward fetch/executor evaluation is required)
-
-Two knobs in `GlobalConfigData` control when Finch chooses an allowlist strategy:
-
-- `invert_to_forward_scan_ratio`: for wide range predicates, Finch can skip generating enormous allowlists and fall back to forward scans.
-- `brute_force_by_keys_ratio`: when an allowlist is *small* (relative to a segment’s doc_count), Finch can do an exact brute-force scan over just those keys instead of running a vector index (useful for binary vectors and some exact-filter cases).
-
-### Read path diagram
+## 2. A collection on disk
 
 ```mermaid
 flowchart TD
-  Q[Client query] --> P[Parse + validate filter]
-  P --> S[Snapshot version + delete bitmap]
-  S --> E{Vector payload present?}
-  E -->|No| F[Filter-only scan/prefilter]
-  E -->|Yes| V[Vector recall per segment]
-  V --> M[Merge top-k across segments]
-  F --> M
-  M --> R[Projection + system columns]
-  R --> O[Docs]
+  lock[LOCK file: one writer at a time]
+  man[Manifest: committed state, never changes]
+  wal[WAL of the writing segment]
+  idmap[Id map: primary key to doc_id]
+  del[Delete bitmap snapshot: never changes]
+  seg[Persisted segment directory]
+  fwd[Column file: never changes]
+  idx[Vector and inverted index files]
+  man -->|names| seg
+  man -->|names| idmap
+  man -->|names| del
+  man -->|names segment of| wal
+  seg --> fwd
+  seg --> idx
 ```
 
----
+The manifest is the committed state of a collection. It names the schema, the persisted
+segments, the writing segment, the id map, and the delete bitmap. Open ignores every file that
+the manifest does not name.
 
-## Concurrency and locking model
+Every document gets a `doc_id`, an internal number. Each insert, upsert, or update gives the
+document a new `doc_id`. The id map points each primary key at its current `doc_id`. The delete
+bitmap is the set of `doc_id`s that a delete or a replacement retired. Each flush writes the id
+map to a sorted checkpoint file that the manifest names. A read-write open rebuilds its working
+copy of the id map from that file and the WAL; a read-only open reads the file directly.
 
-Finch is designed for multi-threaded query execution, but it also enforces coarse-grained safety around destructive operations:
+A segment is a group of documents. The writing segment holds new documents in memory, and the
+WAL (write-ahead log) records each change to it. A flush turns the writing segment into a
+persisted segment. After Finch writes a manifest, a delete bitmap snapshot, an id map checkpoint,
+or the column file or inverted index file of a segment, it never changes that file. A newer file
+replaces it.
 
-- Collection directory lock: `LOCK` file (shared for read-only opens, exclusive for read-write opens).
-- A `write_lock` mutex gates operations like `flush()` and `optimize()` to keep version transitions simple.
-- Query/optimize parallelism uses Finch-owned Rayon thread pools (`crates/finch-db/src/config.rs`), not Rayon's global pool:
-  - `query_pool()` for query fanout,
-  - `optimize_pool()` for compaction/index build work.
+## 3. The write path
 
-Guideline for callers/bindings:
+```mermaid
+flowchart TD
+  C[Caller writes documents]
+  V{Document valid?}
+  E[Error status for this document]
+  W[Append record to WAL]
+  S[Update id map, delete bitmap, and writing segment]
+  R[Success status]
+  C --> V
+  V -->|no| E
+  V -->|yes| W -->|durable against a process crash| S -->|visible to queries| R
+```
 
-- initialize Finch global config once early so the thread pools are created with intended sizes (`docs/global-config.md`).
+Finch appends each write to the WAL before it changes any state. From that point, a process
+crash cannot lose the write, because open replays the WAL. Then Finch points the primary key at
+the new `doc_id`, retires the old one, and adds the document to the writing segment.
 
----
+## 4. Flush
 
-## Storage modes (mmap vs memory)
+```mermaid
+flowchart TD
+  T[Writing segment is full, or the caller asks for a flush]
+  F[Write new segment files and indexes]
+  N[Write new WAL, id map, and delete bitmap files]
+  M{Commit new manifest}
+  O[Old state stays in effect]
+  S[New persisted segment and empty writing segment]
+  T --> F --> N --> M
+  M -->|fails| O
+  M -->|succeeds: durable| S
+```
 
-Finch has two layers of “mmap vs heap” configuration:
+A flush writes every new file, then commits a new manifest. The flush becomes durable only at
+that commit. Queries see the flushed documents the whole time, first in the writing segment and
+then in the new persisted segment.
 
-- Forward store (`CollectionOptions.forward_storage`)
-  - Arrow IPC: `Mmap` uses mmap; `Memory/BufferPool` use heap-backed reads.
-  - Parquet: `Memory` eagerly loads the file; other modes use a bounded row-group cache.
+## 5. The read path
 
-- Vector index files (`CollectionOptions.index_storage`)
-  - `Mmap` uses mmap for index segment files.
-  - `Memory` reads index segments into heap-backed byte buffers.
-  - `BufferPool` is currently unsupported for vector index files.
+```mermaid
+flowchart TD
+  Q[Structured query or SELECT statement]
+  H[Hold delete bitmap and segment list]
+  P[Per segment: narrow filter with inverted indexes]
+  A[Search vector index or scan candidates]
+  M[Merge by distance, cut to top-k]
+  D[Fetch fields for documents]
+  Q --> H --> P --> A --> M --> D
+```
 
-If neither override is set, Finch uses legacy behavior where `enable_mmap` is fixed at collection creation time and persisted in the manifest; `open()` can still override behavior by setting the storage overrides explicitly.
+A query holds the delete bitmap and the segment list until its scan ends. A concurrent flush or
+upsert therefore cannot hide a document from it. Each segment uses its inverted indexes to find
+candidate documents, then searches its vector index or computes exact distances for a small set.
+Finch merges the results of all segments by distance, skips deleted documents, and fetches the
+requested fields.
 
-## Segment lifecycle: flush, index build, optimize
+## 6. Crash recovery
 
-### Flush (writing → persisted)
+```mermaid
+flowchart TD
+  O[Open collection]
+  M[Read newest manifest]
+  L[Load the segments, id map, and delete bitmap it names]
+  R[Replay WAL into the writing segment]
+  Y[Collection ready]
+  X[Open fails with a corruption error]
+  O --> M --> L --> R --> Y
+  M -->|corrupt| X
+  R -->|corrupt| X
+```
 
-When the writing segment is flushed (`Collection::flush()` and internal flush paths):
+Open reads the newest manifest and loads the files it names. Then it replays the WAL, which
+restores every write since the last flush. A crash can tear only the last WAL record, and replay
+stops quietly at it. Any other damage to the WAL or the manifest makes open fail.
 
-- Finch dumps the in-memory forward store to `seg_<id>/forward.arrow` (or `forward.parquet`).
-- The persisted segment is opened back as an immutable `PersistedSegment` using `MmapForwardStore`.
-- The manifest is advanced to include:
-  - the new persisted segment id and stats,
-  - updated delete bitmap suffix,
-  - updated id_map checkpoint suffix,
-  - the next writing segment id.
+## 7. Compaction
 
-Index building is not implicit for every flush: persisted segments can exist “forward-only” (no vector index files) until:
+```mermaid
+flowchart TD
+  F[Flush the writing segment]
+  G[Group neighbor persisted segments]
+  C[Copy rows into new segments in doc_id order]
+  I[Build every vector index, HNSW included]
+  M[Commit new manifest: durable and visible]
+  F --> G --> C --> I --> M
+```
 
-- the collection schema has vector fields with index params, and
-- `create_index(...)` or `optimize(...)` builds the index directories for those fields.
+Compaction merges persisted segments into new ones and builds every missing vector index. Rows
+keep their `doc_id`s. When deleted rows make up more than 30 percent of the persisted rows,
+compaction drops them. Otherwise the delete bitmap keeps hiding them.
 
-Flush uses the manifest commit protocol above: the next writing segment and
-required checkpoints are prepared before the manifest advances; only after the
-manifest commit succeeds does Finch swap the active writing segment, publish the
-new persisted segment, and rotate the WAL.
+## 8. What the memory layer stores
 
-### Index DDL (create/drop index)
+```mermaid
+flowchart LR
+  subgraph evidence [Evidence]
+    EP[Episodes and artifacts]
+    SP[Spans with embeddings]
+    TM[Term postings]
+  end
+  subgraph knowledge [Knowledge]
+    CL[Claims]
+    CO[Corrections]
+    RU[Rules]
+    EN[Entities and aliases]
+  end
+  subgraph derived [Projected state]
+    SL[Slots]
+    SR[State records]
+    DT[Dependency traces]
+  end
+  EP --> SP --> TM
+  SP -.cited by.-> CL
+  CL --> SL --> SR
+  RU --> DT --> SR
+  CO --> SR
+  EN --> SL
+```
 
-Index DDL is schema metadata plus segment artifacts:
+The memory layer is a set of collections in one directory. Each record kind has its own
+collection. A memory store therefore gets the write path, the read path, and the crash
+recovery of the sections above without change.
 
-- `create_index(...)` flushes the writing segment, builds index files for all
-  persisted segments, opens the resulting handles, then commits schema/segment
-  metadata. Loaded index handles are published only after the manifest commit.
-- Vector indexes record per-segment `indexed_vector_fields` metadata only after
-  the built index was loaded successfully.
-- Inverted indexes are per-scalar-field fjall directories. The active writing
-  segment is recreated with the updated schema after the manifest commit so new
-  writes use the right writable invert indexes.
-- `drop_index(...)` commits the schema metadata first, then removes in-memory
-  handles and old index directories as best-effort cleanup. If the manifest
-  commit fails, the old index remains valid.
+Evidence is what happened. An episode is one event, such as a user message or a tool result. An
+artifact is a file, a page, or a document. Finch splits their text into overlapping spans. Each
+span holds its text, a caller-supplied embedding under an HNSW index, and a row of term counts
+for keyword search.
 
-### Column DDL (add/alter/drop column)
+Knowledge is what the caller says the evidence means. A claim names a subject, a predicate, and a
+value, and cites the spans it came from. "The user lives in Denver" has subject "user", predicate
+"lives in", and value "Denver". A correction changes the standing of a claim. A rule links two
+slots, so a change in one can change the other. An entity is a person, place, or thing with a
+canonical name and aliases.
 
-Column DDL has narrower semantics than a full SQL engine:
+Projected state is what Finch computes from knowledge. A slot is one subject and predicate pair.
+A state record is one version of what a slot held, with the claims, corrections, and rules that
+produced it. A dependency trace records which rule derived a state record from which claim.
 
-- `add_column_with_expression` and `alter_column` support basic numeric-scalar
-  backfills over persisted segments.
-- Persisted segment rewrites are copy-on-write: Finch writes new `seg_<id>`
-  directories and required index artifacts before committing the manifest.
-- After commit, Finch swaps the persisted segment list and removes old segment
-  directories best-effort.
-- `drop_column` is metadata-first and then cleans field index directories
-  best-effort, because old forward stores can be safely ignored by schema.
+Every record carries a scope: a space, and optional tenant, user, agent, project, and thread ids.
+Every read and write filters on the scope, so one store can hold many users. A read at a scope
+also returns the records of narrower scopes. A write changes records of its own scope only.
 
-### Optimize (compaction + index completion)
+## 9. Ingest
 
-`Collection::optimize(OptimizeOptions)` is Finch’s compaction and “make persisted state match schema” operation:
+```mermaid
+flowchart LR
+  T[Episode or artifact text]
+  C[Chunk into overlapping spans]
+  E[Caller's embedding model, outside Finch]
+  W[Write episode, spans, and term postings]
+  T --> C --> E --> W
+```
 
-- flushes the current writing segment first,
-- can build missing vector indexes for existing persisted segments (fast path when no deletes/merges are needed),
-- can compact/merge segments, dropping deleted docs and rebuilding forward stores and indexes in a streaming fashion,
-- can optionally aim for a target output segment size and/or a maximum segment budget.
+Finch cuts the text into spans of a fixed number of characters with an overlap. A sentence
+that straddles a cut therefore appears whole in one of the two spans. The caller embeds each span. Finch
+writes the episode, the spans with their vectors, and one term posting per distinct word in
+each span. Ingest writes no claims. The caller runs its own extractor over the spans and writes
+the claims it finds.
 
-Optimize also uses the same manifest commit protocol. Missing-index fast paths
-build and load vector indexes before commit, but publish in-memory handles after
-the manifest records that the segment is indexed. Compaction writes replacement
-segments before commit and removes old segment directories after commit.
+## 10. Claims and state
 
-The optimize path is also where Finch enforces that **delete tombstones do not endlessly force rebuild**: it computes delete ratios against docs that are actually present in segments (not against all tombstones ever recorded).
+```mermaid
+flowchart TD
+  C[Claim write]
+  B[Bind to a slot: canonical subject and predicate, entity aliases]
+  S[Store the claim]
+  R[Resolve rules the slot triggers]
+  D[Store derived claims]
+  P[Project state records for every touched slot]
+  C --> B --> S --> R --> D --> P
+```
 
----
+A claim write binds the claim to a slot. Finch normalizes the subject and the predicate into
+keys, and an alias table maps a subject such as "my brother" to the entity it names. Then Finch
+stores the claim and runs the rules that the slot triggers. It stores the claims those rules
+derive and projects new state records for every slot the write touched. The write returns after the
+projection, so the next read sees the new state.
 
-## Observability (query profiling)
+A state record has two timelines. Valid time says when the fact held in the world. Transaction
+time says when Finch recorded and superseded the record. Say the user moved to Denver in March and
+said so in May. Then the valid time starts in March and the transaction time starts in May. A read
+can ask for the current state, for the state at a valid time, or for what Finch knew at a
+transaction time.
 
-`Collection::query_profiled(...)` returns both results and a `QueryProfile` (`crates/finch-db/src/profile.rs`) with coarse timing buckets:
+A newer claim on the same slot supersedes the older one. Both stay stored, and the older one
+keeps its valid interval. State records have six kinds: current, set, tombstone, unsupported,
+derived, and rule. A set record holds every member of a set-valued slot, such as the user's
+allergies. A tombstone says the slot held nothing from a given time. An unsupported record says
+the old value no longer has evidence behind it.
 
-- prepare / resolve_id / filter_only / search / refine / materialize / total
-- segments_searched / candidate_count / result_count
+Version ids hash the batch that wrote them, not the clock. Replaying the same writes yields the
+same ids and the same state.
 
-## Extending Finch (where to change what)
+## 11. Rules
 
-Common extension points:
+```mermaid
+flowchart LR
+  TR[Trigger slot: user lives in]
+  RU[Rule: derive value, on change]
+  TG[Target slot: user time zone]
+  DT[Dependency trace, hop 1]
+  TR -->|new value| RU --> TG
+  RU --> DT
+```
 
-- New vector index algorithm:
-  - implement builder/searcher in `crates/finch-core`,
-  - add build/load wiring in `crates/finch-db/src/index/builder.rs`,
-  - update schema/index param types in `crates/finch-types`.
+A rule links a trigger slot to a target slot. When the trigger changes, the rule either derives a
+new value for the target from a template, or marks the target unsupported. For example, a rule
+can say that a change of the user's city makes the user's stored commute time unsupported. A rule
+fires on change, or on every projection when the caller asks for that. Derived claims can
+trigger further rules up to a fixed number of hops, and each hop writes a dependency trace. A
+read follows the traces back to the claim that started the chain.
 
-- New filter operator / SQL-ish syntax:
-  - parser/AST changes in `crates/finch-db/src/sqlengine/parser.rs` and `crates/finch-db/src/sqlengine/query.rs`,
-  - executor semantics in `crates/finch-db/src/sqlengine/executor.rs`,
-  - (optional) invert-index encoding/lookups in `crates/finch-db/src/invert.rs`.
+## 12. Corrections and forgetting
 
-- New persisted metadata:
-  - manifest changes in `crates/finch-proto` + `crates/finch-db/src/version.rs`,
-  - include crash-safety behavior and backward-compat decode rules (see case study doc).
+```mermaid
+flowchart TD
+  X[Correction record: retract, replace, restore, tombstone, forget, or mark stale]
+  V[Find the target claims and their slots]
+  J[Write before images to the mutation journal]
+  A[Apply the effect to each claim]
+  P[Project state for the affected slots, and rules downstream]
+  K[Delete the journal: batch committed]
+  X --> V --> J --> A --> P --> K
+```
 
----
+Finch never edits a stored claim in place. A correction is its own record. It names its target
+by claim ids or by slot. It carries the time it takes effect and who asked for it. A retract
+ends the claim's validity at that time. A replace also writes a new claim with the new value. A
+restore brings a retracted claim back. A forget ends the claim in every current read and packs
+it as a tombstone. The stored row stays. Any rule that depends on the affected slot fires again,
+so a derived value falls with its source.
 
-## Suggested reading order
+Every state write changes several collections: the batch write API, and the single writes of a
+claim, correction, rule, entity, or slot alias, and the scope rebuild. Each one takes the store's
+write lock and opens a journal file in the store directory. Before it changes a record, Finch
+appends that record's prior version to the journal as one checksummed entry and fsyncs it. A
+write that changes many records adds one short entry per change and never rewrites the file.
+When the write completes, Finch deletes the journal; when it fails, Finch restores every prior
+version first. If that restore also fails, some of the failed write may still be visible, so
+the store refuses every later read and write with an error that says to reopen it. If the
+process dies in between, the next open reads the journal up to its last whole entry, restores
+every prior version, and deletes it. It skips an entry the crash cut short, because Finch had not
+yet changed the record that entry names. A read therefore sees the whole write or none of it. A
+write to a state collection with no journal open is an error.
 
-If you want to “trace the system” in code:
+The journal makes a write whole or absent across a process crash. Across a power loss or an
+operating system crash it holds only as far as the collections' WALs reach the disk, and that
+depends on the global setting `wal_fsync_every_docs`, which by default never fsyncs. With the
+default, a power loss can lose part of a finished write or part of a restore, even though the
+journal itself was on disk.
 
-1) `crates/finch-db/src/collection.rs` and `crates/finch-db/src/collection/*.rs` (top-level API split by lifecycle/write/query/DDL/optimize).
-2) `crates/finch-db/src/collection/commit.rs`, `crates/finch-db/src/version.rs`, and `crates/finch-db/src/wal.rs` (commit ordering and durability).
-3) `crates/finch-db/src/segment/{writing,persisted}.rs` (segment responsibilities).
-4) `crates/finch-db/src/sqlengine/{parser,executor}.rs` (filter semantics).
-5) `crates/finch-db/src/index/builder.rs` + `crates/finch-core/src/algorithm/*` (index algorithms and persistence).
+## 13. The memory read path
+
+```mermaid
+flowchart TD
+  Q[Query text, query embedding, time, token budget]
+  H[Hybrid search over spans: vector, keyword, fused]
+  N[Add neighbor spans of each hit]
+  C[Apply corrections to the hits at the query time]
+  S[Select the slots the hits and the query name]
+  L[Load their state records valid at the query time]
+  R[Close over dependency rules and slot histories]
+  P[Pack: state first, then proof spans, then evidence, within budget]
+  O[Context text, included items, support per slot]
+  Q --> H --> N --> C --> S --> L --> R --> P --> O
+```
+
+A read searches the spans two ways. The vector index finds spans near the query embedding, and
+the term postings rank spans by keyword match. Finch fuses the two rankings by reciprocal rank
+and keeps hits from many sources rather than one. It adds the spans next to each hit, so a
+cut sentence reads whole.
+
+The hits and the query name a set of slots. Finch loads the state records of those slots that
+were valid at the query time. It adds every slot a dependency rule links them to and loads
+the history of each slot. The result is a projection: claims, set states, tombstones, rule outcomes,
+corrections, and the spans that prove them.
+
+The packer fills the token budget in a fixed order. State comes first: the slots the query asks
+about, then entity cards, then other claims, sets, corrections, and rules. Then the spans that
+prove that state, then the other evidence spans, then slot histories, then profiles and
+artifacts. The output is the context text, the list of included items, and a support flag per
+slot. The flag says whether the packed context has evidence for that slot, has none, or holds a
+tombstone. With the same records and the same hits, the packer writes the same context.
+
+## 14. Guarantees
+
+- Open sees the old manifest or the new one, never a mix.
+- A flush, a compaction, a column change, and an index change each take effect at one manifest
+  commit.
+- A query sees an upsert or an update as one step: the old version or the new one, never both.
+- Each document in a batch write succeeds or fails alone.
+- A process crash does not lose an acknowledged write.
+- By default, an operating system crash or power loss can lose recent writes. The global
+  setting `wal_fsync_every_docs` makes Finch fsync the WAL every N records; its default, 0,
+  never fsyncs.
+- A delete is in the WAL before it returns and commits a new manifest. If that commit fails,
+  the delete still stands, and the next delete or flush retries the commit.
+- A filter matches the same documents with or without an inverted index.
+- A filter condition on a missing field does not match.
+- With the same records and search hits, the memory layer packs the same context.
+- One process at a time can open a collection for writing.
+- Every read and write of the memory layer stays inside its scope.
+- A memory-layer write takes effect as one batch, or not at all, across a process crash.
+  Across a power loss this holds only as far as the WAL fsync setting reaches, which by default
+  is not at all.
+- If a failed memory-layer write cannot be rolled back, the store refuses every read and write
+  until it is reopened, and the reopen rolls it back.
+- A claim, a correction, and a rule never change after Finch stores them. A new record
+  supersedes an old one.
+- A read at a past valid time or a past transaction time returns the versions that held then.
+- The same writes in the same order produce the same version ids.
+
+## Where to look
+
+| Concept | Path |
+|---|---|
+| Workspace crates | `Cargo.toml` |
+| Public collection API | `crates/finch-db/src/collection.rs` |
+| Write, flush, query, open, compaction | `crates/finch-db/src/collection` |
+| On-disk file names and the lock | `crates/finch-db/src/collection_files.rs` |
+| Manifest | `crates/finch-db/src/version.rs` |
+| WAL | `crates/finch-db/src/wal.rs` |
+| Filter evaluation | `crates/finch-db/src/sqlengine` |
+| Vector index algorithms | `crates/finch-core/src/algorithm` |
+| Global config, including WAL fsync | `docs/global-config.md` |
+| Memory collections and their fields | `crates/finch-memory/src/schema.rs` |
+| Chunking and ingest | `crates/finch-memory/src/ingest.rs` |
+| Hybrid span search | `crates/finch-memory/src/store/search.rs` |
+| Claim binding and state projection | `crates/finch-memory/src/store/state_records.rs` |
+| Rules and dependency traces | `crates/finch-memory/src/store/rules.rs` |
+| Corrections and claim lifecycle | `crates/finch-memory/src/store/lifecycle.rs` |
+| Mutation journal | `crates/finch-memory/src/store/mutation_journal.rs` |
+| Answer-ready read | `crates/finch-memory/src/store/projection.rs` |
+| Context packing | `crates/finch-memory/src/context.rs` |

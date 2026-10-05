@@ -42,6 +42,7 @@ fn normalize_cgroup_memory_limit(v: u64) -> Option<u64> {
 fn detect_physical_memory_bytes_unix() -> Option<u64> {
     // POSIX-ish physical memory detection via sysconf. Works on Linux and macOS.
     // If sysconf isn't available or returns -1, we fall back to other methods.
+    // SAFETY: sysconf takes integer names only and has no memory preconditions.
     unsafe {
         let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
         let page_size = libc::sysconf(libc::_SC_PAGESIZE);
@@ -56,7 +57,7 @@ fn detect_physical_memory_bytes_unix() -> Option<u64> {
 fn detect_physical_memory_bytes_windows() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-    // SAFETY: Windows API requires the dwLength field to be set.
+    // SAFETY: `st` is a zeroed plain C struct with `dwLength` set, as GlobalMemoryStatusEx requires.
     unsafe {
         let mut st: MEMORYSTATUSEX = std::mem::zeroed();
         st.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
@@ -104,16 +105,19 @@ pub fn detect_memory_limit_bytes() -> Option<u64> {
     }
 
     // /proc fallback
-    if let Some(meminfo) = read_to_string("/proc/meminfo") {
-        for line in meminfo.lines() {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() >= 2 && parts[1] == "kB" {
-                    if let Ok(kb) = parts[0].parse::<u64>() {
-                        return Some(kb.saturating_mul(1024));
-                    }
-                }
+    read_to_string("/proc/meminfo").and_then(|meminfo| meminfo_total_bytes(&meminfo))
+}
+
+fn meminfo_total_bytes(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() >= 2 && parts[1] == "kB" {
+            if let Ok(kb) = parts[0].parse::<u64>() {
+                return Some(kb.saturating_mul(1024));
             }
         }
     }

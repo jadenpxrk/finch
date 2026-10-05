@@ -2,6 +2,8 @@ use half::f16;
 
 use finch_types::{DataType, Doc, FieldSchema, Status, VectorQuery, ZResult};
 
+use crate::vector_search_field::VectorSearchField;
+
 #[inline]
 pub(crate) fn has_query_vector_payload(query: &VectorQuery) -> bool {
     !query.query_vector.is_empty()
@@ -91,87 +93,40 @@ pub(crate) fn truncate_saturating_i16_f32(value: f32) -> f32 {
 }
 
 pub(crate) fn validate_and_normalize_query_payload(
-    field_schema: &FieldSchema,
-    is_sparse: bool,
-    is_binary32: bool,
-    is_binary64: bool,
-    query_vector: &mut Vec<f32>,
+    vector_field: &VectorSearchField<'_>,
+    query_vector: &mut [f32],
     query_vector_u32: &[u32],
     query_vector_u64: &[u64],
     sparse_indices: &mut Vec<u32>,
     sparse_values: &mut Vec<f32>,
 ) -> ZResult<()> {
-    const MAX_SPARSE_DIM: usize = 4096;
+    let VectorSearchField {
+        schema: field_schema,
+        is_sparse,
+        is_binary32,
+        is_binary64,
+        ..
+    } = *vector_field;
 
     if is_sparse {
-        if sparse_indices.len() != sparse_values.len() {
-            return Err(Status::invalid_argument(
-                "query validate failed: sparse indices/values length mismatch",
-            ));
-        }
-        if sparse_indices.len() > MAX_SPARSE_DIM {
-            return Err(Status::invalid_argument(
-                "query validate failed: sparse indices size is too large",
-            ));
-        }
+        validate_sparse_query_len(sparse_indices.len(), sparse_values.len())?;
     } else {
-        let dim = field_schema.dimension.unwrap_or(0);
-        if dim == 0 {
-            return Err(Status::invalid_argument(
-                "query validate failed: dimension is invalid",
-            ));
-        }
-        if is_binary32 {
-            if query_vector_u32.len() != dim {
-                return Err(Status::invalid_argument(
-                    "query validate failed: dimension is invalid",
-                ));
-            }
+        let query_len = if is_binary32 {
+            query_vector_u32.len()
         } else if is_binary64 {
-            if query_vector_u64.len() != dim {
-                return Err(Status::invalid_argument(
-                    "query validate failed: dimension is invalid",
-                ));
-            }
-        } else if query_vector.len() != dim {
+            query_vector_u64.len()
+        } else {
+            query_vector.len()
+        };
+        let dim = field_schema.dimension.unwrap_or(0);
+        if dim == 0 || query_len != dim {
             return Err(Status::invalid_argument(
                 "query validate failed: dimension is invalid",
             ));
         }
     }
 
-    if field_schema.data_type == DataType::VectorFp16 {
-        for x in query_vector.iter_mut() {
-            *x = round_f16_f32(*x);
-        }
-    } else if field_schema.data_type == DataType::SparseFp16 {
-        for x in sparse_values.iter_mut() {
-            *x = round_f16_f32(*x);
-        }
-    } else if matches!(
-        field_schema.data_type,
-        DataType::VectorInt8 | DataType::VectorInt16 | DataType::VectorInt4
-    ) {
-        match field_schema.data_type {
-            DataType::VectorInt8 => {
-                for x in query_vector.iter_mut() {
-                    *x = truncate_saturating_i8_f32(*x);
-                }
-            }
-            DataType::VectorInt16 => {
-                for x in query_vector.iter_mut() {
-                    *x = truncate_saturating_i16_f32(*x);
-                }
-            }
-            DataType::VectorInt4 => {
-                for x in query_vector.iter_mut() {
-                    let v = truncate_saturating_i8(*x).clamp(-8, 7);
-                    *x = v as f32;
-                }
-            }
-            _ => {}
-        }
-    }
+    round_query_values(field_schema.data_type, query_vector, sparse_values);
 
     if is_sparse {
         let (idx, vals) = normalize_sparse_f32_pairs(
@@ -183,6 +138,54 @@ pub(crate) fn validate_and_normalize_query_payload(
     }
 
     Ok(())
+}
+
+fn validate_sparse_query_len(indices_len: usize, values_len: usize) -> ZResult<()> {
+    const MAX_SPARSE_DIM: usize = 4096;
+    if indices_len != values_len {
+        return Err(Status::invalid_argument(
+            "query validate failed: sparse indices/values length mismatch",
+        ));
+    }
+    if indices_len > MAX_SPARSE_DIM {
+        return Err(Status::invalid_argument(
+            "query validate failed: sparse indices size is too large",
+        ));
+    }
+    Ok(())
+}
+
+/// Rounds query values to what the field's storage type can represent.
+fn round_query_values(data_type: DataType, query_vector: &mut [f32], sparse_values: &mut [f32]) {
+    match data_type {
+        DataType::VectorFp16 => {
+            for x in query_vector.iter_mut() {
+                *x = round_f16_f32(*x);
+            }
+        }
+        DataType::SparseFp16 => {
+            for x in sparse_values.iter_mut() {
+                *x = round_f16_f32(*x);
+            }
+        }
+        DataType::VectorInt8 => {
+            for x in query_vector.iter_mut() {
+                *x = truncate_saturating_i8_f32(*x);
+            }
+        }
+        DataType::VectorInt16 => {
+            for x in query_vector.iter_mut() {
+                *x = truncate_saturating_i16_f32(*x);
+            }
+        }
+        DataType::VectorInt4 => {
+            for x in query_vector.iter_mut() {
+                let v = truncate_saturating_i8(*x).clamp(-8, 7);
+                *x = v as f32;
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn copy_query_id_payload(

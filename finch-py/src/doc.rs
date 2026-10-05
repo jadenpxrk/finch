@@ -1,7 +1,24 @@
 //! Python Doc class
 
-use crate::schema::{PyFieldSchema, PyQueryParam};
+use crate::schema::{PyFieldSchema, PyQueryParam, QueryParamState};
+
+// Pickled `PyVectorQuery` fields, in `__getstate__` order.
+type VectorQueryState = (
+    String,
+    usize,
+    String,
+    bool,
+    bool,
+    Option<Vec<String>>,
+    Vec<f32>,
+    Vec<u32>,
+    Vec<u64>,
+    Vec<u32>,
+    Vec<f32>,
+    QueryParamState,
+);
 use crate::types::PyDataType;
+use crate::PyResult;
 use finch_types::{Doc, Operator, Value};
 use half::f16;
 use pyo3::prelude::*;
@@ -89,7 +106,14 @@ fn value_to_pickle(py: Python<'_>, v: &Value) -> PyResult<PyObject> {
 
 fn pickle_to_value(state: &Bound<'_, PyAny>) -> PyResult<Value> {
     let (tag, payload): (String, Bound<'_, PyAny>) = state.extract()?;
-    match tag.as_str() {
+    let tag = tag.as_str();
+    if tag.starts_with("vec_") {
+        return pickle_vec_to_value(tag, &payload);
+    }
+    if tag.starts_with("sparse_") || tag.starts_with("array_") {
+        return pickle_collection_to_value(tag, &payload);
+    }
+    match tag {
         "null" => Ok(Value::Null),
         "bool" => Ok(Value::Bool(payload.extract::<bool>()?)),
         "i8" => Ok(Value::I8(payload.extract::<i64>()? as i8)),
@@ -111,9 +135,14 @@ fn pickle_to_value(state: &Bound<'_, PyAny>) -> PyResult<Value> {
             if let Ok(b) = payload.downcast::<PyByteArray>() {
                 return Ok(Value::Bytes(b.to_vec()));
             }
-            Err(pyo3::exceptions::PyTypeError::new_err("expected bytes"))
+            Err(pyo3::exceptions::PyTypeError::new_err("expected bytes").into())
         }
+        _ => Err(unknown_pickle_tag(tag)),
+    }
+}
 
+fn pickle_vec_to_value(tag: &str, payload: &Bound<'_, PyAny>) -> PyResult<Value> {
+    match tag {
         "vec_bool" => Ok(Value::VecBool(payload.extract::<Vec<bool>>()?)),
         "vec_i8" => Ok(Value::VecI8(
             payload
@@ -149,7 +178,12 @@ fn pickle_to_value(state: &Bound<'_, PyAny>) -> PyResult<Value> {
         "vec_f32" => Ok(Value::VecF32(payload.extract::<Vec<f32>>()?)),
         "vec_f64" => Ok(Value::VecF64(payload.extract::<Vec<f64>>()?)),
         "vec_string" => Ok(Value::VecString(payload.extract::<Vec<String>>()?)),
+        _ => Err(unknown_pickle_tag(tag)),
+    }
+}
 
+fn pickle_collection_to_value(tag: &str, payload: &Bound<'_, PyAny>) -> PyResult<Value> {
+    match tag {
         "sparse_f32" => {
             let (indices, values): (Vec<u32>, Vec<f32>) = payload.extract()?;
             Ok(Value::SparseF32 { indices, values })
@@ -165,25 +199,7 @@ fn pickle_to_value(state: &Bound<'_, PyAny>) -> PyResult<Value> {
                 values: v16,
             })
         }
-
-        "array_binary" => {
-            let items: Vec<Bound<'_, PyAny>> = payload.extract()?;
-            let mut out: Vec<Vec<u8>> = Vec::with_capacity(items.len());
-            for item in items {
-                if let Ok(b) = item.downcast::<PyBytes>() {
-                    out.push(b.as_bytes().to_vec());
-                    continue;
-                }
-                if let Ok(b) = item.downcast::<PyByteArray>() {
-                    out.push(b.to_vec());
-                    continue;
-                }
-                return Err(pyo3::exceptions::PyTypeError::new_err(
-                    "expected bytes in array_binary",
-                ));
-            }
-            Ok(Value::ArrayBinary(out))
-        }
+        "array_binary" => pickle_array_binary(payload),
         "array_i32" => Ok(Value::ArrayI32(payload.extract::<Vec<i32>>()?)),
         "array_i64" => Ok(Value::ArrayI64(payload.extract::<Vec<i64>>()?)),
         "array_u32" => Ok(Value::ArrayU32(payload.extract::<Vec<u32>>()?)),
@@ -192,11 +208,42 @@ fn pickle_to_value(state: &Bound<'_, PyAny>) -> PyResult<Value> {
         "array_f32" => Ok(Value::ArrayF32(payload.extract::<Vec<f32>>()?)),
         "array_f64" => Ok(Value::ArrayF64(payload.extract::<Vec<f64>>()?)),
         "array_string" => Ok(Value::ArrayString(payload.extract::<Vec<String>>()?)),
-
-        _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unknown pickled Value tag: {tag}"
-        ))),
+        _ => Err(unknown_pickle_tag(tag)),
     }
+}
+
+fn pickle_array_binary(payload: &Bound<'_, PyAny>) -> PyResult<Value> {
+    let items: Vec<Bound<'_, PyAny>> = payload.extract()?;
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+    for item in items {
+        if let Ok(b) = item.downcast::<PyBytes>() {
+            out.push(b.as_bytes().to_vec());
+            continue;
+        }
+        if let Ok(b) = item.downcast::<PyByteArray>() {
+            out.push(b.to_vec());
+            continue;
+        }
+        return Err(
+            pyo3::exceptions::PyTypeError::new_err("expected bytes in array_binary").into(),
+        );
+    }
+    Ok(Value::ArrayBinary(out))
+}
+
+fn unknown_pickle_tag(tag: &str) -> crate::BindingError {
+    pyo3::exceptions::PyValueError::new_err(format!("unknown pickled Value tag: {tag}")).into()
+}
+
+fn i8_query_vector(raw: Vec<i64>) -> PyResult<Vec<i8>> {
+    let mut out: Vec<i8> = Vec::with_capacity(raw.len());
+    for x in raw {
+        out.push(
+            i8::try_from(x)
+                .map_err(|_| pyo3::exceptions::PyValueError::new_err("int8 out of range"))?,
+        );
+    }
+    Ok(out)
 }
 
 #[pymethods]
@@ -215,7 +262,6 @@ impl PyDoc {
         }
     }
 
-    // reference-style API: pk()/set_pk(...)
     fn set_pk(&mut self, pk: &str) {
         self.inner.pk = pk.to_string();
     }
@@ -240,6 +286,13 @@ impl PyDoc {
         self.inner.fields.contains_key(name)
     }
 
+    /// Sets a field without a schema, inferring its type from the Python value.
+    ///
+    /// None is null; bool, int (int64, else uint64), float, str, and bytes map to their scalar
+    /// types; dict[int, float] is a sparse fp32 vector. A list must be non-empty and holds one
+    /// kind: bools, strs, bytes, ints (array int64, else array uint64), or floats mixed with ints,
+    /// which becomes a float64 vector and rejects any int beyond 2**53. Use `set_any` to target
+    /// another type, such as a float32 vector.
     fn set_field(&mut self, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let v = py_to_value(value)?;
         self.inner.fields.insert(name.to_string(), v);
@@ -261,7 +314,7 @@ impl PyDoc {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "doc validate failed: field[{}] is configured not nullable, but doc's field value is empty",
                 name
-            )));
+            )).into());
         }
         let v = py_to_value_typed(value, dt)?;
         self.inner.fields.insert(name.to_string(), v);
@@ -290,8 +343,7 @@ impl PyDoc {
     }
 
     fn get_any(&self, py: Python<'_>, name: &str, _dt: PyDataType) -> PyResult<PyObject> {
-        // Finch already stores typed values; for reference parity we accept the dtype
-        // parameter but primarily use it to match the signature.
+        // Stored values carry their type, so the dtype argument is not needed.
         self.get_field(py, name)
     }
 
@@ -306,8 +358,6 @@ impl PyDoc {
     fn __repr__(&self) -> String {
         format!("Doc(pk='{}', score={:.4})", self.inner.pk, self.inner.score)
     }
-
-    // ── Pickle support (reference parity) ─────────────────────────────────────
 
     fn __getstate__(&self, py: Python<'_>) -> PyResult<PyObject> {
         let d = PyDict::new_bound(py);
@@ -324,7 +374,7 @@ impl PyDoc {
 
         let pickle = PyModule::import_bound(py, "pickle")?;
         let dumps = pickle.getattr("dumps")?;
-        dumps.call1((state,))?.extract()
+        Ok(dumps.call1((state,))?.extract()?)
     }
 
     fn __setstate__(&mut self, py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -364,6 +414,7 @@ impl PyDoc {
 
 mod conversion;
 
+use conversion::sparse_from_py_dict;
 pub use conversion::{py_to_value, py_to_value_typed, value_to_py};
 
 #[pyclass(module = "finch._finch")]
@@ -395,7 +446,7 @@ impl PyGroupResult {
 #[pyclass(module = "finch._finch")]
 pub struct PyVectorQuery {
     pub inner: finch_types::VectorQuery,
-    // Extra caches for reference-like set_vector/get_vector round-trips.
+    // Keep int8 and fp64 inputs so get_vector returns the values set_vector received.
     dense_i8: Option<Vec<i8>>,
     dense_f64: Option<Vec<f64>>,
 }
@@ -534,7 +585,8 @@ impl PyVectorQuery {
             return Err(pyo3::exceptions::PyTypeError::new_err(format!(
                 "Unsupported vector field type for field: {}",
                 schema.inner.name
-            )));
+            ))
+            .into());
         }
 
         let v = if value.hasattr("tolist")? {
@@ -547,17 +599,7 @@ impl PyVectorQuery {
             D::SparseFp32 | D::SparseFp16 => {
                 self.inner.query_vector.clear();
                 let dict = v.downcast::<PyDict>()?;
-                let mut pairs: Vec<(u32, f32)> = Vec::new();
-                for (k, vv) in dict.iter() {
-                    let idx: u32 = k.extract()?;
-                    let mut val: f32 = vv.extract()?;
-                    if matches!(dt, D::SparseFp16) {
-                        val = f16::from_f32(val).to_f32();
-                    }
-                    pairs.push((idx, val));
-                }
-                pairs.sort_by_key(|(i, _)| *i);
-                let (indices, values): (Vec<u32>, Vec<f32>) = pairs.into_iter().unzip();
+                let (indices, values) = sparse_from_py_dict(dict, matches!(dt, D::SparseFp16))?;
                 self.inner.sparse_indices = indices;
                 self.inner.sparse_values = values;
             }
@@ -570,7 +612,7 @@ impl PyVectorQuery {
             }
             D::VectorFp32 => {
                 let raw: Vec<f64> = v.extract()?;
-                self.inner.query_vector = raw.into_iter().map(|x| (x as f32) as f32).collect();
+                self.inner.query_vector = raw.into_iter().map(|x| x as f32).collect();
             }
             D::VectorFp64 => {
                 let raw: Vec<f64> = v.extract()?;
@@ -578,13 +620,7 @@ impl PyVectorQuery {
                 self.inner.query_vector = raw.into_iter().map(|x| x as f32).collect();
             }
             D::VectorInt8 => {
-                let raw: Vec<i64> = v.extract()?;
-                let mut out: Vec<i8> = Vec::with_capacity(raw.len());
-                for x in raw {
-                    out.push(i8::try_from(x).map_err(|_| {
-                        pyo3::exceptions::PyValueError::new_err("int8 out of range")
-                    })?);
-                }
+                let out = i8_query_vector(v.extract()?)?;
                 self.dense_i8 = Some(out.clone());
                 self.inner.query_vector = out.into_iter().map(|x| x as f32).collect();
             }
@@ -592,7 +628,8 @@ impl PyVectorQuery {
                 return Err(pyo3::exceptions::PyTypeError::new_err(format!(
                     "Unsupported dense vector type for ndarray input: {}",
                     dt as u32
-                )));
+                ))
+                .into());
             }
         }
         Ok(())
@@ -605,7 +642,8 @@ impl PyVectorQuery {
             return Err(pyo3::exceptions::PyTypeError::new_err(format!(
                 "Unsupported vector field type for field: {}",
                 schema.inner.name
-            )));
+            ))
+            .into());
         }
         match dt {
             D::SparseFp32 | D::SparseFp16 => {
@@ -654,7 +692,8 @@ impl PyVectorQuery {
             _ => Err(pyo3::exceptions::PyTypeError::new_err(format!(
                 "Unsupported dense vector type for get_vector: {}",
                 dt as u32
-            ))),
+            ))
+            .into()),
         }
     }
 
@@ -680,8 +719,6 @@ impl PyVectorQuery {
         self.inner.query_vector_u32.clear();
         self.inner.query_vector_u64 = v;
     }
-
-    // ── reference-style properties ────────────────────────────────────────────
 
     #[getter]
     fn include_vector(&self) -> bool {
@@ -761,8 +798,6 @@ impl PyVectorQuery {
         self.inner.query_params.refiner_scale_factor = query_param.refiner_scale_factor;
     }
 
-    // ── Pickle support (reference parity) ─────────────────────────────────────
-
     fn __getstate__(&self, py: Python<'_>) -> PyResult<PyObject> {
         let qp = &self.inner.query_params;
         let qp_state = (
@@ -796,17 +831,6 @@ impl PyVectorQuery {
     }
 
     fn __setstate__(&mut self, state: &Bound<'_, PyAny>) -> PyResult<()> {
-        type QpState = (
-            Option<u32>,
-            Option<u32>,
-            Option<usize>,
-            Option<Vec<String>>,
-            Option<f32>,
-            Option<bool>,
-            bool,
-            Option<u32>,
-            Option<f32>,
-        );
         let (
             field_name,
             topk,
@@ -820,20 +844,7 @@ impl PyVectorQuery {
             sparse_indices,
             sparse_values,
             qp_state,
-        ): (
-            String,
-            usize,
-            String,
-            bool,
-            bool,
-            Option<Vec<String>>,
-            Vec<f32>,
-            Vec<u32>,
-            Vec<u64>,
-            Vec<u32>,
-            Vec<f32>,
-            QpState,
-        ) = state.extract()?;
+        ): VectorQueryState = state.extract()?;
 
         self.dense_i8 = None;
         self.dense_f64 = None;

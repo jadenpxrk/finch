@@ -3,13 +3,11 @@ from __future__ import annotations
 from typing import Any
 
 from .._finch import PyDoc as _CoreDoc
-from ..typing import DataType
 from .doc import Doc
 from .schema import CollectionSchema
 
 __all__ = [
     "convert_to_core_doc",
-    "convert_to_cpp_doc",  # legacy alias
     "convert_to_py_doc",
     "convert_to_py_doc_sql",
 ]
@@ -47,10 +45,6 @@ def convert_to_core_doc(doc: Doc, schema: CollectionSchema) -> _CoreDoc:
         core.set_any(k, fs, v)
 
     return core
-
-
-def convert_to_cpp_doc(doc: Doc, collection_schema: CollectionSchema) -> _CoreDoc:
-    return convert_to_core_doc(doc, collection_schema)
 
 
 def convert_to_py_doc(core_doc: _CoreDoc, schema: CollectionSchema) -> Doc:

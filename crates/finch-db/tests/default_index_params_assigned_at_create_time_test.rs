@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── Default index params assigned at create time ──────────────────────────────
-
 #[test]
 fn test_default_index_params_assigned() {
     let path = temp_dir("default_params");

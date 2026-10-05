@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
 
+use crate::retrieval::SpanSearchHit;
+use crate::state::BiTemporalQuery;
+
 /// Caller-owned ID. Use UUIDv7/ULID or another sortable unique string.
 pub type MemoryId = String;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MemoryScope {
     pub space_id: String,
     pub tenant_id: Option<String>,
@@ -38,7 +41,7 @@ impl MemoryScope {
 fn optional_scope_matches(value: &Option<String>, filter: &Option<String>) -> bool {
     filter
         .as_ref()
-        .map_or(true, |expected| value.as_ref() == Some(expected))
+        .is_none_or(|expected| value.as_ref() == Some(expected))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +236,12 @@ pub enum RuleResolutionStatus {
     NotApplicable,
 }
 
+impl RuleResolutionStatus {
+    pub(crate) fn is_applied(self) -> bool {
+        matches!(self, Self::AppliedDerived | Self::AppliedUnsupported)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleResolutionOutcome {
     pub rule_id: MemoryId,
@@ -397,8 +406,8 @@ pub struct TemporalFields {
 
 impl TemporalFields {
     pub fn valid_at(&self, at_ms: i64) -> bool {
-        self.valid_from_ms.map_or(true, |from| from <= at_ms)
-            && self.valid_to_ms.map_or(true, |to| at_ms < to)
+        self.valid_from_ms.is_none_or(|from| from <= at_ms)
+            && self.valid_to_ms.is_none_or(|to| at_ms < to)
     }
 }
 
@@ -546,10 +555,6 @@ pub struct ClaimRecord {
     pub predicate: Option<String>,
     pub object_value: Option<String>,
     pub subject_entity_id: Option<MemoryId>,
-    /// Ontology type the extractor assigned to the subject. Used to canonicalize predicates for a
-    /// subject that has no entity record yet.
-    #[serde(default)]
-    pub subject_entity_type: Option<String>,
     pub slot_id: Option<MemoryId>,
     /// Surface identity of this claim inside its canonical slot family. `None` means the claim's
     /// own (subject, predicate) surface is the slot's identity (or an evidence-backed alias of it);
@@ -648,6 +653,51 @@ pub struct StateReadSelection {
     pub view: StateReadView,
     #[serde(default)]
     pub role: StateReadRole,
+}
+
+impl StateReadSelection {
+    pub fn answer_targets(slot_ids: &[MemoryId]) -> Vec<StateReadSelection> {
+        slot_ids
+            .iter()
+            .cloned()
+            .map(|slot_id| StateReadSelection {
+                slot_id,
+                view: StateReadView::Current,
+                role: StateReadRole::AnswerTarget,
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AnswerReadyStateRequest<'a> {
+    pub projection_seed: &'a str,
+    pub query_text: &'a str,
+    pub evidence_hits: &'a [SpanSearchHit],
+    /// Coverage selections. Roles are honored via `state_read_selection_plan`.
+    pub selections: &'a [StateReadSelection],
+    /// `Some` switches to target-and-coverage semantics: both lists' views are merged, the
+    /// targets are the target selections' slots (or every selection when empty), and roles are
+    /// ignored.
+    pub target_selections: Option<&'a [StateReadSelection]>,
+    pub claim_limit: usize,
+    pub entity_limit: usize,
+    pub temporal: BiTemporalQuery,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StateRecordScan {
+    pub limit: usize,
+    pub temporal: BiTemporalQuery,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HybridSpanSearch<'a> {
+    pub query_embedding: Vec<f32>,
+    pub query_text: &'a str,
+    pub k: usize,
+    pub scan_limit: usize,
+    pub at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -867,19 +917,47 @@ pub struct ProfileRecord {
     pub correction_watermark: i64,
 }
 
-/// Where an entity came from. Directory entities are authoritative; extracted ones start as
-/// candidates until a human or a directory sync confirms them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EntityOrigin {
-    Directory,
-    #[default]
-    Extracted,
-    Manual,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileInput {
+    pub id: Option<MemoryId>,
+    pub scope: MemoryScope,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub subject_id: Option<String>,
+    pub profile_key: String,
+    pub profile_text: String,
+    pub value_json: Option<String>,
+    pub evidence_claim_ids: Vec<MemoryId>,
+    pub source_span_ids: Vec<MemoryId>,
+    pub generated_at_ms: i64,
+    pub generator_version: String,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+    pub correction_watermark: i64,
 }
 
-fn default_entity_confirmed() -> bool {
-    true
+impl ProfileInput {
+    /// The active record this input creates under `id`.
+    pub(crate) fn into_record(self, id: MemoryId) -> ProfileRecord {
+        ProfileRecord {
+            id,
+            scope: self.scope,
+            status: MemoryStatus::Active,
+            visibility: self.visibility,
+            policy_tags: self.policy_tags,
+            subject_id: self.subject_id,
+            profile_key: self.profile_key,
+            profile_text: self.profile_text,
+            value_json: self.value_json,
+            evidence_claim_ids: self.evidence_claim_ids,
+            source_span_ids: self.source_span_ids,
+            generated_at_ms: self.generated_at_ms,
+            generator_version: self.generator_version,
+            valid_from_ms: self.valid_from_ms,
+            valid_to_ms: self.valid_to_ms,
+            correction_watermark: self.correction_watermark,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -896,62 +974,41 @@ pub struct EntityRecord {
     pub merge_parent_ids: Vec<MemoryId>,
     pub split_from_id: Option<MemoryId>,
     pub confidence: Option<f32>,
-    #[serde(default)]
-    pub origin: EntityOrigin,
-    #[serde(default = "default_entity_confirmed")]
-    pub confirmed: bool,
-    #[serde(default)]
-    pub external_source: Option<String>,
-    #[serde(default)]
-    pub external_id: Option<String>,
-    #[serde(default)]
-    pub merged_into_id: Option<MemoryId>,
 }
 
-/// One row of a directory export (HR, GitHub, CRM). Seeding is keyed on
-/// `(external_source, external_id)`, so a re-export updates rather than duplicates.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirectoryEntityInput {
-    pub external_source: String,
-    pub external_id: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntityInput {
+    pub id: Option<MemoryId>,
+    pub scope: MemoryScope,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
     pub entity_type: String,
     pub canonical_name: String,
-    #[serde(default)]
     pub aliases: Vec<String>,
-    #[serde(default)]
-    pub policy_tags: Vec<String>,
+    pub source_claim_ids: Vec<MemoryId>,
+    pub merge_parent_ids: Vec<MemoryId>,
+    pub split_from_id: Option<MemoryId>,
+    pub confidence: Option<f32>,
 }
 
-/// A surface an alias key of a seeded entity already claimed for a different confirmed entity.
-/// Both alias records stay active, so the surface reads as ambiguous instead of being stolen.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EntityAliasCollision {
-    pub alias_key: String,
-    pub entity_id: MemoryId,
-    pub existing_entity_id: MemoryId,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SeedReport {
-    pub entities: Vec<EntityRecord>,
-    pub alias_collisions: Vec<EntityAliasCollision>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "resolution", content = "value", rename_all = "snake_case")]
-pub enum EntityResolution {
-    Confirmed(EntityRecord),
-    Candidate(EntityRecord),
-    Ambiguous(Vec<MemoryId>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MergeReport {
-    pub from: MemoryId,
-    pub into: MemoryId,
-    pub claims_rebound: usize,
-    pub rules_rebound: usize,
-    pub slots_touched: Vec<MemoryId>,
+impl EntityInput {
+    /// The active record this input creates under `id`.
+    pub(crate) fn into_record(self, id: MemoryId) -> EntityRecord {
+        EntityRecord {
+            id,
+            scope: self.scope,
+            status: MemoryStatus::Active,
+            visibility: self.visibility,
+            policy_tags: self.policy_tags,
+            entity_type: self.entity_type,
+            canonical_name: self.canonical_name,
+            aliases: self.aliases,
+            source_claim_ids: self.source_claim_ids,
+            merge_parent_ids: self.merge_parent_ids,
+            split_from_id: self.split_from_id,
+            confidence: self.confidence,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -969,6 +1026,26 @@ pub struct EntityAliasRecord {
     pub superseded_at_ms: Option<i64>,
 }
 
+impl EntityRecord {
+    /// Folds an earlier version of this entity into it: aliases, source claims, and merge
+    /// parents accumulate and the higher confidence wins. Names are the caller's choice.
+    pub(crate) fn absorb_provenance(&mut self, existing: EntityRecord) {
+        self.aliases.extend(existing.aliases);
+        self.aliases.sort();
+        self.aliases.dedup();
+        self.source_claim_ids.extend(existing.source_claim_ids);
+        self.source_claim_ids.sort();
+        self.source_claim_ids.dedup();
+        self.merge_parent_ids.extend(existing.merge_parent_ids);
+        self.merge_parent_ids.sort();
+        self.merge_parent_ids.dedup();
+        self.confidence = match (self.confidence, existing.confidence) {
+            (Some(left), Some(right)) => Some(left.max(right)),
+            (left, right) => left.or(right),
+        };
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EdgeRecord {
     pub id: MemoryId,
@@ -984,6 +1061,43 @@ pub struct EdgeRecord {
     pub valid_from_ms: Option<i64>,
     pub valid_to_ms: Option<i64>,
     pub confidence: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeInput {
+    pub id: Option<MemoryId>,
+    pub scope: MemoryScope,
+    pub visibility: Visibility,
+    pub policy_tags: Vec<String>,
+    pub src_entity_id: MemoryId,
+    pub dst_entity_id: MemoryId,
+    pub relation_type: String,
+    pub claim_id: Option<MemoryId>,
+    pub source_span_ids: Vec<MemoryId>,
+    pub valid_from_ms: Option<i64>,
+    pub valid_to_ms: Option<i64>,
+    pub confidence: Option<f32>,
+}
+
+impl EdgeInput {
+    /// The active record this input creates under `id`.
+    pub(crate) fn into_record(self, id: MemoryId) -> EdgeRecord {
+        EdgeRecord {
+            id,
+            scope: self.scope,
+            status: MemoryStatus::Active,
+            visibility: self.visibility,
+            policy_tags: self.policy_tags,
+            src_entity_id: self.src_entity_id,
+            dst_entity_id: self.dst_entity_id,
+            relation_type: self.relation_type,
+            claim_id: self.claim_id,
+            source_span_ids: self.source_span_ids,
+            valid_from_ms: self.valid_from_ms,
+            valid_to_ms: self.valid_to_ms,
+            confidence: self.confidence,
+        }
+    }
 }
 
 pub fn active_at(status: MemoryStatus, temporal: &TemporalFields, at_ms: i64) -> bool {
@@ -1066,271 +1180,3 @@ mod tests {
         assert!(!scope.matches_filter(&MemoryScope::new("other")));
     }
 }
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OntologyValueType {
-    #[default]
-    Scalar,
-    Set,
-    Money,
-    Date,
-    Enum,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PredicateDef {
-    pub name: String,
-    #[serde(default)]
-    pub value_type: OntologyValueType,
-    #[serde(default)]
-    pub aliases: Vec<String>,
-}
-
-impl PredicateDef {
-    pub fn new(name: &str, value_type: OntologyValueType, aliases: &[&str]) -> Self {
-        Self {
-            name: name.to_string(),
-            value_type,
-            aliases: aliases.iter().map(|alias| (*alias).to_string()).collect(),
-        }
-    }
-
-    /// True when `surface` names this predicate after slot-part normalization.
-    pub fn matches_surface(&self, surface_key: &str) -> bool {
-        canonical_slot_part(&self.name) == surface_key
-            || self
-                .aliases
-                .iter()
-                .any(|alias| canonical_slot_part(alias) == surface_key)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EntityTypeDef {
-    pub name: String,
-    #[serde(default)]
-    pub predicates: Vec<PredicateDef>,
-}
-
-/// A dependency that holds for every instance of a type, so it fires without ever being stated:
-/// when `(E of trigger_type).trigger_predicate` changes, every `(X of target_type).target_predicate`
-/// whose `X.via_predicate` currently names `E` gets `action` applied.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StructuralRuleDef {
-    pub trigger_type: String,
-    pub trigger_predicate: String,
-    pub target_type: String,
-    pub target_predicate: String,
-    pub via_predicate: String,
-    pub action: RuleAction,
-    #[serde(default)]
-    pub value_template: Option<String>,
-}
-
-fn default_promote_open_after() -> u32 {
-    3
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Ontology {
-    #[serde(default)]
-    pub entity_types: Vec<EntityTypeDef>,
-    #[serde(default)]
-    pub structural_rules: Vec<StructuralRuleDef>,
-    #[serde(default = "default_promote_open_after")]
-    pub promote_open_after: u32,
-}
-
-impl Default for Ontology {
-    fn default() -> Self {
-        Self {
-            entity_types: Vec::new(),
-            structural_rules: Vec::new(),
-            promote_open_after: default_promote_open_after(),
-        }
-    }
-}
-
-impl Ontology {
-    /// The general schema every deployment starts from. Never installed automatically.
-    pub fn core() -> Self {
-        use OntologyValueType::{Date, Enum, Money, Scalar, Set};
-        Self {
-            entity_types: vec![
-                EntityTypeDef {
-                    name: "person".to_string(),
-                    predicates: vec![
-                        PredicateDef::new("role", Scalar, &["title", "position"]),
-                        PredicateDef::new("manager", Scalar, &["reports_to", "boss"]),
-                        PredicateDef::new("team", Scalar, &[]),
-                        PredicateDef::new("location", Scalar, &["office", "based_in"]),
-                    ],
-                },
-                EntityTypeDef {
-                    name: "project".to_string(),
-                    predicates: vec![
-                        PredicateDef::new("owner", Scalar, &["lead", "dri"]),
-                        PredicateDef::new("status", Enum, &[]),
-                        PredicateDef::new("deadline", Date, &["due", "ship_date"]),
-                        PredicateDef::new("members", Set, &["team_members"]),
-                    ],
-                },
-                EntityTypeDef {
-                    name: "vendor".to_string(),
-                    predicates: vec![
-                        PredicateDef::new("price", Money, &["cost", "rate"]),
-                        PredicateDef::new("contract_end", Date, &[]),
-                        PredicateDef::new("contact", Scalar, &["account_manager"]),
-                    ],
-                },
-                EntityTypeDef {
-                    name: "quote".to_string(),
-                    predicates: vec![
-                        PredicateDef::new("vendor", Scalar, &[]),
-                        PredicateDef::new("amount", Money, &["total"]),
-                    ],
-                },
-                EntityTypeDef {
-                    name: "policy".to_string(),
-                    predicates: vec![
-                        PredicateDef::new("value", Scalar, &[]),
-                        PredicateDef::new("effective", Date, &[]),
-                    ],
-                },
-            ],
-            structural_rules: vec![
-                StructuralRuleDef {
-                    trigger_type: "vendor".to_string(),
-                    trigger_predicate: "price".to_string(),
-                    target_type: "quote".to_string(),
-                    target_predicate: "amount".to_string(),
-                    via_predicate: "vendor".to_string(),
-                    action: RuleAction::MarkUnsupported,
-                    value_template: None,
-                },
-                StructuralRuleDef {
-                    trigger_type: "person".to_string(),
-                    trigger_predicate: "team".to_string(),
-                    target_type: "project".to_string(),
-                    target_predicate: "members".to_string(),
-                    via_predicate: "members".to_string(),
-                    action: RuleAction::MarkUnsupported,
-                    value_template: None,
-                },
-            ],
-            promote_open_after: default_promote_open_after(),
-        }
-    }
-
-    pub fn entity_type(&self, name: &str) -> Option<&EntityTypeDef> {
-        let key = canonical_slot_part(name);
-        self.entity_types
-            .iter()
-            .find(|entity_type| canonical_slot_part(&entity_type.name) == key)
-    }
-
-    /// Maps a surface form to `(canonical predicate, value type)`. `None` = not in the schema.
-    pub fn resolve_predicate(
-        &self,
-        entity_type: &str,
-        surface: &str,
-    ) -> Option<(String, OntologyValueType)> {
-        let key = canonical_slot_part(surface);
-        if key.is_empty() {
-            return None;
-        }
-        self.entity_type(entity_type)?
-            .predicates
-            .iter()
-            .find(|predicate| predicate.matches_surface(&key))
-            .map(|predicate| (predicate.name.clone(), predicate.value_type))
-    }
-
-    pub fn structural_rules_triggered_by(
-        &self,
-        entity_type: &str,
-        predicate: &str,
-    ) -> Vec<StructuralRuleDef> {
-        let type_key = canonical_slot_part(entity_type);
-        let predicate_key = canonical_slot_part(predicate);
-        self.structural_rules
-            .iter()
-            .filter(|rule| {
-                canonical_slot_part(&rule.trigger_type) == type_key
-                    && canonical_slot_part(&rule.trigger_predicate) == predicate_key
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// Merge by name: new predicates append to an existing type, new types are added, rules are
-    /// appended once.
-    pub fn merge(&mut self, entity_types: Vec<EntityTypeDef>, rules: Vec<StructuralRuleDef>) {
-        for incoming in entity_types {
-            let key = canonical_slot_part(&incoming.name);
-            match self
-                .entity_types
-                .iter_mut()
-                .find(|existing| canonical_slot_part(&existing.name) == key)
-            {
-                Some(existing) => {
-                    for predicate in incoming.predicates {
-                        let predicate_key = canonical_slot_part(&predicate.name);
-                        if !existing
-                            .predicates
-                            .iter()
-                            .any(|known| canonical_slot_part(&known.name) == predicate_key)
-                        {
-                            existing.predicates.push(predicate);
-                        }
-                    }
-                }
-                None => self.entity_types.push(incoming),
-            }
-        }
-        for rule in rules {
-            if !self.structural_rules.contains(&rule) {
-                self.structural_rules.push(rule);
-            }
-        }
-    }
-}
-
-/// One persisted schema registry per scope.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OntologyRecord {
-    pub id: MemoryId,
-    pub scope: MemoryScope,
-    pub status: MemoryStatus,
-    pub visibility: Visibility,
-    pub policy_tags: Vec<String>,
-    pub kind: String,
-    pub ontology: Ontology,
-    pub recorded_at_ms: i64,
-}
-
-/// A predicate seen on a typed entity but absent from the schema, counted until it is promoted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpenPredicateRecord {
-    pub id: MemoryId,
-    pub scope: MemoryScope,
-    pub status: MemoryStatus,
-    pub visibility: Visibility,
-    pub policy_tags: Vec<String>,
-    pub kind: String,
-    pub entity_type: String,
-    pub predicate_key: String,
-    pub count: u32,
-    pub recorded_at_ms: i64,
-}
-
-pub const ONTOLOGY_RECORD_KIND: &str = "ontology";
-pub const OPEN_PREDICATE_RECORD_KIND: &str = "open_predicate";
-/// Policy tag on a claim whose predicate is not (yet) in the installed schema.
-pub const ONTOLOGY_OPEN_POLICY_TAG: &str = "ontology:open";
-/// Policy tag on a rule materialized from an ontology structural dependency.
-pub const ONTOLOGY_STRUCTURAL_POLICY_TAG: &str = "ontology:structural";
-/// Policy tag on a rule whose endpoint predicate the installed schema does not know, so the
-/// endpoint stays `Invalid` and the rule can never fire.
-pub const ONTOLOGY_UNBOUND_POLICY_TAG: &str = "ontology:unbound";

@@ -1,11 +1,10 @@
 use crate::types::{
     canonical_slot_part, ActorKind, ArtifactKind, ArtifactRecord, CanonicalSlotRecord, ClaimKind,
     ClaimPolarity, ClaimRecord, CorrectionAuthority, CorrectionOperation, CorrectionRecord,
-    CorrectionTargetMatch, DependencyTraceRecord, EdgeRecord, EntityAliasRecord, EntityOrigin,
-    EntityRecord, EpisodeRecord, MemoryScope, MemoryStatus, Ontology, OntologyRecord,
-    OpenPredicateRecord, ProfileRecord, ProvenanceRef, RuleAction, RuleActivation,
-    RuleBindingStatus, RuleRecord, RuleTargetMatch, SlotAliasRecord, SourceType, SpanRecord,
-    StateRecord, StateRecordKind, Visibility,
+    CorrectionTargetMatch, DependencyTraceRecord, EdgeRecord, EntityAliasRecord, EntityRecord,
+    EpisodeRecord, MemoryScope, MemoryStatus, ProfileRecord, ProvenanceRef, RuleAction,
+    RuleActivation, RuleBindingStatus, RuleRecord, RuleTargetMatch, SlotAliasRecord, SourceType,
+    SpanRecord, StateRecord, StateRecordKind, Visibility,
 };
 use finch_types::{Doc, Status, Value, ZResult};
 use serde::Serialize;
@@ -63,7 +62,7 @@ pub fn state_record_from_doc(doc: &Doc) -> ZResult<StateRecord> {
     let id = required_string(doc, "id")?;
     let projected_at_ms = required_i64(doc, "projected_at_ms")?;
     Ok(StateRecord {
-        state_key: optional_string(doc, "state_key")?.unwrap_or_else(|| id.clone()),
+        state_key: required_string(doc, "state_key")?,
         id,
         scope,
         status: parse_status(&required_string(doc, "status")?)?,
@@ -89,7 +88,7 @@ pub fn state_record_from_doc(doc: &Doc) -> ZResult<StateRecord> {
         valid_from_ms: optional_i64(doc, "valid_from_ms")?,
         valid_to_ms: optional_i64(doc, "valid_to_ms")?,
         projected_at_ms,
-        recorded_at_ms: optional_i64(doc, "recorded_at_ms")?.unwrap_or(projected_at_ms),
+        recorded_at_ms: required_i64(doc, "recorded_at_ms")?,
         superseded_at_ms: optional_i64(doc, "superseded_at_ms")?,
     })
 }
@@ -166,7 +165,7 @@ pub fn dependency_trace_from_doc(doc: &Doc) -> ZResult<DependencyTraceRecord> {
     let projected_at_ms = required_i64(doc, "projected_at_ms")?;
     let id = required_string(doc, "id")?;
     Ok(DependencyTraceRecord {
-        trace_key: optional_string(doc, "trace_key")?.unwrap_or_else(|| id.clone()),
+        trace_key: required_string(doc, "trace_key")?,
         id,
         scope,
         status: parse_status(&required_string(doc, "status")?)?,
@@ -191,7 +190,7 @@ pub fn dependency_trace_from_doc(doc: &Doc) -> ZResult<DependencyTraceRecord> {
         valid_from_ms: optional_i64(doc, "valid_from_ms")?,
         valid_to_ms: optional_i64(doc, "valid_to_ms")?,
         projected_at_ms,
-        recorded_at_ms: optional_i64(doc, "recorded_at_ms")?.unwrap_or(projected_at_ms),
+        recorded_at_ms: required_i64(doc, "recorded_at_ms")?,
         superseded_at_ms: optional_i64(doc, "superseded_at_ms")?,
     })
 }
@@ -242,7 +241,7 @@ pub fn slot_from_doc(doc: &Doc) -> ZResult<CanonicalSlotRecord> {
     let projected_at_ms = required_i64(doc, "projected_at_ms")?;
     let id = required_string(doc, "id")?;
     Ok(CanonicalSlotRecord {
-        slot_key: optional_string(doc, "slot_key")?.unwrap_or_else(|| id.clone()),
+        slot_key: required_string(doc, "slot_key")?,
         id,
         scope,
         status: parse_status(&required_string(doc, "status")?)?,
@@ -260,7 +259,7 @@ pub fn slot_from_doc(doc: &Doc) -> ZResult<CanonicalSlotRecord> {
         valid_from_ms: optional_i64(doc, "valid_from_ms")?,
         valid_to_ms: optional_i64(doc, "valid_to_ms")?,
         projected_at_ms,
-        recorded_at_ms: optional_i64(doc, "recorded_at_ms")?.unwrap_or(projected_at_ms),
+        recorded_at_ms: required_i64(doc, "recorded_at_ms")?,
         superseded_at_ms: optional_i64(doc, "superseded_at_ms")?,
     })
 }
@@ -492,10 +491,6 @@ pub fn claim_doc(
         .set("predicate", opt_string(&record.predicate))
         .set("object_value", opt_string(&record.object_value))
         .set("subject_entity_id", opt_string(&record.subject_entity_id))
-        .set(
-            "subject_entity_type",
-            opt_string(&record.subject_entity_type),
-        )
         .set("slot_id", opt_string(&record.slot_id))
         .set("slot_facet", opt_string(&record.slot_facet))
         .set("claim_kind", Value::String(enum_name(record.claim_kind)?))
@@ -535,7 +530,6 @@ pub fn claim_from_doc(doc: &Doc) -> ZResult<ClaimRecord> {
         predicate: optional_string(doc, "predicate")?,
         object_value: optional_string(doc, "object_value")?,
         subject_entity_id: optional_string(doc, "subject_entity_id")?,
-        subject_entity_type: optional_string(doc, "subject_entity_type")?,
         slot_id: optional_string(doc, "slot_id")?,
         slot_facet: optional_string(doc, "slot_facet")?,
         claim_kind: parse_enum::<ClaimKind>("claim_kind", &claim_kind)?,
@@ -645,20 +639,20 @@ pub fn rule_from_doc(doc: &Doc) -> ZResult<RuleRecord> {
         target_subject_entity_id: optional_string(doc, "target_subject_entity_id")?,
         trigger_slot_id: optional_string(doc, "trigger_slot_id")?,
         target_slot_id: optional_string(doc, "target_slot_id")?,
-        trigger_binding_status: parse_rule_binding_status(
-            optional_string(doc, "trigger_binding_status")?,
-            optional_string(doc, "trigger_slot_id")?.as_deref(),
-        )?,
-        target_binding_status: parse_rule_binding_status(
-            optional_string(doc, "target_binding_status")?,
-            optional_string(doc, "target_slot_id")?.as_deref(),
-        )?,
+        trigger_binding_status: parse_rule_binding_status(&required_string(
+            doc,
+            "trigger_binding_status",
+        )?)?,
+        target_binding_status: parse_rule_binding_status(&required_string(
+            doc,
+            "target_binding_status",
+        )?)?,
         trigger_subject: optional_string(doc, "trigger_subject")?,
         trigger_predicate: optional_string(doc, "trigger_predicate")?,
         target_subject: optional_string(doc, "target_subject")?,
         target_predicate: optional_string(doc, "target_predicate")?,
-        target_match: parse_rule_target_match(optional_string(doc, "target_match")?)?,
-        activation: parse_rule_activation(optional_string(doc, "activation")?, action)?,
+        target_match: parse_rule_target_match(&required_string(doc, "target_match")?)?,
+        activation: parse_rule_activation(&required_string(doc, "activation")?)?,
         action,
         value_template: optional_string(doc, "value_template")?,
         value: optional_string(doc, "value")?,
@@ -754,11 +748,6 @@ pub fn entity_doc(
         .set("merge_parents_json", json_string(&record.merge_parent_ids)?)
         .set("split_from_id", opt_string(&record.split_from_id))
         .set("confidence", opt_f32(record.confidence))
-        .set("origin", Value::String(enum_name(record.origin)?))
-        .set("confirmed", Value::I64(i64::from(record.confirmed)))
-        .set("external_source", opt_string(&record.external_source))
-        .set("external_id", opt_string(&record.external_id))
-        .set("merged_into_id", opt_string(&record.merged_into_id))
         .set("embedding", embedding))
 }
 
@@ -784,11 +773,6 @@ pub fn entity_from_doc(doc: &Doc) -> ZResult<EntityRecord> {
         merge_parent_ids: json_vec(doc, "merge_parents_json")?,
         split_from_id: optional_string(doc, "split_from_id")?,
         confidence: optional_f32(doc, "confidence")?,
-        origin: parse_entity_origin(optional_string(doc, "origin")?.as_deref())?,
-        confirmed: optional_i64(doc, "confirmed")?.map_or(true, |value| value != 0),
-        external_source: optional_string(doc, "external_source")?,
-        external_id: optional_string(doc, "external_id")?,
-        merged_into_id: optional_string(doc, "merged_into_id")?,
     })
 }
 
@@ -942,8 +926,7 @@ pub fn correction_from_doc(doc: &Doc) -> ZResult<CorrectionRecord> {
         thread_id: optional_string(doc, "thread_id")?,
     };
     let operation = required_string(doc, "operation")?;
-    let target_match =
-        optional_string(doc, "target_match")?.unwrap_or_else(|| "claim_versions".to_string());
+    let target_match = required_string(doc, "target_match")?;
     let actor = required_string(doc, "actor_kind")?;
     let authority = required_string(doc, "authority")?;
     Ok(CorrectionRecord {
@@ -979,77 +962,3 @@ pub fn correction_from_doc(doc: &Doc) -> ZResult<CorrectionRecord> {
 
 #[cfg(test)]
 mod tests;
-
-pub fn ontology_doc(record: &OntologyRecord) -> Result<Doc, serde_json::Error> {
-    let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
-        &record.scope,
-        record.visibility,
-        &record.policy_tags,
-    )?;
-    Ok(set_status(doc, record.status)
-        .set("kind", Value::String(record.kind.clone()))
-        .set("ontology_json", json_string(&record.ontology)?)
-        .set("entity_type", Value::String(String::new()))
-        .set("predicate_key", Value::String(String::new()))
-        .set("count", Value::I64(0))
-        .set("recorded_at_ms", Value::I64(record.recorded_at_ms)))
-}
-
-pub fn ontology_from_doc(doc: &Doc) -> ZResult<OntologyRecord> {
-    Ok(OntologyRecord {
-        id: required_string(doc, "id")?,
-        scope: MemoryScope {
-            space_id: required_string(doc, "space_id")?,
-            tenant_id: optional_string(doc, "tenant_id")?,
-            user_id: optional_string(doc, "user_id")?,
-            agent_id: optional_string(doc, "agent_id")?,
-            project_id: optional_string(doc, "project_id")?,
-            thread_id: optional_string(doc, "thread_id")?,
-        },
-        status: parse_status(&required_string(doc, "status")?)?,
-        visibility: parse_visibility(&required_string(doc, "visibility")?)?,
-        policy_tags: json_vec(doc, "policy_tags_json")?,
-        kind: required_string(doc, "kind")?,
-        ontology: json_field::<Ontology>(doc, "ontology_json")?,
-        recorded_at_ms: required_i64(doc, "recorded_at_ms")?,
-    })
-}
-
-pub fn open_predicate_doc(record: &OpenPredicateRecord) -> Result<Doc, serde_json::Error> {
-    let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
-        &record.scope,
-        record.visibility,
-        &record.policy_tags,
-    )?;
-    Ok(set_status(doc, record.status)
-        .set("kind", Value::String(record.kind.clone()))
-        .set("ontology_json", Value::String(String::new()))
-        .set("entity_type", Value::String(record.entity_type.clone()))
-        .set("predicate_key", Value::String(record.predicate_key.clone()))
-        .set("count", Value::I64(i64::from(record.count)))
-        .set("recorded_at_ms", Value::I64(record.recorded_at_ms)))
-}
-
-pub fn open_predicate_from_doc(doc: &Doc) -> ZResult<OpenPredicateRecord> {
-    Ok(OpenPredicateRecord {
-        id: required_string(doc, "id")?,
-        scope: MemoryScope {
-            space_id: required_string(doc, "space_id")?,
-            tenant_id: optional_string(doc, "tenant_id")?,
-            user_id: optional_string(doc, "user_id")?,
-            agent_id: optional_string(doc, "agent_id")?,
-            project_id: optional_string(doc, "project_id")?,
-            thread_id: optional_string(doc, "thread_id")?,
-        },
-        status: parse_status(&required_string(doc, "status")?)?,
-        visibility: parse_visibility(&required_string(doc, "visibility")?)?,
-        policy_tags: json_vec(doc, "policy_tags_json")?,
-        kind: required_string(doc, "kind")?,
-        entity_type: required_string(doc, "entity_type")?,
-        predicate_key: required_string(doc, "predicate_key")?,
-        count: u32::try_from(required_i64(doc, "count")?.max(0)).unwrap_or(u32::MAX),
-        recorded_at_ms: required_i64(doc, "recorded_at_ms")?,
-    })
-}

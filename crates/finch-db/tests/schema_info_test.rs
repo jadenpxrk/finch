@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── Schema info ───────────────────────────────────────────────────────────────
-
 #[test]
 fn test_stats_with_deletes() {
     let path = temp_dir("stats_del");

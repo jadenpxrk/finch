@@ -11,8 +11,6 @@ use finch_types::{
     ZResult,
 };
 
-// ── CollectionSchema ──────────────────────────────────────────────────────────
-
 impl From<TypesSchema> for MSchema {
     fn from(s: TypesSchema) -> Self {
         MSchema {
@@ -37,8 +35,6 @@ impl TryFrom<MSchema> for TypesSchema {
         })
     }
 }
-
-// ── FieldSchema ───────────────────────────────────────────────────────────────
 
 impl From<TypesField> for MField {
     fn from(f: TypesField) -> Self {
@@ -86,8 +82,6 @@ impl TryFrom<MField> for TypesField {
     }
 }
 
-// ── IndexParams conversions ───────────────────────────────────────────────────
-
 impl From<TypesHnsw> for MHnsw {
     fn from(p: TypesHnsw) -> Self {
         MHnsw {
@@ -96,6 +90,7 @@ impl From<TypesHnsw> for MHnsw {
             scaling_factor: p.scaling_factor as u32,
             metric: p.metric as u32,
             quantize: p.quantize as u32,
+            build_tuning: p.build_tuning,
         }
     }
 }
@@ -108,6 +103,7 @@ impl From<MHnsw> for TypesHnsw {
             metric: decode_metric(p.metric),
             quantize: decode_quantize(p.quantize),
             build_concurrency: None,
+            build_tuning: p.build_tuning,
         }
     }
 }
@@ -172,11 +168,8 @@ impl From<MInvert> for TypesInvert {
     }
 }
 
-// ── Enum decoders ─────────────────────────────────────────────────────────────
-
 fn decode_data_type(v: u32) -> ZResult<DataType> {
     match v {
-        // Canonical ids
         0 => Ok(DataType::Undefined),
         1 => Ok(DataType::Binary),
         2 => Ok(DataType::String),
@@ -206,14 +199,6 @@ fn decode_data_type(v: u32) -> ZResult<DataType> {
         46 => Ok(DataType::ArrayUint64),
         47 => Ok(DataType::ArrayFp32),
         48 => Ok(DataType::ArrayFp64),
-        // Legacy finch ids (accepted for backward compatibility)
-        10 => Ok(DataType::Float16),
-        11 => Ok(DataType::Float32),
-        12 => Ok(DataType::Float64),
-        13 => Ok(DataType::String),
-        14 => Ok(DataType::Bytes),
-        28 => Ok(DataType::VectorFp32),
-        29 => Ok(DataType::VectorFp64),
         _ => Err(Status::invalid_argument(format!("unknown DataType: {v}"))),
     }
 }

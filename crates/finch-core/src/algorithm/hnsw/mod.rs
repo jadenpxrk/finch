@@ -4,37 +4,34 @@ use super::flat::{
     segment_array_f32, segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes,
     StorageReader, StorageWriter,
 };
-use super::{doc_filter_allows, DocFilter, TopkHeap};
+use super::{check_vector_dim, doc_filter_allows, DocFilter, TopkHeap};
 use crate::metric::normalize_l2;
 use crate::quantizer::{
     bytes_per_vector, distance_to_quantized_with_query_sq_norm, quantize_append,
     quantize_type_from_u32,
 };
 use crate::simd;
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
-use finch_types::{HnswIndexParams, MetricType, QuantizeType, Status, ZResult};
+use finch_types::{HnswBuildTuning, HnswIndexParams, MetricType, QuantizeType, Status, ZResult};
 use parking_lot::Mutex;
 use rand::Rng;
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::BinaryHeap;
 use std::io::Cursor;
-use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-    OnceLock,
-};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 mod build_parallel;
 mod builder;
 mod parallel;
 mod persistence;
 mod searcher;
+mod select;
 
 pub use builder::HnswBuilder;
-use builder::UpperLevelNeighbors;
 use parallel::*;
-pub use searcher::HnswSearcher;
 use searcher::*;
+pub use searcher::{HnswSearchParams, HnswSearcher};
+use select::*;
 
 // Segment names
 const SEG_KEYS: &str = "HNSW_KEYS";
@@ -44,6 +41,10 @@ const SEG_UPPER_NEIGHBORS: &str = "HNSW_UPPER_NEIGHBORS";
 const SEG_UPPER_INDEX: &str = "HNSW_UPPER_INDEX";
 const SEG_META: &str = "HNSW_META";
 const SEG_LEVELS: &str = "HNSW_LEVELS";
+const SEG_HEADER: &str = "HNSW_HEADER";
+
+const HEADER_MAGIC: [u8; 8] = *b"FINCHHNS";
+const HEADER_VERSION: u32 = 1;
 
 #[inline]
 fn random_level_with_scaling<R: Rng + ?Sized>(rng: &mut R, scaling_factor: usize) -> usize {
@@ -59,184 +60,19 @@ fn random_level_with_scaling<R: Rng + ?Sized>(rng: &mut R, scaling_factor: usize
     ((-sample.ln() * level_factor).round() as usize).min(32)
 }
 
-#[inline]
-fn simple_neighbor_select_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("FINCH_HNSW_SIMPLE_SELECT").is_some())
+/// Dimension prefix for neighbor-selection distances; keeps high-dim builds cheap, search exact.
+fn heuristic_dim(tuning: &HnswBuildTuning, dim: usize) -> usize {
+    tuning.heuristic_dim.unwrap_or(dim).min(dim)
 }
 
 #[inline]
-fn keep_pruned_connections_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("FINCH_HNSW_NO_KEEP_PRUNED").is_none())
-}
-
-#[inline]
-fn l0_refinement_candidate_cap() -> Option<usize> {
-    static CAP: OnceLock<Option<usize>> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("FINCH_HNSW_REFINE_L0")
-            .ok()
-            .map(|value| value.parse::<usize>().unwrap_or(256).max(1))
-    })
-}
-
-#[inline]
-fn upper_layer_beam_width() -> Option<usize> {
-    static WIDTH: OnceLock<Option<usize>> = OnceLock::new();
-    *WIDTH.get_or_init(|| {
-        std::env::var("FINCH_HNSW_UPPER_EF")
-            .ok()
-            .map(|value| value.parse::<usize>().unwrap_or(16).max(1))
-    })
-}
-
-#[inline]
-fn prune_alpha() -> f32 {
-    static ALPHA: OnceLock<f32> = OnceLock::new();
-    *ALPHA.get_or_init(|| {
-        std::env::var("FINCH_HNSW_PRUNE_ALPHA")
-            .ok()
-            .and_then(|value| value.parse::<f32>().ok())
-            .filter(|value| value.is_finite() && *value > 0.0)
-            .unwrap_or(1.0)
-    })
-}
-
-#[inline]
-fn should_prune_neighbor(dist_between: f32, dist_to_query: f32) -> bool {
-    dist_between * prune_alpha() < dist_to_query
-}
-
-#[inline]
-fn l0_seed_count() -> usize {
-    static COUNT: OnceLock<usize> = OnceLock::new();
-    *COUNT.get_or_init(|| {
-        std::env::var("FINCH_HNSW_L0_SEEDS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(24)
-    })
+fn should_prune_neighbor(prune_alpha: f32, dist_between: f32, dist_to_query: f32) -> bool {
+    dist_between * prune_alpha < dist_to_query
 }
 
 const L0_REPAIR_PASSES: usize = 3;
 const L0_REPAIR_CANDIDATE_CAP: usize = 1024;
 const L0_REPAIR_SEARCH_PASSES: usize = 1;
-
-#[inline]
-fn push_l0_repair_candidate(
-    candidates: &mut Vec<u32>,
-    marks: &mut [u32],
-    mark: u32,
-    self_node: u32,
-    candidate: u32,
-    cap: usize,
-) -> bool {
-    if candidates.len() >= cap || candidate == u32::MAX || candidate == self_node {
-        return candidates.len() >= cap;
-    }
-    let idx = candidate as usize;
-    let Some(slot) = marks.get_mut(idx) else {
-        return false;
-    };
-    if *slot == mark {
-        return false;
-    }
-    *slot = mark;
-    candidates.push(candidate);
-    candidates.len() >= cap
-}
-
-#[inline]
-fn qdrant_backlink_heuristic_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("FINCH_HNSW_QDRANT_BACKLINK").is_some())
-}
-
-fn select_backlink_preserving_existing_order<F>(
-    existing: &[(f32, u32)],
-    new_item: (f32, u32),
-    m: usize,
-    out: &mut Vec<u32>,
-    out_is_new: &mut Vec<bool>,
-    mut distance_between: F,
-) where
-    F: FnMut(u32, u32) -> f32,
-{
-    #[inline]
-    fn try_push<F>(
-        cand_dist: f32,
-        cand: u32,
-        cand_is_new: bool,
-        out: &mut Vec<u32>,
-        out_is_new: &mut Vec<bool>,
-        distance_between: &mut F,
-    ) where
-        F: FnMut(u32, u32) -> f32,
-    {
-        for (idx, &selected) in out.iter().enumerate() {
-            // Existing links have already passed the heuristic in a previous
-            // backlink update. Match Qdrant's incremental path by preserving
-            // that old-old relationship and only testing pairs involving the
-            // candidate new link.
-            if !cand_is_new && !out_is_new[idx] {
-                continue;
-            }
-            if should_prune_neighbor(distance_between(cand, selected), cand_dist) {
-                return;
-            }
-        }
-        out.push(cand);
-        out_is_new.push(cand_is_new);
-    }
-
-    out.clear();
-    out_is_new.clear();
-    out.reserve(m);
-    out_is_new.reserve(m);
-
-    let (new_dist, new_node) = new_item;
-    let mut inserted_new = false;
-    for &(old_dist, old_node) in existing {
-        if !inserted_new && new_dist < old_dist {
-            try_push(
-                new_dist,
-                new_node,
-                true,
-                out,
-                out_is_new,
-                &mut distance_between,
-            );
-            inserted_new = true;
-            if out.len() >= m {
-                return;
-            }
-        }
-        try_push(
-            old_dist,
-            old_node,
-            false,
-            out,
-            out_is_new,
-            &mut distance_between,
-        );
-        if out.len() >= m {
-            return;
-        }
-    }
-
-    if !inserted_new && out.len() < m {
-        try_push(
-            new_dist,
-            new_node,
-            true,
-            out,
-            out_is_new,
-            &mut distance_between,
-        );
-    }
-}
 
 #[inline]
 fn hnsw_distance(metric_type: MetricType, a: &[f32], b: &[f32]) -> f32 {
@@ -269,9 +105,85 @@ fn hnsw_heuristic_distance(
     }
 }
 
+/// Current greedy-descent position and its distance to the query.
+#[derive(Clone, Copy)]
+struct Entry {
+    node: u32,
+    dist: f32,
+}
+
+/// Upper-level (level >= 1) neighbor slots, aligned by node id.
+pub(super) struct UpperLevelNeighbors {
+    // offsets[node_id] = start index into `neighbors` (in u32 units), or u32::MAX when node has no slot at this level.
+    pub(super) offsets: Vec<u32>,
+    // Concatenated fixed-size chunks (m entries per present node).
+    pub(super) neighbors: Vec<u32>,
+}
+
+impl UpperLevelNeighbors {
+    #[inline]
+    pub(super) fn slot_range(&self, node: u32, m: usize) -> Option<std::ops::Range<usize>> {
+        let off = self.offsets.get(node as usize).copied().unwrap_or(u32::MAX);
+        if off == u32::MAX {
+            return None;
+        }
+        let off = off as usize;
+        Some(off..off + m)
+    }
+
+    #[inline]
+    pub(super) fn slot(&self, node: u32, m: usize) -> &[u32] {
+        match self.slot_range(node, m) {
+            Some(range) => &self.neighbors[range],
+            None => &[],
+        }
+    }
+}
+
+/// Adds `node_id` to every upper level and gives it an empty `m`-slot on levels `1..=level`.
+pub(super) fn reserve_upper_slots(
+    upper: &mut Vec<UpperLevelNeighbors>,
+    node_id: u32,
+    level: usize,
+    m: usize,
+) {
+    while upper.len() < level {
+        upper.push(UpperLevelNeighbors {
+            offsets: vec![u32::MAX; node_id as usize],
+            neighbors: Vec::new(),
+        });
+    }
+    for ul in upper.iter_mut() {
+        ul.offsets.push(u32::MAX);
+    }
+    for ul in upper.iter_mut().take(level) {
+        let off = ul.neighbors.len() as u32;
+        let new_len = ul.neighbors.len() + m;
+        ul.neighbors.resize(new_len, u32::MAX);
+        ul.offsets[node_id as usize] = off;
+    }
+}
+
+/// A node's `2 * m` level-0 links in the flat L0 array.
+#[inline]
+pub(super) fn l0_links(l0: &[u32], m: usize, node: u32) -> &[u32] {
+    let l0_m = m * 2;
+    let start = node as usize * l0_m;
+    &l0[start..start + l0_m]
+}
+
+/// Clears `slot` and copies in up to `limit` links.
+#[inline]
+fn write_links(slot: &mut [u32], links: &[u32], limit: usize) {
+    slot.fill(u32::MAX);
+    for (i, &nb) in links.iter().enumerate().take(slot.len().min(limit)) {
+        slot[i] = nb;
+    }
+}
+
 /// Ordered pair for BinaryHeap (max-heap by distance)
 #[derive(PartialEq)]
-struct DistNode(f32, u32);
+pub(super) struct DistNode(pub(super) f32, pub(super) u32);
 impl Eq for DistNode {}
 impl PartialOrd for DistNode {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -288,7 +200,7 @@ impl Ord for DistNode {
 
 /// Min-heap variant (smallest distance first)
 #[derive(PartialEq)]
-struct MinDistNode(f32, u32);
+pub(super) struct MinDistNode(pub(super) f32, pub(super) u32);
 impl Eq for MinDistNode {}
 impl PartialOrd for MinDistNode {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -306,14 +218,15 @@ impl Ord for MinDistNode {
 
 /// Software prefetch for read access. Fires a non-blocking cache-line load.
 #[inline(always)]
-unsafe fn prefetch_read(ptr: *const u8) {
+fn prefetch_read(ptr: *const u8) {
     #[cfg(target_arch = "x86_64")]
-    {
+    // SAFETY: a prefetch is a hint and never faults, whatever the address.
+    unsafe {
         std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr as *const i8);
     }
     #[cfg(target_arch = "aarch64")]
-    {
-        // PRFM PLDL1KEEP: prefetch for read into L1 cache, temporal.
+    // SAFETY: PRFM PLDL1KEEP is an L1 read hint and never faults, whatever the address.
+    unsafe {
         std::arch::asm!("prfm pldl1keep, [{ptr}]", ptr = in(reg) ptr, options(nostack, preserves_flags));
     }
 }

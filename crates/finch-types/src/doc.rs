@@ -1,4 +1,5 @@
-use crate::schema::CollectionSchema;
+use crate::index_params::IndexParams;
+use crate::schema::{CollectionSchema, FieldSchema};
 use crate::status::{Status, ZResult};
 use crate::types::DataType;
 use crate::types::Operator;
@@ -219,10 +220,15 @@ fn value_matches_data_type(v: &Value, dt: DataType) -> bool {
     use DataType as D;
     match dt {
         D::Bool => matches!(v, Value::Bool(_)),
+        D::Int8 => matches!(v, Value::I8(_)),
+        D::Int16 => matches!(v, Value::I16(_)),
         D::Int32 => matches!(v, Value::I32(_)),
         D::Int64 => matches!(v, Value::I64(_)),
         D::Uint32 => matches!(v, Value::U32(_)),
         D::Uint64 => matches!(v, Value::U64(_)),
+        D::Uint8 => matches!(v, Value::U8(_)),
+        D::Uint16 => matches!(v, Value::U16(_)),
+        D::Float16 => matches!(v, Value::F16(_)),
         D::Float32 => matches!(v, Value::F32(_)),
         D::Float64 => matches!(v, Value::F64(_)),
         D::String => matches!(v, Value::String(_)),
@@ -385,81 +391,136 @@ impl Doc {
                 )));
             }
 
-            if !value_matches_data_type(value, field_schema.data_type) {
-                return Err(Status::invalid_argument(format!(
-                    "doc validate failed: field[{}]'s type mismatch (expected {:?}, got {})",
-                    name,
-                    field_schema.data_type,
-                    value.type_name()
-                )));
-            }
-
-            if field_schema.data_type.is_vector() && !field_schema.data_type.is_sparse() {
-                let dim = field_schema.dimension.unwrap_or(0);
-                let value_dim = match value {
-                    Value::VecF32(v) => v.len(),
-                    Value::VecF16(v) => v.len(),
-                    Value::VecI8(v) => v.len(),
-                    Value::VecI16(v) => v.len(),
-                    Value::VecF64(v) => v.len(),
-                    Value::VecU32(v) => v.len(),
-                    Value::VecU64(v) => v.len(),
-                    _ => {
-                        return Err(Status::invalid_argument(
-                            "doc validate failed: dimension is invalid",
-                        ));
-                    }
-                };
-                if dim == 0 || value_dim != dim {
-                    return Err(Status::invalid_argument(
-                        "doc validate failed: dimension is invalid",
-                    ));
-                }
-
-                if field_schema.data_type == DataType::VectorInt4 {
-                    // Finch represents int4 vectors using i8/f32 values but must
-                    // keep the range constraint [-8, 7].
-                    let ok = match value {
-                        Value::VecI8(items) => items.iter().all(|&x| (-8..=7).contains(&x)),
-                        Value::VecF32(items) => items
-                            .iter()
-                            .all(|&x| x.is_finite() && (-8.0..=7.0).contains(&x)),
-                        _ => false,
-                    };
-                    if !ok {
-                        return Err(Status::invalid_argument(
-                            "doc validate failed: int4 vector contains out-of-range values",
-                        ));
-                    }
-                }
-            }
-            if field_schema.data_type.is_sparse() {
-                match value {
-                    Value::SparseF32 { indices, values } => {
-                        if indices.len() != values.len() {
-                            return Err(Status::invalid_argument(
-                                "doc validate failed: invalid sparse vector encoding",
-                            ));
-                        }
-                    }
-                    Value::SparseF16 { indices, values } => {
-                        if indices.len() != values.len() {
-                            return Err(Status::invalid_argument(
-                                "doc validate failed: invalid sparse vector encoding",
-                            ));
-                        }
-                    }
-                    _ => {
-                        return Err(Status::invalid_argument(
-                            "doc validate failed: invalid sparse vector encoding",
-                        ));
-                    }
-                }
-            }
+            validate_field_value(field_schema, value)?;
         }
 
         Ok(())
     }
+}
+
+/// Type, dimension, and encoding checks for a present, non-null field value.
+pub fn validate_field_value(field_schema: &FieldSchema, value: &Value) -> ZResult<()> {
+    if !value_matches_data_type(value, field_schema.data_type) {
+        return Err(Status::invalid_argument(format!(
+            "doc validate failed: field[{}]'s type mismatch (expected {:?}, got {})",
+            field_schema.name,
+            field_schema.data_type,
+            value.type_name()
+        )));
+    }
+    if field_schema.data_type.is_vector() && !field_schema.data_type.is_sparse() {
+        validate_dense_vector(field_schema, value)?;
+    }
+    if field_schema.data_type.is_sparse() {
+        validate_sparse_vector(value)?;
+    }
+    validate_finite(field_schema, value)?;
+    validate_invert_encodable(field_schema, value)
+}
+
+// The inverted index ends each string term with a NUL byte, so an indexed string cannot contain one.
+fn validate_invert_encodable(field_schema: &FieldSchema, value: &Value) -> ZResult<()> {
+    if !matches!(field_schema.index_params, Some(IndexParams::Invert(_))) {
+        return Ok(());
+    }
+    let has_nul = match value {
+        Value::String(s) => s.contains('\0'),
+        Value::ArrayString(items) => items.iter().any(|s| s.contains('\0')),
+        _ => false,
+    };
+    if !has_nul {
+        return Ok(());
+    }
+    Err(Status::invalid_argument(format!(
+        "doc validate failed: field[{}] has an inverted index and cannot contain a NUL character",
+        field_schema.name
+    )))
+}
+
+// The WAL encodes docs as JSON, which cannot hold NaN or infinity, so reject values that are or become non-finite.
+fn validate_finite(field_schema: &FieldSchema, value: &Value) -> ZResult<()> {
+    let stored_finite: fn(f64) -> bool = match field_schema.data_type {
+        DataType::VectorFp16 | DataType::SparseFp16 => |x| f16::from_f64(x).is_finite(),
+        // Integer vectors store a saturating cast, which is always finite.
+        DataType::VectorInt8 | DataType::VectorInt16 => |_| true,
+        _ => f64::is_finite,
+    };
+    let finite = match value {
+        Value::F16(x) => stored_finite(x.to_f64()),
+        Value::F32(x) => stored_finite(f64::from(*x)),
+        Value::F64(x) => stored_finite(*x),
+        Value::VecF16(items) | Value::SparseF16 { values: items, .. } => {
+            items.iter().all(|x| stored_finite(x.to_f64()))
+        }
+        Value::VecF32(items) | Value::ArrayF32(items) | Value::SparseF32 { values: items, .. } => {
+            items.iter().all(|&x| stored_finite(f64::from(x)))
+        }
+        Value::VecF64(items) | Value::ArrayF64(items) => items.iter().all(|&x| stored_finite(x)),
+        _ => true,
+    };
+    if finite {
+        return Ok(());
+    }
+    Err(Status::invalid_argument(format!(
+        "doc validate failed: field[{}] contains a NaN or infinite value, or one out of range for {:?}",
+        field_schema.name, field_schema.data_type
+    )))
+}
+
+fn validate_dense_vector(field_schema: &FieldSchema, value: &Value) -> ZResult<()> {
+    let dim = field_schema.dimension.unwrap_or(0);
+    let value_dim = match value {
+        Value::VecF32(v) => v.len(),
+        Value::VecF16(v) => v.len(),
+        Value::VecI8(v) => v.len(),
+        Value::VecI16(v) => v.len(),
+        Value::VecF64(v) => v.len(),
+        Value::VecU32(v) => v.len(),
+        Value::VecU64(v) => v.len(),
+        _ => {
+            return Err(Status::invalid_argument(
+                "doc validate failed: dimension is invalid",
+            ));
+        }
+    };
+    if dim == 0 || value_dim != dim {
+        return Err(Status::invalid_argument(
+            "doc validate failed: dimension is invalid",
+        ));
+    }
+    if field_schema.data_type != DataType::VectorInt4 {
+        return Ok(());
+    }
+
+    // Finch represents int4 vectors using i8/f32 values but must
+    // keep the range constraint [-8, 7].
+    let ok = match value {
+        Value::VecI8(items) => items.iter().all(|&x| (-8..=7).contains(&x)),
+        Value::VecF32(items) => items
+            .iter()
+            .all(|&x| x.is_finite() && (-8.0..=7.0).contains(&x)),
+        _ => false,
+    };
+    if !ok {
+        return Err(Status::invalid_argument(
+            "doc validate failed: int4 vector contains out-of-range values",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_sparse_vector(value: &Value) -> ZResult<()> {
+    let lengths_match = match value {
+        Value::SparseF32 { indices, values } => indices.len() == values.len(),
+        Value::SparseF16 { indices, values } => indices.len() == values.len(),
+        _ => false,
+    };
+    if !lengths_match {
+        return Err(Status::invalid_argument(
+            "doc validate failed: invalid sparse vector encoding",
+        ));
+    }
+    Ok(())
 }
 
 /// Conversion helpers for common Rust types → Value

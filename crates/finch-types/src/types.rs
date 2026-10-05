@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 #[repr(u32)]
 pub enum DataType {
     Undefined = 0,
-    // Canonical scalar ids
+    // Scalar ids
     Binary = 1,
     String = 2,
     Bool = 3,
@@ -15,14 +15,14 @@ pub enum DataType {
     Uint64 = 7,
     Float32 = 8,
     Float64 = 9,
-    // Extended finch-only scalar ids (kept for internal compatibility)
+    // Narrow scalar ids
     Int8 = 100,
     Int16 = 101,
     Uint8 = 102,
     Uint16 = 103,
     Float16 = 104,
     Bytes = 105,
-    // Canonical dense vector ids
+    // Dense vector ids
     VectorBinary32 = 20,
     VectorBinary64 = 21,
     VectorFp16 = 22,
@@ -31,16 +31,16 @@ pub enum DataType {
     VectorInt4 = 25,
     VectorInt8 = 26,
     VectorInt16 = 27,
-    // Extended finch-only dense vector ids
+    // Wide integer and bool dense vector ids
     VectorBool = 120,
     VectorInt32 = 121,
     VectorInt64 = 122,
     VectorUint32 = 123,
     VectorUint64 = 124,
-    // Canonical sparse vector ids
+    // Sparse vector ids
     SparseFp16 = 30,
     SparseFp32 = 31,
-    // Canonical array ids
+    // Array ids
     ArrayBinary = 40,
     ArrayString = 41,
     ArrayBool = 42,
@@ -238,8 +238,6 @@ pub enum FileFormat {
 }
 
 /// Storage mode for persisted files (forward store / vector indexes).
-///
-/// Mirrors Zvec's `StorageOptions::StorageType` at a high level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageType {

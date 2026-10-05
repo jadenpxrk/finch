@@ -10,58 +10,55 @@ use crate::retrieval::{
 use crate::row::{
     artifact_doc, artifact_from_doc, claim_doc, claim_from_doc, correction_doc,
     correction_from_doc, dependency_trace_doc, dependency_trace_from_doc, edge_doc, edge_from_doc,
-    entity_alias_doc, entity_alias_from_doc, entity_doc, entity_from_doc, episode_doc,
-    ontology_doc, ontology_from_doc, open_predicate_doc, open_predicate_from_doc, profile_doc,
+    entity_alias_doc, entity_alias_from_doc, entity_doc, entity_from_doc, episode_doc, profile_doc,
     profile_from_doc, rule_doc, rule_from_doc, slot_alias_doc, slot_alias_from_doc, slot_doc,
     slot_from_doc, span_doc, span_from_doc, state_record_doc, state_record_from_doc,
 };
 use crate::schema::{
     artifact_schema, claim_schema, correction_schema, dependency_trace_schema, edge_schema,
-    entity_alias_schema, entity_schema, episode_schema, ontology_schema, profile_schema,
-    slot_alias_schema, slot_schema, span_schema, state_record_schema, term_schema,
+    entity_alias_schema, entity_schema, episode_schema, profile_schema, slot_alias_schema,
+    slot_schema, span_schema, span_schema_with_hnsw, state_record_schema, term_schema,
     ARTIFACTS_COLLECTION, CLAIMS_COLLECTION, CORRECTIONS_COLLECTION, DEPENDENCY_TRACES_COLLECTION,
     EDGES_COLLECTION, ENTITIES_COLLECTION, ENTITY_ALIASES_COLLECTION, EPISODES_COLLECTION,
-    ONTOLOGY_COLLECTION, PROFILES_COLLECTION, RULES_COLLECTION, SLOTS_COLLECTION,
-    SLOT_ALIASES_COLLECTION, SPANS_COLLECTION, STATE_RECORDS_COLLECTION, TERMS_COLLECTION,
+    PROFILES_COLLECTION, RULES_COLLECTION, SLOTS_COLLECTION, SLOT_ALIASES_COLLECTION,
+    SPANS_COLLECTION, STATE_RECORDS_COLLECTION, TERMS_COLLECTION,
 };
 use crate::state::{
     aggregate_support_state, AnswerSlotSupport, AnswerSupportContract, AnswerSupportState,
     BiTemporalQuery,
 };
 use crate::types::{
-    canonical_slot_part, ArtifactRecord, CanonicalSlot, CanonicalSlotBindingContext,
-    CanonicalSlotRecord, ClaimKind, ClaimPolarity, ClaimRecord, CorrectionOperation,
-    CorrectionRecord, CorrectionTargetMatch, DependencyTraceRecord, DirectoryEntityInput,
-    EdgeRecord, EntityAliasCollision, EntityAliasRecord, EntityOrigin, EntityRecord,
-    EntityResolution, EntityTypeDef, EpisodeRecord, MemoryId, MemoryScope, MemoryStatus,
-    MergeReport, Ontology, OntologyRecord, OntologyValueType, OpenPredicateRecord, PredicateDef,
-    ProfileRecord, RepairableTriggerSlot, ResolvedRuleApplication, RuleAction, RuleActivation,
-    RuleBindingStatus, RuleInput, RuleRecord, RuleResolutionOutcome, RuleResolutionStatus,
-    RuleTargetMatch, SeedReport, SetStateRecord, SlotAliasInput, SlotAliasRecord,
+    canonical_slot_part, AnswerReadyStateRequest, ArtifactRecord, CanonicalSlot,
+    CanonicalSlotBindingContext, CanonicalSlotRecord, ClaimKind, ClaimPolarity, ClaimRecord,
+    CorrectionOperation, CorrectionRecord, CorrectionTargetMatch, DependencyTraceRecord,
+    EdgeRecord, EntityAliasRecord, EntityRecord, EpisodeRecord, HybridSpanSearch, MemoryId,
+    MemoryScope, MemoryStatus, ProfileRecord, RepairableTriggerSlot, ResolvedRuleApplication,
+    RuleAction, RuleActivation, RuleBindingStatus, RuleInput, RuleRecord, RuleResolutionOutcome,
+    RuleResolutionStatus, RuleTargetMatch, SetStateRecord, SlotAliasInput, SlotAliasRecord,
     SlotHistoryRecord, SlotHistoryVersion, SlotSurfaceAlias, SlotTemporalState, SpanRecord,
     StateReadRole, StateReadSelection, StateReadView, StateRecord, StateRecordKind,
-    StructuralRuleDef, Visibility, ONTOLOGY_OPEN_POLICY_TAG, ONTOLOGY_RECORD_KIND,
-    ONTOLOGY_STRUCTURAL_POLICY_TAG, ONTOLOGY_UNBOUND_POLICY_TAG, OPEN_PREDICATE_RECORD_KIND,
+    StateRecordScan, Visibility,
 };
 use finch_db::Collection;
 use finch_types::{
-    AddColumnOptions, CollectionOptions, CollectionSchema, Doc, FieldSchema, Status, Value,
-    VectorQuery, ZResult,
+    CollectionOptions, CollectionSchema, CreateIndexOptions, Doc, HnswIndexParams, IndexParams,
+    Status, Value, VectorQuery, ZResult,
 };
+use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 pub(crate) mod canonical;
 mod corrections;
-mod entities;
 mod graph;
 mod hybrid;
 mod lifecycle;
 mod mutation_journal;
-mod ontology;
 mod projection;
 mod records;
 mod rules;
@@ -69,41 +66,144 @@ mod search;
 mod state_records;
 mod timeline;
 
-use canonical::*;
-use lifecycle::*;
-use state_records::*;
-use timeline::*;
+pub use search::{
+    ExpansionQuery, HybridSourceDiverseOptions, HybridSourceDiverseQuery, SourceSpanSelection,
+};
+
+use canonical::{
+    canonical_slot_id, canonicalize_claim, canonicalize_correction, canonicalize_rule,
+    entity_names, CanonicalRegistry,
+};
+pub(crate) use lifecycle::dedupe_claims_by_id;
+use lifecycle::{
+    active_correction_filter, apply_corrections_to_claims, claim_facet_lifecycle_key,
+    claim_is_newer, claim_matches_selector, claim_slot, claim_slot_lifecycle_key,
+    correction_already_projected, correction_applies_to_claim_time, insert_scoped_correction,
+    interval_filter_clause, interval_holds_at, materialize_rule_application, newest_claim,
+    resolve_current_claims, rule_target_matches_claim, rule_trigger_interval,
+    rule_trigger_matches_claim, sort_corrections_by_effect, temporal_position_is_after,
+};
+pub(crate) use projection::StateProjectionFrontier;
+pub(crate) use state_records::ProjectionWrite;
+use state_records::{
+    assess_state_records, claim_state_record_kind, current_state_query_overlap,
+    dependency_trace_from_application, dependency_trace_id, mentioned_entity_ids,
+    merge_slot_identity_records, merge_trace_rule_ids, normalized_phrase_present,
+    prepare_slot_identity_revisions, proof_span_ids_for_claims,
+    reconcile_set_states_with_slot_lifecycle, select_state_records, slot_records_from_projection,
+    sorted_unique_ids, state_record_priority, state_record_recorded_at,
+    state_record_sets_semantically_equal, state_record_valid_at, state_record_visible_at,
+    state_records_from_claims, state_records_semantically_equal, state_records_to_projection,
+    state_records_to_slot_histories, support_contract_for_claims, support_state_for_claim_refs,
+    system_time_ms, transaction_visible_at, versioned_projection_id, StateSelectionAssessment,
+    StateSelectionQuery,
+};
+use timeline::{reconcile_dependency_trace_intervals, reconcile_state_record_intervals};
 
 pub struct MemoryStore {
-    pub path: PathBuf,
-    pub episodes: Arc<Collection>,
-    pub spans: Arc<Collection>,
-    pub artifacts: Arc<Collection>,
-    pub corrections: Arc<Collection>,
-    pub terms: Arc<Collection>,
-    pub claims: Arc<Collection>,
-    pub profiles: Arc<Collection>,
-    pub entities: Arc<Collection>,
-    pub entity_aliases: Arc<Collection>,
-    pub edges: Arc<Collection>,
-    pub rules: Arc<Collection>,
-    pub state_records: Arc<Collection>,
-    pub dependency_traces: Arc<Collection>,
-    pub slots: Arc<Collection>,
-    pub slot_aliases: Arc<Collection>,
-    pub ontologies: Arc<Collection>,
-    pub(crate) state_mutation_lock: Mutex<()>,
+    id: u64,
+    path: PathBuf,
+    pub(crate) episodes: Arc<Collection>,
+    pub(crate) spans: Arc<Collection>,
+    artifacts: Arc<Collection>,
+    pub(crate) corrections: Arc<Collection>,
+    terms: Arc<Collection>,
+    pub(crate) claims: Arc<Collection>,
+    profiles: Arc<Collection>,
+    pub(crate) entities: Arc<Collection>,
+    entity_aliases: Arc<Collection>,
+    edges: Arc<Collection>,
+    pub(crate) rules: Arc<Collection>,
+    state_records: Arc<Collection>,
+    dependency_traces: Arc<Collection>,
+    slots: Arc<Collection>,
+    pub(crate) slot_aliases: Arc<Collection>,
+    state_mutation_lock: RwLock<()>,
+    state_mutation_journal: Mutex<Option<mutation_journal::OpenStateMutationJournal>>,
+    // Set when a failed mutation could not be rolled back; only a reopen recovers the rows.
+    poisoned: AtomicBool,
 }
 
-impl MemoryStore {
-    pub(crate) fn lock_state_mutation(&self) -> ZResult<MutexGuard<'_, ()>> {
-        self.state_mutation_lock
-            .lock()
-            .map_err(|_| Status::internal("state mutation lock poisoned"))
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    // Stores whose write lock this thread holds; a write calls public reads, which must not relock.
+    static STATE_WRITE_HELD: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+pub(crate) struct StateWriteGuard<'a> {
+    _lock: RwLockWriteGuard<'a, ()>,
+    store_id: u64,
+}
+
+impl Drop for StateWriteGuard<'_> {
+    fn drop(&mut self) {
+        STATE_WRITE_HELD.with(|held| held.borrow_mut().remove(&self.store_id));
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl MemoryStore {
+    pub(crate) fn lock_state_mutation(&self) -> StateWriteGuard<'_> {
+        let lock = self.state_mutation_lock.write();
+        STATE_WRITE_HELD.with(|held| held.borrow_mut().insert(self.id));
+        StateWriteGuard {
+            _lock: lock,
+            store_id: self.id,
+        }
+    }
+
+    /// Public reads hold this so they see a state mutation batch whole or not at all.
+    pub(crate) fn lock_state_read(&self) -> ZResult<Option<RwLockReadGuard<'_, ()>>> {
+        if STATE_WRITE_HELD.with(|held| held.borrow().contains(&self.id)) {
+            return Ok(None);
+        }
+        // Recursive so a public read that calls another cannot deadlock behind a waiting writer.
+        let guard = self.state_mutation_lock.read_recursive();
+        self.ensure_not_poisoned()?;
+        Ok(Some(guard))
+    }
+
+    /// Fails once a failed state mutation could not be rolled back, since its rows may be visible.
+    fn ensure_not_poisoned(&self) -> ZResult<()> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Status::internal(format!(
+                "memory store at {} could not roll back a failed state mutation; reopen it to recover",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The one entry point of a state mutation: holds the write lock and journals every write of
+    /// `mutate`, committing on success and restoring the prior rows on error.
+    pub(crate) fn with_state_mutation<T>(
+        &self,
+        scope: &MemoryScope,
+        mutate: impl FnOnce() -> ZResult<T>,
+    ) -> ZResult<T> {
+        let _mutation_guard = self.lock_state_mutation();
+        self.ensure_not_poisoned()?;
+        self.begin_state_mutation_journal(scope)?;
+        match mutate() {
+            Ok(value) => {
+                self.commit_state_mutation_journal()?;
+                Ok(value)
+            }
+            Err(error) => {
+                if let Err(rollback) = self.recover_pending_state_mutation() {
+                    self.poisoned.store(true, Ordering::Release);
+                    return Err(Status::internal(format!(
+                        "{error}; rolling it back failed: {rollback}; reopen the memory store at {} to recover",
+                        self.path.display()
+                    )));
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AnswerReadyStateProjection {
     pub claims: Vec<ClaimRecord>,
     pub set_states: Vec<SetStateRecord>,
@@ -356,11 +456,11 @@ const CORRECTION_OUTPUT_FIELDS: &[&str] = &[
     "metadata_json",
 ];
 
-const DEFAULT_CORRECTION_SCAN_LIMIT: usize = 1024;
 const MAX_VECTOR_QUERY_TOPK: usize = 1024;
 const MAX_CONTAINS_FILTER_VALUES: usize = 31;
 const SPAN_VECTOR_FETCH_MULTIPLIER: usize = 8;
 const CLAIM_SLOT_VECTOR_FETCH_MULTIPLIER: usize = 8;
+const MAX_RULE_HOPS: usize = 8;
 
 const TERM_OUTPUT_FIELDS: &[&str] = &["term", "span_id", "tf", "doc_len"];
 
@@ -419,7 +519,6 @@ const CLAIM_OUTPUT_FIELDS: &[&str] = &[
     "predicate",
     "object_value",
     "subject_entity_id",
-    "subject_entity_type",
     "slot_id",
     "slot_facet",
     "claim_kind",
@@ -478,11 +577,6 @@ const ENTITY_OUTPUT_FIELDS: &[&str] = &[
     "merge_parents_json",
     "split_from_id",
     "confidence",
-    "origin",
-    "confirmed",
-    "external_source",
-    "external_id",
-    "merged_into_id",
 ];
 
 const ENTITY_ALIAS_OUTPUT_FIELDS: &[&str] = &[
@@ -626,242 +720,112 @@ const SLOT_OUTPUT_FIELDS: &[&str] = &[
 
 impl MemoryStore {
     pub fn create(path: &Path, embedding_dim: usize, options: CollectionOptions) -> ZResult<Self> {
+        Self::create_with_span_schema(path, embedding_dim, options, span_schema(embedding_dim))
+    }
+
+    pub fn create_with_span_hnsw(
+        path: &Path,
+        embedding_dim: usize,
+        options: CollectionOptions,
+        hnsw_params: HnswIndexParams,
+    ) -> ZResult<Self> {
+        Self::create_with_span_schema(
+            path,
+            embedding_dim,
+            options,
+            span_schema_with_hnsw(embedding_dim, hnsw_params),
+        )
+    }
+
+    pub fn ensure_span_hnsw_index(
+        &self,
+        hnsw_params: HnswIndexParams,
+        concurrency: Option<usize>,
+    ) -> ZResult<()> {
+        self.ensure_not_poisoned()?;
+        self.spans.create_index(
+            "embedding",
+            IndexParams::Hnsw(hnsw_params),
+            CreateIndexOptions {
+                rebuild: false,
+                concurrency,
+            },
+        )
+    }
+
+    fn create_with_span_schema(
+        path: &Path,
+        embedding_dim: usize,
+        options: CollectionOptions,
+        span_collection_schema: CollectionSchema,
+    ) -> ZResult<Self> {
         fs::create_dir_all(path).map_err(|e| Status::io_error(e.to_string()))?;
+        let create = |name: &str, schema: CollectionSchema| {
+            Collection::create_and_open(&path.join(name), schema, options.clone())
+        };
         let store = Self {
+            id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             path: path.to_path_buf(),
-            episodes: Collection::create_and_open(
-                &path.join(EPISODES_COLLECTION),
-                episode_schema(),
-                options.clone(),
-            )?,
-            spans: Collection::create_and_open(
-                &path.join(SPANS_COLLECTION),
-                span_schema(embedding_dim),
-                options.clone(),
-            )?,
-            artifacts: Collection::create_and_open(
-                &path.join(ARTIFACTS_COLLECTION),
-                artifact_schema(),
-                options.clone(),
-            )?,
-            corrections: Collection::create_and_open(
-                &path.join(CORRECTIONS_COLLECTION),
-                correction_schema(),
-                options.clone(),
-            )?,
-            terms: Collection::create_and_open(
-                &path.join(TERMS_COLLECTION),
-                term_schema(),
-                options.clone(),
-            )?,
-            claims: Collection::create_and_open(
-                &path.join(CLAIMS_COLLECTION),
-                claim_schema(embedding_dim),
-                options.clone(),
-            )?,
-            profiles: Collection::create_and_open(
-                &path.join(PROFILES_COLLECTION),
-                profile_schema(),
-                options.clone(),
-            )?,
-            entities: Collection::create_and_open(
-                &path.join(ENTITIES_COLLECTION),
-                entity_schema(embedding_dim),
-                options.clone(),
-            )?,
-            entity_aliases: Collection::create_and_open(
-                &path.join(ENTITY_ALIASES_COLLECTION),
-                entity_alias_schema(),
-                options.clone(),
-            )?,
-            edges: Collection::create_and_open(
-                &path.join(EDGES_COLLECTION),
-                edge_schema(),
-                options.clone(),
-            )?,
-            rules: Collection::create_and_open(
-                &path.join(RULES_COLLECTION),
-                crate::schema::rule_schema(),
-                options.clone(),
-            )?,
-            state_records: Collection::create_and_open(
-                &path.join(STATE_RECORDS_COLLECTION),
-                state_record_schema(),
-                options.clone(),
-            )?,
-            dependency_traces: Collection::create_and_open(
-                &path.join(DEPENDENCY_TRACES_COLLECTION),
-                dependency_trace_schema(),
-                options.clone(),
-            )?,
-            slots: Collection::create_and_open(
-                &path.join(SLOTS_COLLECTION),
-                slot_schema(),
-                options.clone(),
-            )?,
-            slot_aliases: Collection::create_and_open(
-                &path.join(SLOT_ALIASES_COLLECTION),
-                slot_alias_schema(),
-                options.clone(),
-            )?,
-            ontologies: Collection::create_and_open(
-                &path.join(ONTOLOGY_COLLECTION),
-                ontology_schema(),
-                options,
-            )?,
-            state_mutation_lock: Mutex::new(()),
+            episodes: create(EPISODES_COLLECTION, episode_schema())?,
+            spans: create(SPANS_COLLECTION, span_collection_schema)?,
+            artifacts: create(ARTIFACTS_COLLECTION, artifact_schema())?,
+            corrections: create(CORRECTIONS_COLLECTION, correction_schema())?,
+            terms: create(TERMS_COLLECTION, term_schema())?,
+            claims: create(CLAIMS_COLLECTION, claim_schema(embedding_dim))?,
+            profiles: create(PROFILES_COLLECTION, profile_schema())?,
+            entities: create(ENTITIES_COLLECTION, entity_schema(embedding_dim))?,
+            entity_aliases: create(ENTITY_ALIASES_COLLECTION, entity_alias_schema())?,
+            edges: create(EDGES_COLLECTION, edge_schema())?,
+            rules: create(RULES_COLLECTION, crate::schema::rule_schema())?,
+            state_records: create(STATE_RECORDS_COLLECTION, state_record_schema())?,
+            dependency_traces: create(DEPENDENCY_TRACES_COLLECTION, dependency_trace_schema())?,
+            slots: create(SLOTS_COLLECTION, slot_schema())?,
+            slot_aliases: create(SLOT_ALIASES_COLLECTION, slot_alias_schema())?,
+            state_mutation_lock: RwLock::new(()),
+            state_mutation_journal: Mutex::new(None),
+            poisoned: AtomicBool::new(false),
         };
         store.recover_pending_state_mutation()?;
         Ok(store)
     }
 
     pub fn open(path: &Path, options: CollectionOptions) -> ZResult<Self> {
-        let state_records_path = path.join(STATE_RECORDS_COLLECTION);
-        let dependency_traces_path = path.join(DEPENDENCY_TRACES_COLLECTION);
-        let slots_path = path.join(SLOTS_COLLECTION);
-        let entity_aliases_path = path.join(ENTITY_ALIASES_COLLECTION);
-        let slot_aliases_path = path.join(SLOT_ALIASES_COLLECTION);
-        let ontology_path = path.join(ONTOLOGY_COLLECTION);
-        let state_records = if state_records_path.exists() {
-            Collection::open(&state_records_path, options.clone())?
-        } else if options.read_only {
-            return Err(Status::not_found(format!(
-                "memory state projection collection missing at {}",
-                state_records_path.display()
-            )));
-        } else {
-            Collection::create_and_open(
-                &state_records_path,
-                state_record_schema(),
-                options.clone(),
-            )?
-        };
-        let dependency_traces = if dependency_traces_path.exists() {
-            Collection::open(&dependency_traces_path, options.clone())?
-        } else if options.read_only {
-            return Err(Status::not_found(format!(
-                "memory dependency trace collection missing at {}",
-                dependency_traces_path.display()
-            )));
-        } else {
-            Collection::create_and_open(
-                &dependency_traces_path,
-                dependency_trace_schema(),
-                options.clone(),
-            )?
-        };
-        let slots = if slots_path.exists() {
-            Collection::open(&slots_path, options.clone())?
-        } else if options.read_only {
-            return Err(Status::not_found(format!(
-                "memory slot registry collection missing at {}",
-                slots_path.display()
-            )));
-        } else {
-            Collection::create_and_open(&slots_path, slot_schema(), options.clone())?
-        };
-        let entity_aliases = if entity_aliases_path.exists() {
-            Collection::open(&entity_aliases_path, options.clone())?
-        } else if options.read_only {
-            return Err(Status::not_found(format!(
-                "memory entity alias registry collection missing at {}",
-                entity_aliases_path.display()
-            )));
-        } else {
-            Collection::create_and_open(
-                &entity_aliases_path,
-                entity_alias_schema(),
-                options.clone(),
-            )?
-        };
-        let slot_aliases = if slot_aliases_path.exists() {
-            Collection::open(&slot_aliases_path, options.clone())?
-        } else if options.read_only {
-            return Err(Status::not_found(format!(
-                "memory slot alias registry collection missing at {}",
-                slot_aliases_path.display()
-            )));
-        } else {
-            Collection::create_and_open(&slot_aliases_path, slot_alias_schema(), options.clone())?
-        };
-        let ontology = if ontology_path.exists() {
-            Collection::open(&ontology_path, options.clone())?
-        } else if options.read_only {
-            return Err(Status::not_found(format!(
-                "memory ontology registry collection missing at {}",
-                ontology_path.display()
-            )));
-        } else {
-            Collection::create_and_open(&ontology_path, ontology_schema(), options.clone())?
-        };
+        let open = |name: &str| Collection::open(&path.join(name), options.clone());
         let store = Self {
+            id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             path: path.to_path_buf(),
-            episodes: Collection::open(&path.join(EPISODES_COLLECTION), options.clone())?,
-            spans: Collection::open(&path.join(SPANS_COLLECTION), options.clone())?,
-            artifacts: Collection::open(&path.join(ARTIFACTS_COLLECTION), options.clone())?,
-            corrections: Collection::open(&path.join(CORRECTIONS_COLLECTION), options.clone())?,
-            terms: Collection::open(&path.join(TERMS_COLLECTION), options.clone())?,
-            claims: Collection::open(&path.join(CLAIMS_COLLECTION), options.clone())?,
-            profiles: Collection::open(&path.join(PROFILES_COLLECTION), options.clone())?,
-            entities: Collection::open(&path.join(ENTITIES_COLLECTION), options.clone())?,
-            entity_aliases,
-            edges: Collection::open(&path.join(EDGES_COLLECTION), options.clone())?,
-            rules: Collection::open(&path.join(RULES_COLLECTION), options.clone())?,
-            state_records,
-            dependency_traces,
-            slots,
-            slot_aliases,
-            ontologies: ontology,
-            state_mutation_lock: Mutex::new(()),
+            episodes: open(EPISODES_COLLECTION)?,
+            spans: open(SPANS_COLLECTION)?,
+            artifacts: open(ARTIFACTS_COLLECTION)?,
+            corrections: open(CORRECTIONS_COLLECTION)?,
+            terms: open(TERMS_COLLECTION)?,
+            claims: open(CLAIMS_COLLECTION)?,
+            profiles: open(PROFILES_COLLECTION)?,
+            entities: open(ENTITIES_COLLECTION)?,
+            entity_aliases: open(ENTITY_ALIASES_COLLECTION)?,
+            edges: open(EDGES_COLLECTION)?,
+            rules: open(RULES_COLLECTION)?,
+            state_records: open(STATE_RECORDS_COLLECTION)?,
+            dependency_traces: open(DEPENDENCY_TRACES_COLLECTION)?,
+            slots: open(SLOTS_COLLECTION)?,
+            slot_aliases: open(SLOT_ALIASES_COLLECTION)?,
+            state_mutation_lock: RwLock::new(()),
+            state_mutation_journal: Mutex::new(None),
+            poisoned: AtomicBool::new(false),
         };
-        if !options.read_only {
-            store.migrate_missing_columns()?;
-        }
         store.recover_pending_state_mutation()?;
         Ok(store)
     }
 
-    /// A store written before a column was added keeps the old persisted schema, and every write
-    /// touching the new field then fails validation. Adding the missing scalar columns on open
-    /// backfills them as NULL, which is what a record written before the column meant anyway.
-    fn migrate_missing_columns(&self) -> ZResult<()> {
-        // Vector fields carry a dimension the schema functions take as an argument; only scalar
-        // columns are compared here, so the placeholder dimension is never used.
-        let collections: [(&Collection, CollectionSchema); 16] = [
-            (&self.episodes, episode_schema()),
-            (&self.spans, crate::schema::span_schema(1)),
-            (&self.artifacts, artifact_schema()),
-            (&self.corrections, correction_schema()),
-            (&self.terms, term_schema()),
-            (&self.claims, claim_schema(1)),
-            (&self.profiles, profile_schema()),
-            (&self.entities, entity_schema(1)),
-            (&self.entity_aliases, entity_alias_schema()),
-            (&self.edges, edge_schema()),
-            (&self.rules, crate::schema::rule_schema()),
-            (&self.state_records, state_record_schema()),
-            (&self.dependency_traces, dependency_trace_schema()),
-            (&self.slots, slot_schema()),
-            (&self.slot_aliases, slot_alias_schema()),
-            (&self.ontologies, ontology_schema()),
-        ];
-        for (collection, current) in collections {
-            let persisted = collection.schema_info();
-            for field in current.fields.into_iter().filter(FieldSchema::is_scalar) {
-                if persisted.has_field(&field.name) {
-                    continue;
-                }
-                collection.add_column(field, AddColumnOptions::default())?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn append_episode(&self, record: &EpisodeRecord) -> ZResult<()> {
+    pub(crate) fn append_episode(&self, record: &EpisodeRecord) -> ZResult<()> {
         insert_one(&self.episodes, episode_doc(record).map_err(json_error)?)
     }
 
-    pub fn append_span(&self, record: &SpanRecord, embedding: Option<&[f32]>) -> ZResult<()> {
+    pub(crate) fn append_span(
+        &self,
+        record: &SpanRecord,
+        embedding: Option<&[f32]>,
+    ) -> ZResult<()> {
         insert_one(
             &self.spans,
             span_doc(record, embedding).map_err(json_error)?,
@@ -873,6 +837,7 @@ impl MemoryStore {
         &self,
         records: &[(IngestedEpisode, Vec<Vec<f32>>)],
     ) -> ZResult<()> {
+        self.ensure_not_poisoned()?;
         let mut episode_docs = Vec::new();
         let mut span_docs = Vec::new();
         let mut term_docs = Vec::new();
@@ -895,7 +860,16 @@ impl MemoryStore {
         insert_many(&self.terms, term_docs)
     }
 
-    pub fn append_artifact(&self, record: &ArtifactRecord) -> ZResult<()> {
+    pub fn append_vector_spans(&self, records: &[(SpanRecord, Vec<f32>)]) -> ZResult<()> {
+        self.ensure_not_poisoned()?;
+        let docs = records
+            .iter()
+            .map(|(span, embedding)| span_doc(span, Some(embedding)).map_err(json_error))
+            .collect::<ZResult<Vec<_>>>()?;
+        insert_many(&self.spans, docs)
+    }
+
+    pub(crate) fn append_artifact(&self, record: &ArtifactRecord) -> ZResult<()> {
         insert_one(&self.artifacts, artifact_doc(record).map_err(json_error)?)
     }
 
@@ -905,6 +879,7 @@ impl MemoryStore {
         text: &str,
         chunk_options: &ChunkOptions,
     ) -> ZResult<IngestedArtifact> {
+        self.ensure_not_poisoned()?;
         let spans = chunk_artifact_text(&record, text, chunk_options);
         self.append_artifact(&record)?;
         for span in &spans {
@@ -917,83 +892,112 @@ impl MemoryStore {
     }
 
     pub fn add_correction(&self, record: &CorrectionRecord) -> ZResult<()> {
-        let _mutation_guard = self.lock_state_mutation()?;
-        #[cfg(not(test))]
-        if !record.source_span_ids.is_empty() || !record.source_episode_ids.is_empty() {
-            self.validate_evidence_references(
-                &record.scope,
-                &record.source_span_ids,
-                &record.source_episode_ids,
+        self.with_state_mutation(&record.scope, || {
+            if !record.source_span_ids.is_empty() || !record.source_episode_ids.is_empty() {
+                self.validate_evidence_references(
+                    &record.scope,
+                    &record.source_span_ids,
+                    &record.source_episode_ids,
+                )?;
+            } else if !matches!(record.actor, crate::ActorKind::User) {
+                return Err(Status::invalid_argument(
+                    "non-user corrections require source evidence",
+                ));
+            }
+            let mut record = self.resolve_existing_correction_target(record)?;
+            record.source_sequence_no =
+                self.source_sequence_no_for_episode_ids(&record.scope, &record.source_episode_ids)?;
+            let correction_docs = vec![correction_doc(&record).map_err(json_error)?];
+            self.capture_state_mutation_docs(
+                CORRECTIONS_COLLECTION,
+                &self.corrections,
+                &correction_docs,
             )?;
-        } else if !matches!(record.actor, crate::ActorKind::User) {
-            return Err(Status::invalid_argument(
-                "non-user corrections require source evidence",
-            ));
-        }
-        let mut record = self.resolve_existing_correction_target(record)?;
-        record.source_sequence_no =
-            self.source_sequence_no_for_episode_ids(&record.scope, &record.source_episode_ids)?;
-        insert_one(
-            &self.corrections,
-            correction_doc(&record).map_err(json_error)?,
-        )?;
-        if record.target_type != "claim" {
-            return Ok(());
-        }
-        let mut affected_slot_ids = record
+            insert_many(&self.corrections, correction_docs)?;
+            if record.target_type != "claim" {
+                return Ok(());
+            }
+            let affected_slot_ids = self.correction_target_slot_ids_of(&record)?;
+            if affected_slot_ids.is_empty() {
+                if record.target_selector.is_some() {
+                    self.rebuild_state_projection(&record.scope, Some(record.effective_at_ms))?;
+                }
+                return Ok(());
+            }
+            let projected =
+                self.current_state_records_for_slot_ids(&record.scope, &affected_slot_ids)?;
+            if correction_already_projected(&record, &projected) {
+                return Ok(());
+            }
+            self.project_correction(&record, affected_slot_ids)
+        })
+    }
+
+    /// The slot a stored claim correction names plus the slots of the claims it targets.
+    fn correction_target_slot_ids_of(
+        &self,
+        record: &CorrectionRecord,
+    ) -> ZResult<BTreeSet<MemoryId>> {
+        let mut slot_ids = record
             .target_slot_id
             .iter()
             .cloned()
-            .collect::<HashSet<_>>();
+            .collect::<BTreeSet<_>>();
         if !record.target_ids.is_empty() {
-            affected_slot_ids.extend(
+            slot_ids.extend(
                 self.claims_by_ids(&record.scope, &record.target_ids)?
                     .into_iter()
                     .filter_map(|claim| claim.slot_id),
             );
         }
-        if affected_slot_ids.is_empty() {
-            if record.target_selector.is_some() {
-                self.refresh_state_projection(&record.scope, Some(record.effective_at_ms))?;
-            }
-            return Ok(());
-        }
-        let projected =
-            self.current_state_records_for_slot_ids(&record.scope, &affected_slot_ids)?;
-        if correction_already_projected(&record, &projected) {
-            return Ok(());
-        }
+        Ok(slot_ids)
+    }
+
+    /// Re-evaluates the rules over the corrected slots' current claims and projects the slots
+    /// at the correction's effective time.
+    fn project_correction(
+        &self,
+        record: &CorrectionRecord,
+        mut affected_slot_ids: BTreeSet<MemoryId>,
+    ) -> ZResult<()> {
         let transaction_time_ms = system_time_ms();
-        let changed_claims = self.scan_current_claims_for_slot_ids(
+        let mut changed_claims = self.scan_current_claims_for_slot_ids(
             &record.scope,
             &affected_slot_ids,
-            MAX_VECTOR_QUERY_TOPK,
+            usize::MAX,
             Some(record.effective_at_ms),
         )?;
+        changed_claims.retain(|claim| claim.scope == record.scope);
         let known_ids = changed_claims
             .iter()
             .map(|claim| claim.id.clone())
-            .collect::<HashSet<_>>();
+            .collect::<BTreeSet<_>>();
         let applications =
-            self.resolve_rules_for_changed_claims(&record.id, &changed_claims, &known_ids, 8)?;
-        let derived = applications
+            self.resolve_rules_for_changed_claims(&changed_claims, &known_ids, MAX_RULE_HOPS)?;
+        let derived_docs = applications
             .iter()
-            .map(|application| application.claim.clone())
-            .collect::<Vec<_>>();
-        insert_many(
-            &self.claims,
-            derived
+            .map(|application| claim_doc(&application.claim, None).map_err(json_error))
+            .collect::<ZResult<Vec<_>>>()?;
+        self.capture_state_mutation_docs(CLAIMS_COLLECTION, &self.claims, &derived_docs)?;
+        // Surviving triggers re-derive claims already stored under the same deterministic ids.
+        upsert_many(&self.claims, derived_docs)?;
+        affected_slot_ids.extend(
+            applications
                 .iter()
-                .map(|claim| claim_doc(claim, None).map_err(json_error))
-                .collect::<ZResult<Vec<_>>>()?,
-        )?;
-        affected_slot_ids.extend(derived.iter().filter_map(|claim| claim.slot_id.clone()));
-        self.refresh_affected_state_projection_at(
+                .filter_map(|application| application.claim.slot_id.clone()),
+        );
+        self.project_state_slots(
             &record.scope,
-            &affected_slot_ids,
-            Some(record.effective_at_ms),
-            transaction_time_ms,
-            &applications,
+            StateProjectionFrontier {
+                slot_ids: &affected_slot_ids,
+                claims: None,
+                applications: &applications,
+                valid_at_ms: Some(record.effective_at_ms),
+                write: ProjectionWrite {
+                    time_ms: transaction_time_ms,
+                    key: &record.id,
+                },
+            },
         )?;
         Ok(())
     }
@@ -1043,7 +1047,7 @@ fn term_docs_for_span(span: &SpanRecord) -> Vec<Doc> {
         return Vec::new();
     }
     let doc_len = terms.len() as i64;
-    let mut counts = HashMap::<String, i64>::new();
+    let mut counts = BTreeMap::<String, i64>::new();
     for term in terms {
         *counts.entry(term).or_default() += 1;
     }
@@ -1121,31 +1125,31 @@ struct TermPosting {
     doc_len: f32,
 }
 
-fn bm25_posting_scores(query_terms: &[String], postings: &[TermPosting]) -> HashMap<String, f32> {
+fn bm25_posting_scores(query_terms: &[String], postings: &[TermPosting]) -> BTreeMap<String, f32> {
     let doc_count = postings
         .iter()
         .map(|posting| posting.span_id.as_str())
-        .collect::<HashSet<_>>()
+        .collect::<BTreeSet<_>>()
         .len()
         .max(1) as f32;
     let avg_len = (postings
         .iter()
         .map(|posting| (posting.span_id.as_str(), posting.doc_len))
-        .collect::<HashMap<_, _>>()
+        .collect::<BTreeMap<_, _>>()
         .values()
         .sum::<f32>()
         / doc_count)
         .max(1.0);
-    let mut df = HashMap::<&str, usize>::new();
+    let mut df = BTreeMap::<&str, usize>::new();
     for term in query_terms {
         let docs = postings
             .iter()
             .filter(|posting| posting.term == *term)
             .map(|posting| posting.span_id.as_str())
-            .collect::<HashSet<_>>();
+            .collect::<BTreeSet<_>>();
         df.insert(term.as_str(), docs.len());
     }
-    let mut scores = HashMap::<String, f32>::new();
+    let mut scores = BTreeMap::<String, f32>::new();
     for posting in postings {
         if !query_terms.iter().any(|term| term == &posting.term) {
             continue;
@@ -1161,8 +1165,21 @@ fn bm25_posting_scores(query_terms: &[String], postings: &[TermPosting]) -> Hash
     scores
 }
 
+/// Keeps the first item of each id, in order.
+pub(crate) fn retain_first_by_id<T>(items: &mut Vec<T>, id: impl Fn(&T) -> &str) {
+    let first_of_id = {
+        let mut seen = BTreeSet::new();
+        items
+            .iter()
+            .map(|item| seen.insert(id(item)))
+            .collect::<Vec<_>>()
+    };
+    let mut first_of_id = first_of_id.into_iter();
+    items.retain(|_| first_of_id.next().unwrap_or(false));
+}
+
 fn unique_strings(items: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
+    let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for item in items {
         if seen.insert(item.clone()) {
@@ -1170,6 +1187,37 @@ fn unique_strings(items: Vec<String>) -> Vec<String> {
         }
     }
     out
+}
+
+fn output_fields(fields: &[&str]) -> Vec<String> {
+    fields.iter().map(|field| (*field).to_string()).collect()
+}
+
+/// Scans `collection` once per chunk of `values`, each chunk small enough for one filter.
+fn scan_in_chunks<T>(
+    collection: &Collection,
+    values: &[T],
+    limit: usize,
+    fields: &[&str],
+    chunk_filter: impl Fn(&[T]) -> String,
+) -> ZResult<Vec<Arc<Doc>>> {
+    let mut docs = Vec::new();
+    for chunk in values.chunks(MAX_CONTAINS_FILTER_VALUES) {
+        let query = VectorQuery::new("", Vec::new(), limit)
+            .with_filter(chunk_filter(chunk))
+            .with_output_fields(output_fields(fields));
+        docs.extend(collection.scan_filter_only(query)?);
+    }
+    Ok(docs)
+}
+
+/// `scope`'s filter AND `field` equal to one of `values`.
+fn scoped_field_in(scope: &MemoryScope, field: &str, values: &[&str]) -> String {
+    format!(
+        "{} AND ({})",
+        scope_filter(scope),
+        sql_or_eq_list(field, values.iter().copied()),
+    )
 }
 
 fn scope_filter(scope: &MemoryScope) -> String {
@@ -1202,8 +1250,28 @@ fn sql_or_eq_list<'a>(field: &str, items: impl Iterator<Item = &'a str>) -> Stri
         .join(" OR ")
 }
 
+// The filter dialect escapes quotes with a backslash and rejects SQL quote doubling.
+// Backslashes that reach a quote or the end of the literal are read in pairs by the filter parser.
 fn sql_escape(value: &str) -> String {
-    value.replace('\'', "''")
+    let mut out = String::with_capacity(value.len());
+    let mut run = 0;
+    for c in value.chars() {
+        match c {
+            '\\' => run += 1,
+            '\'' => {
+                out.push_str(&"\\".repeat(2 * run + 1));
+                out.push('\'');
+                run = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(run));
+                out.push(c);
+                run = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(2 * run));
+    out
 }
 
 fn required_doc_string(doc: &Doc, field: &str) -> ZResult<String> {

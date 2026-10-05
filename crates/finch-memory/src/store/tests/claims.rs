@@ -73,7 +73,7 @@ fn memory_store_persists_manual_claims_by_scope_and_time() {
 fn memory_store_resolves_current_claims_with_latest_and_corrections() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("current_claims");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let mut user = scope();
     user.user_id = Some("user_claim_current".to_string());
 
@@ -156,8 +156,7 @@ fn memory_store_resolves_current_claims_with_latest_and_corrections() {
         "owner",
         Some("Morgan"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     old_owner.valid_to_ms = Some(30);
     store.append_claim(&old_owner, None).unwrap();
@@ -257,7 +256,7 @@ fn memory_store_resolves_current_claims_with_latest_and_corrections() {
 fn memory_store_current_claim_limit_applies_after_filtering() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("current_claim_limit_after_filtering");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let mut target_scope = scope();
     target_scope.user_id = Some("target_user".to_string());
     let mut other_scope = scope();
@@ -274,8 +273,7 @@ fn memory_store_current_claim_limit_applies_after_filtering() {
                     "timezone",
                     Some("UTC"),
                     10,
-                    ClaimKind::Fact,
-                    ClaimPolarity::Affirmative,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
                 ),
                 None,
             )
@@ -290,8 +288,7 @@ fn memory_store_current_claim_limit_applies_after_filtering() {
                 "timezone",
                 Some("America/Toronto"),
                 20,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             ),
             None,
         )
@@ -310,7 +307,7 @@ fn memory_store_current_claim_limit_applies_after_filtering() {
 fn memory_store_claim_tombstone_survives_off_scope_correction_saturation() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("claim_tombstone_scope_saturation");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let mut target_scope = scope();
     target_scope.user_id = Some("target_user".to_string());
     let mut other_scope = scope();
@@ -325,14 +322,13 @@ fn memory_store_claim_tombstone_survives_off_scope_correction_saturation() {
                 "owner",
                 Some("Morgan"),
                 10,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             ),
             None,
         )
         .unwrap();
 
-    for i in 0..DEFAULT_CORRECTION_SCAN_LIMIT {
+    for i in 0..SATURATING_CORRECTION_COUNT {
         let correction = crate::ingest::add_correction(
             CorrectionInput {
                 id: Some(format!("corr_other_{i}")),
@@ -396,7 +392,7 @@ fn memory_store_claim_tombstone_survives_off_scope_correction_saturation() {
 fn memory_store_claim_tombstone_survives_future_correction_saturation() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("claim_tombstone_future_saturation");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let mut target_scope = scope();
     target_scope.user_id = Some("target_user".to_string());
 
@@ -409,14 +405,13 @@ fn memory_store_claim_tombstone_survives_future_correction_saturation() {
                 "owner",
                 Some("Morgan"),
                 10,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             ),
             None,
         )
         .unwrap();
 
-    for i in 0..DEFAULT_CORRECTION_SCAN_LIMIT {
+    for i in 0..SATURATING_CORRECTION_COUNT {
         let correction = crate::ingest::add_correction(
             CorrectionInput {
                 id: Some(format!("corr_future_{i}")),
@@ -480,7 +475,7 @@ fn memory_store_claim_tombstone_survives_future_correction_saturation() {
 fn memory_store_claim_tombstone_survives_same_scope_unrelated_correction_saturation() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("claim_tombstone_unrelated_saturation");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let mut target_scope = scope();
     target_scope.user_id = Some("target_user".to_string());
 
@@ -493,14 +488,13 @@ fn memory_store_claim_tombstone_survives_same_scope_unrelated_correction_saturat
                 "owner",
                 Some("Morgan"),
                 10,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             ),
             None,
         )
         .unwrap();
 
-    for i in 0..DEFAULT_CORRECTION_SCAN_LIMIT {
+    for i in 0..SATURATING_CORRECTION_COUNT {
         let correction = crate::ingest::add_correction(
             CorrectionInput {
                 id: Some(format!("corr_unrelated_{i}")),
@@ -564,7 +558,7 @@ fn memory_store_claim_tombstone_survives_same_scope_unrelated_correction_saturat
 fn memory_store_claim_selector_tombstone_survives_unrelated_correction_saturation() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("claim_selector_tombstone_saturation");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let mut target_scope = scope();
     target_scope.user_id = Some("target_user".to_string());
 
@@ -577,14 +571,13 @@ fn memory_store_claim_selector_tombstone_survives_unrelated_correction_saturatio
                 "owner",
                 Some("Morgan"),
                 10,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             ),
             None,
         )
         .unwrap();
 
-    for i in 0..DEFAULT_CORRECTION_SCAN_LIMIT {
+    for i in 0..SATURATING_CORRECTION_COUNT {
         let correction = crate::ingest::add_correction(
             CorrectionInput {
                 id: Some(format!("corr_unrelated_selector_blocker_{i}")),
@@ -648,7 +641,7 @@ fn memory_store_claim_selector_tombstone_survives_unrelated_correction_saturatio
 fn memory_store_context_corrections_are_targeted_to_claims_and_spans() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("context_corrections_targeted");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let mut target_scope = scope();
     target_scope.user_id = Some("target_user".to_string());
 
@@ -659,15 +652,14 @@ fn memory_store_context_corrections_are_targeted_to_claims_and_spans() {
         "owner",
         Some("Morgan"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     store.append_claim(&claim, None).unwrap();
     let mut span = span_record("span_target_owner", MemoryStatus::Active, Some(10));
     span.scope = target_scope.clone();
     store.append_span(&span, Some(&[1.0, 0.0, 0.0])).unwrap();
 
-    for i in 0..DEFAULT_CORRECTION_SCAN_LIMIT {
+    for i in 0..SATURATING_CORRECTION_COUNT {
         let correction = crate::ingest::add_correction(
             CorrectionInput {
                 id: Some(format!("corr_unrelated_context_{i}")),
@@ -967,7 +959,7 @@ fn memory_store_keeps_relationship_and_event_claims_separate_in_projection() {
 fn proposed_claim_slot_binding_is_admitted_only_with_subject_identity_and_becomes_an_alias() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("admit_bound_claim_slots");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let responsable = make_claim(
         &scope,
@@ -976,8 +968,7 @@ fn proposed_claim_slot_binding_is_admitted_only_with_subject_identity_and_become
         "responsable",
         Some("Ana"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     store.append_claim(&responsable, None).unwrap();
     let slot_id = store
@@ -995,8 +986,7 @@ fn proposed_claim_slot_binding_is_admitted_only_with_subject_identity_and_become
         "encargada",
         Some("Bea"),
         20,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     encargada.slot_id = Some(slot_id.clone());
     // Different subject bound to the same slot: rejected, keeps its own canonical slot.
@@ -1007,8 +997,7 @@ fn proposed_claim_slot_binding_is_admitted_only_with_subject_identity_and_become
         "encargada",
         Some("Zoe"),
         20,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     cliente.slot_id = Some(slot_id.clone());
     store
@@ -1037,7 +1026,7 @@ fn proposed_claim_slot_binding_is_admitted_only_with_subject_identity_and_become
     let by_id = stored
         .iter()
         .map(|claim| (claim.id.as_str(), claim))
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<std::collections::BTreeMap<_, _>>();
     assert_eq!(
         by_id["claim_proyecto_encargada"].slot_id.as_deref(),
         Some(slot_id.as_str())
@@ -1047,7 +1036,9 @@ fn proposed_claim_slot_binding_is_admitted_only_with_subject_identity_and_become
         by_id["claim_cliente_encargada"].slot_id.as_deref(),
         Some(slot_id.as_str())
     );
-    let aliases = store.scan_slot_aliases(&scope, usize::MAX, Some(20)).unwrap();
+    let aliases = store
+        .scan_slot_aliases(&scope, usize::MAX, Some(20))
+        .unwrap();
     assert!(aliases.iter().any(|alias| {
         alias.canonical_slot_id == slot_id
             && alias.alias_predicate_key == "encargada"
@@ -1072,8 +1063,7 @@ fn proposed_claim_slot_binding_is_admitted_only_with_subject_identity_and_become
                 "encargada",
                 Some("Cris"),
                 30,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             ),
             None,
         )
@@ -1084,4 +1074,34 @@ fn proposed_claim_slot_binding_is_admitted_only_with_subject_identity_and_become
     assert_eq!(later[0].slot_id.as_deref(), Some(slot_id.as_str()));
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn current_claim_limit_applies_after_newest_version_wins() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("current_claim_limit_versions");
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    for version in 1..=5 {
+        let claim = make_claim(
+            &scope,
+            &format!("claim_owner_v{version}"),
+            "project",
+            "owner",
+            Some(&format!("owner {version}")),
+            version * 10,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        );
+        store.append_claim(&claim, None).unwrap();
+    }
+
+    let current = store.scan_current_claims(&scope, 1, None).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        current
+            .iter()
+            .map(|claim| claim.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["claim_owner_v5"]
+    );
 }

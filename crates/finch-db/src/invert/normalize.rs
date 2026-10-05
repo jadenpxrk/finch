@@ -121,20 +121,7 @@ pub(super) fn normalize_f32(v: &Value) -> Option<f32> {
 }
 
 pub(super) fn normalize_f64(v: &Value) -> Option<f64> {
-    let f = match v {
-        Value::F64(x) => Some(*x),
-        Value::F32(x) => Some(*x as f64),
-        Value::F16(x) => Some(x.to_f32() as f64),
-        Value::I8(x) => Some(*x as f64),
-        Value::I16(x) => Some(*x as f64),
-        Value::I32(x) => Some(*x as f64),
-        Value::I64(x) => Some(*x as f64),
-        Value::U8(x) => Some(*x as f64),
-        Value::U16(x) => Some(*x as f64),
-        Value::U32(x) => Some(*x as f64),
-        Value::U64(x) => Some(*x as f64),
-        _ => None,
-    }?;
+    let f = crate::sqlengine::executor::to_f64(v)?;
 
     // Canonicalize -0.0 to +0.0. This avoids producing a distinct key
     // for values that are equal under normal float equality semantics.

@@ -1,8 +1,8 @@
 use finch_memory::{
     add_correction, evaluate_retrieval_baseline, evaluate_span_hits_with_admission, ActorKind,
     ChunkOptions, ClaimKind, ClaimPolarity, CorrectionAuthority, CorrectionInput,
-    CorrectionOperation, EpisodeInput, ManualClaimInput, MemoryScope, MemoryStore, SourceKind,
-    Visibility,
+    CorrectionOperation, EpisodeInput, HybridSpanSearch, ManualClaimInput, MemoryScope,
+    MemoryStore, RetrievalBaselineHits, SourceKind, Visibility,
 };
 use finch_types::CollectionOptions;
 use std::path::PathBuf;
@@ -277,19 +277,24 @@ fn retrieval_metrics_measure_hybrid_baseline() {
     let hybrid_hits = store
         .hybrid_search_spans(
             &user,
-            vec![1.0, 0.0, 0.0],
-            "VECTOR-77 owner",
-            10,
-            100,
-            Some(200),
+            HybridSpanSearch {
+                query_embedding: vec![1.0, 0.0, 0.0],
+                query_text: "VECTOR-77 owner",
+                k: 10,
+                scan_limit: 100,
+                at_ms: Some(200),
+            },
         )
-        .unwrap();
+        .unwrap()
+        .fused_hits;
     let gold = [gold_span];
     let exact = ["VECTOR-77".to_string()];
     let report = evaluate_retrieval_baseline(
-        &vector_hits,
-        &keyword_hits,
-        &hybrid_hits,
+        &RetrievalBaselineHits {
+            vector: &vector_hits,
+            keyword: &keyword_hits,
+            hybrid: &hybrid_hits,
+        },
         &gold,
         &exact,
         &[],

@@ -1,9 +1,6 @@
 //! SQL WHERE clause parser → FilterExpr tree
 
-use finch_types::{
-    CollectionSchema, CompareOp, DataType, Status, Value, ZResult, SYS_GLOBAL_DOC_ID,
-    SYS_LOCAL_ROW_ID, SYS_USER_ID,
-};
+use finch_types::{CollectionSchema, CompareOp, DataType, Status, Value, ZResult};
 use regex::RegexBuilder;
 use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value as SqlValue};
 use sqlparser::dialect::MySqlDialect;
@@ -74,9 +71,8 @@ pub fn parse_filter(sql: &str) -> ZResult<FilterExpr> {
 
     reject_unsupported_syntax(sql)?;
 
-    let normalized_sql = normalize_reference_string_escapes(&rewrite_contain_ops(
-        &normalize_reference_identifier_quoting(sql),
-    ));
+    let normalized_sql =
+        normalize_string_escapes(&rewrite_contain_ops(&normalize_identifier_quoting(sql)));
 
     // Wrap in a full SELECT statement so sqlparser can parse it
     let stmt = format!("SELECT * FROM t WHERE {}", normalized_sql);

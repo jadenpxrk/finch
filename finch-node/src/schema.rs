@@ -48,7 +48,6 @@ impl TryFrom<FieldSchemaOptions> for finch_types::FieldSchema {
     fn try_from(opts: FieldSchemaOptions) -> Result<Self> {
         let data_type = decode_data_type(opts.data_type)?;
         let mut schema = finch_types::FieldSchema::new(&opts.name, data_type);
-        // reference parity: default nullable is false.
         schema.nullable = opts.nullable.unwrap_or(false);
         schema.dimension = opts.dimension.map(|d| d as usize);
 
@@ -61,6 +60,7 @@ impl TryFrom<FieldSchemaOptions> for finch_types::FieldSchema {
                     metric: decode_metric(hnsw.metric)?,
                     quantize: decode_quantize(hnsw.quantize)?,
                     build_concurrency: None,
+                    build_tuning: Default::default(),
                 },
             ));
         } else if let Some(ivf) = opts.ivf_index {
@@ -84,7 +84,6 @@ impl TryFrom<FieldSchemaOptions> for finch_types::FieldSchema {
         } else if let Some(invert) = opts.invert_index {
             schema.index_params = Some(finch_types::IndexParams::Invert(
                 finch_types::InvertIndexParams {
-                    // reference parity: default enable_range_optimization is false.
                     enable_range_optimization: invert.enable_range_optimization.unwrap_or(false),
                     enable_extended_wildcard: invert.enable_extended_wildcard.unwrap_or(false),
                 },
@@ -109,15 +108,20 @@ impl TryFrom<CollectionSchemaOptions> for finch_types::CollectionSchema {
         let fields = opts
             .fields
             .into_iter()
-            .map(|f| finch_types::FieldSchema::try_from(f))
+            .map(finch_types::FieldSchema::try_from)
             .collect::<Result<Vec<_>>>()?;
+        let max_doc_count_per_segment = match opts.max_doc_count_per_segment {
+            None => finch_types::MAX_DOC_COUNT_PER_SEGMENT,
+            Some(n) => u64::try_from(n).map_err(|_| {
+                napi::Error::from_reason(format!(
+                    "maxDocCountPerSegment must be non-negative, got {n}"
+                ))
+            })?,
+        };
         Ok(finch_types::CollectionSchema {
             name: opts.name,
             fields,
-            max_doc_count_per_segment: opts
-                .max_doc_count_per_segment
-                .unwrap_or(finch_types::MAX_DOC_COUNT_PER_SEGMENT as i64)
-                as u64,
+            max_doc_count_per_segment,
         })
     }
 }
@@ -164,54 +168,8 @@ fn decode_data_type(v: i32) -> Result<finch_types::DataType> {
         46 => finch_types::DataType::ArrayUint64,
         47 => finch_types::DataType::ArrayFp32,
         48 => finch_types::DataType::ArrayFp64,
-        // Legacy finch ids (accepted for backward compatibility)
-        11 => finch_types::DataType::Float32,
-        12 => finch_types::DataType::Float64,
-        13 => finch_types::DataType::String,
-        28 => finch_types::DataType::VectorFp32,
         _ => return Err(napi::Error::from_reason(format!("unknown DataType: {}", v))),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_decode_data_type_accepts_all_public_ids() {
-        let ids = [
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 100, 101, 102, 103, 104, 105, 20, 21, 22, 23, 24, 25, 26,
-            27, 120, 121, 122, 123, 124, 30, 31, 40, 41, 42, 43, 44, 45, 46, 47, 48,
-        ];
-        for id in ids {
-            decode_data_type(id).unwrap();
-        }
-    }
-
-    #[test]
-    fn test_hnsw_scaling_factor_is_derived_from_m() {
-        let field = FieldSchemaOptions {
-            name: "emb".to_string(),
-            data_type: 28,
-            nullable: None,
-            dimension: Some(4),
-            hnsw_index: Some(HnswIndexParams {
-                metric: 1,
-                m: 16,
-                ef_construction: 64,
-                quantize: 0,
-            }),
-            ivf_index: None,
-            flat_index: None,
-            invert_index: None,
-        };
-
-        let field = finch_types::FieldSchema::try_from(field).unwrap();
-        let Some(finch_types::IndexParams::Hnsw(params)) = field.index_params else {
-            panic!("expected HNSW index params");
-        };
-        assert_eq!(params.scaling_factor, params.m);
-    }
 }
 
 fn decode_metric(v: i32) -> Result<finch_types::MetricType> {
@@ -244,4 +202,60 @@ fn decode_quantize(v: i32) -> Result<finch_types::QuantizeType> {
             )))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_data_type_accepts_all_public_ids() {
+        let ids = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 100, 101, 102, 103, 104, 105, 20, 21, 22, 23, 24, 25, 26,
+            27, 120, 121, 122, 123, 124, 30, 31, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+        ];
+        for id in ids {
+            decode_data_type(id).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_hnsw_scaling_factor_is_derived_from_m() {
+        let field = FieldSchemaOptions {
+            name: "emb".to_string(),
+            data_type: 23,
+            nullable: None,
+            dimension: Some(4),
+            hnsw_index: Some(HnswIndexParams {
+                metric: 1,
+                m: 16,
+                ef_construction: 64,
+                quantize: 0,
+            }),
+            ivf_index: None,
+            flat_index: None,
+            invert_index: None,
+        };
+
+        let field = finch_types::FieldSchema::try_from(field).unwrap();
+        let Some(finch_types::IndexParams::Hnsw(params)) = field.index_params else {
+            panic!("expected HNSW index params");
+        };
+        assert_eq!(params.scaling_factor, params.m);
+    }
+
+    #[test]
+    fn test_negative_max_doc_count_per_segment_is_rejected() {
+        let schema = CollectionSchemaOptions {
+            name: "test".to_string(),
+            fields: Vec::new(),
+            max_doc_count_per_segment: Some(-1),
+        };
+        let err = finch_types::CollectionSchema::try_from(schema).unwrap_err();
+        assert!(
+            err.reason.contains("maxDocCountPerSegment"),
+            "{}",
+            err.reason
+        );
+    }
 }

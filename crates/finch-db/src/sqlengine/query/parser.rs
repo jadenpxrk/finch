@@ -75,14 +75,20 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_selected_elements(&mut self) -> ZResult<Vec<SelectItem>> {
-        let mut out: Vec<SelectItem> = Vec::new();
+    /// Parses `item (',' item)*`.
+    fn parse_comma_list<T>(&mut self, item: fn(&mut Self) -> ZResult<T>) -> ZResult<Vec<T>> {
+        let mut out: Vec<T> = Vec::new();
         loop {
-            out.push(self.parse_selected_element()?);
+            out.push(item(self)?);
             if !self.consume_symbol(Symbol::Comma) {
                 break;
             }
         }
+        Ok(out)
+    }
+
+    fn parse_selected_elements(&mut self) -> ZResult<Vec<SelectItem>> {
+        let out = self.parse_comma_list(Self::parse_selected_element)?;
         if out.is_empty() {
             return Err(Status::invalid_argument("syntax error"));
         }
@@ -108,24 +114,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_order_by_clause(&mut self) -> ZResult<Vec<OrderByItem>> {
-        let mut out: Vec<OrderByItem> = Vec::new();
-        loop {
-            let field = self.parse_identifier_string()?;
-            let desc = if self.consume_keyword(Keyword::Desc) {
-                true
-            } else {
-                let _ = self.consume_keyword(Keyword::Asc);
-                false
-            };
-            out.push(OrderByItem { field, desc });
-            if !self.consume_symbol(Symbol::Comma) {
-                break;
-            }
-        }
-        Ok(out)
+        self.parse_comma_list(Self::parse_order_by_item)
     }
 
-    // ── WHERE logic_expr ───────────────────────────────────────────────────
+    fn parse_order_by_item(&mut self) -> ZResult<OrderByItem> {
+        let field = self.parse_identifier_string()?;
+        let desc = if self.consume_keyword(Keyword::Desc) {
+            true
+        } else {
+            let _ = self.consume_keyword(Keyword::Asc);
+            false
+        };
+        Ok(OrderByItem { field, desc })
+    }
 
     fn parse_logic_expr(&mut self) -> ZResult<LogicExpr> {
         self.parse_or()
@@ -164,9 +165,7 @@ impl<'a> Parser<'a> {
         // IS [NOT] NULL
         if self.consume_keyword(Keyword::Is) {
             // grammar: identifier IS NOT? NULL (function_call is not allowed here).
-            if matches!(left, ValueExpr::FunctionCall { .. }) {
-                return Err(Status::invalid_argument("syntax error"));
-            }
+            reject_function_call_operand(&left)?;
             let negated = self.consume_keyword(Keyword::Not);
             self.expect_keyword(Keyword::Null)?;
             return Ok(RelExpr::IsNull {
@@ -178,9 +177,7 @@ impl<'a> Parser<'a> {
         // LIKE
         if self.consume_keyword(Keyword::Like) {
             // grammar: identifier LIKE value_expr (function_call is not allowed here).
-            if matches!(left, ValueExpr::FunctionCall { .. }) {
-                return Err(Status::invalid_argument("syntax error"));
-            }
+            reject_function_call_operand(&left)?;
             let pat = self.parse_value_expr()?;
             return Ok(RelExpr::Like {
                 field: left,
@@ -188,49 +185,9 @@ impl<'a> Parser<'a> {
             });
         }
 
-        // NOT? IN (...)
         let negated = self.consume_keyword(Keyword::Not);
-        if self.consume_keyword(Keyword::In) {
-            // grammar: identifier NOT? IN (...) (function_call is not allowed here).
-            if matches!(left, ValueExpr::FunctionCall { .. }) {
-                return Err(Status::invalid_argument("syntax error"));
-            }
-            self.expect_symbol(Symbol::LParen)?;
-            let values = self.parse_in_list_values()?;
-            self.expect_symbol(Symbol::RParen)?;
-            return Ok(RelExpr::InList {
-                field: left,
-                negated,
-                values,
-            });
-        }
-
-        // NOT? CONTAIN_*(...)
-        let op = if self.consume_keyword(Keyword::ContainAll) {
-            Some(ContainOp::All)
-        } else if self.consume_keyword(Keyword::ContainAny) {
-            Some(ContainOp::Any)
-        } else {
-            None
-        };
-        if let Some(op) = op {
-            // grammar: identifier NOT? CONTAIN_* (...) (function_call is not allowed here).
-            if matches!(left, ValueExpr::FunctionCall { .. }) {
-                return Err(Status::invalid_argument("syntax error"));
-            }
-            self.expect_symbol(Symbol::LParen)?;
-            let values = if self.peek_symbol(Symbol::RParen) {
-                Vec::new()
-            } else {
-                self.parse_in_list_values()?
-            };
-            self.expect_symbol(Symbol::RParen)?;
-            return Ok(RelExpr::Contain {
-                field: left,
-                op,
-                negated,
-                values,
-            });
+        if let Some(rel) = self.parse_list_relation(&left, negated)? {
+            return Ok(rel);
         }
 
         // Comparison operator
@@ -243,22 +200,57 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses `NOT? IN (...)` or `NOT? CONTAIN_* (...)` after `left`, if present.
+    fn parse_list_relation(&mut self, left: &ValueExpr, negated: bool) -> ZResult<Option<RelExpr>> {
+        if self.consume_keyword(Keyword::In) {
+            // grammar: identifier NOT? IN (...) (function_call is not allowed here).
+            reject_function_call_operand(left)?;
+            self.expect_symbol(Symbol::LParen)?;
+            let values = self.parse_in_list_values()?;
+            self.expect_symbol(Symbol::RParen)?;
+            return Ok(Some(RelExpr::InList {
+                field: left.clone(),
+                negated,
+                values,
+            }));
+        }
+
+        let op = if self.consume_keyword(Keyword::ContainAll) {
+            ContainOp::All
+        } else if self.consume_keyword(Keyword::ContainAny) {
+            ContainOp::Any
+        } else {
+            return Ok(None);
+        };
+        // grammar: identifier NOT? CONTAIN_* (...) (function_call is not allowed here).
+        reject_function_call_operand(left)?;
+        self.expect_symbol(Symbol::LParen)?;
+        let values = if self.peek_symbol(Symbol::RParen) {
+            Vec::new()
+        } else {
+            self.parse_in_list_values()?
+        };
+        self.expect_symbol(Symbol::RParen)?;
+        Ok(Some(RelExpr::Contain {
+            field: left.clone(),
+            op,
+            negated,
+            values,
+        }))
+    }
+
     fn parse_rel_expr_left(&mut self) -> ZResult<ValueExpr> {
         let name = self.parse_identifier_string()?;
-        if self.consume_symbol(Symbol::LParen) {
-            let mut args: Vec<ValueExpr> = Vec::new();
-            if !self.peek_symbol(Symbol::RParen) {
-                loop {
-                    args.push(self.parse_function_value_expr()?);
-                    if !self.consume_symbol(Symbol::Comma) {
-                        break;
-                    }
-                }
-            }
-            self.expect_symbol(Symbol::RParen)?;
-            return Ok(ValueExpr::FunctionCall { name, args });
+        if !self.consume_symbol(Symbol::LParen) {
+            return Ok(ValueExpr::Ident(name));
         }
-        Ok(ValueExpr::Ident(name))
+        let args = if self.peek_symbol(Symbol::RParen) {
+            Vec::new()
+        } else {
+            self.parse_comma_list(Self::parse_function_value_expr)?
+        };
+        self.expect_symbol(Symbol::RParen)?;
+        Ok(ValueExpr::FunctionCall { name, args })
     }
 
     fn parse_function_value_expr(&mut self) -> ZResult<ValueExpr> {
@@ -279,10 +271,8 @@ impl<'a> Parser<'a> {
     fn parse_value_expr(&mut self) -> ZResult<ValueExpr> {
         // value_expr : constant | function_call
         // function_call starts with identifier followed by '('.
-        if self.peek_is_identifier_like() {
-            if self.peek_ahead_symbol(1, Symbol::LParen) {
-                return self.parse_rel_expr_left();
-            }
+        if self.peek_is_identifier_like() && self.peek_ahead_symbol(1, Symbol::LParen) {
+            return self.parse_rel_expr_left();
         }
         self.parse_constant()
     }
@@ -295,35 +285,30 @@ impl<'a> Parser<'a> {
             Some(TokenKind::VectorLiteral(s)) => Ok(ValueExpr::VectorLiteral(s)),
             Some(TokenKind::Keyword(Keyword::True)) => Ok(ValueExpr::BoolLiteral(true)),
             Some(TokenKind::Keyword(Keyword::False)) => Ok(ValueExpr::BoolLiteral(false)),
-            Some(TokenKind::Symbol(Symbol::LBracket)) => {
-                // matrix: '[' VECTOR (',' VECTOR)* ']'
-                let mut vecs: Vec<String> = Vec::new();
-                let first = match self.next() {
-                    Some(TokenKind::VectorLiteral(v)) => v,
-                    _ => return Err(Status::invalid_argument("syntax error")),
-                };
-                vecs.push(first);
-                while self.consume_symbol(Symbol::Comma) {
-                    match self.next() {
-                        Some(TokenKind::VectorLiteral(v)) => vecs.push(v),
-                        _ => return Err(Status::invalid_argument("syntax error")),
-                    }
-                }
-                self.expect_symbol(Symbol::RBracket)?;
-                Ok(ValueExpr::MatrixLiteral(vecs))
-            }
+            Some(TokenKind::Symbol(Symbol::LBracket)) => self.parse_matrix_rows(),
+            _ => Err(Status::invalid_argument("syntax error")),
+        }
+    }
+
+    /// matrix: '[' VECTOR (',' VECTOR)* ']' after the opening bracket.
+    fn parse_matrix_rows(&mut self) -> ZResult<ValueExpr> {
+        let mut vecs: Vec<String> = vec![self.expect_vector_literal()?];
+        while self.consume_symbol(Symbol::Comma) {
+            vecs.push(self.expect_vector_literal()?);
+        }
+        self.expect_symbol(Symbol::RBracket)?;
+        Ok(ValueExpr::MatrixLiteral(vecs))
+    }
+
+    fn expect_vector_literal(&mut self) -> ZResult<String> {
+        match self.next() {
+            Some(TokenKind::VectorLiteral(v)) => Ok(v),
             _ => Err(Status::invalid_argument("syntax error")),
         }
     }
 
     fn parse_in_list_values(&mut self) -> ZResult<Vec<ValueExpr>> {
-        let mut out: Vec<ValueExpr> = Vec::new();
-        loop {
-            out.push(self.parse_in_list_value()?);
-            if !self.consume_symbol(Symbol::Comma) {
-                break;
-            }
-        }
+        let out = self.parse_comma_list(Self::parse_in_list_value)?;
         if out.is_empty() {
             return Err(Status::invalid_argument("syntax error"));
         }
@@ -350,30 +335,6 @@ impl<'a> Parser<'a> {
             Some(TokenKind::Symbol(Symbol::Ge)) => Ok(CmpOp::Ge),
             _ => Err(Status::invalid_argument("syntax error")),
         }
-    }
-
-    // ── Token helpers ─────────────────────────────────────────────────────
-
-    fn keyword_can_be_identifier(kw: Keyword) -> bool {
-        // `regular_id` includes some keywords in identifier positions.
-        // See SQLParser.g4 regular_id rule.
-        matches!(
-            kw,
-            Keyword::Or
-                | Keyword::And
-                | Keyword::Not
-                | Keyword::In
-                | Keyword::Between
-                | Keyword::Like
-                | Keyword::Where
-                | Keyword::Select
-                | Keyword::As
-                | Keyword::By
-                | Keyword::Order
-                | Keyword::Asc
-                | Keyword::Desc
-                | Keyword::Limit
-        )
     }
 
     fn peek(&self) -> Option<TokenKind> {
@@ -407,7 +368,7 @@ impl<'a> Parser<'a> {
     fn peek_is_identifier_like(&self) -> bool {
         match self.peek_tok().map(|t| &t.kind) {
             Some(TokenKind::Ident(_)) => true,
-            Some(TokenKind::Keyword(k)) => Self::keyword_can_be_identifier(*k),
+            Some(TokenKind::Keyword(k)) => k.can_be_identifier(),
             _ => false,
         }
     }
@@ -418,7 +379,7 @@ impl<'a> Parser<'a> {
             .ok_or_else(|| Status::invalid_argument("syntax error"))?;
         match tok.kind {
             TokenKind::Ident(s) => Ok(s),
-            TokenKind::Keyword(k) if Self::keyword_can_be_identifier(k) => Ok(self
+            TokenKind::Keyword(k) if k.can_be_identifier() => Ok(self
                 .input
                 .get(tok.start..tok.end)
                 .ok_or_else(|| Status::invalid_argument("syntax error"))?
@@ -467,4 +428,12 @@ impl<'a> Parser<'a> {
             false
         }
     }
+}
+
+/// Grammar positions that take an identifier do not accept a function call.
+fn reject_function_call_operand(left: &ValueExpr) -> ZResult<()> {
+    if matches!(left, ValueExpr::FunctionCall { .. }) {
+        return Err(Status::invalid_argument("syntax error"));
+    }
+    Ok(())
 }

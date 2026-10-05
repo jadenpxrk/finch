@@ -54,7 +54,6 @@ pub(super) enum TokenKind {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(super) struct Token {
     pub(super) kind: TokenKind,
     pub(super) start: usize,
@@ -104,10 +103,7 @@ impl<'a> Lexer<'a> {
             }
 
             // Line comment: --
-            if self.bytes[self.i] == b'-'
-                && self.i + 1 < self.bytes.len()
-                && self.bytes[self.i + 1] == b'-'
-            {
+            if self.starts_with_pair(b'-', b'-') {
                 progressed = true;
                 self.i += 2;
                 while self.i < self.bytes.len() && self.bytes[self.i] != b'\n' {
@@ -117,24 +113,10 @@ impl<'a> Lexer<'a> {
             }
 
             // Block comment: /* ... */
-            if self.bytes[self.i] == b'/'
-                && self.i + 1 < self.bytes.len()
-                && self.bytes[self.i + 1] == b'*'
-            {
+            if self.starts_with_pair(b'/', b'*') {
                 progressed = true;
                 self.i += 2;
-                let mut found = false;
-                while self.i + 1 < self.bytes.len() {
-                    if self.bytes[self.i] == b'*' && self.bytes[self.i + 1] == b'/' {
-                        self.i += 2;
-                        found = true;
-                        break;
-                    }
-                    self.i += 1;
-                }
-                if !found {
-                    return Err(Status::invalid_argument("syntax error"));
-                }
+                self.skip_block_comment_body()?;
                 continue;
             }
 
@@ -143,61 +125,88 @@ impl<'a> Lexer<'a> {
         Ok(progressed)
     }
 
+    fn starts_with_pair(&self, first: u8, second: u8) -> bool {
+        self.bytes[self.i] == first && self.bytes.get(self.i + 1) == Some(&second)
+    }
+
+    /// Advances past the closing `*/` of a block comment.
+    fn skip_block_comment_body(&mut self) -> ZResult<()> {
+        while self.i + 1 < self.bytes.len() {
+            if self.bytes[self.i] == b'*' && self.bytes[self.i + 1] == b'/' {
+                self.i += 2;
+                return Ok(());
+            }
+            self.i += 1;
+        }
+        Err(Status::invalid_argument("syntax error"))
+    }
+
+    /// Consumes input up to `end` and returns the token spanning `start..end`.
+    fn token_to(&mut self, kind: TokenKind, start: usize, end: usize) -> Token {
+        self.i = end;
+        Token { kind, start, end }
+    }
+
     fn lex_one(&mut self) -> ZResult<Token> {
         let start = self.i;
         let b = self.bytes[self.i];
 
-        // Attempt VECTOR token: `[` <numbers/commas/spaces> `]` with no nested '['.
-        // If it doesn't match, fall back to LBracket symbol (used for matrix literals).
         if b == b'[' {
-            if let Some(end) = self.scan_vector_literal(start) {
-                self.i = end;
-                let lit = self.input[start..end].to_string();
-                return Ok(Token {
-                    kind: TokenKind::VectorLiteral(lit),
-                    start,
-                    end,
-                });
-            }
-            self.i += 1;
-            return Ok(Token {
-                kind: TokenKind::Symbol(Symbol::LBracket),
-                start,
-                end: self.i,
-            });
+            return Ok(self.lex_bracket(start));
+        }
+        if let Some(sym) = self.symbol_at(start) {
+            let end = start + sym.width();
+            return Ok(self.token_to(TokenKind::Symbol(sym), start, end));
         }
 
-        // 2-char operators
-        if self.i + 1 < self.bytes.len() {
-            let b2 = self.bytes[self.i + 1];
-            if b == b'!' && b2 == b'=' {
-                self.i += 2;
-                return Ok(Token {
-                    kind: TokenKind::Symbol(Symbol::Ne),
-                    start,
-                    end: self.i,
-                });
-            }
-            if b == b'<' && b2 == b'=' {
-                self.i += 2;
-                return Ok(Token {
-                    kind: TokenKind::Symbol(Symbol::Le),
-                    start,
-                    end: self.i,
-                });
-            }
-            if b == b'>' && b2 == b'=' {
-                self.i += 2;
-                return Ok(Token {
-                    kind: TokenKind::Symbol(Symbol::Ge),
-                    start,
-                    end: self.i,
-                });
+        // String literals: '...' or "..."
+        if b == b'\'' || b == b'"' {
+            return self.lex_string_literal(start);
+        }
+
+        // Numbers (int/float). Prefer int when ambiguous.
+        if b == b'-' || b.is_ascii_digit() || b == b'.' {
+            if let Some(number) = scan_numeric_token(self.bytes, start) {
+                let raw = self.input[start..number.end].to_string();
+                let kind = if number.is_float {
+                    TokenKind::Float(raw)
+                } else {
+                    TokenKind::Int(raw)
+                };
+                return Ok(self.token_to(kind, start, number.end));
             }
         }
 
-        // Single-char symbols
-        let sym = match b {
+        // Ident / keyword (REGULAR_ID)
+        if is_regular_id_char(b) {
+            return Ok(self.lex_word(start));
+        }
+
+        Err(Status::invalid_argument("syntax error"))
+    }
+
+    /// VECTOR token: `[` <numbers/commas/spaces> `]` with no nested '['; otherwise
+    /// an LBracket symbol (used for matrix literals).
+    fn lex_bracket(&mut self, start: usize) -> Token {
+        if let Some(end) = self.scan_vector_literal(start) {
+            let lit = self.input[start..end].to_string();
+            return self.token_to(TokenKind::VectorLiteral(lit), start, end);
+        }
+        self.token_to(TokenKind::Symbol(Symbol::LBracket), start, start + 1)
+    }
+
+    /// Two-char operators take precedence over their one-char prefixes.
+    fn symbol_at(&self, start: usize) -> Option<Symbol> {
+        let b = self.bytes[start];
+        if self.bytes.get(start + 1) == Some(&b'=') {
+            match b {
+                b'!' => return Some(Symbol::Ne),
+                b'<' => return Some(Symbol::Le),
+                b'>' => return Some(Symbol::Ge),
+                _ => {}
+            }
+        }
+        match b {
             b'(' => Some(Symbol::LParen),
             b')' => Some(Symbol::RParen),
             b']' => Some(Symbol::RBracket),
@@ -209,77 +218,43 @@ impl<'a> Lexer<'a> {
             b'<' => Some(Symbol::Lt),
             b'>' => Some(Symbol::Gt),
             _ => None,
-        };
-        if let Some(sym) = sym {
-            self.i += 1;
-            return Ok(Token {
-                kind: TokenKind::Symbol(sym),
-                start,
-                end: self.i,
-            });
         }
+    }
 
-        // String literals: '...' or "..."
-        if b == b'\'' || b == b'"' {
-            let quote = b;
-            self.i += 1;
-            while self.i < self.bytes.len() {
-                let c = self.bytes[self.i];
-                if c == b'\\' {
-                    // skip escaped char (any)
-                    self.i = (self.i + 2).min(self.bytes.len());
-                    continue;
+    fn lex_string_literal(&mut self, start: usize) -> ZResult<Token> {
+        let quote = self.bytes[start];
+        let mut i = start + 1;
+        while i < self.bytes.len() {
+            let c = self.bytes[i];
+            if c == b'\\' {
+                // skip escaped char (any)
+                i = (i + 2).min(self.bytes.len());
+                continue;
+            }
+            if c == quote {
+                // reject SQL-standard quote-doubling.
+                if self.bytes.get(i + 1) == Some(&quote) {
+                    return Err(Status::invalid_argument("syntax error"));
                 }
-                if c == quote {
-                    // reject SQL-standard quote-doubling.
-                    if self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == quote {
-                        return Err(Status::invalid_argument("syntax error"));
-                    }
-                    self.i += 1;
-                    let lit = self.input[start..self.i].to_string();
-                    return Ok(Token {
-                        kind: TokenKind::StringLiteral(lit),
-                        start,
-                        end: self.i,
-                    });
-                }
-                self.i += 1;
+                let lit = self.input[start..i + 1].to_string();
+                return Ok(self.token_to(TokenKind::StringLiteral(lit), start, i + 1));
             }
-            return Err(Status::invalid_argument("syntax error"));
+            i += 1;
         }
-
-        // Numbers (int/float). Prefer int when ambiguous.
-        if b == b'-' || b.is_ascii_digit() || b == b'.' {
-            if let Some((kind, end)) = self.scan_number(start) {
-                self.i = end;
-                return Ok(Token { kind, start, end });
-            }
-        }
-
-        // Ident / keyword (REGULAR_ID)
-        if is_regular_id_char(b) {
-            let mut end = self.i + 1;
-            while end < self.bytes.len() && is_regular_id_char(self.bytes[end]) {
-                end += 1;
-            }
-            self.i = end;
-            let raw = &self.input[start..end];
-            let upper = raw.to_ascii_uppercase();
-            if let Some(kw) = keyword_from_upper(upper.as_str()) {
-                return Ok(Token {
-                    kind: TokenKind::Keyword(kw),
-                    start,
-                    end,
-                });
-            }
-            return Ok(Token {
-                kind: TokenKind::Ident(raw.to_string()),
-                start,
-                end,
-            });
-        }
-
         Err(Status::invalid_argument("syntax error"))
+    }
+
+    fn lex_word(&mut self, start: usize) -> Token {
+        let mut end = start + 1;
+        while end < self.bytes.len() && is_regular_id_char(self.bytes[end]) {
+            end += 1;
+        }
+        let raw = &self.input[start..end];
+        let kind = match keyword_from_upper(raw.to_ascii_uppercase().as_str()) {
+            Some(kw) => TokenKind::Keyword(kw),
+            None => TokenKind::Ident(raw.to_string()),
+        };
+        self.token_to(kind, start, end)
     }
 
     fn scan_vector_literal(&self, start: usize) -> Option<usize> {
@@ -300,96 +275,131 @@ impl<'a> Lexer<'a> {
         }
         None
     }
+}
 
-    fn scan_number(&self, start: usize) -> Option<(TokenKind, usize)> {
-        let bytes = self.bytes;
-        let mut i = start;
-
-        // Optional leading '-'
-        if i < bytes.len() && bytes[i] == b'-' {
-            i += 1;
+impl Symbol {
+    fn width(self) -> usize {
+        match self {
+            Symbol::Ne | Symbol::Le | Symbol::Ge => 2,
+            _ => 1,
         }
-        if i >= bytes.len() {
-            return None;
-        }
-
-        // Parse the base FLOAT_FRAGMENT: UNSIGNED_INTEGER* '.'? UNSIGNED_INTEGER+
-        let mut j = i;
-        while j < bytes.len() && bytes[j].is_ascii_digit() {
-            j += 1;
-        }
-        let saw_leading_digits = j > i;
-
-        let mut saw_dot = false;
-        if j < bytes.len() && bytes[j] == b'.' {
-            saw_dot = true;
-            j += 1;
-            let after_dot = j;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j == after_dot {
-                // Need digits after '.' (disallow `1.` and `-.`).
-                return None;
-            }
-        } else {
-            // No dot: must have at least one digit total.
-            if !saw_leading_digits {
-                return None;
-            }
-        }
-
-        let mut saw_exp = false;
-        if j < bytes.len() && matches!(bytes[j], b'e' | b'E') {
-            saw_exp = true;
-            j += 1;
-            if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
-                j += 1;
-            }
-
-            // Exponent uses (FLOAT_FRAGMENT | UNSIGNED_INTEGER_FRAGMENT).
-            let exp_start = j;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            let exp_has_leading_digits = j > exp_start;
-            if j < bytes.len() && bytes[j] == b'.' {
-                j += 1;
-                let after_dot = j;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j == after_dot {
-                    return None;
-                }
-            } else if !exp_has_leading_digits {
-                return None;
-            }
-        }
-
-        let mut saw_suffix = false;
-        if j < bytes.len() && matches!(bytes[j], b'd' | b'D' | b'f' | b'F') {
-            saw_suffix = true;
-            j += 1;
-        }
-
-        if j < bytes.len() && is_regular_id_char(bytes[j]) {
-            // Boundary: lexed as REGULAR_ID.
-            return None;
-        }
-
-        // Prefer INTEGER token when there is no float/exponent/suffix and the
-        // token started with at least one digit (avoid treating `.1` as int).
-        let is_float = saw_dot || saw_exp || saw_suffix || !saw_leading_digits;
-        if !is_float {
-            return Some((TokenKind::Int(self.input[start..j].to_string()), j));
-        }
-        Some((TokenKind::Float(self.input[start..j].to_string()), j))
     }
+}
+
+/// End of a numeric token and whether it lexes as FLOAT rather than INTEGER.
+pub(in crate::sqlengine) struct NumericToken {
+    pub(in crate::sqlengine) end: usize,
+    pub(in crate::sqlengine) is_float: bool,
+}
+
+/// Scans an INTEGER/FLOAT token (SQLLexer.g4) at `start` over bytes or chars.
+///
+/// - INTEGER: MINUS_SIGN? UNSIGNED_INTEGER
+/// - FLOAT:   MINUS_SIGN? FLOAT_FRAGMENT ('E' ('+'|'-')? (FLOAT_FRAGMENT | UNSIGNED_INTEGER_FRAGMENT))? ('D' | 'F')?
+///
+/// REGULAR_ID wins on the longer match, so a token followed by a REGULAR_ID char is not numeric.
+pub(in crate::sqlengine) fn scan_numeric_token<T: Copy + Into<char>>(
+    input: &[T],
+    start: usize,
+) -> Option<NumericToken> {
+    let at = |i: usize| input.get(i).map(|&c| c.into());
+    let mut i = start;
+    if at(i) == Some('-') {
+        i += 1;
+    }
+    if i >= input.len() {
+        return None;
+    }
+
+    // Base FLOAT_FRAGMENT: UNSIGNED_INTEGER* '.'? UNSIGNED_INTEGER+
+    let int_end = scan_digits(input, i);
+    let saw_leading_digits = int_end > i;
+    let mantissa_end = scan_fraction(input, int_end)?;
+    let saw_dot = mantissa_end > int_end;
+    if !saw_dot && !saw_leading_digits {
+        return None;
+    }
+
+    let exp_end = scan_exponent(input, mantissa_end)?;
+    let saw_exp = exp_end > mantissa_end;
+
+    let mut end = exp_end;
+    let saw_suffix = matches!(at(end), Some('d' | 'D' | 'f' | 'F'));
+    if saw_suffix {
+        end += 1;
+    }
+
+    if at(end).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return None;
+    }
+
+    // Prefer INTEGER when there is no float/exponent/suffix and the token
+    // started with at least one digit (avoid treating `.1` as int).
+    Some(NumericToken {
+        end,
+        is_float: saw_dot || saw_exp || saw_suffix || !saw_leading_digits,
+    })
+}
+
+fn scan_digits<T: Copy + Into<char>>(input: &[T], mut i: usize) -> usize {
+    while i < input.len() && input[i].into().is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
+/// Optional `'.' digits+`; `None` when a dot has no digits after it (`1.`, `-.`).
+fn scan_fraction<T: Copy + Into<char>>(input: &[T], i: usize) -> Option<usize> {
+    if input.get(i).map(|&c| c.into()) != Some('.') {
+        return Some(i);
+    }
+    let end = scan_digits(input, i + 1);
+    (end > i + 1).then_some(end)
+}
+
+/// Optional exponent: `e[+-]?` then FLOAT_FRAGMENT or UNSIGNED_INTEGER_FRAGMENT.
+fn scan_exponent<T: Copy + Into<char>>(input: &[T], i: usize) -> Option<usize> {
+    if !matches!(input.get(i).map(|&c| c.into()), Some('e' | 'E')) {
+        return Some(i);
+    }
+    let mut exp_start = i + 1;
+    if matches!(input.get(exp_start).map(|&c| c.into()), Some('+' | '-')) {
+        exp_start += 1;
+    }
+    let end = scan_fraction(input, scan_digits(input, exp_start))?;
+    (end > exp_start).then_some(end)
 }
 
 fn is_regular_id_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+impl Keyword {
+    /// `regular_id` includes some keywords in identifier positions (SQLParser.g4).
+    pub(super) fn can_be_identifier(self) -> bool {
+        matches!(
+            self,
+            Keyword::Or
+                | Keyword::And
+                | Keyword::Not
+                | Keyword::In
+                | Keyword::Between
+                | Keyword::Like
+                | Keyword::Where
+                | Keyword::Select
+                | Keyword::As
+                | Keyword::By
+                | Keyword::Order
+                | Keyword::Asc
+                | Keyword::Desc
+                | Keyword::Limit
+        )
+    }
+}
+
+/// Whether `word` is a keyword that may appear in identifier positions.
+pub(in crate::sqlengine) fn is_identifier_keyword(word: &str) -> bool {
+    keyword_from_upper(word.to_ascii_uppercase().as_str()).is_some_and(Keyword::can_be_identifier)
 }
 
 fn keyword_from_upper(s: &str) -> Option<Keyword> {

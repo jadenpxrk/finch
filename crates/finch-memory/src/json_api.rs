@@ -1,12 +1,13 @@
 use crate::{
     add_correction, build_answer_ready_state_context, build_context, build_query_state_context,
     evaluate_retrieval_baseline, evaluate_span_hits_with_admission, lexical_terms, AnswerEmission,
-    AnswerSupportContract, ArtifactRecord, BiTemporalQuery, ChunkOptions, ClaimRecord,
-    ContextOptions, CorrectionInput, DirectoryEntityInput, EdgeInput, EntityInput, EntityTypeDef,
-    EpisodeInput, ManualClaimInput, MemoryId, MemoryScope, MemoryStore, Ontology, ProfileInput,
-    SlotAliasInput, SpanSearchHit, StateMutationBatch, StateReadSelection, StructuralRuleDef,
+    AnswerReadyStateRequest, AnswerSupportContract, ArtifactRecord, BiTemporalQuery, ChunkOptions,
+    ClaimRecord, ContextInput, ContextOptions, CorrectionInput, EdgeInput, EntityInput,
+    EpisodeInput, HybridSpanSearch, ManualClaimInput, MemoryScope, MemoryStore, ProfileInput,
+    SlotAliasInput, SpanSearchHit, StateMutationBatch, StateReadSelection,
 };
 use finch_types::{Status, ZResult};
+use serde::Deserialize;
 use std::collections::HashSet;
 
 impl MemoryStore {
@@ -61,117 +62,21 @@ impl MemoryStore {
         serde_json::to_string(&result).map_err(json_status)
     }
 
-    pub fn project_answer_ready_state_bitemporal_json(
-        &self,
-        projection_seed: &str,
-        scope_json: &str,
-        query_text: &str,
-        evidence_hits_json: &str,
-        claim_limit: usize,
-        entity_limit: usize,
-        temporal_json: &str,
-    ) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let evidence_hits =
-            serde_json::from_str::<Vec<SpanSearchHit>>(evidence_hits_json).map_err(json_status)?;
-        let temporal =
-            serde_json::from_str::<BiTemporalQuery>(temporal_json).map_err(json_status)?;
-        let projection = self.project_answer_ready_state_bitemporal(
-            projection_seed,
-            &scope,
-            query_text,
-            &evidence_hits,
-            claim_limit,
-            entity_limit,
-            temporal,
-        )?;
-        serde_json::to_string(&projection).map_err(json_status)
-    }
-
-    pub fn project_answer_ready_state_for_slots_json(
-        &self,
-        projection_seed: &str,
-        scope_json: &str,
-        query_text: &str,
-        evidence_hits_json: &str,
-        preferred_slot_ids_json: &str,
-        claim_limit: usize,
-        entity_limit: usize,
-        at_ms: Option<i64>,
-    ) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let evidence_hits =
-            serde_json::from_str::<Vec<SpanSearchHit>>(evidence_hits_json).map_err(json_status)?;
-        let preferred_slot_ids =
-            serde_json::from_str::<Vec<MemoryId>>(preferred_slot_ids_json).map_err(json_status)?;
-        let projection = self.project_answer_ready_state_for_slots(
-            projection_seed,
-            &scope,
-            query_text,
-            &evidence_hits,
-            &preferred_slot_ids,
-            claim_limit,
-            entity_limit,
-            at_ms,
-        )?;
-        serde_json::to_string(&projection).map_err(json_status)
-    }
-
-    pub fn project_answer_ready_state_for_selections_json(
-        &self,
-        projection_seed: &str,
-        scope_json: &str,
-        query_text: &str,
-        evidence_hits_json: &str,
-        selections_json: &str,
-        claim_limit: usize,
-        entity_limit: usize,
-        at_ms: Option<i64>,
-    ) -> ZResult<String> {
-        let temporal = BiTemporalQuery {
-            valid_at_ms: at_ms,
-            transaction_at_ms: None,
-        };
-        let temporal_json = serde_json::to_string(&temporal).map_err(json_status)?;
-        self.project_answer_ready_state_bitemporal_for_selections_json(
-            projection_seed,
-            scope_json,
-            query_text,
-            evidence_hits_json,
-            selections_json,
-            claim_limit,
-            entity_limit,
-            &temporal_json,
-        )
-    }
-
-    pub fn project_answer_ready_state_bitemporal_for_selections_json(
-        &self,
-        projection_seed: &str,
-        scope_json: &str,
-        query_text: &str,
-        evidence_hits_json: &str,
-        selections_json: &str,
-        claim_limit: usize,
-        entity_limit: usize,
-        temporal_json: &str,
-    ) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let evidence_hits =
-            serde_json::from_str::<Vec<SpanSearchHit>>(evidence_hits_json).map_err(json_status)?;
-        let selections = serde_json::from_str::<Vec<StateReadSelection>>(selections_json)
+    pub fn project_answer_ready_state_json(&self, request_json: &str) -> ZResult<String> {
+        let request = serde_json::from_str::<AnswerReadyStateJsonRequest>(request_json)
             .map_err(json_status)?;
-        let temporal =
-            serde_json::from_str::<BiTemporalQuery>(temporal_json).map_err(json_status)?;
-        let projection = self.project_answer_ready_state_bitemporal_for_selections(
-            projection_seed,
-            &scope,
-            query_text,
-            &evidence_hits,
-            &selections,
-            claim_limit,
-            entity_limit,
-            temporal,
+        let projection = self.project_answer_ready_state(
+            &request.scope,
+            &AnswerReadyStateRequest {
+                projection_seed: &request.projection_seed,
+                query_text: &request.query_text,
+                evidence_hits: &request.evidence_hits,
+                selections: &request.selections,
+                target_selections: request.target_selections.as_deref(),
+                claim_limit: request.claim_limit,
+                entity_limit: request.entity_limit,
+                temporal: request.temporal,
+            },
         )?;
         serde_json::to_string(&projection).map_err(json_status)
     }
@@ -245,95 +150,6 @@ impl MemoryStore {
         serde_json::to_string(&entity).map_err(json_status)
     }
 
-    pub fn seed_entities_json(&self, scope_json: &str, inputs_json: &str) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let inputs =
-            serde_json::from_str::<Vec<DirectoryEntityInput>>(inputs_json).map_err(json_status)?;
-        let report = self.seed_entities(&scope, inputs)?;
-        serde_json::to_string(&report).map_err(json_status)
-    }
-
-    pub fn resolve_entity_surface_json(
-        &self,
-        scope_json: &str,
-        surface: &str,
-        entity_type: Option<&str>,
-        evidence_json: &str,
-        at_ms: Option<i64>,
-    ) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let evidence = serde_json::from_str::<Vec<MemoryId>>(evidence_json).map_err(json_status)?;
-        let resolution =
-            self.resolve_entity_surface(&scope, surface, entity_type, &evidence, at_ms)?;
-        serde_json::to_string(&resolution).map_err(json_status)
-    }
-
-    pub fn scan_candidates_json(&self, scope_json: &str, limit: usize) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let candidates = self.scan_candidates(&scope, limit)?;
-        serde_json::to_string(&candidates).map_err(json_status)
-    }
-
-    pub fn confirm_entity_json(&self, scope_json: &str, id: &str) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let entity = self.confirm_entity(&scope, &id.to_string())?;
-        serde_json::to_string(&entity).map_err(json_status)
-    }
-
-    pub fn merge_entities_json(
-        &self,
-        scope_json: &str,
-        from: &str,
-        into: &str,
-        at_ms: i64,
-    ) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let report = self.merge_entities(&scope, &from.to_string(), &into.to_string(), at_ms)?;
-        serde_json::to_string(&report).map_err(json_status)
-    }
-
-    pub fn install_ontology_json(&self, scope_json: &str, ontology_json: &str) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let ontology = serde_json::from_str::<Ontology>(ontology_json).map_err(json_status)?;
-        self.install_ontology(&scope, &ontology)?;
-        serde_json::to_string(&ontology).map_err(json_status)
-    }
-
-    pub fn ontology_json(&self, scope_json: &str) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        serde_json::to_string(&self.ontology(&scope)?).map_err(json_status)
-    }
-
-    pub fn extend_ontology_json(
-        &self,
-        scope_json: &str,
-        entity_types_json: &str,
-        rules_json: &str,
-    ) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let entity_types =
-            serde_json::from_str::<Vec<EntityTypeDef>>(entity_types_json).map_err(json_status)?;
-        let rules =
-            serde_json::from_str::<Vec<StructuralRuleDef>>(rules_json).map_err(json_status)?;
-        let ontology = self.extend_ontology(&scope, entity_types, rules)?;
-        serde_json::to_string(&ontology).map_err(json_status)
-    }
-
-    pub fn resolve_predicate_json(
-        &self,
-        scope_json: &str,
-        entity_type: &str,
-        surface: &str,
-    ) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let resolved = self.resolve_predicate(&scope, entity_type, surface)?;
-        serde_json::to_string(&resolved).map_err(json_status)
-    }
-
-    pub fn core_ontology_json() -> ZResult<String> {
-        serde_json::to_string(&Ontology::core()).map_err(json_status)
-    }
-
     pub fn add_edge_json(&self, input_json: &str) -> ZResult<String> {
         let input = serde_json::from_str::<EdgeInput>(input_json).map_err(json_status)?;
         let edge = self.add_edge(input)?;
@@ -392,8 +208,18 @@ impl MemoryStore {
         at_ms: Option<i64>,
     ) -> ZResult<String> {
         let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let hits =
-            self.hybrid_search_spans(&scope, query_embedding, query_text, k, scan_limit, at_ms)?;
+        let hits = self
+            .hybrid_search_spans(
+                &scope,
+                HybridSpanSearch {
+                    query_embedding,
+                    query_text,
+                    k,
+                    scan_limit,
+                    at_ms,
+                },
+            )?
+            .fused_hits;
         serde_json::to_string(&hits).map_err(json_status)
     }
 
@@ -407,13 +233,15 @@ impl MemoryStore {
         at_ms: Option<i64>,
     ) -> ZResult<String> {
         let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let debug = self.hybrid_search_spans_debug(
+        let debug = self.hybrid_search_spans(
             &scope,
-            query_embedding,
-            query_text,
-            k,
-            scan_limit,
-            at_ms,
+            HybridSpanSearch {
+                query_embedding,
+                query_text,
+                k,
+                scan_limit,
+                at_ms,
+            },
         )?;
         serde_json::to_string(&debug).map_err(json_status)
     }
@@ -453,36 +281,19 @@ impl MemoryStore {
         serde_json::to_string(&metrics).map_err(json_status)
     }
 
-    pub fn evaluate_retrieval_baseline_json(
-        &self,
-        vector_hits_json: &str,
-        keyword_hits_json: &str,
-        hybrid_hits_json: &str,
-        relevant_span_ids_json: &str,
-        required_exact_tokens_json: &str,
-        stale_or_inadmissible_span_ids_json: &str,
-        k: usize,
-    ) -> ZResult<String> {
-        let vector =
-            serde_json::from_str::<Vec<SpanSearchHit>>(vector_hits_json).map_err(json_status)?;
-        let keyword =
-            serde_json::from_str::<Vec<SpanSearchHit>>(keyword_hits_json).map_err(json_status)?;
-        let hybrid =
-            serde_json::from_str::<Vec<SpanSearchHit>>(hybrid_hits_json).map_err(json_status)?;
-        let relevant =
-            serde_json::from_str::<Vec<String>>(relevant_span_ids_json).map_err(json_status)?;
-        let exact_tokens =
-            serde_json::from_str::<Vec<String>>(required_exact_tokens_json).map_err(json_status)?;
-        let stale = serde_json::from_str::<Vec<String>>(stale_or_inadmissible_span_ids_json)
+    pub fn evaluate_retrieval_baseline_json(&self, request_json: &str) -> ZResult<String> {
+        let request = serde_json::from_str::<RetrievalBaselineJsonRequest>(request_json)
             .map_err(json_status)?;
         let report = evaluate_retrieval_baseline(
-            &vector,
-            &keyword,
-            &hybrid,
-            &relevant,
-            &exact_tokens,
-            &stale,
-            k,
+            &crate::RetrievalBaselineHits {
+                vector: &request.vector_hits,
+                keyword: &request.keyword_hits,
+                hybrid: &request.hybrid_hits,
+            },
+            &request.relevant_span_ids,
+            &request.required_exact_tokens,
+            &request.stale_or_inadmissible_span_ids,
+            request.k,
         );
         serde_json::to_string(&report).map_err(json_status)
     }
@@ -575,206 +386,201 @@ impl MemoryStore {
         serde_json::to_string(&context).map_err(json_status)
     }
 
-    pub fn build_memory_context_json(
-        &self,
-        scope_json: &str,
-        hits_json: &str,
-        profile_limit: usize,
-        claim_limit: usize,
-        artifact_limit: usize,
-        at_ms: Option<i64>,
-        token_budget: usize,
-        include_provenance: bool,
-    ) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let hits = serde_json::from_str::<Vec<SpanSearchHit>>(hits_json).map_err(json_status)?;
-        let profiles = self.scan_profiles(&scope, profile_limit, at_ms)?;
-        let claims = self.scan_current_claims(&scope, claim_limit, at_ms)?;
-        let corrections = self.scan_context_corrections(&scope, &claims, &hits, at_ms)?;
-        let artifacts = self.scan_artifacts(&scope, artifact_limit, at_ms)?;
+    pub fn build_memory_context_json(&self, request_json: &str) -> ZResult<String> {
+        let _state_guard = self.lock_state_read()?;
+        let request =
+            serde_json::from_str::<MemoryContextJsonRequest>(request_json).map_err(json_status)?;
+        let scope = &request.scope;
+        let limits = &request.limits;
+        let profiles = self.scan_profiles(scope, limits.profile_limit, limits.at_ms)?;
+        let claims = self.scan_current_claims(scope, limits.claim_limit, limits.at_ms)?;
+        let corrections =
+            self.scan_context_corrections(scope, &claims, &request.hits, limits.at_ms)?;
+        let artifacts = self.scan_artifacts(scope, limits.artifact_limit, limits.at_ms)?;
         let context = build_query_state_context(
-            &profiles,
-            &claims,
-            &corrections,
-            &artifacts,
-            &hits,
-            ContextOptions {
-                token_budget,
-                include_provenance,
+            &ContextInput {
+                profiles: &profiles,
+                claims: &claims,
+                corrections: &corrections,
+                artifacts: &artifacts,
+                hits: &request.hits,
+                ..Default::default()
             },
+            limits.context_options(),
         );
         serde_json::to_string(&context).map_err(json_status)
     }
 
-    pub fn build_answer_ready_context_json(
+    /// Evidence hits and answer-target selections a searched context request retrieves.
+    fn searched_answer_evidence(
         &self,
-        scope_json: &str,
+        scope: &MemoryScope,
         query_text: &str,
-        hits_json: &str,
-        profile_limit: usize,
-        claim_limit: usize,
-        artifact_limit: usize,
+        search: AnswerContextSearchJson,
         at_ms: Option<i64>,
-        token_budget: usize,
-        include_provenance: bool,
-    ) -> ZResult<String> {
-        self.build_answer_ready_context_for_slots_json(
-            scope_json,
-            query_text,
-            hits_json,
-            "[]",
-            profile_limit,
-            claim_limit,
-            artifact_limit,
-            at_ms,
-            token_budget,
-            include_provenance,
-        )
-    }
-
-    pub fn build_answer_ready_context_for_slots_json(
-        &self,
-        scope_json: &str,
-        query_text: &str,
-        hits_json: &str,
-        preferred_slot_ids_json: &str,
-        profile_limit: usize,
-        claim_limit: usize,
-        artifact_limit: usize,
-        at_ms: Option<i64>,
-        token_budget: usize,
-        include_provenance: bool,
-    ) -> ZResult<String> {
-        let preferred_slot_ids =
-            serde_json::from_str::<Vec<MemoryId>>(preferred_slot_ids_json).map_err(json_status)?;
-        let selections = preferred_slot_ids
-            .into_iter()
-            .map(|slot_id| StateReadSelection {
-                slot_id,
-                view: Default::default(),
-                role: Default::default(),
-            })
-            .collect::<Vec<_>>();
-        let selections_json = serde_json::to_string(&selections).map_err(json_status)?;
-        self.build_answer_ready_context_for_selections_json(
-            scope_json,
-            query_text,
-            hits_json,
-            &selections_json,
-            profile_limit,
-            claim_limit,
-            artifact_limit,
-            at_ms,
-            token_budget,
-            include_provenance,
-        )
-    }
-
-    pub fn build_answer_ready_context_for_selections_json(
-        &self,
-        scope_json: &str,
-        query_text: &str,
-        hits_json: &str,
-        selections_json: &str,
-        profile_limit: usize,
-        claim_limit: usize,
-        artifact_limit: usize,
-        at_ms: Option<i64>,
-        token_budget: usize,
-        include_provenance: bool,
-    ) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let hits = serde_json::from_str::<Vec<SpanSearchHit>>(hits_json).map_err(json_status)?;
-        let selections = serde_json::from_str::<Vec<StateReadSelection>>(selections_json)
-            .map_err(json_status)?;
-        let state_projection = self.project_answer_ready_state_for_selections(
-            "json_api",
-            &scope,
-            query_text,
-            &hits,
-            &selections,
-            claim_limit,
-            claim_limit,
-            at_ms,
-        )?;
-        let context_hits =
-            self.hydrate_answer_ready_state_evidence(&scope, &state_projection, &hits)?;
-        let profiles = self.scan_profiles(&scope, profile_limit, at_ms)?;
-        let terms = unique_terms(lexical_terms(query_text));
-        let artifacts = filter_artifacts_by_query(
-            self.scan_artifacts(&scope, expanded_limit(artifact_limit), at_ms)?,
-            &terms,
-            artifact_limit,
-        );
-        let context = build_answer_ready_state_context(
-            &profiles,
-            &state_projection,
-            &artifacts,
-            &context_hits,
-            ContextOptions {
-                token_budget,
-                include_provenance,
-            },
-        );
-        serde_json::to_string(&context).map_err(json_status)
-    }
-
-    pub fn search_memory_context_json(
-        &self,
-        scope_json: &str,
-        query_embedding: Vec<f32>,
-        query_text: &str,
-        k: usize,
-        scan_limit: usize,
-        profile_limit: usize,
-        claim_limit: usize,
-        artifact_limit: usize,
-        at_ms: Option<i64>,
-        token_budget: usize,
-        include_provenance: bool,
-    ) -> ZResult<String> {
-        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
+    ) -> ZResult<(Vec<SpanSearchHit>, Vec<StateReadSelection>)> {
         let preferred_slot_ids = self.query_current_state_slot_ids(
-            &scope,
-            query_embedding.clone(),
+            scope,
+            search.query_embedding.clone(),
             query_text,
-            k,
+            search.k,
             at_ms,
         )?;
-        let hits =
-            self.hybrid_search_spans(&scope, query_embedding, query_text, k, scan_limit, at_ms)?;
-        let completed = self.complete_span_evidence(&scope, &hits, 1, 1, scan_limit, at_ms)?;
-        let state_projection = self.project_answer_ready_state_for_slots(
-            "json_api",
-            &scope,
+        let span_search = HybridSpanSearch {
+            query_embedding: search.query_embedding,
             query_text,
-            &completed,
-            &preferred_slot_ids,
-            claim_limit,
-            claim_limit,
+            k: search.k,
+            scan_limit: search.scan_limit,
             at_ms,
+        };
+        let hits = self.hybrid_search_spans(scope, span_search)?.fused_hits;
+        let hits = self.complete_span_evidence(scope, &hits, 1, 1, search.scan_limit, at_ms)?;
+        Ok((
+            hits,
+            StateReadSelection::answer_targets(&preferred_slot_ids),
+        ))
+    }
+
+    /// Answer-ready context for one request. With `search` set, the evidence and the answer
+    /// target slots are retrieved for the query; otherwise `hits` and `selections` are used as
+    /// given.
+    pub fn build_answer_ready_context_json(&self, request_json: &str) -> ZResult<String> {
+        let _state_guard = self.lock_state_read()?;
+        let request =
+            serde_json::from_str::<AnswerContextJsonRequest>(request_json).map_err(json_status)?;
+        let scope = &request.scope;
+        let limits = &request.limits;
+        let query_text = request.query_text.as_str();
+        let (hits, selections) = match request.search {
+            Some(search) => {
+                self.searched_answer_evidence(scope, query_text, search, limits.at_ms)?
+            }
+            None => (request.hits, request.selections),
+        };
+        let state_projection = self.project_answer_ready_state(
+            scope,
+            &AnswerReadyStateRequest {
+                projection_seed: "json_api",
+                query_text,
+                evidence_hits: &hits,
+                selections: &selections,
+                target_selections: None,
+                claim_limit: limits.claim_limit,
+                entity_limit: limits.claim_limit,
+                temporal: BiTemporalQuery {
+                    valid_at_ms: limits.at_ms,
+                    transaction_at_ms: None,
+                },
+            },
         )?;
         let context_hits =
-            self.hydrate_answer_ready_state_evidence(&scope, &state_projection, &completed)?;
-        let profiles = self.scan_profiles(&scope, profile_limit, at_ms)?;
+            self.hydrate_answer_ready_state_evidence(scope, &state_projection, &hits)?;
+        let profiles = self.scan_profiles(scope, limits.profile_limit, limits.at_ms)?;
         let terms = unique_terms(lexical_terms(query_text));
         let artifacts = filter_artifacts_by_query(
-            self.scan_artifacts(&scope, expanded_limit(artifact_limit), at_ms)?,
+            self.scan_artifacts(scope, expanded_limit(limits.artifact_limit), limits.at_ms)?,
             &terms,
-            artifact_limit,
+            limits.artifact_limit,
         );
         let context = build_answer_ready_state_context(
             &profiles,
             &state_projection,
             &artifacts,
             &context_hits,
-            ContextOptions {
-                token_budget,
-                include_provenance,
-            },
+            limits.context_options(),
         );
         serde_json::to_string(&context).map_err(json_status)
     }
+}
+
+/// Request of `project_answer_ready_state_json`: the JSON form of `AnswerReadyStateRequest`.
+#[derive(Debug, Deserialize)]
+pub struct AnswerReadyStateJsonRequest {
+    pub projection_seed: String,
+    pub scope: MemoryScope,
+    pub query_text: String,
+    #[serde(default)]
+    pub evidence_hits: Vec<SpanSearchHit>,
+    #[serde(default)]
+    pub selections: Vec<StateReadSelection>,
+    #[serde(default)]
+    pub target_selections: Option<Vec<StateReadSelection>>,
+    #[serde(default = "default_state_limit")]
+    pub claim_limit: usize,
+    #[serde(default = "default_state_limit")]
+    pub entity_limit: usize,
+    #[serde(default)]
+    pub temporal: BiTemporalQuery,
+}
+
+fn default_state_limit() -> usize {
+    256
+}
+
+/// Record limits, valid time, and packing budget shared by the context requests.
+#[derive(Debug, Deserialize)]
+pub struct ContextLimitsJson {
+    pub profile_limit: usize,
+    pub claim_limit: usize,
+    pub artifact_limit: usize,
+    #[serde(default)]
+    pub at_ms: Option<i64>,
+    pub token_budget: usize,
+    pub include_provenance: bool,
+}
+
+impl ContextLimitsJson {
+    fn context_options(&self) -> ContextOptions {
+        ContextOptions {
+            token_budget: self.token_budget,
+            include_provenance: self.include_provenance,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MemoryContextJsonRequest {
+    pub scope: MemoryScope,
+    #[serde(default)]
+    pub hits: Vec<SpanSearchHit>,
+    #[serde(flatten)]
+    pub limits: ContextLimitsJson,
+}
+
+/// Evidence retrieval for an answer context: hybrid span search plus answer-target slots.
+#[derive(Debug, Deserialize)]
+pub struct AnswerContextSearchJson {
+    pub query_embedding: Vec<f32>,
+    pub k: usize,
+    pub scan_limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnswerContextJsonRequest {
+    pub scope: MemoryScope,
+    pub query_text: String,
+    #[serde(default)]
+    pub hits: Vec<SpanSearchHit>,
+    #[serde(default)]
+    pub selections: Vec<StateReadSelection>,
+    #[serde(default)]
+    pub search: Option<AnswerContextSearchJson>,
+    #[serde(flatten)]
+    pub limits: ContextLimitsJson,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RetrievalBaselineJsonRequest {
+    pub vector_hits: Vec<SpanSearchHit>,
+    pub keyword_hits: Vec<SpanSearchHit>,
+    pub hybrid_hits: Vec<SpanSearchHit>,
+    #[serde(default)]
+    pub relevant_span_ids: Vec<String>,
+    #[serde(default)]
+    pub required_exact_tokens: Vec<String>,
+    #[serde(default)]
+    pub stale_or_inadmissible_span_ids: Vec<String>,
+    pub k: usize,
 }
 
 fn json_status(err: serde_json::Error) -> Status {
@@ -936,7 +742,6 @@ mod tests {
         let dir = temp_dir();
         let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
         let scope = MemoryScope::new("json_state_projection");
-        let scope_json = serde_json::to_string(&scope).unwrap();
         for (id, value, observed_at_ms, embedding) in [
             ("owner_previous", "Ana", 10, vec![1.0, 0.0, 0.0]),
             ("owner_current", "Bea", 20, vec![0.0, 1.0, 0.0]),
@@ -959,13 +764,14 @@ mod tests {
                 causal_parent_ids: Vec::new(),
                 metadata_json: None,
             };
-            store
+            let ingested = store
                 .ingest_episode_json(
                     &serde_json::to_string(&episode).unwrap(),
                     observed_at_ms,
                     None,
                 )
                 .unwrap();
+            let ingested = serde_json::from_str::<crate::IngestedEpisode>(&ingested).unwrap();
             let claim = ManualClaimInput {
                 id: Some(id.to_string()),
                 scope: scope.clone(),
@@ -977,7 +783,7 @@ mod tests {
                 object_value: Some(value.to_string()),
                 claim_kind: ClaimKind::Fact,
                 polarity: ClaimPolarity::Affirmative,
-                source_span_ids: Vec::new(),
+                source_span_ids: ingested.spans.iter().map(|span| span.id.clone()).collect(),
                 source_episode_ids: vec![episode_id],
                 asserted_by: "user".to_string(),
                 confidence: Some(1.0),
@@ -991,18 +797,19 @@ mod tests {
         }
 
         let context = store
-            .search_memory_context_json(
-                &scope_json,
-                vec![1.0, 0.0, 0.0],
-                "誰ですか？",
-                1,
-                20,
-                0,
-                10,
-                0,
-                Some(30),
-                256,
-                true,
+            .build_answer_ready_context_json(
+                &serde_json::json!({
+                    "scope": scope,
+                    "query_text": "誰ですか？",
+                    "search": {"query_embedding": [1.0, 0.0, 0.0], "k": 1, "scan_limit": 20},
+                    "profile_limit": 0,
+                    "claim_limit": 10,
+                    "artifact_limit": 0,
+                    "at_ms": 30,
+                    "token_budget": 256,
+                    "include_provenance": true,
+                })
+                .to_string(),
             )
             .unwrap();
 
@@ -1021,17 +828,19 @@ mod tests {
             "view": "timeline"
         }]);
         let timeline_context = store
-            .build_answer_ready_context_for_selections_json(
-                &scope_json,
-                "誰が担当していましたか？",
-                "[]",
-                &selections.to_string(),
-                0,
-                10,
-                0,
-                Some(30),
-                4_096,
-                true,
+            .build_answer_ready_context_json(
+                &serde_json::json!({
+                    "scope": scope,
+                    "query_text": "誰が担当していましたか？",
+                    "selections": selections,
+                    "profile_limit": 0,
+                    "claim_limit": 10,
+                    "artifact_limit": 0,
+                    "at_ms": 30,
+                    "token_budget": 4_096,
+                    "include_provenance": true,
+                })
+                .to_string(),
             )
             .unwrap();
         assert!(
@@ -1216,6 +1025,7 @@ mod tests {
             .keyword_search_spans_json(&scope_json, "JSON-42", 10, 100, Some(30))
             .unwrap();
         let hit_records = serde_json::from_str::<Vec<SpanSearchHit>>(&hits).unwrap();
+        let hit_values = serde_json::from_str::<serde_json::Value>(&hits).unwrap();
         let relevant_ids = vec![hit_records[0].span.id.clone()];
         let metrics = store
             .evaluate_span_hits_json(
@@ -1230,36 +1040,51 @@ mod tests {
         assert!(metrics.contains("\"exact_token_miss_rate\":0.0"));
         let report = store
             .evaluate_retrieval_baseline_json(
-                &hits,
-                &hits,
-                &hits,
-                &serde_json::to_string(&relevant_ids).unwrap(),
-                &serde_json::to_string(&vec!["JSON-42".to_string()]).unwrap(),
-                "[]",
-                10,
+                &serde_json::json!({
+                    "vector_hits": hit_values,
+                    "keyword_hits": hit_values,
+                    "hybrid_hits": hit_values,
+                    "relevant_span_ids": relevant_ids,
+                    "required_exact_tokens": ["JSON-42"],
+                    "k": 10,
+                })
+                .to_string(),
             )
             .unwrap();
         assert!(report.contains("\"hybrid_vs_vector\""));
         let packed = store
-            .build_memory_context_json(&scope_json, &hits, 10, 10, 10, Some(30), 256, true)
+            .build_memory_context_json(
+                &serde_json::json!({
+                    "scope": scope,
+                    "hits": hit_values,
+                    "profile_limit": 10,
+                    "claim_limit": 10,
+                    "artifact_limit": 10,
+                    "at_ms": 30,
+                    "token_budget": 256,
+                    "include_provenance": true,
+                })
+                .to_string(),
+            )
             .unwrap();
         assert!(packed.contains("Use exact identifiers"));
         assert!(packed.contains("exact ticket IDs"));
         assert!(packed.contains("bindings-runbook.md"));
         assert!(packed.contains("JSON-42"));
         let one_shot = store
-            .search_memory_context_json(
-                &scope_json,
-                vec![0.0, 0.0, 0.0],
-                "JSON-42",
-                10,
-                100,
-                10,
-                10,
-                10,
-                Some(30),
-                256,
-                true,
+            .build_answer_ready_context_json(
+                &serde_json::json!({
+                    "scope": scope,
+                    "query_text": "JSON-42",
+                    "search": {"query_embedding": [0.0, 0.0, 0.0], "k": 10, "scan_limit": 100},
+                    "profile_limit": 10,
+                    "claim_limit": 10,
+                    "artifact_limit": 10,
+                    "at_ms": 30,
+                    "token_budget": 256,
+                    "include_provenance": true,
+                })
+                .to_string(),
             )
             .unwrap();
         assert!(one_shot.contains("JSON-42"));
@@ -1285,15 +1110,18 @@ mod tests {
             .contains("JSON-42"));
         let answer_ready = store
             .build_answer_ready_context_json(
-                &scope_json,
-                "exact ticket IDs",
-                &hits,
-                10,
-                10,
-                10,
-                Some(30),
-                256,
-                true,
+                &serde_json::json!({
+                    "scope": scope,
+                    "query_text": "exact ticket IDs",
+                    "hits": hit_values,
+                    "profile_limit": 10,
+                    "claim_limit": 10,
+                    "artifact_limit": 10,
+                    "at_ms": 30,
+                    "token_budget": 256,
+                    "include_provenance": true,
+                })
+                .to_string(),
             )
             .unwrap();
         let answer_ready = serde_json::from_str::<serde_json::Value>(&answer_ready).unwrap();

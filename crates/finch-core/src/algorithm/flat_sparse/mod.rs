@@ -1,7 +1,6 @@
 //! FLAT (brute-force) sparse vector index
 
 use super::{doc_filter_allows, DocFilter, TopkHeap};
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use finch_types::{FlatIndexParams, QuantizeType, Status, ZResult};
 use half::f16;
 use std::io::Cursor;
@@ -17,6 +16,22 @@ pub struct SparseVector {
 pub enum SparseValues {
     F32(Vec<f32>),
     F16(Vec<f16>),
+}
+
+#[inline]
+fn value_at(values: &SparseValues, i: usize) -> f32 {
+    match values {
+        SparseValues::F32(v) => v[i],
+        SparseValues::F16(v) => v[i].to_f32(),
+    }
+}
+
+#[inline]
+fn f16_bits_at(values: &SparseValues, i: usize) -> u16 {
+    match values {
+        SparseValues::F16(v) => v[i].to_bits(),
+        SparseValues::F32(v) => f16::from_f32(v[i]).to_bits(),
+    }
 }
 
 impl SparseVector {
@@ -46,20 +61,13 @@ impl SparseVector {
 
     /// Sparse dot product with another sparse vector
     pub fn dot(&self, other: &SparseVector) -> f32 {
-        fn get(values: &SparseValues, i: usize) -> f32 {
-            match values {
-                SparseValues::F32(v) => v[i],
-                SparseValues::F16(v) => v[i].to_f32(),
-            }
-        }
-
         let mut result = 0.0f32;
         let mut i = 0;
         let mut j = 0;
         while i < self.indices.len() && j < other.indices.len() {
             match self.indices[i].cmp(&other.indices[j]) {
                 std::cmp::Ordering::Equal => {
-                    result += get(&self.values, i) * get(&other.values, j);
+                    result += value_at(&self.values, i) * value_at(&other.values, j);
                     i += 1;
                     j += 1;
                 }
@@ -72,16 +80,18 @@ impl SparseVector {
 
     #[inline]
     pub fn dot_encoded(&self, encoded: &[u8], quantize: QuantizeType) -> f32 {
-        #[inline]
-        fn get_query_value(q: &SparseVector, i: usize) -> f32 {
-            match &q.values {
-                SparseValues::F32(v) => v[i],
-                SparseValues::F16(v) => v[i].to_f32(),
-            }
-        }
+        self.dot_encoded_checked(encoded, quantize).unwrap_or(0.0)
+    }
 
+    /// `None` when `encoded` is malformed or either side is empty.
+    #[inline]
+    pub(crate) fn dot_encoded_checked(
+        &self,
+        encoded: &[u8],
+        quantize: QuantizeType,
+    ) -> Option<f32> {
         if encoded.len() < 4 {
-            return 0.0;
+            return None;
         }
         let n = u32::from_le_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]) as usize;
         let idx_bytes = n.saturating_mul(4);
@@ -91,12 +101,12 @@ impl SparseVector {
         };
         let total = 4usize.saturating_add(idx_bytes).saturating_add(val_bytes);
         if total != encoded.len() {
-            return 0.0;
+            return None;
         }
 
         let q_idx = self.indices.as_slice();
         if q_idx.is_empty() || n == 0 {
-            return 0.0;
+            return None;
         }
 
         let mut idx_pos = 4usize;
@@ -119,57 +129,45 @@ impl SparseVector {
                 break;
             }
 
-            match quantize {
+            let v = match quantize {
                 QuantizeType::Fp16 => {
                     let bits = u16::from_le_bytes([encoded[val_pos], encoded[val_pos + 1]]);
-                    let v = f16::from_bits(bits).to_f32();
-                    if q_idx[qi] == idx {
-                        dot += get_query_value(self, qi) * v;
-                        qi += 1;
-                    }
                     val_pos += 2;
+                    f16::from_bits(bits).to_f32()
                 }
                 _ => {
                     let vb = &encoded[val_pos..val_pos + 4];
-                    let v = f32::from_le_bytes([vb[0], vb[1], vb[2], vb[3]]);
-                    if q_idx[qi] == idx {
-                        dot += get_query_value(self, qi) * v;
-                        qi += 1;
-                    }
                     val_pos += 4;
+                    f32::from_le_bytes([vb[0], vb[1], vb[2], vb[3]])
                 }
+            };
+            if q_idx[qi] == idx {
+                dot += value_at(&self.values, qi) * v;
+                qi += 1;
             }
         }
 
-        dot
+        Some(dot)
     }
 
     /// Serialize to bytes: [count: u32][indices: u32*count][values: {f32|f16}*count]
     pub fn serialize_with_quantize(&self, quantize: QuantizeType) -> ZResult<Vec<u8>> {
         let n = self.indices.len();
         let mut buf = Vec::with_capacity(4 + n * 8);
-        buf.write_u32::<LittleEndian>(n as u32).unwrap();
+        buf.extend_from_slice(&(n as u32).to_le_bytes());
         for &idx in &self.indices {
-            buf.write_u32::<LittleEndian>(idx).unwrap();
+            buf.extend_from_slice(&idx.to_le_bytes());
         }
 
         match quantize {
             QuantizeType::Undefined => {
                 for i in 0..n {
-                    let v = match &self.values {
-                        SparseValues::F32(v) => v[i],
-                        SparseValues::F16(v) => v[i].to_f32(),
-                    };
-                    buf.write_f32::<LittleEndian>(v).unwrap();
+                    buf.extend_from_slice(&value_at(&self.values, i).to_le_bytes());
                 }
             }
             QuantizeType::Fp16 => {
                 for i in 0..n {
-                    let bits = match &self.values {
-                        SparseValues::F16(v) => v[i].to_bits(),
-                        SparseValues::F32(v) => f16::from_f32(v[i]).to_bits(),
-                    };
-                    buf.write_u16::<LittleEndian>(bits).unwrap();
+                    buf.extend_from_slice(&f16_bits_at(&self.values, i).to_le_bytes());
                 }
             }
             _ => {
@@ -186,25 +184,17 @@ impl SparseVector {
         quantize: QuantizeType,
     ) -> ZResult<(Self, usize)> {
         let mut cur = Cursor::new(data);
-        let n = cur
-            .read_u32::<LittleEndian>()
-            .map_err(|e| Status::io_error(e.to_string()))? as usize;
+        let n = read_u32(&mut cur)? as usize;
         let mut indices = Vec::with_capacity(n);
         for _ in 0..n {
-            indices.push(
-                cur.read_u32::<LittleEndian>()
-                    .map_err(|e| Status::io_error(e.to_string()))?,
-            );
+            indices.push(read_u32(&mut cur)?);
         }
 
         match quantize {
             QuantizeType::Undefined => {
                 let mut values = Vec::with_capacity(n);
                 for _ in 0..n {
-                    values.push(
-                        cur.read_f32::<LittleEndian>()
-                            .map_err(|e| Status::io_error(e.to_string()))?,
-                    );
+                    values.push(read_f32(&mut cur)?);
                 }
                 let consumed = 4 + n * 8;
                 Ok((SparseVector::new(indices, values), consumed))
@@ -212,10 +202,7 @@ impl SparseVector {
             QuantizeType::Fp16 => {
                 let mut values = Vec::with_capacity(n);
                 for _ in 0..n {
-                    let bits = cur
-                        .read_u16::<LittleEndian>()
-                        .map_err(|e| Status::io_error(e.to_string()))?;
-                    values.push(f16::from_bits(bits));
+                    values.push(f16::from_bits(read_u16(&mut cur)?));
                 }
                 let consumed = 4 + n * 6;
                 Ok((SparseVector::new_f16(indices, values), consumed))
@@ -236,12 +223,143 @@ impl SparseVector {
     }
 }
 
+use super::codec::{read_f32, read_u16, read_u32, read_u64, u64s_to_le};
 use super::flat::{segment_array_u64, SegmentArray, SegmentBytes, StorageReader, StorageWriter};
+use crate::quantizer::quantize_type_from_u32;
 
 const SEGMENT_KEYS: &str = "SPARSE_KEYS";
 const SEGMENT_VECTORS: &str = "SPARSE_VECTORS";
 const SEGMENT_OFFSETS: &str = "SPARSE_OFFSETS";
 const SEGMENT_META: &str = "SPARSE_META";
+
+/// Segment names and error label of one sparse index family.
+pub(super) struct SparseSegments {
+    pub(super) label: &'static str,
+    pub(super) keys: &'static str,
+    pub(super) vectors: &'static str,
+    pub(super) offsets: &'static str,
+}
+
+const FLAT_SEGMENTS: SparseSegments = SparseSegments {
+    label: "SPARSE",
+    keys: SEGMENT_KEYS,
+    vectors: SEGMENT_VECTORS,
+    offsets: SEGMENT_OFFSETS,
+};
+
+/// Writes keys, encoded vectors, and their `count + 1` byte offsets, in that order.
+pub(super) fn dump_sparse_rows(
+    storage: &mut dyn StorageWriter,
+    segments: &SparseSegments,
+    keys: &[u64],
+    vectors: &[SparseVector],
+    quantize: QuantizeType,
+) -> ZResult<()> {
+    storage.write_segment(segments.keys, &u64s_to_le(keys))?;
+
+    let mut vec_buf = Vec::new();
+    let mut offsets = Vec::with_capacity(vectors.len() + 1);
+    let mut end = 0u64;
+    offsets.push(end);
+    for v in vectors {
+        let bytes = v.serialize_with_quantize(quantize)?;
+        end += bytes.len() as u64;
+        offsets.push(end);
+        vec_buf.extend_from_slice(&bytes);
+    }
+    storage.write_segment(segments.vectors, &vec_buf)?;
+    storage.write_segment(segments.offsets, &u64s_to_le(&offsets))
+}
+
+/// Keys and offset-indexed encoded vectors of a loaded sparse index.
+pub(super) struct SparseRows {
+    pub(super) keys: SegmentArray<u64>,
+    vec_bytes: SegmentBytes,
+    offsets: SegmentArray<u64>, // count + 1
+}
+
+impl SparseRows {
+    pub(super) fn load(
+        storage: &dyn StorageReader,
+        segments: &SparseSegments,
+        count: usize,
+        quantize: QuantizeType,
+    ) -> ZResult<Self> {
+        let keys = segment_array_u64(storage.read_segment(segments.keys)?)?;
+        if keys.len() != count {
+            return Err(Status::io_error(format!(
+                "{} keys length mismatch",
+                segments.label
+            )));
+        }
+
+        let vec_bytes = storage.read_segment(segments.vectors)?;
+        let offsets = segment_array_u64(storage.read_segment(segments.offsets)?)?;
+        validate_vector_encoding(
+            segments.label,
+            vec_bytes.as_slice(),
+            offsets.as_slice(),
+            count,
+            quantize,
+        )?;
+        Ok(SparseRows {
+            keys,
+            vec_bytes,
+            offsets,
+        })
+    }
+
+    #[inline]
+    pub(super) fn vector(&self, i: usize) -> &[u8] {
+        let offs = self.offsets.as_slice();
+        let start = offs[i] as usize;
+        let end = offs[i + 1] as usize;
+        &self.vec_bytes.as_slice()[start..end]
+    }
+}
+
+fn validate_vector_encoding(
+    label: &str,
+    vec_bytes: &[u8],
+    offsets: &[u64],
+    count: usize,
+    quantize: QuantizeType,
+) -> ZResult<()> {
+    if offsets.len() != count + 1 {
+        return Err(Status::io_error(format!("{label} offsets length mismatch")));
+    }
+    let total = vec_bytes.len() as u64;
+    for i in 0..count {
+        let start = offsets[i];
+        let end = offsets[i + 1];
+        if start > end || end > total {
+            return Err(Status::io_error(format!(
+                "{label} vector offsets out of range"
+            )));
+        }
+        let len = (end - start) as usize;
+        if len < 4 {
+            return Err(Status::io_error(format!("{label} vector entry truncated")));
+        }
+        let base = start as usize;
+        let cnt = u32::from_le_bytes([
+            vec_bytes[base],
+            vec_bytes[base + 1],
+            vec_bytes[base + 2],
+            vec_bytes[base + 3],
+        ]) as usize;
+        let expected = match quantize {
+            QuantizeType::Fp16 => 4usize.saturating_add(cnt.saturating_mul(6)),
+            _ => 4usize.saturating_add(cnt.saturating_mul(8)),
+        };
+        if expected != len {
+            return Err(Status::io_error(format!(
+                "{label} vector entry length mismatch"
+            )));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 pub struct FlatSparseBuilder {
@@ -282,6 +400,23 @@ impl FlatSparseBuilder {
         Ok(())
     }
 
+    pub fn dump(&self, storage: &mut dyn StorageWriter) -> ZResult<()> {
+        dump_sparse_rows(
+            storage,
+            &FLAT_SEGMENTS,
+            &self.keys,
+            &self.vectors,
+            self.quantize,
+        )?;
+
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&(self.keys.len() as u64).to_le_bytes());
+        meta.extend_from_slice(&(self.quantize as u32).to_le_bytes());
+        storage.write_segment(SEGMENT_META, &meta)?;
+
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         self.keys.len()
     }
@@ -289,191 +424,42 @@ impl FlatSparseBuilder {
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
+}
 
-    pub fn dump(&self, storage: &mut dyn StorageWriter) -> ZResult<()> {
-        // Serialize keys
-        let mut keys_buf = Vec::with_capacity(self.keys.len() * 8);
-        for &k in &self.keys {
-            keys_buf.write_u64::<LittleEndian>(k).unwrap();
-        }
-        storage.write_segment(SEGMENT_KEYS, &keys_buf)?;
+struct SparseMeta {
+    count: usize,
+    quantize: QuantizeType,
+}
 
-        // Serialize vectors with offsets
-        let mut vec_buf = Vec::new();
-        let mut offsets = Vec::with_capacity(self.vectors.len() + 1);
-        offsets.push(0u64);
-        for v in &self.vectors {
-            let bytes = v.serialize_with_quantize(self.quantize)?;
-            offsets.push(offsets.last().unwrap() + bytes.len() as u64);
-            vec_buf.extend_from_slice(&bytes);
-        }
-        storage.write_segment(SEGMENT_VECTORS, &vec_buf)?;
-
-        let mut off_buf = Vec::with_capacity(offsets.len() * 8);
-        for &o in &offsets {
-            off_buf.write_u64::<LittleEndian>(o).unwrap();
-        }
-        storage.write_segment(SEGMENT_OFFSETS, &off_buf)?;
-
-        // Write count
-        let mut meta = Vec::new();
-        meta.write_u64::<LittleEndian>(self.keys.len() as u64)
-            .unwrap();
-        meta.write_u32::<LittleEndian>(self.quantize as u32)
-            .unwrap();
-        storage.write_segment(SEGMENT_META, &meta)?;
-
-        Ok(())
+impl SparseMeta {
+    fn read(storage: &dyn StorageReader) -> ZResult<Self> {
+        let meta = storage.read_segment(SEGMENT_META)?;
+        let mut cur = Cursor::new(meta.as_slice());
+        let count = read_u64(&mut cur)? as usize;
+        let quantize = quantize_type_from_u32(read_u32(&mut cur)?);
+        Ok(SparseMeta { count, quantize })
     }
 }
 
 pub struct FlatSparseSearcher {
-    keys: SegmentArray<u64>,
-    vec_bytes: SegmentBytes,
-    offsets: SegmentArray<u64>, // count + 1
+    rows: SparseRows,
     quantize: QuantizeType,
 }
 
 impl FlatSparseSearcher {
-    fn validate_vector_encoding(
-        count: usize,
-        vec_bytes: &[u8],
-        offsets: &[u64],
-        quantize: QuantizeType,
-    ) -> ZResult<()> {
-        if offsets.len() != count + 1 {
-            return Err(Status::io_error("SPARSE offsets length mismatch"));
-        }
-        let total = vec_bytes.len() as u64;
-        for i in 0..count {
-            let start = offsets[i];
-            let end = offsets[i + 1];
-            if start > end || end > total {
-                return Err(Status::io_error("SPARSE vector offsets out of range"));
-            }
-            let len = (end - start) as usize;
-            if len < 4 {
-                return Err(Status::io_error("SPARSE vector entry truncated"));
-            }
-            let base = start as usize;
-            let cnt = u32::from_le_bytes([
-                vec_bytes[base],
-                vec_bytes[base + 1],
-                vec_bytes[base + 2],
-                vec_bytes[base + 3],
-            ]) as usize;
-            let expected = match quantize {
-                QuantizeType::Fp16 => 4usize.saturating_add(cnt.saturating_mul(6)),
-                _ => 4usize.saturating_add(cnt.saturating_mul(8)),
-            };
-            if expected != len {
-                return Err(Status::io_error("SPARSE vector entry length mismatch"));
-            }
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn vector_slice(&self, i: usize) -> &[u8] {
-        let offs = self.offsets.as_slice();
-        let start = offs[i] as usize;
-        let end = offs[i + 1] as usize;
-        &self.vec_bytes.as_slice()[start..end]
-    }
-
     pub fn load_with_params(
         storage: &dyn StorageReader,
         params: &FlatIndexParams,
     ) -> ZResult<Self> {
-        let meta = storage.read_segment(SEGMENT_META)?;
-        let (count, quantize) = {
-            let mut cur = Cursor::new(meta.as_slice());
-            let count = cur
-                .read_u64::<LittleEndian>()
-                .map_err(|e| Status::io_error(e.to_string()))? as usize;
-            let quantize = if (cur.position() as usize) + 4 <= meta.as_slice().len() {
-                let raw = cur
-                    .read_u32::<LittleEndian>()
-                    .map_err(|e| Status::io_error(e.to_string()))?;
-                match raw {
-                    1 => QuantizeType::Fp16,
-                    2 => QuantizeType::Int8,
-                    3 => QuantizeType::Int4,
-                    _ => QuantizeType::Undefined,
-                }
-            } else {
-                QuantizeType::Undefined
-            };
-            (count, quantize)
-        };
-
-        if quantize != params.quantize {
+        let meta = SparseMeta::read(storage)?;
+        if meta.quantize != params.quantize {
             return Err(Status::invalid_argument(
                 "sparse quantize mismatch between index and params",
             ));
         }
-
-        let keys_data = storage.read_segment(SEGMENT_KEYS)?;
-        let keys = segment_array_u64(keys_data)?;
-        if keys.len() != count {
-            return Err(Status::io_error("SPARSE keys length mismatch"));
-        }
-
-        let vec_data = storage.read_segment(SEGMENT_VECTORS)?;
-        let off_data = storage.read_segment(SEGMENT_OFFSETS)?;
-        let offsets = segment_array_u64(off_data)?;
-        let vec_bytes = vec_data.as_slice();
-        Self::validate_vector_encoding(count, vec_bytes, offsets.as_slice(), quantize)?;
-
         Ok(FlatSparseSearcher {
-            keys,
-            vec_bytes: vec_data,
-            offsets,
-            quantize,
-        })
-    }
-
-    pub fn load(storage: &dyn StorageReader) -> ZResult<Self> {
-        // Backward-compatible load: trusts whatever encoding the index stored.
-        let meta = storage.read_segment(SEGMENT_META)?;
-        let (count, quantize) = {
-            let mut cur = Cursor::new(meta.as_slice());
-            let count = cur
-                .read_u64::<LittleEndian>()
-                .map_err(|e| Status::io_error(e.to_string()))? as usize;
-            let quantize = if (cur.position() as usize) + 4 <= meta.as_slice().len() {
-                let raw = cur
-                    .read_u32::<LittleEndian>()
-                    .map_err(|e| Status::io_error(e.to_string()))?;
-                match raw {
-                    1 => QuantizeType::Fp16,
-                    2 => QuantizeType::Int8,
-                    3 => QuantizeType::Int4,
-                    _ => QuantizeType::Undefined,
-                }
-            } else {
-                QuantizeType::Undefined
-            };
-            (count, quantize)
-        };
-
-        let keys_data = storage.read_segment(SEGMENT_KEYS)?;
-        let keys = segment_array_u64(keys_data)?;
-        if keys.len() != count {
-            return Err(Status::io_error("SPARSE keys length mismatch"));
-        }
-
-        let vec_data = storage.read_segment(SEGMENT_VECTORS)?;
-        let off_data = storage.read_segment(SEGMENT_OFFSETS)?;
-        let offsets = segment_array_u64(off_data)?;
-        let vec_bytes = vec_data.as_slice();
-        Self::validate_vector_encoding(count, vec_bytes, offsets.as_slice(), quantize)?;
-
-        Ok(FlatSparseSearcher {
-            keys,
-            vec_bytes: vec_data,
-            offsets,
-            quantize,
+            rows: SparseRows::load(storage, &FLAT_SEGMENTS, meta.count, meta.quantize)?,
+            quantize: meta.quantize,
         })
     }
 
@@ -483,14 +469,18 @@ impl FlatSparseSearcher {
         topk: usize,
         filter: Option<&dyn DocFilter>,
     ) -> ZResult<Vec<(u64, f32)>> {
+        // An empty query matches nothing; scoring it would rank every row at distance 0.
+        if query.indices.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut heap = TopkHeap::new(topk);
-        let keys = self.keys.as_slice();
+        let keys = self.rows.keys.as_slice();
         for (i, &key) in keys.iter().enumerate() {
             let allowed = doc_filter_allows(filter, key)?;
             if !allowed {
                 continue;
             }
-            let score = query.dot_encoded(self.vector_slice(i), self.quantize);
+            let score = query.dot_encoded(self.rows.vector(i), self.quantize);
             // internal ranking uses a "distance-like" score where smaller is better.
             // For sparse IP, we use neg inner-product (smaller => larger similarity).
             heap.push(-score, key);
@@ -512,6 +502,14 @@ mod tests {
         assert!((a.dot(&b) - 5.0).abs() < 1e-6);
     }
 
+    fn default_params() -> FlatIndexParams {
+        FlatIndexParams {
+            metric: finch_types::MetricType::InnerProduct,
+            quantize: QuantizeType::Undefined,
+            column_major: false,
+        }
+    }
+
     #[test]
     fn test_flat_sparse_build_search() {
         let mut builder = FlatSparseBuilder::new();
@@ -525,10 +523,27 @@ mod tests {
         let mut storage = MemoryStorage::new();
         builder.dump(&mut storage).unwrap();
 
-        let searcher = FlatSparseSearcher::load(&storage).unwrap();
+        let searcher = FlatSparseSearcher::load_with_params(&storage, &default_params()).unwrap();
         let query = SparseVector::new(vec![0, 2], vec![1.0, 1.0]);
         let results = searcher.search(&query, 2, None).unwrap();
         assert_eq!(results[0].0, 1);
+    }
+
+    #[test]
+    fn empty_query_returns_no_hits() {
+        let mut builder = FlatSparseBuilder::new();
+        builder
+            .add(1, SparseVector::new(vec![0, 2], vec![1.0, 1.0]))
+            .unwrap();
+        builder.add(2, SparseVector::new(vec![], vec![])).unwrap();
+        let mut storage = MemoryStorage::new();
+        builder.dump(&mut storage).unwrap();
+
+        let searcher = FlatSparseSearcher::load_with_params(&storage, &default_params()).unwrap();
+        let results = searcher
+            .search(&SparseVector::new(vec![], vec![]), 2, None)
+            .unwrap();
+        assert!(results.is_empty(), "{results:?}");
     }
 
     #[test]

@@ -1,3 +1,6 @@
+//! Collection schemas, documents, query and index parameters, the process-wide config, and
+//! the `Status` error type. Every other Finch crate depends on it.
+
 pub mod agent;
 pub mod config;
 pub mod doc;
@@ -18,7 +21,8 @@ pub use config::GlobalConfigData;
 pub use config::LogLevel;
 pub use doc::{Doc, Value};
 pub use index_params::{
-    FlatIndexParams, HnswIndexParams, IndexParams, InvertIndexParams, IvfIndexParams,
+    FlatIndexParams, HnswBuildTuning, HnswIndexParams, IndexParams, InvertIndexParams,
+    IvfIndexParams,
 };
 pub use query::{
     AddColumnOptions, AlterColumnOptions, CollectionOptions, CollectionStats, CreateIndexOptions,

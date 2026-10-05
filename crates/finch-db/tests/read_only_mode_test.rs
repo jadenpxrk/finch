@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── Read-only mode ────────────────────────────────────────────────────────────
-
 #[test]
 fn test_read_only_rejects_mutations() {
     let path = temp_dir("readonly");
@@ -32,7 +30,6 @@ fn test_read_only_rejects_mutations() {
     assert!(col.delete(vec!["d1".to_string()]).is_err());
     assert!(col.flush().is_err());
 
-    // Reads should work fine
     let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 1);
     let results = col.query(q).unwrap();
     assert_eq!(results[0].pk, "d1");

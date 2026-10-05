@@ -6,66 +6,41 @@ impl MemoryStore {
         input: SlotAliasInput,
         recorded_at_ms: i64,
     ) -> ZResult<SlotAliasRecord> {
-        let _mutation_guard = self.lock_state_mutation()?;
-        let record = self.build_slot_alias_record(input, recorded_at_ms, &HashSet::new())?;
-        upsert_many(
-            &self.slot_aliases,
-            vec![slot_alias_doc(&record).map_err(json_error)?],
-        )?;
-        self.rebind_rules_for_scope(&record.scope, record.valid_from_ms)?;
-        self.refresh_state_projection(&record.scope, record.valid_from_ms)?;
-        Ok(record)
+        let scope = input.scope.clone();
+        self.with_state_mutation(&scope, || {
+            let record = self.build_slot_alias_record(input, recorded_at_ms, &BTreeSet::new())?;
+            let alias_docs = vec![slot_alias_doc(&record).map_err(json_error)?];
+            self.capture_state_mutation_docs(
+                SLOT_ALIASES_COLLECTION,
+                &self.slot_aliases,
+                &alias_docs,
+            )?;
+            upsert_many(&self.slot_aliases, alias_docs)?;
+            self.rebind_rules_for_scope(&record.scope, record.valid_from_ms)?;
+            self.rebuild_state_projection(&record.scope, record.valid_from_ms)?;
+            Ok(record)
+        })
     }
 
     pub(crate) fn build_slot_alias_record(
         &self,
         input: SlotAliasInput,
         recorded_at_ms: i64,
-        additional_target_slot_ids: &HashSet<MemoryId>,
+        additional_target_slot_ids: &BTreeSet<MemoryId>,
     ) -> ZResult<SlotAliasRecord> {
         if input.source_claim_ids.is_empty() {
             return Err(Status::invalid_argument(
                 "slot aliases require source claim evidence",
             ));
         }
-        let source_claims = self.claims_by_ids(&input.scope, &input.source_claim_ids)?;
-        if source_claims.len() != input.source_claim_ids.iter().collect::<HashSet<_>>().len() {
+        let mut source_claims = self.claims_by_ids(&input.scope, &input.source_claim_ids)?;
+        source_claims.retain(|claim| claim.scope == input.scope);
+        if source_claims.len() != input.source_claim_ids.iter().collect::<BTreeSet<_>>().len() {
             return Err(Status::invalid_argument(
                 "slot alias source claims must exist in the alias scope",
             ));
         }
-        let target_from_claim = match input.target_claim_id.as_ref() {
-            Some(claim_id) => self
-                .claims_by_ids(&input.scope, std::slice::from_ref(claim_id))?
-                .into_iter()
-                .next()
-                .and_then(|claim| claim.slot_id),
-            None => None,
-        };
-        let canonical_slot_id = match (input.canonical_slot_id, target_from_claim) {
-            (Some(explicit), Some(from_claim)) if explicit != from_claim => {
-                return Err(Status::invalid_argument(
-                    "slot alias target claim and canonical slot disagree",
-                ));
-            }
-            (Some(explicit), _) => explicit,
-            (None, Some(from_claim)) => from_claim,
-            (None, None) => {
-                return Err(Status::invalid_argument(
-                    "slot alias requires a target claim or canonical slot",
-                ));
-            }
-        };
-        if !additional_target_slot_ids.contains(&canonical_slot_id)
-            && !self
-                .scan_slots(&input.scope, usize::MAX, None)?
-                .iter()
-                .any(|slot| slot.slot_key == canonical_slot_id)
-        {
-            return Err(Status::invalid_argument(
-                "slot alias target must be an existing canonical slot",
-            ));
-        }
+        let canonical_slot_id = self.slot_alias_target(&input, additional_target_slot_ids)?;
         let registry = self.canonical_registry_for_names_at(
             &input.scope,
             std::iter::once(input.alias_subject.as_str()),
@@ -82,17 +57,25 @@ impl MemoryStore {
         let subject_identity = alias_subject_entity_id
             .as_deref()
             .unwrap_or(&alias_subject_key);
+        // Generated ids hash the scope; an explicit id stored under another scope would be overwritten.
+        if let Some(id) = &input.id {
+            if let Some(doc) = self.slot_aliases.fetch(vec![id.clone()])?.get(id) {
+                if slot_alias_from_doc(doc)?.scope != input.scope {
+                    return Err(Status::already_exists(format!(
+                        "slot alias id {id} already belongs to another scope"
+                    )));
+                }
+            }
+        }
         let id = input.id.unwrap_or_else(|| {
-            format!(
-                "slot_alias_{}",
-                stable_hash_hex(&[
-                    &scope_filter(&input.scope),
-                    subject_identity,
-                    &alias_predicate_key,
-                    &canonical_slot_id,
-                    &input.source_claim_ids.join("\0"),
-                ])
-            )
+            let hash = stable_hash_hex(&[
+                &scope_filter(&input.scope),
+                subject_identity,
+                &alias_predicate_key,
+                &canonical_slot_id,
+                &input.source_claim_ids.join("\0"),
+            ]);
+            format!("slot_alias_{hash}")
         });
         Ok(SlotAliasRecord {
             id,
@@ -112,23 +95,61 @@ impl MemoryStore {
         })
     }
 
+    /// The canonical slot an alias points at: the one named explicitly or through its target
+    /// claim (they must agree), which must exist or be one of `additional_target_slot_ids`.
+    fn slot_alias_target(
+        &self,
+        input: &SlotAliasInput,
+        additional_target_slot_ids: &BTreeSet<MemoryId>,
+    ) -> ZResult<MemoryId> {
+        let target_from_claim = match input.target_claim_id.as_ref() {
+            Some(claim_id) => self
+                .claims_by_ids(&input.scope, std::slice::from_ref(claim_id))?
+                .into_iter()
+                .find(|claim| claim.scope == input.scope)
+                .and_then(|claim| claim.slot_id),
+            None => None,
+        };
+        let canonical_slot_id = match (input.canonical_slot_id.clone(), target_from_claim) {
+            (Some(explicit), Some(from_claim)) if explicit != from_claim => {
+                return Err(Status::invalid_argument(
+                    "slot alias target claim and canonical slot disagree",
+                ));
+            }
+            (Some(explicit), _) => explicit,
+            (None, Some(from_claim)) => from_claim,
+            (None, None) => {
+                return Err(Status::invalid_argument(
+                    "slot alias requires a target claim or canonical slot",
+                ));
+            }
+        };
+        let slot_exists = additional_target_slot_ids.contains(&canonical_slot_id)
+            || self
+                .scan_slots(&input.scope, usize::MAX, None)?
+                .iter()
+                .any(|slot| slot.scope == input.scope && slot.slot_key == canonical_slot_id);
+        if !slot_exists {
+            return Err(Status::invalid_argument(
+                "slot alias target must be an existing canonical slot",
+            ));
+        }
+        Ok(canonical_slot_id)
+    }
+
     pub fn scan_slot_aliases(
         &self,
         scope: &MemoryScope,
         limit: usize,
         at_ms: Option<i64>,
     ) -> ZResult<Vec<SlotAliasRecord>> {
+        let _state_guard = self.lock_state_read()?;
         if limit == 0 {
             return Ok(Vec::new());
         }
         let query = VectorQuery::new("", Vec::new(), limit)
             .with_filter(scope_filter(scope))
-            .with_output_fields(
-                SLOT_ALIAS_OUTPUT_FIELDS
-                    .iter()
-                    .map(|field| (*field).to_string())
-                    .collect(),
-            );
+            .with_output_fields(output_fields(SLOT_ALIAS_OUTPUT_FIELDS));
         let mut aliases = self
             .slot_aliases
             .scan_filter_only(query)?
@@ -138,27 +159,21 @@ impl MemoryStore {
         aliases.retain(|alias| {
             matches!(alias.status, MemoryStatus::Active)
                 && alias.superseded_at_ms.is_none()
-                && at_ms.map_or(true, |at| {
-                    alias.valid_from_ms.map_or(true, |from| from <= at)
-                        && alias.valid_to_ms.map_or(true, |to| at < to)
-                })
+                && interval_holds_at(alias.valid_from_ms, alias.valid_to_ms, at_ms)
         });
         aliases.sort_by(|a, b| a.id.cmp(&b.id));
+        aliases.truncate(limit);
         Ok(aliases)
     }
 
     pub fn scan_entities(&self, scope: &MemoryScope, limit: usize) -> ZResult<Vec<EntityRecord>> {
+        let _state_guard = self.lock_state_read()?;
         if limit == 0 {
             return Ok(Vec::new());
         }
         let query = VectorQuery::new("", Vec::new(), limit)
             .with_filter(scope_filter(scope))
-            .with_output_fields(
-                ENTITY_OUTPUT_FIELDS
-                    .iter()
-                    .map(|field| (*field).to_string())
-                    .collect(),
-            );
+            .with_output_fields(output_fields(ENTITY_OUTPUT_FIELDS));
         let mut entities = self
             .entities
             .scan_filter_only(query)?
@@ -169,6 +184,7 @@ impl MemoryStore {
             matches!(entity.status, MemoryStatus::Active) && entity.scope.matches_filter(scope)
         });
         entities.sort_by(|a, b| a.id.cmp(&b.id));
+        entities.truncate(limit);
         Ok(entities)
     }
 
@@ -216,7 +232,7 @@ impl MemoryStore {
         Ok(aliases)
     }
 
-    pub fn entity_aliases_for_keys(
+    pub(crate) fn entity_aliases_for_keys(
         &self,
         scope: &MemoryScope,
         alias_keys: &[String],
@@ -231,7 +247,7 @@ impl MemoryStore {
         if alias_keys.is_empty() {
             return Ok(Vec::new());
         }
-        let mut by_id = HashMap::new();
+        let mut by_id = BTreeMap::new();
         for chunk in alias_keys.chunks(MAX_CONTAINS_FILTER_VALUES) {
             let query = VectorQuery::new("", Vec::new(), MAX_VECTOR_QUERY_TOPK)
                 .with_filter(format!(
@@ -239,12 +255,7 @@ impl MemoryStore {
                     scope_filter(scope),
                     sql_or_eq_list("alias_key", chunk.iter().map(String::as_str)),
                 ))
-                .with_output_fields(
-                    ENTITY_ALIAS_OUTPUT_FIELDS
-                        .iter()
-                        .map(|field| (*field).to_string())
-                        .collect(),
-                );
+                .with_output_fields(output_fields(ENTITY_ALIAS_OUTPUT_FIELDS));
             for record in self
                 .entity_aliases
                 .query(query)?
@@ -266,42 +277,42 @@ impl MemoryStore {
         scope: &MemoryScope,
         entity_ids: &[String],
     ) -> ZResult<Vec<EntityRecord>> {
-        let mut entity_ids = entity_ids.to_vec();
-        entity_ids.sort();
-        entity_ids.dedup();
-        if entity_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut by_id = HashMap::new();
-        for chunk in entity_ids.chunks(MAX_CONTAINS_FILTER_VALUES) {
-            let query = VectorQuery::new("", Vec::new(), MAX_VECTOR_QUERY_TOPK)
-                .with_filter(format!(
-                    "{} AND status = 'active' AND ({})",
-                    scope_filter(scope),
-                    sql_or_eq_list("id", chunk.iter().map(String::as_str)),
-                ))
-                .with_output_fields(
-                    ENTITY_OUTPUT_FIELDS
-                        .iter()
-                        .map(|field| (*field).to_string())
-                        .collect(),
-                );
-            for entity in self
-                .entities
-                .query(query)?
-                .into_iter()
-                .map(|doc| entity_from_doc(&doc))
-                .collect::<ZResult<Vec<_>>>()?
-            {
-                by_id.insert(entity.id.clone(), entity);
-            }
-        }
-        let mut entities = by_id.into_values().collect::<Vec<_>>();
+        let mut entities = self
+            .entities
+            .fetch(entity_ids.to_vec())?
+            .values()
+            .map(|doc| entity_from_doc(doc))
+            .collect::<ZResult<Vec<_>>>()?;
+        entities.retain(|entity| {
+            entity.status == MemoryStatus::Active && entity.scope.matches_filter(scope)
+        });
         entities.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(entities)
     }
 
-    pub fn expand_edges_one_hop(
+    /// Fails when an entity id is already stored under another scope, which an upsert would overwrite.
+    pub(crate) fn ensure_entity_ids_owned_by_scope(
+        &self,
+        entities: &[EntityRecord],
+    ) -> ZResult<()> {
+        let stored = self
+            .entities
+            .fetch(entities.iter().map(|entity| entity.id.clone()).collect())?;
+        for entity in entities {
+            let Some(doc) = stored.get(&entity.id) else {
+                continue;
+            };
+            if entity_from_doc(doc)?.scope != entity.scope {
+                return Err(Status::already_exists(format!(
+                    "entity id {} already belongs to another scope",
+                    entity.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn expand_edges_one_hop(
         &self,
         scope: &MemoryScope,
         seed_entity_ids: &[String],
@@ -311,37 +322,27 @@ impl MemoryStore {
         if limit == 0 || seed_entity_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let id_list = seed_entity_ids
-            .iter()
-            .map(|id| format!("'{}'", id.replace('\'', "''")))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let id_list = sql_string_list(seed_entity_ids.iter().map(String::as_str));
         let filter = format!(
-            "{} AND (src_entity_id IN ({id_list}) OR dst_entity_id IN ({id_list}))",
-            scope_filter(scope)
+            "{} AND status = 'active' AND (src_entity_id IN ({id_list}) OR dst_entity_id IN ({id_list})){}",
+            scope_filter(scope),
+            interval_filter_clause(at_ms)
         );
         let query = VectorQuery::new("", Vec::new(), limit)
             .with_filter(filter)
-            .with_output_fields(
-                EDGE_OUTPUT_FIELDS
-                    .iter()
-                    .map(|field| (*field).to_string())
-                    .collect(),
-            );
+            .with_output_fields(output_fields(EDGE_OUTPUT_FIELDS));
         let mut edges = self
             .edges
-            .query(query)?
+            .scan_filter_only(query)?
             .into_iter()
             .map(|doc| edge_from_doc(&doc))
             .collect::<ZResult<Vec<_>>>()?;
         edges.retain(|edge| {
             matches!(edge.status, MemoryStatus::Active)
                 && edge.scope.matches_filter(scope)
-                && at_ms.map_or(true, |at| {
-                    edge.valid_from_ms.map_or(true, |from| from <= at)
-                        && edge.valid_to_ms.map_or(true, |to| at < to)
-                })
+                && interval_holds_at(edge.valid_from_ms, edge.valid_to_ms, at_ms)
         });
+        edges.truncate(limit);
         Ok(edges)
     }
 
@@ -353,34 +354,30 @@ impl MemoryStore {
         limit: usize,
         at_ms: Option<i64>,
     ) -> ZResult<Vec<GraphExpansionHit>> {
+        let _state_guard = self.lock_state_read()?;
         if max_depth == 0 || limit == 0 || seed_entity_ids.is_empty() {
             return Ok(Vec::new());
         }
 
-        let mut frontier = seed_entity_ids.iter().cloned().collect::<Vec<_>>();
-        let mut seen_entities = frontier.iter().cloned().collect::<HashSet<_>>();
-        let mut seen_edges = HashSet::<String>::new();
+        let mut frontier = seed_entity_ids.to_vec();
+        let mut seen_entities = frontier.iter().cloned().collect::<BTreeSet<_>>();
+        let mut seen_edges = BTreeSet::<String>::new();
         let mut hits = Vec::new();
 
+        // Scores are known only after scanning, so every reachable edge is ranked before the limit.
         for depth in 1..=max_depth {
-            let edges = self.expand_edges_one_hop(scope, &frontier, limit, at_ms)?;
+            let edges = self.expand_edges_one_hop(scope, &frontier, usize::MAX, at_ms)?;
             frontier.clear();
             for edge in edges {
                 if !seen_edges.insert(edge.id.clone()) {
                     continue;
                 }
-                for entity_id in [&edge.src_entity_id, &edge.dst_entity_id] {
-                    if seen_entities.insert(entity_id.clone()) {
-                        frontier.push(entity_id.clone());
-                    }
-                }
+                let endpoints = [&edge.src_entity_id, &edge.dst_entity_id];
+                frontier.extend(unseen_entity_ids(endpoints, &mut seen_entities));
                 let score = edge.confidence.unwrap_or(1.0).max(0.0) / depth as f32;
                 hits.push(GraphExpansionHit { edge, depth, score });
-                if hits.len() >= limit {
-                    break;
-                }
             }
-            if frontier.is_empty() || hits.len() >= limit {
+            if frontier.is_empty() {
                 break;
             }
         }
@@ -395,4 +392,13 @@ impl MemoryStore {
         hits.truncate(limit);
         Ok(hits)
     }
+}
+
+/// The endpoint ids not seen before, recording them as seen.
+fn unseen_entity_ids(endpoints: [&String; 2], seen: &mut BTreeSet<String>) -> Vec<String> {
+    endpoints
+        .into_iter()
+        .filter(|entity_id| seen.insert((*entity_id).clone()))
+        .cloned()
+        .collect()
 }

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, ClassVar, Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from ...typing import IndexType, MetricType, QuantizeType
 
@@ -125,10 +125,3 @@ def HnswQueryParam(
 
 
 def IVFQueryParam(nprobe: int = ...) -> QueryParam: ...
-
-
-# reference API surface: SegmentOption is currently equivalent to CollectionOption.
-SegmentOption: ClassVar[type[CollectionOption]]
-
-# Backward/bench compatibility alias.
-IvfIndexParam: ClassVar[type[IVFIndexParam]]

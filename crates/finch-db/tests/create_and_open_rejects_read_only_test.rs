@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── create_and_open rejects read_only ─────────────────────────────────────────
-
 #[test]
 fn test_create_and_open_rejects_read_only() {
     let path = temp_dir("create_readonly");

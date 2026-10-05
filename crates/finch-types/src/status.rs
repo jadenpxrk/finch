@@ -151,46 +151,14 @@ impl Status {
             StatusCode::Cancelled => "Cancelled",
         }
     }
-
-    // ── Status factory methods (Rust naming lint exceptions) ─────────────────────
-
-    #[allow(non_snake_case)]
-    pub fn OK() -> Self {
-        Status {
-            code: StatusCode::Ok,
-            message: String::new(),
-        }
-    }
-
-    #[allow(non_snake_case)]
-    pub fn InvalidArgument(msg: impl Into<String>) -> Self {
-        Status::invalid_argument(msg)
-    }
-
-    #[allow(non_snake_case)]
-    pub fn NotFound(msg: impl Into<String>) -> Self {
-        Status::not_found(msg)
-    }
-
-    #[allow(non_snake_case)]
-    pub fn AlreadyExists(msg: impl Into<String>) -> Self {
-        Status::already_exists(msg)
-    }
-
-    #[allow(non_snake_case)]
-    pub fn InternalError(msg: impl Into<String>) -> Self {
-        Status::internal(msg)
-    }
-
-    #[allow(non_snake_case)]
-    pub fn PermissionDenied(msg: impl Into<String>) -> Self {
-        Status::permission_denied(msg)
-    }
 }
 
 impl Default for Status {
     fn default() -> Self {
-        Status::OK()
+        Status {
+            code: StatusCode::Ok,
+            message: String::new(),
+        }
     }
 }
 

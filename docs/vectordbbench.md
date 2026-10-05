@@ -1,17 +1,21 @@
-# Finch ↔ VectorDBBench
+# Finch and VectorDBBench
 
-Finch benchmarks cleanly via the VectorDBBench framework. The recommended setup is the local `VectorDBBench/` checkout with the Finch backend.
+VectorDBBench (https://github.com/zilliztech/VectorDBBench) is a benchmark harness for
+vector databases. It reaches Finch through the Python bindings. The Finch client, the
+benchmark script, and the conformance tests below live in a VectorDBBench
+checkout, not in this repository. The commands assume that checkout sits next to this
+repository in a directory named VectorDBBench.
 
-## Prereqs
+## Requirements
 
-- Rust toolchain (stable)
-- Python 3.11+
-- `maturin` available in the Python environment you'll use for benchmarks
-- `numpy` + `polars` (used by VectorDBBench and Finch smoke dataset generator)
+- A stable Rust toolchain.
+- Python 3.11 or later.
+- `maturin` and `numpy` in the Python environment for the benchmark.
+- The packages that VectorDBBench itself requires.
 
-## Build/install Finch Python bindings
+## Build the Python bindings
 
-From the Finch repo (`finch/` in this workspace):
+From the root of this repository:
 
 ```bash
 python -m venv .venv
@@ -21,11 +25,10 @@ cd finch-py
 python -m maturin develop --release
 ```
 
-After Rust source changes, rebuild the extension before benchmarking. The local
-VectorDBBench runner imports the already-installed `finch` package; it does not
-detect Rust source edits automatically.
+VectorDBBench imports the installed `finch` package. After a change to Rust code, run
+`maturin develop` again before benchmarking. Nothing rebuilds the package automatically.
 
-In this workspace, the default benchmark helper uses Finch's repo venv:
+To build into the repository's .venv directory without activating it:
 
 ```bash
 cd finch-py
@@ -33,85 +36,68 @@ VIRTUAL_ENV="$(pwd)/../.venv" \
   ../.venv/bin/python -m maturin develop -q --release
 ```
 
-For local machine-vs-machine comparisons on x86_64, you can also build with
-`RUSTFLAGS="-C target-cpu=native"` so Rust emits code tuned for the host CPU.
-That is appropriate for local benchmarks, but not for portable artifacts.
+On x86_64, `RUSTFLAGS="-C target-cpu=native"` builds for the local CPU. Use it only when the
+benchmark runs on the machine that built the package. See "Building for one machine" in
+`README.md`.
 
-## Run a Finch-only smoke benchmark (offline)
+## Smoke benchmark without downloads
 
-From the VectorDBBench repo:
+From the VectorDBBench checkout:
 
 ```bash
 python run_finch_bench.py --smoke --index hnsw
 ```
 
-This generates a tiny local dataset and runs load + index build + search without downloading any public datasets.
+The script generates a small dataset locally and runs load, index build, and search.
 
-Note: Finch's VectorDBBench client declares the requested index params in the collection schema up front,
-so `optimize()` is the primary "build/compact" step. If you change index type/params between runs, use `--path` to
-separate runs or delete the old collection directory.
+The Finch client puts the requested index parameters in the collection schema when it
+creates the collection. `optimize()` is therefore the step that builds and compacts indexes. To
+change index type or parameters between runs, pass a different `--path` or delete the old
+collection directory.
 
-### HNSW build speed tuning (optional)
+## HNSW build speed
 
-Finch's pure-Rust HNSW builder can be slow for very high-dimensional embeddings (e.g. 1536).
-You can trade index quality for build speed by reducing the dimension-prefix used during
-HNSW neighbor selection heuristics:
+HNSW neighbor selection during a build compares vectors on a prefix of their dimensions. By
+default the prefix is the full dimension. Setting `build_tuning.heuristic_dim` in the field's
+`HnswIndexParams` to a smaller number shortens the prefix. A shorter prefix makes builds of
+high-dimensional vectors faster, for example vectors with 1,536 dimensions. A shorter prefix
+can also lower recall. Search always uses full vectors.
 
-```bash
-export FINCH_HNSW_HEURISTIC_DIM=64
+```rust
+let mut params = HnswIndexParams::new(MetricType::Cosine);
+params.build_tuning.heuristic_dim = Some(64);
 ```
 
-Default behavior uses `min(dim, 128)` (highest quality).
+The collection manifest and the index file both record the setting, so every process that
+opens the collection builds and searches the same way. The Python and Node.js bindings do not
+expose `build_tuning`.
 
-## Validate VectorDBBench integration (optional)
+## Conformance tests
 
-From `VectorDBBench/`:
+From the VectorDBBench checkout:
 
 ```bash
 python -m unittest tests.test_finch_conformance -q
 ```
 
-This is a deterministic conformance check for the Finch VectorDBBench client and SQL filter handling across FLAT/HNSW/IVF. It does not require any external database.
+These tests check the Finch client and its SQL filter handling for flat, HNSW, and IVF
+indexes. They need no other database.
 
-Note: Finch's GitHub CI runs this conformance suite against a **pinned** upstream VectorDBBench revision to keep CI deterministic. If you run against a newer VectorDBBench checkout locally, update the pin intentionally once conformance is confirmed.
+These tests are not part of the upstream VectorDBBench repository, and this repository's CI
+does not run them.
 
-## Run cross-database parity checks (optional)
+## Larger datasets
 
-The parity test compares two separate Finch-compatible database instances using **two separate Python interpreters** when you have both installed.
-
-From `VectorDBBench/`:
-
-```bash
-export FINCH_PYTHON="/abs/path/to/finch-venv/bin/python"
-export REFERENCE_PYTHON="/abs/path/to/other-venv/bin/python"
-python -m unittest tests.test_finch_parity -q
-```
-
-## Run a larger case (requires dataset download)
+This case downloads its dataset first:
 
 ```bash
 python run_finch_bench.py --index hnsw --case 50k_1536
 ```
 
-From the Finch repo, the checked-in helper runs the same default case against
-the sibling `VectorDBBench/` checkout:
+## VectorDBBench command line
 
-```bash
-./autoresearch.sh
-```
-
-Useful overrides:
-
-```bash
-FINCH_VDB_CASE=1m_768 FINCH_VDB_PATH=.finch_bench/1m_768_hnsw ./autoresearch.sh
-FINCH_VDB_INDEX=flat ./autoresearch.sh
-```
-
-## Run via the VectorDBBench CLI
-
-The `vectordbbench` command is available when VectorDBBench is installed into the
-active Python environment. For a local checkout, run `python -m pip install -e .`
-from `VectorDBBench/` first.
+The `vectordbbench` command exists only in an active Python environment that has
+VectorDBBench installed. For a checkout, run `python -m pip install -e .` in it first.
 
 ```bash
 vectordbbench finch --path /tmp/finch_bench --db-label local

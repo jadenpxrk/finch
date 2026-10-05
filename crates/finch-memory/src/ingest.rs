@@ -1,9 +1,10 @@
 use crate::types::{
     ActorKind, ArtifactRecord, ClaimKind, ClaimPolarity, ClaimRecord, CorrectionAuthority,
-    CorrectionOperation, CorrectionRecord, EdgeRecord, EntityOrigin, EntityRecord, EpisodeRecord,
-    MemoryId, MemoryScope, MemoryStatus, ProfileRecord, ProvenanceRef, SourceKind, SourceType,
-    SpanRecord, TemporalFields, Visibility,
+    CorrectionOperation, CorrectionRecord, EdgeRecord, EntityRecord, EpisodeRecord, MemoryId,
+    MemoryScope, MemoryStatus, ProfileRecord, ProvenanceRef, SourceKind, SourceType, SpanRecord,
+    TemporalFields, Visibility,
 };
+pub use crate::types::{EdgeInput, EntityInput, ProfileInput};
 use serde::{Deserialize, Serialize};
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
@@ -110,56 +111,6 @@ pub struct ManualClaimInput {
     pub valid_to_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProfileInput {
-    pub id: Option<MemoryId>,
-    pub scope: MemoryScope,
-    pub visibility: Visibility,
-    pub policy_tags: Vec<String>,
-    pub subject_id: Option<String>,
-    pub profile_key: String,
-    pub profile_text: String,
-    pub value_json: Option<String>,
-    pub evidence_claim_ids: Vec<MemoryId>,
-    pub source_span_ids: Vec<MemoryId>,
-    pub generated_at_ms: i64,
-    pub generator_version: String,
-    pub valid_from_ms: Option<i64>,
-    pub valid_to_ms: Option<i64>,
-    pub correction_watermark: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EntityInput {
-    pub id: Option<MemoryId>,
-    pub scope: MemoryScope,
-    pub visibility: Visibility,
-    pub policy_tags: Vec<String>,
-    pub entity_type: String,
-    pub canonical_name: String,
-    pub aliases: Vec<String>,
-    pub source_claim_ids: Vec<MemoryId>,
-    pub merge_parent_ids: Vec<MemoryId>,
-    pub split_from_id: Option<MemoryId>,
-    pub confidence: Option<f32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EdgeInput {
-    pub id: Option<MemoryId>,
-    pub scope: MemoryScope,
-    pub visibility: Visibility,
-    pub policy_tags: Vec<String>,
-    pub src_entity_id: MemoryId,
-    pub dst_entity_id: MemoryId,
-    pub relation_type: String,
-    pub claim_id: Option<MemoryId>,
-    pub source_span_ids: Vec<MemoryId>,
-    pub valid_from_ms: Option<i64>,
-    pub valid_to_ms: Option<i64>,
-    pub confidence: Option<f32>,
-}
-
 pub fn stable_hash_hex(parts: &[&str]) -> String {
     let mut hash = FNV_OFFSET;
     for part in parts {
@@ -180,14 +131,12 @@ pub fn ingest_episode(
 ) -> IngestedEpisode {
     let content_hash = stable_hash_hex(&[&input.raw_text]);
     let id = input.id.unwrap_or_else(|| {
-        stable_memory_id(
+        let sequence_no = input.sequence_no.to_string();
+        let event_time_ms = input.event_time_ms.unwrap_or(ingested_at_ms).to_string();
+        generated_id(
             "ep",
-            &[
-                input.scope.space_id.as_str(),
-                &input.sequence_no.to_string(),
-                &input.event_time_ms.unwrap_or(ingested_at_ms).to_string(),
-                &content_hash,
-            ],
+            &input.scope,
+            &[&sequence_no, &event_time_ms, &content_hash],
         )
     });
     let temporal = TemporalFields {
@@ -215,16 +164,18 @@ pub fn ingest_episode(
         metadata_json: input.metadata_json,
     };
     let spans = chunk_text(
-        SourceType::Episode,
-        &id,
-        Some(episode.actor),
-        &input.scope,
-        episode.visibility,
-        &episode.policy_tags,
+        &ChunkSource {
+            source_type: SourceType::Episode,
+            source_id: &id,
+            source_actor: Some(episode.actor),
+            scope: &input.scope,
+            visibility: episode.visibility,
+            policy_tags: &episode.policy_tags,
+            valid_from_ms: temporal.valid_from_ms,
+            valid_to_ms: temporal.valid_to_ms,
+            created_at_ms: ingested_at_ms,
+        },
         &episode.raw_text,
-        temporal.valid_from_ms,
-        temporal.valid_to_ms,
-        ingested_at_ms,
         chunk_options,
     );
     IngestedEpisode { episode, spans }
@@ -236,32 +187,36 @@ pub fn chunk_artifact_text(
     chunk_options: &ChunkOptions,
 ) -> Vec<SpanRecord> {
     chunk_text(
-        SourceType::Artifact,
-        &artifact.id,
-        None,
-        &artifact.scope,
-        artifact.visibility,
-        &artifact.policy_tags,
+        &ChunkSource {
+            source_type: SourceType::Artifact,
+            source_id: &artifact.id,
+            source_actor: None,
+            scope: &artifact.scope,
+            visibility: artifact.visibility,
+            policy_tags: &artifact.policy_tags,
+            valid_from_ms: artifact.valid_from_ms,
+            valid_to_ms: artifact.valid_to_ms,
+            created_at_ms: artifact.ingested_at_ms,
+        },
         text,
-        artifact.valid_from_ms,
-        artifact.valid_to_ms,
-        artifact.ingested_at_ms,
         chunk_options,
     )
 }
 
 pub fn chunk_episode(episode: &EpisodeRecord, chunk_options: &ChunkOptions) -> Vec<SpanRecord> {
     chunk_text(
-        SourceType::Episode,
-        &episode.id,
-        Some(episode.actor),
-        &episode.scope,
-        episode.visibility,
-        &episode.policy_tags,
+        &ChunkSource {
+            source_type: SourceType::Episode,
+            source_id: &episode.id,
+            source_actor: Some(episode.actor),
+            scope: &episode.scope,
+            visibility: episode.visibility,
+            policy_tags: &episode.policy_tags,
+            valid_from_ms: episode.temporal.valid_from_ms,
+            valid_to_ms: episode.temporal.valid_to_ms,
+            created_at_ms: episode.temporal.ingested_at_ms,
+        },
         &episode.raw_text,
-        episode.temporal.valid_from_ms,
-        episode.temporal.valid_to_ms,
-        episode.temporal.ingested_at_ms,
         chunk_options,
     )
 }
@@ -275,15 +230,11 @@ pub fn add_correction(input: CorrectionInput, created_at_ms: i64) -> CorrectionR
             .collect::<Vec<_>>(),
     );
     let id = input.id.unwrap_or_else(|| {
-        stable_memory_id(
-            "corr",
-            &[
-                input.scope.space_id.as_str(),
-                input.target_type.as_str(),
-                &target_hash,
-                &created_at_ms.to_string(),
-            ],
-        )
+        let created_at = created_at_ms.to_string();
+        let mut parts = vec![input.target_type.as_str(), &target_hash, &created_at];
+        // Appended only when set so corrections without a selector keep their existing IDs.
+        parts.extend(input.target_selector.as_deref());
+        generated_id("corr", &input.scope, &parts)
     });
     CorrectionRecord {
         id,
@@ -326,14 +277,11 @@ pub fn create_manual_claim(input: ManualClaimInput) -> ClaimRecord {
             .collect::<Vec<_>>(),
     );
     let id = input.id.unwrap_or_else(|| {
-        stable_memory_id(
+        let observed_at_ms = input.observed_at_ms.to_string();
+        generated_id(
             "claim",
-            &[
-                input.scope.space_id.as_str(),
-                input.claim_text.as_str(),
-                &input.observed_at_ms.to_string(),
-                &source_hash,
-            ],
+            &input.scope,
+            &[&input.claim_text, &observed_at_ms, &source_hash],
         )
     });
     ClaimRecord {
@@ -347,7 +295,6 @@ pub fn create_manual_claim(input: ManualClaimInput) -> ClaimRecord {
         predicate: input.predicate,
         object_value: input.object_value,
         subject_entity_id: None,
-        subject_entity_type: None,
         slot_id: None,
         slot_facet: None,
         claim_kind: input.claim_kind,
@@ -365,238 +312,65 @@ pub fn create_manual_claim(input: ManualClaimInput) -> ClaimRecord {
     }
 }
 
-pub fn create_profile(input: ProfileInput) -> ProfileRecord {
-    let evidence_hash = stable_hash_hex(
-        &input
+pub fn create_profile(mut input: ProfileInput) -> ProfileRecord {
+    let id = input.id.take().unwrap_or_else(|| {
+        let evidence_ids = input
             .evidence_claim_ids
             .iter()
             .chain(input.source_span_ids.iter())
             .map(String::as_str)
-            .collect::<Vec<_>>(),
-    );
-    let id = input.id.unwrap_or_else(|| {
-        stable_memory_id(
+            .collect::<Vec<_>>();
+        let generated_at = input.generated_at_ms.to_string();
+        let evidence_hash = stable_hash_hex(&evidence_ids);
+        generated_id(
             "profile",
-            &[
-                input.scope.space_id.as_str(),
-                input.profile_key.as_str(),
-                &input.generated_at_ms.to_string(),
-                &evidence_hash,
-            ],
+            &input.scope,
+            &[&input.profile_key, &generated_at, &evidence_hash],
         )
     });
-    ProfileRecord {
-        id,
-        scope: input.scope,
-        status: MemoryStatus::Active,
-        visibility: input.visibility,
-        policy_tags: input.policy_tags,
-        subject_id: input.subject_id,
-        profile_key: input.profile_key,
-        profile_text: input.profile_text,
-        value_json: input.value_json,
-        evidence_claim_ids: input.evidence_claim_ids,
-        source_span_ids: input.source_span_ids,
-        generated_at_ms: input.generated_at_ms,
-        generator_version: input.generator_version,
-        valid_from_ms: input.valid_from_ms,
-        valid_to_ms: input.valid_to_ms,
-        correction_watermark: input.correction_watermark,
-    }
+    input.into_record(id)
 }
 
-pub fn create_entity(input: EntityInput) -> EntityRecord {
-    let id = input.id.unwrap_or_else(|| {
-        stable_memory_id(
+pub fn create_entity(mut input: EntityInput) -> EntityRecord {
+    let id = input.id.take().unwrap_or_else(|| {
+        generated_id(
             "entity",
-            &[
-                input.scope.space_id.as_str(),
-                input.entity_type.as_str(),
-                input.canonical_name.as_str(),
-            ],
+            &input.scope,
+            &[&input.entity_type, &input.canonical_name],
         )
     });
-    EntityRecord {
-        id,
-        scope: input.scope,
-        status: MemoryStatus::Active,
-        visibility: input.visibility,
-        policy_tags: input.policy_tags,
-        entity_type: input.entity_type,
-        canonical_name: input.canonical_name,
-        aliases: input.aliases,
-        source_claim_ids: input.source_claim_ids,
-        merge_parent_ids: input.merge_parent_ids,
-        split_from_id: input.split_from_id,
-        confidence: input.confidence,
-        origin: EntityOrigin::Extracted,
-        confirmed: true,
-        external_source: None,
-        external_id: None,
-        merged_into_id: None,
-    }
+    input.into_record(id)
 }
 
-pub fn create_edge(input: EdgeInput) -> EdgeRecord {
-    let id = input.id.unwrap_or_else(|| {
-        stable_memory_id(
+pub fn create_edge(mut input: EdgeInput) -> EdgeRecord {
+    let id = input.id.take().unwrap_or_else(|| {
+        generated_id(
             "edge",
+            &input.scope,
             &[
-                input.scope.space_id.as_str(),
-                input.src_entity_id.as_str(),
-                input.dst_entity_id.as_str(),
-                input.relation_type.as_str(),
+                &input.src_entity_id,
+                &input.dst_entity_id,
+                &input.relation_type,
             ],
         )
     });
-    EdgeRecord {
-        id,
-        scope: input.scope,
-        status: MemoryStatus::Active,
-        visibility: input.visibility,
-        policy_tags: input.policy_tags,
-        src_entity_id: input.src_entity_id,
-        dst_entity_id: input.dst_entity_id,
-        relation_type: input.relation_type,
-        claim_id: input.claim_id,
-        source_span_ids: input.source_span_ids,
-        valid_from_ms: input.valid_from_ms,
-        valid_to_ms: input.valid_to_ms,
-        confidence: input.confidence,
-    }
+    input.into_record(id)
 }
 
-fn is_sentence_end(c: char) -> bool {
-    matches!(c, '.' | '!' | '?' | '。' | '！' | '？')
-}
-
-fn skip_ws(chars: &[char], mut i: usize, end: usize) -> usize {
-    while i < end && chars[i].is_whitespace() {
-        i += 1;
-    }
-    i
-}
-
-fn trim_end(chars: &[char], start: usize, mut end: usize) -> usize {
-    while end > start && chars[end - 1].is_whitespace() {
-        end -= 1;
-    }
-    end
-}
-
-/// Trimmed `[start, end)` char ranges of the paragraphs in `chars`, where a
-/// paragraph break is any whitespace run containing two or more newlines.
-fn paragraph_ranges(chars: &[char]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        i = skip_ws(chars, i, chars.len());
-        if i >= chars.len() {
-            break;
-        }
-        let start = i;
-        let mut end = i;
-        while i < chars.len() {
-            if chars[i].is_whitespace() {
-                let mut newlines = 0usize;
-                while i < chars.len() && chars[i].is_whitespace() {
-                    if chars[i] == '\n' {
-                        newlines += 1;
-                    }
-                    i += 1;
-                }
-                if newlines >= 2 {
-                    break;
-                }
-            } else {
-                i += 1;
-                end = i;
-            }
-        }
-        out.push((start, end));
-    }
-    out
-}
-
-/// Trimmed `[start, end)` char ranges of the sentences inside one paragraph.
-/// A sentence ends after a run of terminators, or before a newline.
-fn sentence_ranges(chars: &[char], start: usize, end: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut i = skip_ws(chars, start, end);
-    let mut s_start = i;
-    while i < end {
-        if chars[i] == '\n' {
-            let s_end = trim_end(chars, s_start, i);
-            if s_end > s_start {
-                out.push((s_start, s_end));
-            }
-            i = skip_ws(chars, i, end);
-            s_start = i;
-        } else if is_sentence_end(chars[i]) {
-            i += 1;
-            while i < end && is_sentence_end(chars[i]) {
-                i += 1;
-            }
-            out.push((s_start, i));
-            i = skip_ws(chars, i, end);
-            s_start = i;
-        } else {
-            i += 1;
-        }
-    }
-    let s_end = trim_end(chars, s_start, end);
-    if s_end > s_start {
-        out.push((s_start, s_end));
-    }
-    out
-}
-
-/// Smallest units a chunk may be assembled from: whole paragraphs, then whole
-/// sentences, then hard cuts at whitespace for a single over-long sentence.
-fn boundary_units(chars: &[char], max_chars: usize) -> Vec<(usize, usize)> {
-    let mut units = Vec::new();
-    for (p_start, p_end) in paragraph_ranges(chars) {
-        if p_end - p_start <= max_chars {
-            units.push((p_start, p_end));
-            continue;
-        }
-        for (s_start, s_end) in sentence_ranges(chars, p_start, p_end) {
-            if s_end - s_start <= max_chars {
-                units.push((s_start, s_end));
-                continue;
-            }
-            let mut cur = s_start;
-            while s_end - cur > max_chars {
-                let limit = cur + max_chars;
-                let cut = (cur + 1..limit)
-                    .rev()
-                    .find(|&i| chars[i].is_whitespace())
-                    .unwrap_or(limit);
-                units.push((cur, trim_end(chars, cur, cut)));
-                cur = skip_ws(chars, cut, s_end);
-            }
-            if cur < s_end {
-                units.push((cur, s_end));
-            }
-        }
-    }
-    units
-}
-
-#[allow(clippy::too_many_arguments)]
-fn chunk_text(
+/// The record a text is chunked from; every span inherits these fields.
+struct ChunkSource<'a> {
     source_type: SourceType,
-    source_id: &str,
+    source_id: &'a str,
     source_actor: Option<ActorKind>,
-    scope: &MemoryScope,
+    scope: &'a MemoryScope,
     visibility: Visibility,
-    policy_tags: &[String],
-    text: &str,
+    policy_tags: &'a [String],
     valid_from_ms: Option<i64>,
     valid_to_ms: Option<i64>,
     created_at_ms: i64,
-    options: &ChunkOptions,
-) -> Vec<SpanRecord> {
+}
+
+fn chunk_text(source: &ChunkSource<'_>, text: &str, options: &ChunkOptions) -> Vec<SpanRecord> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -606,96 +380,116 @@ fn chunk_text(
     if total_chars == 0 {
         return Vec::new();
     }
-
-    let byte_of = |char_idx: usize| -> usize {
-        if char_idx >= total_chars {
-            text.len()
-        } else {
-            char_starts[char_idx]
-        }
-    };
-    let build = |char_start: usize, char_end: usize, span_index: usize, version: &str| {
-        let byte_start = byte_of(char_start);
-        let byte_end = byte_of(char_end);
-        let chunk = &text[byte_start..byte_end];
-        let text_hash = stable_hash_hex(&[chunk]);
-        let span_id = stable_memory_id(
-            "span",
-            &[
-                source_id,
-                &byte_start.to_string(),
-                &byte_end.to_string(),
-                version,
-                &text_hash,
-            ],
-        );
-        SpanRecord {
-            id: span_id,
-            scope: scope.clone(),
-            status: MemoryStatus::Active,
-            visibility,
-            policy_tags: policy_tags.to_vec(),
-            source_type,
-            source_id: source_id.to_string(),
-            byte_start: byte_start as i64,
-            byte_end: byte_end as i64,
-            char_start: char_start as i64,
-            char_end: char_end as i64,
-            token_start: None,
-            token_end: None,
-            span_index: span_index as i64,
-            text: chunk.to_string(),
-            text_hash,
-            chunker_version: version.to_string(),
-            embedding_model: None,
-            embedding_version: None,
-            lexical_text: chunk.to_lowercase(),
-            created_at_ms,
-            valid_from_ms,
-            valid_to_ms,
-            provenance: vec![ProvenanceRef {
-                source_type,
-                source_id: source_id.to_string(),
-                span_id: None,
-                actor: source_actor,
-            }],
-        }
-    };
-
-    // Byte-identical to the pre-boundary chunker for anything that fits in one span.
-    if total_chars <= options.max_chars {
-        return vec![build(0, total_chars, 0, &options.chunker_version)];
-    }
-
-    let chars: Vec<char> = text.chars().collect();
-    let mut units = boundary_units(&chars, options.max_chars);
-    if units.is_empty() {
-        units.push((0, total_chars));
-    }
-    let version = format!("{}-boundary-v1", options.chunker_version);
-
     let mut spans = Vec::new();
-    let mut next = 0usize;
-    let mut prev_last: Option<usize> = None;
-    while next < units.len() {
-        let mut start = next;
-        if let Some(prev) = prev_last {
-            let prev_len = units[prev].1 - units[prev].0;
-            if prev_len <= options.overlap_chars
-                && units[next].1 - units[prev].0 <= options.max_chars
-            {
-                start = prev;
-            }
+    let mut char_start = 0usize;
+    while char_start < total_chars {
+        let char_end = (char_start + options.max_chars).min(total_chars);
+        let bounds = ChunkBounds {
+            span_index: spans.len(),
+            char_start,
+            char_end,
+            byte_start: char_starts[char_start],
+            byte_end: char_starts.get(char_end).copied().unwrap_or(text.len()),
+        };
+        spans.push(chunk_span(source, &options, &bounds, text));
+        if char_end == total_chars {
+            break;
         }
-        let mut last = next;
-        while last + 1 < units.len() && units[last + 1].1 - units[start].0 <= options.max_chars {
-            last += 1;
-        }
-        spans.push(build(units[start].0, units[last].1, spans.len(), &version));
-        prev_last = Some(last);
-        next = last + 1;
+        let next_start = char_end.saturating_sub(options.overlap_chars);
+        char_start = if next_start <= char_start {
+            char_end
+        } else {
+            next_start
+        };
     }
     spans
+}
+
+/// Where one chunk sits in its source text.
+struct ChunkBounds {
+    span_index: usize,
+    char_start: usize,
+    char_end: usize,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+fn chunk_span(
+    source: &ChunkSource<'_>,
+    options: &ChunkOptions,
+    bounds: &ChunkBounds,
+    text: &str,
+) -> SpanRecord {
+    let chunk = &text[bounds.byte_start..bounds.byte_end];
+    let text_hash = stable_hash_hex(&[chunk]);
+    let span_id = stable_memory_id(
+        "span",
+        &[
+            source.source_id,
+            &bounds.byte_start.to_string(),
+            &bounds.byte_end.to_string(),
+            &options.chunker_version,
+            &text_hash,
+        ],
+    );
+    SpanRecord {
+        id: span_id,
+        scope: source.scope.clone(),
+        status: MemoryStatus::Active,
+        visibility: source.visibility,
+        policy_tags: source.policy_tags.to_vec(),
+        source_type: source.source_type,
+        source_id: source.source_id.to_string(),
+        byte_start: bounds.byte_start as i64,
+        byte_end: bounds.byte_end as i64,
+        char_start: bounds.char_start as i64,
+        char_end: bounds.char_end as i64,
+        token_start: None,
+        token_end: None,
+        span_index: bounds.span_index as i64,
+        text: chunk.to_string(),
+        text_hash,
+        chunker_version: options.chunker_version.clone(),
+        embedding_model: None,
+        embedding_version: None,
+        lexical_text: chunk.to_lowercase(),
+        created_at_ms: source.created_at_ms,
+        valid_from_ms: source.valid_from_ms,
+        valid_to_ms: source.valid_to_ms,
+        provenance: vec![ProvenanceRef {
+            source_type: source.source_type,
+            source_id: source.source_id.to_string(),
+            span_id: None,
+            actor: source.source_actor,
+        }],
+    }
+}
+
+// Space-only scopes keep their existing ids; any narrower scope gets its own id.
+pub(crate) fn generated_id(kind: &str, scope: &MemoryScope, parts: &[&str]) -> MemoryId {
+    let scope_hash = narrower_scope_hash(scope);
+    let mut all = Vec::with_capacity(parts.len() + 2);
+    all.push(scope.space_id.as_str());
+    all.extend_from_slice(parts);
+    all.extend(scope_hash.as_deref());
+    stable_memory_id(kind, &all)
+}
+
+fn narrower_scope_hash(scope: &MemoryScope) -> Option<String> {
+    let narrower = [
+        &scope.tenant_id,
+        &scope.user_id,
+        &scope.agent_id,
+        &scope.project_id,
+        &scope.thread_id,
+    ];
+    narrower.iter().any(|value| value.is_some()).then(|| {
+        let encoded = narrower
+            .iter()
+            .map(|value| value.as_ref().map_or(String::new(), |v| format!("={v}")))
+            .collect::<Vec<_>>();
+        stable_hash_hex(&encoded.iter().map(String::as_str).collect::<Vec<_>>())
+    })
 }
 
 fn stable_memory_id(prefix: &str, parts: &[&str]) -> String {
@@ -737,9 +531,10 @@ mod tests {
         let first = ingest_episode(input.clone(), 101, &options);
         let second = ingest_episode(input, 101, &options);
         assert_eq!(first.episode.id, second.episode.id);
-        assert_eq!(first.spans.len(), 2);
+        assert_eq!(first.spans.len(), 3);
         assert_eq!(first.spans[0].text, "abc");
-        assert_eq!(first.spans[1].text, "def");
+        assert_eq!(first.spans[1].text, "cde");
+        assert_eq!(first.spans[2].text, "ef");
         assert_eq!(first.spans[0].valid_from_ms, Some(100));
         assert_eq!(first.spans[0].provenance[0].actor, Some(ActorKind::User));
         assert_eq!(
@@ -776,156 +571,6 @@ mod tests {
         let ingested = ingest_episode(input, 1, &options);
         assert_eq!(ingested.spans[0].text, "aé");
         assert_eq!(ingested.spans[1].text, "日b");
-    }
-
-    fn chunk(text: &str, options: &ChunkOptions) -> Vec<SpanRecord> {
-        chunk_text(
-            SourceType::Episode,
-            "ep_short",
-            Some(ActorKind::User),
-            &scope(),
-            Visibility::Private,
-            &[],
-            text,
-            None,
-            None,
-            0,
-            options,
-        )
-    }
-
-    fn slices_back(text: &str, spans: &[SpanRecord]) {
-        for (idx, span) in spans.iter().enumerate() {
-            assert_eq!(
-                &text[span.byte_start as usize..span.byte_end as usize],
-                span.text,
-                "span {idx} byte offsets must slice the original text"
-            );
-            let chars: String = text
-                .chars()
-                .skip(span.char_start as usize)
-                .take((span.char_end - span.char_start) as usize)
-                .collect();
-            assert_eq!(chars, span.text, "span {idx} char offsets must match");
-            assert_eq!(span.span_index, idx as i64);
-        }
-    }
-
-    fn last_sentence(text: &str) -> &str {
-        let trimmed = text.trim_end();
-        match trimmed
-            .char_indices()
-            .rev()
-            .skip(1)
-            .find(|(_, c)| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '\n'))
-        {
-            Some((idx, c)) => trimmed[idx + c.len_utf8()..].trim_start(),
-            None => trimmed,
-        }
-    }
-
-    #[test]
-    fn short_text_keeps_legacy_single_span() {
-        let text = "Hello world. This is short. Café 日本語.";
-        let spans = chunk(text, &ChunkOptions::default());
-        assert_eq!(spans.len(), 1);
-        // Captured from the pre-boundary chunker; benchmark caches depend on it.
-        assert_eq!(spans[0].id, "span_ad49c0532bbe6f03");
-        assert_eq!(spans[0].text, text);
-        assert_eq!(spans[0].chunker_version, "finch-memory-v1");
-        assert_eq!(spans[0].byte_start, 0);
-        assert_eq!(spans[0].byte_end, text.len() as i64);
-        assert_eq!(spans[0].char_start, 0);
-        assert_eq!(spans[0].char_end, text.chars().count() as i64);
-        assert_eq!(spans[0].span_index, 0);
-    }
-
-    #[test]
-    fn paragraphs_break_only_at_blank_lines() {
-        let paragraph = |n: usize| {
-            (0..13)
-                .map(|i| format!("Paragraph {n} sentence {i} with some filler words here."))
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let text = format!("{}\n\n{}\n\n{}", paragraph(1), paragraph(2), paragraph(3));
-        assert!(text.chars().count() > 1_950 && text.chars().count() < 2_150);
-        let spans = chunk(&text, &ChunkOptions::default());
-        assert!(spans.len() >= 2);
-        slices_back(&text, &spans);
-        for span in &spans {
-            assert!(span.text.chars().count() <= 1_200);
-            assert!(span.text.starts_with("Paragraph"));
-            assert!(span.text.ends_with("here."));
-            assert!(span.chunker_version.ends_with("-boundary-v1"));
-        }
-    }
-
-    #[test]
-    fn long_paragraph_splits_on_sentences_with_sentence_overlap() {
-        let text = (0..40)
-            .map(|i| format!("Sentence number {i:02} carries a fair amount of filler text for the chunker here."))
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(text.chars().count() > 3_000);
-        let options = ChunkOptions::default();
-        let spans = chunk(&text, &options);
-        assert!(spans.len() >= 3);
-        slices_back(&text, &spans);
-        for (idx, span) in spans.iter().enumerate() {
-            assert!(span.text.chars().count() <= options.max_chars);
-            assert!(
-                span.text.ends_with("here."),
-                "chunk {idx} ends mid-sentence"
-            );
-            if idx > 0 {
-                let previous = last_sentence(&spans[idx - 1].text);
-                assert!(
-                    span.text.starts_with(previous),
-                    "chunk {idx} must repeat the previous last sentence"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn over_long_sentence_cuts_at_whitespace() {
-        let text = (0..250)
-            .map(|i| format!("word{i:03}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(text.chars().count() > 1_900);
-        assert!(!text.contains('.'));
-        let spans = chunk(&text, &ChunkOptions::default());
-        assert!(spans.len() >= 2);
-        slices_back(&text, &spans);
-        for span in &spans {
-            assert!(span.text.chars().count() <= 1_200);
-            assert!(!span.text.starts_with(' ') && !span.text.ends_with(' '));
-            assert!(
-                span.text.starts_with("word") && span.text.ends_with(|c: char| c.is_ascii_digit())
-            );
-        }
-    }
-
-    #[test]
-    fn cjk_text_splits_on_ideographic_stops() {
-        let text = (0..60)
-            .map(|i| format!("これは第{i}番目の文であり十分な長さを持っています。"))
-            .collect::<String>();
-        let options = ChunkOptions {
-            max_chars: 200,
-            overlap_chars: 60,
-            chunker_version: "finch-memory-v1".to_string(),
-        };
-        let spans = chunk(&text, &options);
-        assert!(spans.len() >= 3);
-        slices_back(&text, &spans);
-        for span in &spans {
-            assert!(span.text.chars().count() <= options.max_chars);
-            assert!(span.text.ends_with('。'), "chunk must end at a 。 boundary");
-            assert!(span.text.starts_with("これは"));
-        }
     }
 
     #[test]

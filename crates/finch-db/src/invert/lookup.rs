@@ -1,5 +1,11 @@
 use super::*;
 
+/// One end of a range scan, already in index key order.
+struct RangeBound {
+    bytes: Vec<u8>,
+    inclusive: bool,
+}
+
 impl InvertIndex {
     /// Equality lookup: return all doc_ids where field == value
     pub fn lookup_eq(&self, value: &Value) -> ZResult<RoaringTreemap> {
@@ -79,42 +85,47 @@ impl InvertIndex {
                 "invert index range optimization is disabled",
             ));
         }
+        let bound = |(v, inclusive): (&Value, bool)| -> ZResult<RangeBound> {
+            let mut bytes = Vec::new();
+            encode_value_bytes_ordered(self.index_value_type, v, &mut bytes).ok_or_else(|| {
+                Status::invalid_argument("invert index: unsupported range literal")
+            })?;
+            Ok(RangeBound { bytes, inclusive })
+        };
+        let min = min.map(bound).transpose()?;
+        let max = max.map(bound).transpose()?;
+        self.scan_range_bounded(NS_TERMS, min, max, max_hits)
+    }
 
-        let ns_prefix = namespace_prefix(&self.field_name, NS_TERMS);
+    /// Scan one namespace between encoded value bounds; Ok(None) once more than `max_hits` match.
+    fn scan_range_bounded(
+        &self,
+        namespace: u8,
+        min: Option<RangeBound>,
+        max: Option<RangeBound>,
+        max_hits: Option<u64>,
+    ) -> ZResult<Option<RoaringTreemap>> {
+        let ns_prefix = namespace_prefix(&self.field_name, namespace);
         let header_len = ns_prefix.len();
 
-        let mut min_bytes: Option<Vec<u8>> = None;
-        let mut max_bytes: Option<Vec<u8>> = None;
-
-        if let Some((v, _)) = &min {
-            let mut buf = Vec::new();
-            encode_value_bytes_ordered(self.index_value_type, v, &mut buf).ok_or_else(|| {
-                Status::invalid_argument("invert index: unsupported range literal")
-            })?;
-            min_bytes = Some(buf);
-        }
-        if let Some((v, _)) = &max {
-            let mut buf = Vec::new();
-            encode_value_bytes_ordered(self.index_value_type, v, &mut buf).ok_or_else(|| {
-                Status::invalid_argument("invert index: unsupported range literal")
-            })?;
-            max_bytes = Some(buf);
-        }
-
-        let start_key = if let Some(b) = &min_bytes {
+        let start_key = if let Some(b) = &min {
             let mut k = ns_prefix.clone();
-            k.extend_from_slice(b);
+            k.extend_from_slice(&b.bytes);
             k.push(VALUE_DELIM);
             k.extend_from_slice(&0u64.to_be_bytes());
             k
         } else {
             ns_prefix.clone()
         };
+        let exclusive_min: Option<&[u8]> = match &min {
+            Some(b) if !b.inclusive => Some(b.bytes.as_slice()),
+            _ => None,
+        };
 
         let mut bitmap = RoaringTreemap::new();
         let mut seen: u64 = 0;
-        for item in self.items.range(start_key..) {
-            let k = item.key().map_err(|e| Status::io_error(e.to_string()))?;
+        for item in self.keys_from(&start_key) {
+            let k = item?;
             if !k.starts_with(&ns_prefix) {
                 break;
             }
@@ -131,18 +142,13 @@ impl InvertIndex {
             }
             let val_bytes = &k[header_len..delim_pos];
 
-            if let Some(b) = &min_bytes {
-                let (min_v, include_min) = min.unwrap();
-                let _ = min_v;
-                if !include_min && val_bytes == b.as_slice() {
-                    continue;
-                }
+            if exclusive_min == Some(val_bytes) {
+                continue;
             }
-            if let Some(b) = &max_bytes {
-                let (_, include_max) = max.unwrap();
-                match val_bytes.cmp(b.as_slice()) {
+            if let Some(b) = &max {
+                match val_bytes.cmp(b.bytes.as_slice()) {
                     std::cmp::Ordering::Greater => break,
-                    std::cmp::Ordering::Equal if !include_max => break,
+                    std::cmp::Ordering::Equal if !b.inclusive => break,
                     _ => {}
                 }
             }
@@ -178,8 +184,8 @@ impl InvertIndex {
         prefix.extend_from_slice(prefix_str.as_bytes());
 
         let mut bitmap = RoaringTreemap::new();
-        for item in self.items.prefix(&prefix) {
-            let k = item.key().map_err(|e| Status::io_error(e.to_string()))?;
+        for item in self.keys_with_prefix(&prefix) {
+            let k = item?;
             if k.len() < prefix.len() + 1 + 8 {
                 continue;
             }
@@ -212,8 +218,8 @@ impl InvertIndex {
         prefix.extend_from_slice(rev.as_bytes());
 
         let mut bitmap = RoaringTreemap::new();
-        for item in self.items.prefix(&prefix) {
-            let k = item.key().map_err(|e| Status::io_error(e.to_string()))?;
+        for item in self.keys_with_prefix(&prefix) {
+            let k = item?;
             if k.len() < prefix.len() + 1 + 8 {
                 continue;
             }
@@ -309,8 +315,8 @@ impl InvertIndex {
         let header_len = ns_prefix.len();
 
         let mut bitmap = RoaringTreemap::new();
-        for item in self.items.prefix(&ns_prefix) {
-            let k = item.key().map_err(|e| Status::io_error(e.to_string()))?;
+        for item in self.keys_with_prefix(&ns_prefix) {
+            let k = item?;
             if k.len() < header_len + 1 + 8 {
                 continue;
             }
@@ -421,88 +427,16 @@ impl InvertIndex {
                 "invert index range optimization is disabled",
             ));
         }
-
-        let ns_prefix = namespace_prefix(&self.field_name, NS_ARRAY_LEN);
-        let header_len = ns_prefix.len();
-
-        let mut min_bytes: Option<Vec<u8>> = None;
-        let mut max_bytes: Option<Vec<u8>> = None;
-
-        if let Some((v, _)) = min {
-            let mut buf = Vec::new();
+        let bound = |(v, inclusive): (u32, bool)| -> ZResult<RangeBound> {
+            let mut bytes = Vec::new();
             let vv = Value::U32(v);
-            encode_value_bytes_ordered(DataType::Uint32, &vv, &mut buf).ok_or_else(|| {
+            encode_value_bytes_ordered(DataType::Uint32, &vv, &mut bytes).ok_or_else(|| {
                 Status::invalid_argument("invert index: unsupported array_len literal")
             })?;
-            min_bytes = Some(buf);
-        }
-        if let Some((v, _)) = max {
-            let mut buf = Vec::new();
-            let vv = Value::U32(v);
-            encode_value_bytes_ordered(DataType::Uint32, &vv, &mut buf).ok_or_else(|| {
-                Status::invalid_argument("invert index: unsupported array_len literal")
-            })?;
-            max_bytes = Some(buf);
-        }
-
-        let start_key = if let Some(b) = &min_bytes {
-            let mut k = ns_prefix.clone();
-            k.extend_from_slice(b);
-            k.push(VALUE_DELIM);
-            k.extend_from_slice(&0u64.to_be_bytes());
-            k
-        } else {
-            ns_prefix.clone()
+            Ok(RangeBound { bytes, inclusive })
         };
-
-        let mut bitmap = RoaringTreemap::new();
-        let mut seen: u64 = 0;
-        for item in self.items.range(start_key..) {
-            let k = item.key().map_err(|e| Status::io_error(e.to_string()))?;
-            if !k.starts_with(&ns_prefix) {
-                break;
-            }
-            if k.len() < header_len + 1 + 8 {
-                continue;
-            }
-            let doc_id_offset = k.len().saturating_sub(8);
-            if doc_id_offset == 0 {
-                continue;
-            }
-            let delim_pos = doc_id_offset.saturating_sub(1);
-            if delim_pos < header_len || k[delim_pos] != VALUE_DELIM {
-                continue;
-            }
-            let val_bytes = &k[header_len..delim_pos];
-
-            if let Some(b) = &min_bytes {
-                let (_, include_min) = min.unwrap();
-                if !include_min && val_bytes == b.as_slice() {
-                    continue;
-                }
-            }
-            if let Some(b) = &max_bytes {
-                let (_, include_max) = max.unwrap();
-                match val_bytes.cmp(b.as_slice()) {
-                    std::cmp::Ordering::Greater => break,
-                    std::cmp::Ordering::Equal if !include_max => break,
-                    _ => {}
-                }
-            }
-
-            let Ok(doc_id_bytes): Result<[u8; 8], _> = k[doc_id_offset..].try_into() else {
-                continue;
-            };
-            let doc_id = u64::from_be_bytes(doc_id_bytes);
-            bitmap.insert(doc_id);
-            seen = seen.saturating_add(1);
-            if let Some(max_hits) = max_hits {
-                if seen > max_hits {
-                    return Ok(None);
-                }
-            }
-        }
-
-        Ok(Some(bitmap))
+        let min = min.map(bound).transpose()?;
+        let max = max.map(bound).transpose()?;
+        self.scan_range_bounded(NS_ARRAY_LEN, min, max, max_hits)
     }
 }

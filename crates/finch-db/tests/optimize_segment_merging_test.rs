@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── Optimize (segment merging) ────────────────────────────────────────────────
-
 #[test]
 fn test_optimize_merges_segments() {
     let path = temp_dir("optimize");
@@ -20,7 +18,6 @@ fn test_optimize_merges_segments() {
         col.insert(vec![Doc::new(&pk).set("emb", vec)]).unwrap();
     }
 
-    // Flush to push to persisted segments
     col.flush().unwrap();
     let stats_before = col.stats().unwrap();
     let segs_before = stats_before.segment_count;
@@ -68,7 +65,7 @@ fn test_optimize_with_invert_index_does_not_reuse_writing_segment_id() {
     }
 
     // Regression check: optimize should not conflict with the active writing segment's
-    // invert-index RocksDB lock.
+    // invert-index fjall lock.
     col.optimize(OptimizeOptions::default()).unwrap();
 
     let stats = col.stats().unwrap();
@@ -80,4 +77,35 @@ fn test_optimize_with_invert_index_does_not_reuse_writing_segment_id() {
 
     drop(col);
     std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn repeated_compaction_keeps_documents_when_segment_ids_reorder_rows() {
+    // Compaction must preserve doc-id order even when newer writes use a reserved lower segment id.
+    let path = temp_dir("compaction_segment_id_order");
+    let schema = CollectionSchema::new("test").with_field(FieldSchema::new("n", DataType::Int64));
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    for (pk, n) in [("a", 0i64), ("b", 1)] {
+        assert!(col.insert(vec![Doc::new(pk).set("n", n)]).unwrap()[0].ok());
+        col.flush().unwrap();
+    }
+    col.optimize(OptimizeOptions::default()).unwrap();
+    for (pk, n) in [("c", 2i64), ("d", 3)] {
+        assert!(col.insert(vec![Doc::new(pk).set("n", n)]).unwrap()[0].ok());
+        col.flush().unwrap();
+    }
+    let pks = ["a", "b", "c", "d"].map(str::to_string).to_vec();
+    let before = col.fetch(pks.clone()).unwrap();
+    col.optimize(OptimizeOptions::default()).unwrap();
+    drop(col);
+    let reopened = Collection::open(&path, CollectionOptions::default()).unwrap();
+    let after = reopened.fetch(pks).unwrap();
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+    let mut before_keys = before.keys().cloned().collect::<Vec<_>>();
+    let mut after_keys = after.keys().cloned().collect::<Vec<_>>();
+    before_keys.sort();
+    after_keys.sort();
+    assert_eq!(before_keys, vec!["a", "b", "c", "d"]);
+    assert_eq!(after_keys, before_keys);
 }

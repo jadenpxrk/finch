@@ -9,6 +9,8 @@ use super::Collection;
 
 impl Collection {
     pub fn fetch(&self, pks: Vec<String>) -> ZResult<HashMap<String, Arc<Doc>>> {
+        // Writers publish a key and its doc under the delete store's write lock.
+        let _published = self.delete_store.read();
         let pk_refs: Vec<&str> = pks.iter().map(|s| s.as_str()).collect();
         let doc_ids = self.id_map.multi_get(&pk_refs)?;
 
@@ -32,7 +34,14 @@ impl Collection {
     }
 
     pub(super) fn fetch_by_ids(&self, doc_ids: &[u64]) -> ZResult<HashMap<u64, Doc>> {
-        doc_fetch::fetch_docs_by_ids(&self.writing_segment, &self.persisted_segments, doc_ids)
+        let mut docs =
+            doc_fetch::fetch_docs_by_ids(&self.writing_segment, &self.persisted_segments, doc_ids)?;
+        // Persisted segments keep a dropped column's data until compaction rewrites them.
+        let version = self.cur_version();
+        for doc in docs.values_mut() {
+            doc.fields.retain(|name, _| version.schema.has_field(name));
+        }
+        Ok(docs)
     }
 
     pub(super) fn fetch_pks_by_ids(&self, doc_ids: &[u64]) -> ZResult<HashMap<u64, String>> {

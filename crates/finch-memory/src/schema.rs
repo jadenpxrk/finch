@@ -1,5 +1,6 @@
 use finch_types::{
-    CollectionSchema, DataType, FieldSchema, HnswIndexParams, IndexParams, MetricType,
+    CollectionSchema, DataType, FieldSchema, HnswIndexParams, IndexParams, InvertIndexParams,
+    MetricType,
 };
 
 pub const EPISODES_COLLECTION: &str = "memory_episodes";
@@ -18,28 +19,43 @@ pub const STATE_RECORDS_COLLECTION: &str = "memory_state_records";
 pub const DEPENDENCY_TRACES_COLLECTION: &str = "memory_dependency_traces";
 pub const SLOTS_COLLECTION: &str = "memory_slots";
 pub const SLOT_ALIASES_COLLECTION: &str = "memory_slot_aliases";
-pub const ONTOLOGY_COLLECTION: &str = "memory_ontology";
+
+/// String fields with an inverted index in every memory collection that has them.
+pub const INDEXED_STRING_FIELDS: [&str; 3] = ["space_id", "slot_id", "subject_entity_id"];
+
+pub(crate) fn string_index_params() -> IndexParams {
+    IndexParams::Invert(InvertIndexParams::default())
+}
 
 fn string_field(name: &str) -> FieldSchema {
-    FieldSchema::new(name, DataType::String)
+    let field = FieldSchema::new(name, DataType::String).nullable();
+    if INDEXED_STRING_FIELDS.contains(&name) {
+        return field.with_index(string_index_params());
+    }
+    field
 }
 
 fn i64_field(name: &str) -> FieldSchema {
-    FieldSchema::new(name, DataType::Int64)
+    FieldSchema::new(name, DataType::Int64).nullable()
 }
 
 fn f32_field(name: &str) -> FieldSchema {
-    FieldSchema::new(name, DataType::Float32)
+    FieldSchema::new(name, DataType::Float32).nullable()
 }
 
 fn array_string_field(name: &str) -> FieldSchema {
-    FieldSchema::new(name, DataType::ArrayString)
+    FieldSchema::new(name, DataType::ArrayString).nullable()
 }
 
 fn vector_field(name: &str, dim: usize) -> FieldSchema {
+    vector_field_with_hnsw(name, dim, HnswIndexParams::new(MetricType::Cosine))
+}
+
+fn vector_field_with_hnsw(name: &str, dim: usize, params: HnswIndexParams) -> FieldSchema {
     FieldSchema::new(name, DataType::VectorFp32)
+        .nullable()
         .with_dimension(dim)
-        .with_index(IndexParams::Hnsw(HnswIndexParams::new(MetricType::Cosine)))
+        .with_index(IndexParams::Hnsw(params))
 }
 
 fn add_scope_fields(schema: CollectionSchema) -> CollectionSchema {
@@ -95,6 +111,13 @@ pub fn artifact_schema() -> CollectionSchema {
 }
 
 pub fn span_schema(embedding_dim: usize) -> CollectionSchema {
+    span_schema_with_hnsw(embedding_dim, HnswIndexParams::new(MetricType::Cosine))
+}
+
+pub fn span_schema_with_hnsw(
+    embedding_dim: usize,
+    hnsw_params: HnswIndexParams,
+) -> CollectionSchema {
     add_scope_fields(CollectionSchema::new(SPANS_COLLECTION))
         .with_field(string_field("id"))
         .with_field(string_field("status"))
@@ -117,7 +140,11 @@ pub fn span_schema(embedding_dim: usize) -> CollectionSchema {
         .with_field(i64_field("valid_from_ms"))
         .with_field(i64_field("valid_to_ms"))
         .with_field(string_field("provenance_json"))
-        .with_field(vector_field("embedding", embedding_dim))
+        .with_field(vector_field_with_hnsw(
+            "embedding",
+            embedding_dim,
+            hnsw_params,
+        ))
 }
 
 pub fn correction_schema() -> CollectionSchema {
@@ -168,7 +195,6 @@ pub fn claim_schema(embedding_dim: usize) -> CollectionSchema {
         .with_field(string_field("predicate"))
         .with_field(string_field("object_value"))
         .with_field(string_field("subject_entity_id"))
-        .with_field(string_field("subject_entity_type"))
         .with_field(string_field("slot_id"))
         .with_field(string_field("slot_facet"))
         .with_field(string_field("claim_kind"))
@@ -214,11 +240,6 @@ pub fn entity_schema(embedding_dim: usize) -> CollectionSchema {
         .with_field(string_field("merge_parents_json"))
         .with_field(string_field("split_from_id"))
         .with_field(f32_field("confidence"))
-        .with_field(string_field("origin"))
-        .with_field(i64_field("confirmed"))
-        .with_field(string_field("external_source"))
-        .with_field(string_field("external_id"))
-        .with_field(string_field("merged_into_id"))
         .with_field(vector_field("embedding", embedding_dim))
 }
 
@@ -372,18 +393,6 @@ pub fn slot_schema() -> CollectionSchema {
         .with_field(i64_field("superseded_at_ms"))
 }
 
-pub fn ontology_schema() -> CollectionSchema {
-    add_scope_fields(CollectionSchema::new(ONTOLOGY_COLLECTION))
-        .with_field(string_field("id"))
-        .with_field(string_field("status"))
-        .with_field(string_field("kind"))
-        .with_field(string_field("ontology_json"))
-        .with_field(string_field("entity_type"))
-        .with_field(string_field("predicate_key"))
-        .with_field(i64_field("count"))
-        .with_field(i64_field("recorded_at_ms"))
-}
-
 pub fn active_collection_schemas(embedding_dim: usize) -> Vec<CollectionSchema> {
     vec![
         episode_schema(),
@@ -401,7 +410,6 @@ pub fn active_collection_schemas(embedding_dim: usize) -> Vec<CollectionSchema> 
         dependency_trace_schema(),
         slot_schema(),
         slot_alias_schema(),
-        ontology_schema(),
     ]
 }
 

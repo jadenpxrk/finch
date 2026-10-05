@@ -1,3 +1,6 @@
+// Binding signatures mirror the Python keyword-argument lists, which are the wire contract.
+#![allow(clippy::too_many_arguments)]
+
 use mimalloc::MiMalloc;
 
 #[global_allocator]
@@ -5,6 +8,48 @@ static GLOBAL: MiMalloc = MiMalloc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+
+// pyo3 0.22 wraps every binding result in `Into::<PyErr>::into`, spanned onto our
+// signatures; a distinct error type keeps that conversion from being a no-op.
+pub(crate) struct BindingError(PyErr);
+
+impl From<PyErr> for BindingError {
+    fn from(err: PyErr) -> Self {
+        BindingError(err)
+    }
+}
+
+impl From<BindingError> for PyErr {
+    fn from(err: BindingError) -> Self {
+        err.0
+    }
+}
+
+impl From<pyo3::DowncastError<'_, '_>> for BindingError {
+    fn from(err: pyo3::DowncastError<'_, '_>) -> Self {
+        BindingError(err.into())
+    }
+}
+
+pub(crate) type PyResult<T> = Result<T, BindingError>;
+
+/// The raised exception carries the finch status code as its `code` attribute.
+pub(crate) fn to_py_err(e: finch_types::Status) -> BindingError {
+    use pyo3::exceptions::{PyOSError, PyPermissionError, PyRuntimeError, PyValueError};
+    let err = match e.code {
+        finch_types::StatusCode::InvalidArgument => PyValueError::new_err(e.to_string()),
+        finch_types::StatusCode::PermissionDenied => PyPermissionError::new_err(e.to_string()),
+        finch_types::StatusCode::IoError => PyOSError::new_err(e.to_string()),
+        _ => PyRuntimeError::new_err(e.to_string()),
+    };
+    let code = types::PyStatusCode::from(e.code);
+    Python::with_gil(
+        |py| match err.value_bound(py).setattr("code", code.into_py(py)) {
+            Ok(()) => BindingError(err),
+            Err(set_err) => BindingError(set_err),
+        },
+    )
+}
 
 mod collection;
 mod doc;
@@ -22,14 +67,31 @@ use types::*;
 
 /// finch Python bindings module
 #[pymodule]
-fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // Allow importing `finch._finch.*` submodules (reference-style layout) by
-    // marking this extension module as a package.
+fn _finch(m: &Bound<'_, PyModule>) -> pyo3::PyResult<()> {
+    // Marks this extension module as a package so `finch._finch.*` submodules import.
     m.add("__path__", PyList::empty_bound(m.py()))?;
 
     let parent_name: String = m.getattr("__name__")?.extract()?;
 
-    // Type enums — added both to main module and typing submodule
+    let typing = add_type_enums(m, &parent_name)?;
+    add_schema_and_option_classes(m)?;
+    let param = add_doc_and_query_classes(m, &parent_name)?;
+    register_submodules(m, &[typing, param])?;
+    add_collection_api(m)?;
+    Ok(())
+}
+
+/// A submodule registered under its dotted name in `sys.modules`.
+struct Submodule<'py> {
+    name: String,
+    module: Bound<'py, PyModule>,
+}
+
+/// Type enums, added both to the main module and the `typing` submodule.
+fn add_type_enums<'py>(
+    m: &Bound<'py, PyModule>,
+    parent_name: &str,
+) -> pyo3::PyResult<Submodule<'py>> {
     m.add_class::<PyDataType>()?;
     m.add_class::<PyIndexType>()?;
     m.add_class::<PyMetricType>()?;
@@ -54,7 +116,13 @@ fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     typing.add_class::<PyLogLevel>()?;
     typing.add_class::<PyStatus>()?;
     m.add_submodule(&typing)?;
+    Ok(Submodule {
+        name: typing_name,
+        module: typing,
+    })
+}
 
+fn add_schema_and_option_classes(m: &Bound<'_, PyModule>) -> pyo3::PyResult<()> {
     // Schema types
     m.add_class::<PyFieldSchema>()?;
     m.add_class::<PyCollectionSchema>()?;
@@ -65,7 +133,7 @@ fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFlatIndexParam>()?;
     m.add_class::<PyInvertIndexParam>()?;
 
-    // Option objects (reference-ish parity)
+    // Option objects
     m.add_class::<PyIndexOption>()?;
     m.add_class::<PyOptimizeOption>()?;
     m.add_class::<PyAddColumnOption>()?;
@@ -74,32 +142,50 @@ fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Query params
     m.add_class::<PyQueryParam>()?;
     m.add_class::<PyCollectionOption>()?;
+    Ok(())
+}
 
-    // Doc
+/// Doc and vector-query classes plus the `param` submodule.
+fn add_doc_and_query_classes<'py>(
+    m: &Bound<'py, PyModule>,
+    parent_name: &str,
+) -> pyo3::PyResult<Submodule<'py>> {
     m.add_class::<PyDoc>()?;
-    // reference-style alias: `_Doc`
+    // The Python layer imports the native class as `_Doc`.
     m.add("_Doc", m.getattr("PyDoc")?)?;
     m.add_class::<PyVectorQuery>()?;
-    // reference-style alias: `_VectorQuery`
+    // The Python layer imports the native class as `_VectorQuery`.
     m.add("_VectorQuery", m.getattr("PyVectorQuery")?)?;
     m.add_class::<PyGroupResult>()?;
 
-    // reference-style param submodule: `_reference.param._VectorQuery` equivalent
+    // `finch._finch.param` holds `_VectorQuery` for the Python param module.
     let param_name = format!("{parent_name}.param");
     let param = PyModule::new_bound(m.py(), &param_name)?;
     param.add_class::<PyVectorQuery>()?;
     param.add("_VectorQuery", param.getattr("PyVectorQuery")?)?;
     param.add_class::<PyQueryParam>()?;
     m.add_submodule(&param)?;
+    Ok(Submodule {
+        name: param_name,
+        module: param,
+    })
+}
 
-    // Ensure submodules are importable via `import finch._finch.param` etc.
+// Makes submodules importable via `import finch._finch.param` etc.
+fn register_submodules(
+    m: &Bound<'_, PyModule>,
+    submodules: &[Submodule<'_>],
+) -> pyo3::PyResult<()> {
     let sys = PyModule::import_bound(m.py(), "sys")?;
     let modules_any = sys.getattr("modules")?;
     let modules = modules_any.downcast::<PyDict>()?;
-    modules.set_item(typing_name, &typing)?;
-    modules.set_item(param_name, &param)?;
+    for submodule in submodules {
+        modules.set_item(&submodule.name, &submodule.module)?;
+    }
+    Ok(())
+}
 
-    // Collection
+fn add_collection_api(m: &Bound<'_, PyModule>) -> pyo3::PyResult<()> {
     m.add_class::<PyCollection>()?;
     m.add_class::<PyMemoryStore>()?;
     m.add_function(wrap_pyfunction!(create_and_open, m)?)?;
@@ -107,9 +193,8 @@ fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(init_global_config, m)?)?;
     m.add_function(wrap_pyfunction!(init, m)?)?;
 
-    // Stats (reference-ish parity)
+    // Stats
     m.add_class::<PyCollectionStats>()?;
-
     Ok(())
 }
 
@@ -117,21 +202,26 @@ fn _finch(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[pyfunction(name = "create_and_open")]
 #[pyo3(signature = (path, schema, options=None))]
 fn create_and_open(
+    py: Python<'_>,
     path: &str,
     schema: &PyCollectionSchema,
     options: Option<&PyCollectionOption>,
 ) -> PyResult<PyCollection> {
-    collection::create_and_open_impl(path, schema, options)
+    collection::create_and_open_impl(py, path, schema, options)
 }
 
 /// Open an existing collection
 #[pyfunction(name = "open")]
 #[pyo3(signature = (path, option))]
-fn open_collection(path: &str, option: &PyCollectionOption) -> PyResult<PyCollection> {
-    collection::open_impl(path, option)
+fn open_collection(
+    py: Python<'_>,
+    path: &str,
+    option: &PyCollectionOption,
+) -> PyResult<PyCollection> {
+    collection::open_impl(py, path, option)
 }
 
-/// Initialize Finch global config (reference parity). This is best called once
+/// Initialize Finch global config. This is best called once
 /// early in the process before running queries.
 #[pyfunction(name = "init_global_config")]
 #[pyo3(signature = (
@@ -213,10 +303,11 @@ fn init_global_config(
         cfg.optimize_thread_count = v;
     }
 
-    finch_db::initialize_global_config(cfg).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    finch_db::initialize_global_config(cfg)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()).into())
 }
 
-/// reference-compat `init(...)` API (best-effort mapping to Finch global config).
+/// The Python `init(...)` API: maps its logging and thread arguments to Finch global config.
 #[pyfunction(name = "init")]
 #[pyo3(signature = (
     log_type=None,
@@ -292,5 +383,6 @@ fn init(
         cfg.wal_fsync_every_docs = v;
     }
 
-    finch_db::initialize_global_config(cfg).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    finch_db::initialize_global_config(cfg)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()).into())
 }

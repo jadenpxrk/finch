@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── Fetch ─────────────────────────────────────────────────────────────────────
-
 #[test]
 fn test_fetch_by_pk() {
     let path = temp_dir("fetch");

@@ -21,7 +21,6 @@ __all__ = [
     "AddColumnOption",
     "AlterColumnOption",
     "CollectionOption",
-    "SegmentOption",
     "FlatIndexParam",
     "HnswIndexParam",
     "IVFIndexParam",
@@ -31,7 +30,6 @@ __all__ = [
     "QueryParam",
     "HnswQueryParam",
     "IVFQueryParam",
-    "IvfIndexParam",
 ]
 
 class HnswIndexParam:
@@ -106,8 +104,7 @@ class HnswQueryParam:
         is_linear: bool = False,
         is_using_refiner: bool = False,
     ) -> QueryParam:
-        # invalid argument types should raise a pybind11-like
-        # "incompatible constructor arguments" error (tests assert substring).
+        # A wrong argument type raises TypeError("incompatible constructor arguments"), like the native classes.
         try:
             ef_i = operator.index(ef)
             radius_f = None if (radius is None or float(radius) <= 0.0) else float(radius)
@@ -132,12 +129,6 @@ class IVFQueryParam:
             raise TypeError("incompatible constructor arguments") from e
         return QueryParam(n_probe=int(nprobe_i))
 
-
-# Backward/bench compatibility alias.
-IvfIndexParam = IVFIndexParam
-
-# SegmentOption is currently equivalent to CollectionOption.
-SegmentOption = CollectionOption
 
 
 def _install_readonly_prop(cls, name: str, fget):

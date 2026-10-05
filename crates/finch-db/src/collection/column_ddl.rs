@@ -8,16 +8,17 @@ use crate::collection_files::{
     effective_index_enable_mmap, forward_path_for_segment,
 };
 use crate::index::IndexBuilder;
-use crate::invert::InvertIndex;
+use crate::invert::{frozen_path, InvertIndex};
 use crate::segment::persisted::PersistedSegment;
 use crate::segment::writing::{InvertIndexMeta, WritingSegment, WrittenSegmentMeta};
 use crate::version::{PersistedSegmentVersion, Version};
+use finch_storage::ForwardStoreOpenOptions;
 use finch_types::{
-    AddColumnOptions, AlterColumnOptions, CollectionSchema, FieldSchema, IndexParams, Status,
-    ZResult,
+    AddColumnOptions, AlterColumnOptions, CollectionSchema, FieldSchema, FileFormat, IndexParams,
+    Status, ZResult,
 };
 
-use super::{ensure_orphan_segment_dir_removed, Collection};
+use super::{ensure_orphan_segment_dir_removed, fill_invert_index, Collection};
 
 mod rewrite;
 
@@ -33,8 +34,57 @@ struct RewrittenSegments {
     next_segment_id: u32,
 }
 
+struct RewrittenSegment {
+    segment: Arc<PersistedSegment>,
+    version: PersistedSegmentVersion,
+}
+
+struct ProtectedSegmentIds {
+    ids: HashSet<u32>,
+    next_segment_id: u32,
+}
+
+struct SegmentRewriteTarget<'a> {
+    new_schema: &'a CollectionSchema,
+    forward_format: FileFormat,
+    forward_opts: ForwardStoreOpenOptions,
+}
+
 fn sync_dir_best_effort(path: &Path) {
     let _ = fs::File::open(path).and_then(|d| d.sync_all());
+}
+
+// The field an ALTER COLUMN produces from the existing field and the caller's rename/schema.
+fn alter_target_schema(
+    existing: &FieldSchema,
+    rename_to: Option<&str>,
+    field_schema: Option<FieldSchema>,
+) -> ZResult<FieldSchema> {
+    if let (Some(new_name), Some(fs)) = (rename_to, field_schema.as_ref()) {
+        if new_name != fs.name {
+            return Err(Status::invalid_argument(
+                "alter_column: new_name must match field_schema.name when both are provided",
+            ));
+        }
+    }
+
+    let Some(mut fs) = field_schema else {
+        let mut fs = existing.clone();
+        if let Some(new_name) = rename_to {
+            fs.name = new_name.to_string();
+        }
+        return Ok(fs);
+    };
+    if !fs.data_type.is_scalar() || !is_basic_numeric(fs.data_type) {
+        return Err(Status::invalid_argument(
+            "alter_column only supports basic numeric scalar field_schema",
+        ));
+    }
+    // If caller didn't specify index params, preserve existing index params by default.
+    if fs.index_params.is_none() {
+        fs.index_params = existing.index_params.clone();
+    }
+    Ok(fs)
 }
 
 fn copy_forward_store(src: &Path, dst: &Path) -> ZResult<()> {
@@ -52,8 +102,6 @@ fn copy_forward_store(src: &Path, dst: &Path) -> ZResult<()> {
 }
 
 impl Collection {
-    // ── Column DDL ───────────────────────────────────────────────────────────
-
     fn cleanup_segment_dirs_best_effort(&self, ids: &[u32]) {
         for id in ids {
             let path = self.path.join(format!("seg_{}", id));
@@ -109,28 +157,16 @@ impl Collection {
             };
             let idx_path = seg_path.join(format!("{}_invert", field.name));
             let _ = fs::remove_dir_all(&idx_path);
-            let idx = InvertIndex::open(
+            let mut idx = InvertIndex::open(
                 &idx_path,
                 field.name.clone(),
                 field.data_type,
                 params.clone(),
             )?;
 
-            let doc_ids = seg.forward_store.read().all_doc_ids();
-            let docs = seg.fetch_docs(&doc_ids)?;
-            for (doc_id, maybe_doc) in doc_ids.into_iter().zip(docs.into_iter()) {
-                let Some(doc) = maybe_doc else {
-                    continue;
-                };
-                match doc.fields.get(&field.name) {
-                    Some(val) if !val.is_null() => {
-                        idx.insert_nonnull_marker(doc_id)?;
-                        idx.insert(doc_id, val)?;
-                    }
-                    _ => idx.insert_null_marker(doc_id)?,
-                }
-            }
+            fill_invert_index(&mut idx, seg, &field.name)?;
             idx.sync()?;
+            idx.freeze()?;
             drop(idx);
 
             metas.insert(
@@ -162,13 +198,86 @@ impl Collection {
             }
             let index_path = seg_path.join(format!("idx_{}", field.name));
             let _ = fs::remove_dir_all(&index_path);
-            IndexBuilder::build_from_persisted(seg, &field.name, &params, &index_path)?;
+            IndexBuilder::build_from_persisted(seg, field, &params, &index_path)?;
             let idx =
                 IndexBuilder::load_index(&field.name, &params, &index_path, index_enable_mmap)?;
             seg.add_vector_index(field.name.clone(), idx);
             loaded.push(field.name.clone());
         }
         Ok(loaded)
+    }
+
+    // Segment ids the rewrite must not reuse, and the first id it may allocate.
+    fn protected_segment_ids(&self, version: &Version) -> ProtectedSegmentIds {
+        let mut ids: HashSet<u32> = version
+            .persisted_segments
+            .iter()
+            .map(|seg| seg.segment_id)
+            .collect();
+        if let Some(id) = version.writing_segment_id {
+            ids.insert(id);
+        }
+        ids.insert(self.writing_segment.read().id);
+
+        let mut next_segment_id = version.next_segment_id;
+        for id in &ids {
+            next_segment_id = next_segment_id.max(id.saturating_add(1));
+        }
+        ProtectedSegmentIds {
+            ids,
+            next_segment_id,
+        }
+    }
+
+    fn rewrite_one_segment(
+        &self,
+        old: &PersistedSegment,
+        new_id: u32,
+        target: &SegmentRewriteTarget<'_>,
+        rewrite_forward: &mut impl FnMut(&Path, &Path) -> ZResult<()>,
+    ) -> ZResult<RewrittenSegment> {
+        let old_seg_path = self.path.join(format!("seg_{}", old.id));
+        let new_seg_path = self.path.join(format!("seg_{}", new_id));
+        fs::create_dir_all(&new_seg_path).map_err(|e| Status::io_error(e.to_string()))?;
+        let src_forward = forward_path_for_segment(&old_seg_path, target.forward_format);
+        let dst_forward = forward_path_for_segment(&new_seg_path, target.forward_format);
+        rewrite_forward(&src_forward, &dst_forward)?;
+
+        let mut meta = WrittenSegmentMeta {
+            segment_id: new_id,
+            min_doc_id: old.min_doc_id,
+            max_doc_id: old.max_doc_id,
+            doc_count: old.doc_count,
+            forward_path: dst_forward,
+            invert_paths: HashMap::new(),
+        };
+        let persisted = PersistedSegment::open_forward_only_with_forward_store_options(
+            &meta,
+            target.forward_opts,
+        )?;
+        meta.invert_paths = self.build_invert_indexes_for_rewritten_segment(
+            target.new_schema,
+            &persisted,
+            &new_seg_path,
+        )?;
+        persisted.load_invert_indexes(&meta)?;
+        let indexed_vector_fields = self.load_vector_indexes_for_rewritten_segment(
+            target.new_schema,
+            &persisted,
+            &new_seg_path,
+        )?;
+
+        Ok(RewrittenSegment {
+            segment: Arc::new(persisted),
+            version: PersistedSegmentVersion {
+                segment_id: new_id,
+                min_doc_id: old.min_doc_id,
+                max_doc_id: old.max_doc_id,
+                doc_count: old.doc_count,
+                indexed_vector_fields,
+                vector_index_generations: Default::default(),
+            },
+        })
     }
 
     fn rewrite_persisted_segments_copy_on_write(
@@ -178,23 +287,15 @@ impl Collection {
         mut rewrite_forward: impl FnMut(&Path, &Path) -> ZResult<()>,
     ) -> ZResult<RewrittenSegments> {
         let old_segments = self.persisted_segments.read().clone();
-        let forward_format = effective_forward_file_format(&self.options);
-        let forward_opts = effective_forward_store_open_options(&self.options);
-
-        let mut protected_ids: HashSet<u32> = version
-            .persisted_segments
-            .iter()
-            .map(|seg| seg.segment_id)
-            .collect();
-        if let Some(id) = version.writing_segment_id {
-            protected_ids.insert(id);
-        }
-        protected_ids.insert(self.writing_segment.read().id);
-
-        let mut next_segment_id = version.next_segment_id;
-        for id in &protected_ids {
-            next_segment_id = next_segment_id.max(id.saturating_add(1));
-        }
+        let target = SegmentRewriteTarget {
+            new_schema,
+            forward_format: effective_forward_file_format(&self.options),
+            forward_opts: effective_forward_store_open_options(&self.options),
+        };
+        let ProtectedSegmentIds {
+            ids: protected_ids,
+            mut next_segment_id,
+        } = self.protected_segment_ids(version);
 
         let mut new_ids = Vec::new();
         let result = (|| {
@@ -211,46 +312,11 @@ impl Collection {
                 next_segment_id = next_segment_id.saturating_add(1);
                 new_ids.push(new_id);
 
-                let old_seg_path = self.path.join(format!("seg_{}", old.id));
-                let new_seg_path = self.path.join(format!("seg_{}", new_id));
-                fs::create_dir_all(&new_seg_path).map_err(|e| Status::io_error(e.to_string()))?;
-                let src_forward = forward_path_for_segment(&old_seg_path, forward_format);
-                let dst_forward = forward_path_for_segment(&new_seg_path, forward_format);
-                rewrite_forward(&src_forward, &dst_forward)?;
-
-                let mut meta = WrittenSegmentMeta {
-                    segment_id: new_id,
-                    min_doc_id: old.min_doc_id,
-                    max_doc_id: old.max_doc_id,
-                    doc_count: old.doc_count,
-                    forward_path: dst_forward,
-                    invert_paths: HashMap::new(),
-                };
-                let persisted = PersistedSegment::open_forward_only_with_forward_store_options(
-                    &meta,
-                    forward_opts,
-                )?;
-                meta.invert_paths = self.build_invert_indexes_for_rewritten_segment(
-                    new_schema,
-                    &persisted,
-                    &new_seg_path,
-                )?;
-                persisted.load_invert_indexes(&meta)?;
-                let indexed_vector_fields = self.load_vector_indexes_for_rewritten_segment(
-                    new_schema,
-                    &persisted,
-                    &new_seg_path,
-                )?;
-
-                versions.push(PersistedSegmentVersion {
-                    segment_id: new_id,
-                    min_doc_id: old.min_doc_id,
-                    max_doc_id: old.max_doc_id,
-                    doc_count: old.doc_count,
-                    indexed_vector_fields,
-                });
+                let rewritten =
+                    self.rewrite_one_segment(old, new_id, &target, &mut rewrite_forward)?;
+                versions.push(rewritten.version);
                 old_ids.push(old.id);
-                new_segments.push(Arc::new(persisted));
+                new_segments.push(rewritten.segment);
             }
 
             Ok(RewrittenSegments {
@@ -277,6 +343,8 @@ impl Collection {
         rewritten: Option<RewrittenSegments>,
         new_writing: WritingSegment,
     ) -> ZResult<()> {
+        // Readers hold this lock, so they never pair the new schema with the old segments.
+        let _published = self.delete_store.write();
         self.commit_manifest_with_prepared(
             new_version,
             (new_writing, rewritten),
@@ -304,10 +372,6 @@ impl Collection {
                 }
                 let committed = self.cur_version();
                 self.cleanup_empty_uncommitted_segment_dirs_best_effort(&committed);
-                let _ = self
-                    .writing_segment
-                    .write()
-                    .reopen_invert_indexes(&self.path);
             },
         )
     }
@@ -317,11 +381,10 @@ impl Collection {
         self.add_column_with_expression(field, None, options)
     }
 
-    /// Add a new scalar field, optionally populated by an arithmetic expression.
+    /// Add a new numeric scalar field, optionally populated by an arithmetic expression.
     ///
     /// `expression` is supported for numeric scalar fields and is evaluated
-    /// across all existing persisted segments; without one, any nullable scalar
-    /// field may be added and backfills as NULL.
+    /// across all existing persisted segments.
     pub fn add_column_with_expression(
         &self,
         field: FieldSchema,
@@ -331,15 +394,13 @@ impl Collection {
         self.check_not_readonly()?;
         let _guard = self.write_lock.lock();
 
-        let expr_trimmed = expression.map(str::trim).unwrap_or("");
-        if !field.data_type.is_scalar()
-            || (!expr_trimmed.is_empty() && !is_basic_numeric(field.data_type))
-        {
+        if !field.data_type.is_scalar() || !is_basic_numeric(field.data_type) {
             return Err(Status::invalid_argument(
                 "add_column expression is only supported for basic numeric scalar fields",
             ));
         }
 
+        let expr_trimmed = expression.map(str::trim).unwrap_or("");
         if expr_trimmed.is_empty() && !field.nullable {
             return Err(Status::invalid_argument(
                 "add_column with empty expression is not supported for non-nullable columns",
@@ -366,8 +427,17 @@ impl Collection {
             self.rewrite_persisted_segments_copy_on_write(&version, &new_schema, |src, dst| {
                 rewrite_forward_add_numeric_column(src, dst, &new_schema, &field, expression)
             })?;
+        self.commit_rewritten_schema(&version, &new_schema, rewritten)
+    }
 
-        let mut new_version = (*version).clone();
+    // Commits `new_schema` with the rewritten segments and swaps in a matching writing segment.
+    fn commit_rewritten_schema(
+        &self,
+        version: &Version,
+        new_schema: &CollectionSchema,
+        rewritten: RewrittenSegments,
+    ) -> ZResult<()> {
+        let mut new_version = version.clone();
         new_version.schema = new_schema.clone();
         new_version.persisted_segments = rewritten.versions.clone();
         new_version.next_segment_id = rewritten.next_segment_id.max(
@@ -377,11 +447,11 @@ impl Collection {
                 .unwrap_or(0)
                 .max(self.writing_segment.read().id.saturating_add(1)),
         );
-        let new_writing = self.prepare_writing_segment_schema_swap_locked(&new_schema)?;
+        let new_writing = self.prepare_replacement_writing_segment_locked(None, new_schema)?;
         if let Err(e) =
             self.commit_schema_and_swap_segments(&new_version, Some(rewritten), new_writing)
         {
-            self.cleanup_empty_uncommitted_segment_dirs_best_effort(&version);
+            self.cleanup_empty_uncommitted_segment_dirs_best_effort(version);
             return Err(e);
         }
 
@@ -422,14 +492,17 @@ impl Collection {
         for seg in &mut new_version.persisted_segments {
             seg.indexed_vector_fields.retain(|f| f != field_name);
         }
-        let new_writing = self.prepare_writing_segment_schema_swap_locked(&new_version.schema)?;
+        let new_writing =
+            self.prepare_replacement_writing_segment_locked(None, &new_version.schema)?;
         self.commit_schema_and_swap_segments(&new_version, None, new_writing)?;
 
         for seg in self.persisted_segments.read().iter() {
             seg.invert_indexes.write().remove(field_name);
             seg.vector_indexes.write().remove(field_name);
             let seg_path = self.path.join(format!("seg_{}", seg.id));
-            let _ = fs::remove_dir_all(seg_path.join(format!("{}_invert", field_name)));
+            let invert_path = seg_path.join(format!("{}_invert", field_name));
+            let _ = fs::remove_dir_all(&invert_path);
+            let _ = fs::remove_file(frozen_path(&invert_path));
             let _ = fs::remove_dir_all(seg_path.join(format!("idx_{}", field_name)));
         }
         sync_dir_best_effort(&self.path);
@@ -466,33 +539,7 @@ impl Collection {
             ));
         }
 
-        if let (Some(new_name), Some(fs)) = (rename_to, field_schema.as_ref()) {
-            if new_name != fs.name {
-                return Err(Status::invalid_argument(
-                    "alter_column: new_name must match field_schema.name when both are provided",
-                ));
-            }
-        }
-
-        let target_schema: FieldSchema = if let Some(mut fs) = field_schema {
-            if !fs.data_type.is_scalar() || !is_basic_numeric(fs.data_type) {
-                return Err(Status::invalid_argument(
-                    "alter_column only supports basic numeric scalar field_schema",
-                ));
-            }
-            // If caller didn't specify index params, preserve existing index params by default.
-            if fs.index_params.is_none() {
-                fs.index_params = existing.index_params.clone();
-            }
-            fs
-        } else {
-            let mut fs = existing.clone();
-            if let Some(new_name) = rename_to {
-                fs.name = new_name.to_string();
-            }
-            fs
-        };
-
+        let target_schema = alter_target_schema(&existing, rename_to, field_schema)?;
         let old_name = existing.name.clone();
         let new_name = target_schema.name.clone();
         let need_rewrite_forward = old_name != new_name
@@ -513,39 +560,14 @@ impl Collection {
         }
         new_schema.validate()?;
 
+        let rewrite_forward = |src: &Path, dst: &Path| {
+            if !need_rewrite_forward {
+                return copy_forward_store(src, dst);
+            }
+            rewrite_forward_alter_numeric_column(src, dst, &old_name, &new_schema, &target_schema)
+        };
         let rewritten =
-            self.rewrite_persisted_segments_copy_on_write(&version, &new_schema, |src, dst| {
-                if need_rewrite_forward {
-                    rewrite_forward_alter_numeric_column(
-                        src,
-                        dst,
-                        &old_name,
-                        &new_schema,
-                        &target_schema,
-                    )
-                } else {
-                    copy_forward_store(src, dst)
-                }
-            })?;
-
-        let mut new_version = (*version).clone();
-        new_version.schema = new_schema.clone();
-        new_version.persisted_segments = rewritten.versions.clone();
-        new_version.next_segment_id = rewritten.next_segment_id.max(
-            new_version
-                .writing_segment_id
-                .map(|id| id.saturating_add(1))
-                .unwrap_or(0)
-                .max(self.writing_segment.read().id.saturating_add(1)),
-        );
-        let new_writing = self.prepare_writing_segment_schema_swap_locked(&new_schema)?;
-        if let Err(e) =
-            self.commit_schema_and_swap_segments(&new_version, Some(rewritten), new_writing)
-        {
-            self.cleanup_empty_uncommitted_segment_dirs_best_effort(&version);
-            return Err(e);
-        }
-
-        Ok(())
+            self.rewrite_persisted_segments_copy_on_write(&version, &new_schema, rewrite_forward)?;
+        self.commit_rewritten_schema(&version, &new_schema, rewritten)
     }
 }

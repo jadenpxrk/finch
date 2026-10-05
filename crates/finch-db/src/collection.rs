@@ -11,6 +11,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::delete_store::DeleteStore;
 use crate::id_map::IdMap;
+use crate::invert::InvertIndex;
 use crate::row_locator::RowLocator;
 use crate::segment::persisted::PersistedSegment;
 use crate::segment::writing::WritingSegment;
@@ -41,7 +42,7 @@ const COMPACT_DELETE_RATIO_THRESHOLD: f64 = 0.3;
 // Large monolithic HNSW graphs lose recall at ordinary ef values. Keep the public HNSW
 // parameters unchanged, but optimize default dense-HNSW collections into searchable segments.
 const HNSW_AUTO_MAX_DOCS_PER_SEGMENT: u64 = 175_000;
-const MAX_QUERY_TOPK: usize = 1024;
+pub(crate) const MAX_QUERY_TOPK: usize = 1024;
 const MAX_OUTPUT_FIELDS: usize = 1024;
 
 fn bitmap_count_in_range_inclusive(bm: &roaring::RoaringTreemap, min: u64, max: u64) -> u64 {
@@ -91,6 +92,29 @@ fn count_deleted_docs_in_segment(
     Ok(deleted)
 }
 
+// Writes every doc of `seg` into `idx`, with null markers for docs lacking the field.
+fn fill_invert_index(
+    idx: &mut InvertIndex,
+    seg: &PersistedSegment,
+    field_name: &str,
+) -> ZResult<()> {
+    let doc_ids = seg.forward_store.read().all_doc_ids();
+    let docs = seg.fetch_docs(&doc_ids)?;
+    for (doc_id, maybe_doc) in doc_ids.into_iter().zip(docs.into_iter()) {
+        let Some(doc) = maybe_doc else {
+            continue;
+        };
+        match doc.fields.get(field_name) {
+            Some(val) if !val.is_null() => {
+                idx.insert_nonnull_marker(doc_id)?;
+                idx.insert(doc_id, val)?;
+            }
+            _ => idx.insert_null_marker(doc_id)?,
+        }
+    }
+    Ok(())
+}
+
 fn ensure_orphan_segment_dir_removed(
     base_path: &Path,
     seg_id: u32,
@@ -118,8 +142,6 @@ fn ensure_orphan_segment_dir_removed(
     let _ = fs::File::open(base_path).and_then(|d| d.sync_all());
     Ok(())
 }
-
-// ── Collection ────────────────────────────────────────────────────────────────
 
 pub struct Collection {
     pub path: PathBuf,
@@ -169,16 +191,6 @@ impl Collection {
             return Ok(());
         };
         wal.append(entry)
-    }
-}
-
-impl Drop for Collection {
-    fn drop(&mut self) {
-        // Flush Durability::None redb writes so data survives reopen.
-        if !self.options.read_only {
-            let _ = self.id_map.sync();
-            let _ = self.writing_segment.write().sync_invert_indexes();
-        }
     }
 }
 

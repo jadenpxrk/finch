@@ -75,17 +75,12 @@ impl Metric for CosineMetric {
 
 impl Metric for HammingMetric {
     fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
-        // Treat f32 slices as byte slices for hamming
-        let a_bytes = bytemuck_cast_slice_f32_to_u8(a);
-        let b_bytes = bytemuck_cast_slice_f32_to_u8(b);
-        simd::hamming_u8(a_bytes, b_bytes) as f32
+        hamming_f32_bits(a, b) as f32
     }
     fn batch_distance(&self, matrix: &[f32], query: &[f32], m: usize, dim: usize, out: &mut [f32]) {
-        let q_bytes = bytemuck_cast_slice_f32_to_u8(query);
         for i in 0..m {
             let row = &matrix[i * dim..(i + 1) * dim];
-            let r_bytes = bytemuck_cast_slice_f32_to_u8(row);
-            out[i] = simd::hamming_u8(r_bytes, q_bytes) as f32;
+            out[i] = hamming_f32_bits(row, query) as f32;
         }
     }
     fn metric_type(&self) -> MetricType {
@@ -115,8 +110,13 @@ impl Metric for MipsL2Metric {
     }
 }
 
-fn bytemuck_cast_slice_f32_to_u8(s: &[f32]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
+// Bit difference count over the raw f32 bits.
+fn hamming_f32_bits(a: &[f32], b: &[f32]) -> u32 {
+    debug_assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x.to_bits() ^ y.to_bits()).count_ones())
+        .sum()
 }
 
 /// Factory function

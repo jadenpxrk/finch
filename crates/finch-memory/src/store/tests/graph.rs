@@ -123,7 +123,7 @@ fn memory_store_profile_limit_applies_after_scope_filtering() {
 fn memory_store_persists_entities_and_expands_edges_one_hop() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("graph");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let mut user_1 = scope();
     user_1.user_id = Some("user_1".to_string());
     store
@@ -136,7 +136,7 @@ fn memory_store_persists_entities_and_expands_edges_one_hop() {
                 entity_type: "project".to_string(),
                 canonical_name: "Finch".to_string(),
                 aliases: vec!["finch-db".to_string()],
-                source_claim_ids: Vec::new(),
+                source_claim_ids: vec!["claim_finch_alias".to_string()],
                 merge_parent_ids: Vec::new(),
                 split_from_id: None,
                 confidence: Some(1.0),
@@ -290,7 +290,7 @@ fn memory_store_edge_limit_applies_after_scope_filtering() {
 fn memory_store_entity_limit_applies_after_scope_filtering() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("entity_scope_limit");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let mut target_scope = scope();
     target_scope.user_id = Some("target_user".to_string());
     let mut other_scope = scope();
@@ -342,4 +342,305 @@ fn memory_store_entity_limit_applies_after_scope_filtering() {
     assert_eq!(entities[0].aliases, vec!["memory substrate".to_string()]);
 
     let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn entity_upsert_does_not_overwrite_another_tenant() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("tenant_entity");
+    let store = MemoryStore::create(&path, 4, CollectionOptions::default()).unwrap();
+    let mut scope_a = MemoryScope::new("shared-space");
+    scope_a.tenant_id = Some("tenant-a".into());
+    let mut scope_b = scope_a.clone();
+    scope_b.tenant_id = Some("tenant-b".into());
+    for scope in [&scope_a, &scope_b] {
+        let claim = store
+            .add_manual_claim(
+                ManualClaimInput {
+                    id: Some(format!("evidence-{}", scope.tenant_id.as_ref().unwrap())),
+                    scope: scope.clone(),
+                    visibility: Visibility::Private,
+                    policy_tags: vec![],
+                    claim_text: "Alex is an employee".into(),
+                    subject: None,
+                    predicate: None,
+                    object_value: None,
+                    claim_kind: ClaimKind::Fact,
+                    polarity: ClaimPolarity::Affirmative,
+                    source_span_ids: vec![],
+                    source_episode_ids: vec![],
+                    asserted_by: "review".into(),
+                    confidence: None,
+                    observed_at_ms: 1,
+                    valid_from_ms: None,
+                    valid_to_ms: None,
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .apply_state_mutation_batch(StateMutationBatch {
+                scope: scope.clone(),
+                transaction_time_ms: 1,
+                propagation_seed: "review".into(),
+                max_rule_hops: 1,
+                claims: vec![],
+                rules: vec![],
+                slot_aliases: vec![],
+                corrections: vec![],
+                entities: vec![EntityInput {
+                    id: None,
+                    scope: scope.clone(),
+                    visibility: Visibility::Private,
+                    policy_tags: vec![],
+                    entity_type: "person".into(),
+                    canonical_name: "Alex".into(),
+                    aliases: vec![],
+                    source_claim_ids: vec![claim.id],
+                    merge_parent_ids: vec![],
+                    split_from_id: None,
+                    confidence: None,
+                }],
+            })
+            .unwrap();
+        assert_eq!(store.scan_entities(scope, 10).unwrap().len(), 1);
+    }
+    let remaining_a = store.scan_entities(&scope_a, 10).unwrap().len();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    assert_eq!(
+        remaining_a, 1,
+        "tenant B silently replaced tenant A's entity"
+    );
+}
+
+#[test]
+fn explicit_entity_id_cannot_take_over_another_scope() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("entity_id_scope");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let entity = |tenant: &str| {
+        let mut scope = scope();
+        scope.tenant_id = Some(tenant.to_string());
+        EntityInput {
+            id: Some("entity_alex".to_string()),
+            scope,
+            visibility: Visibility::Private,
+            policy_tags: Vec::new(),
+            entity_type: "person".to_string(),
+            canonical_name: "Alex".to_string(),
+            aliases: Vec::new(),
+            source_claim_ids: Vec::new(),
+            merge_parent_ids: Vec::new(),
+            split_from_id: None,
+            confidence: None,
+        }
+    };
+    let owner = store.add_entity(entity("tenant-a"), None).unwrap();
+
+    let err = store.add_entity(entity("tenant-b"), None).unwrap_err();
+    assert!(err.is_already_exists(), "{}", err.message);
+    assert_eq!(store.scan_entities(&owner.scope, 10).unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn explicit_slot_alias_id_cannot_take_over_another_scope() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("slot_alias_id_scope");
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let add_alias = |tenant: &str| {
+        let mut scope = scope();
+        scope.tenant_id = Some(tenant.to_string());
+        let target = make_claim(
+            &scope,
+            &format!("claim_target_{tenant}"),
+            "project",
+            "billing contact",
+            Some("Alice"),
+            10,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        );
+        let evidence = make_claim(
+            &scope,
+            &format!("claim_evidence_{tenant}"),
+            "schema",
+            "equivalence",
+            Some("billing owner = billing contact"),
+            11,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        );
+        store.append_claim(&target, None).unwrap();
+        store.append_claim(&evidence, None).unwrap();
+        let alias = store.add_slot_alias(
+            SlotAliasInput {
+                id: Some("slot_alias_shared".to_string()),
+                scope: scope.clone(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                alias_subject: "project".to_string(),
+                alias_predicate: "billing owner".to_string(),
+                canonical_slot_id: None,
+                target_claim_id: Some(target.id),
+                source_claim_ids: vec![evidence.id],
+                valid_from_ms: Some(11),
+                valid_to_ms: None,
+            },
+            11,
+        );
+        (scope, alias)
+    };
+    let (scope_a, owner) = add_alias("tenant-a");
+    owner.unwrap();
+
+    let (_, err) = add_alias("tenant-b");
+    let err = err.unwrap_err();
+    assert!(err.is_already_exists(), "{}", err.message);
+    assert_eq!(
+        store.scan_slot_aliases(&scope_a, 10, None).unwrap().len(),
+        1,
+        "tenant A's alias was overwritten"
+    );
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn generated_edge_ids_stay_distinct_between_tenants() {
+    // The same relation written independently by two tenants must not collide on its generated id.
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("edge_scope_generated_id");
+    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scopes = ["tenant_a", "tenant_b"].map(|tenant| {
+        let mut scope = scope();
+        scope.tenant_id = Some(tenant.to_string());
+        scope
+    });
+    let edges = scopes.each_ref().map(|scope| {
+        store
+            .add_edge(EdgeInput {
+                id: None,
+                scope: scope.clone(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                src_entity_id: "entity_seed".to_string(),
+                dst_entity_id: "entity_target".to_string(),
+                relation_type: "owns".to_string(),
+                claim_id: None,
+                source_span_ids: Vec::new(),
+                valid_from_ms: Some(10),
+                valid_to_ms: None,
+                confidence: Some(1.0),
+            })
+            .unwrap()
+    });
+    assert_ne!(edges[0].id, edges[1].id);
+    for (scope, edge) in scopes.iter().zip(&edges) {
+        let seen = store
+            .expand_edges_one_hop(scope, &["entity_seed".to_string()], 10, Some(20))
+            .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].id, edge.id);
+    }
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn slot_alias_scan_applies_its_limit() {
+    // The public slot-alias read returned every alias in scope, whatever limit the caller asked for.
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("slot_alias_scan_limit");
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    for (tag, predicate) in [("owner", "billing owner"), ("lead", "billing lead")] {
+        let target = make_claim(
+            &scope,
+            &format!("claim_target_{tag}"),
+            "project",
+            "billing contact",
+            Some("Alice"),
+            10,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        );
+        let evidence = make_claim(
+            &scope,
+            &format!("claim_evidence_{tag}"),
+            "schema",
+            "equivalence",
+            Some(&format!("{predicate} = billing contact")),
+            11,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        );
+        store.append_claim(&target, None).unwrap();
+        store.append_claim(&evidence, None).unwrap();
+        store
+            .add_slot_alias(
+                SlotAliasInput {
+                    id: None,
+                    scope: scope.clone(),
+                    visibility: Visibility::Private,
+                    policy_tags: Vec::new(),
+                    alias_subject: "project".to_string(),
+                    alias_predicate: predicate.to_string(),
+                    canonical_slot_id: None,
+                    target_claim_id: Some(target.id),
+                    source_claim_ids: vec![evidence.id],
+                    valid_from_ms: Some(11),
+                    valid_to_ms: None,
+                },
+                11,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store.scan_slot_aliases(&scope, 10, Some(20)).unwrap().len(),
+        2
+    );
+    assert_eq!(
+        store.scan_slot_aliases(&scope, 1, Some(20)).unwrap().len(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn ranked_graph_limit_keeps_the_highest_confidence_edge() {
+    // A ranked result limit must keep the strongest edge regardless of insertion order.
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("graph_ranking");
+    let store = MemoryStore::create(&path, 3, CollectionOptions::default()).unwrap();
+    for (id, confidence) in [("weak", 0.1), ("strong", 0.9)] {
+        store
+            .add_edge(EdgeInput {
+                id: Some(id.to_string()),
+                scope: scope(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                src_entity_id: "seed".to_string(),
+                dst_entity_id: format!("neighbor_{id}"),
+                relation_type: "mentions".to_string(),
+                claim_id: None,
+                source_span_ids: Vec::new(),
+                valid_from_ms: Some(10),
+                valid_to_ms: None,
+                confidence: Some(confidence),
+            })
+            .unwrap();
+    }
+    drop(store);
+    let reopened = MemoryStore::open(&path, CollectionOptions::default()).unwrap();
+    let all = reopened
+        .expand_edges_ranked(&scope(), &["seed".to_string()], 1, 2, Some(20))
+        .unwrap();
+    let limited = reopened
+        .expand_edges_ranked(&scope(), &["seed".to_string()], 1, 1, Some(20))
+        .unwrap();
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].edge.id, "strong");
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].edge.id, all[0].edge.id);
 }

@@ -1,6 +1,9 @@
 //! Manifest types for collection metadata persistence.
 //! Wire format uses protobuf encoding (see proto/manifest.proto).
 
+use std::collections::BTreeMap;
+
+use finch_types::HnswBuildTuning;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
@@ -8,13 +11,8 @@ use serde::{Deserialize, Serialize};
 pub enum ManifestCodecError {
     #[error("protobuf encode error: {0}")]
     ProtobufEncode(String),
-    #[error(
-        "protobuf decode failed ({protobuf_error}) and legacy JSON decode failed ({json_error})"
-    )]
-    DecodeBoth {
-        protobuf_error: String,
-        json_error: String,
-    },
+    #[error("protobuf decode error: {0}")]
+    ProtobufDecode(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -36,19 +34,9 @@ impl Manifest {
     }
 
     pub fn decode(data: &[u8]) -> Result<Self, ManifestCodecError> {
-        match pb::Manifest::decode(data) {
-            Ok(pb_manifest) => Ok(from_pb_manifest(pb_manifest)),
-            Err(pb_err) => {
-                // Backward compatibility with old finch JSON manifests.
-                match serde_json::from_slice::<Manifest>(data) {
-                    Ok(m) => Ok(m),
-                    Err(json_err) => Err(ManifestCodecError::DecodeBoth {
-                        protobuf_error: pb_err.to_string(),
-                        json_error: json_err.to_string(),
-                    }),
-                }
-            }
-        }
+        pb::Manifest::decode(data)
+            .map(from_pb_manifest)
+            .map_err(|e| ManifestCodecError::ProtobufDecode(e.to_string()))
     }
 }
 
@@ -58,6 +46,9 @@ pub struct SegmentMeta {
     pub persisted_blocks: Vec<BlockMeta>,
     pub writing_forward_block: Option<BlockMeta>,
     pub indexed_vector_fields: Vec<String>,
+    // Rebuilt vector indexes live in a numbered directory; a missing field means generation 0.
+    #[serde(default)]
+    pub vector_index_generations: BTreeMap<String, u32>,
     // Denormalized segment stats used by finch-db internals.
     pub min_doc_id: u64,
     pub max_doc_id: u64,
@@ -110,6 +101,8 @@ pub struct HnswIndexParams {
     pub scaling_factor: u32,
     pub metric: u32,
     pub quantize: u32,
+    #[serde(default)]
+    pub build_tuning: HnswBuildTuning,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -228,7 +221,7 @@ fn to_pb_segment_meta(seg: &SegmentMeta) -> pb::SegmentMeta {
 
     let has_scalar_block = persisted_blocks.iter().any(|b| b.block_type == BT_SCALAR);
     // doc_id ranges are allowed to start at 0, so we must not treat
-    // `min_doc_id == 0` as “missing stats”. Inject a synthetic scalar block
+    // `min_doc_id == 0` as "missing stats". Inject a synthetic scalar block
     // whenever any denormalized segment stats are present.
     let has_stats = seg.doc_count != 0 || seg.min_doc_id != 0 || seg.max_doc_id != 0;
     if !has_scalar_block && has_stats {
@@ -247,6 +240,7 @@ fn to_pb_segment_meta(seg: &SegmentMeta) -> pb::SegmentMeta {
         persisted_blocks,
         writing_forward_block: seg.writing_forward_block.as_ref().map(to_pb_block_meta),
         indexed_vector_fields: seg.indexed_vector_fields.clone(),
+        vector_index_generations: seg.vector_index_generations.clone(),
     }
 }
 
@@ -257,6 +251,8 @@ fn to_pb_field_index(index: &FieldIndexParams) -> pb::IndexParams {
                 base: Some(to_pb_base(p.metric, p.quantize)),
                 m: u32_to_i32_sat(p.m),
                 ef_construction: u32_to_i32_sat(p.ef_construction),
+                build_tuning: (p.build_tuning != HnswBuildTuning::default())
+                    .then(|| to_pb_build_tuning(&p.build_tuning)),
             };
             Some(pb::index_params::Params::Hnsw(h))
         }
@@ -287,6 +283,34 @@ fn to_pb_field_index(index: &FieldIndexParams) -> pb::IndexParams {
     pb::IndexParams { params }
 }
 
+fn to_pb_build_tuning(t: &HnswBuildTuning) -> pb::HnswBuildTuning {
+    pb::HnswBuildTuning {
+        heuristic_dim: t.heuristic_dim.map(usize_to_u32_sat),
+        simple_neighbor_select: t.simple_neighbor_select,
+        keep_pruned_connections: t.keep_pruned_connections,
+        l0_refine_candidate_cap: t.l0_refine_candidate_cap.map(usize_to_u32_sat),
+        l0_repair: t.l0_repair,
+        prune_alpha: t.prune_alpha,
+        qdrant_backlink: t.qdrant_backlink,
+    }
+}
+
+fn from_pb_build_tuning(t: pb::HnswBuildTuning) -> HnswBuildTuning {
+    HnswBuildTuning {
+        heuristic_dim: t.heuristic_dim.map(|v| v as usize),
+        simple_neighbor_select: t.simple_neighbor_select,
+        keep_pruned_connections: t.keep_pruned_connections,
+        l0_refine_candidate_cap: t.l0_refine_candidate_cap.map(|v| v as usize),
+        l0_repair: t.l0_repair,
+        prune_alpha: t.prune_alpha,
+        qdrant_backlink: t.qdrant_backlink,
+    }
+}
+
+fn usize_to_u32_sat(v: usize) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
+
 fn is_sparse_vector_data_type(dt: u32) -> bool {
     // Keep this local to avoid pulling finch-types into the manifest codec layer.
     // proto/manifest.proto: DT_SPARSE_VECTOR_FP16 = 30, DT_SPARSE_VECTOR_FP32 = 31
@@ -315,6 +339,7 @@ fn from_pb_field_index(index: pb::IndexParams, field_data_type: u32) -> Option<F
                 scaling_factor,
                 metric,
                 quantize,
+                build_tuning: p.build_tuning.map(from_pb_build_tuning).unwrap_or_default(),
             };
             Some(if is_sparse {
                 FieldIndexParams::HnswSparse(v)
@@ -421,6 +446,7 @@ fn from_pb_manifest(m: pb::Manifest) -> Manifest {
                     .collect(),
                 writing_forward_block: seg.writing_forward_block.map(from_pb_block_meta),
                 indexed_vector_fields: seg.indexed_vector_fields,
+                vector_index_generations: seg.vector_index_generations,
                 min_doc_id,
                 max_doc_id,
                 doc_count,
@@ -439,6 +465,7 @@ fn from_pb_manifest(m: pb::Manifest) -> Manifest {
                 .collect(),
             writing_forward_block: seg.writing_forward_block.map(from_pb_block_meta),
             indexed_vector_fields: seg.indexed_vector_fields,
+            vector_index_generations: seg.vector_index_generations,
             min_doc_id,
             max_doc_id,
             doc_count,
@@ -490,6 +517,8 @@ mod pb {
         pub writing_forward_block: Option<BlockMeta>,
         #[prost(string, repeated, tag = "4")]
         pub indexed_vector_fields: Vec<String>,
+        #[prost(btree_map = "string, uint32", tag = "5")]
+        pub vector_index_generations: std::collections::BTreeMap<String, u32>,
     }
 
     #[derive(Clone, PartialEq, Message)]
@@ -556,6 +585,26 @@ mod pb {
         pub m: i32,
         #[prost(int32, tag = "3")]
         pub ef_construction: i32,
+        #[prost(message, optional, tag = "4")]
+        pub build_tuning: Option<HnswBuildTuning>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub struct HnswBuildTuning {
+        #[prost(uint32, optional, tag = "1")]
+        pub heuristic_dim: Option<u32>,
+        #[prost(bool, tag = "2")]
+        pub simple_neighbor_select: bool,
+        #[prost(bool, tag = "3")]
+        pub keep_pruned_connections: bool,
+        #[prost(uint32, optional, tag = "4")]
+        pub l0_refine_candidate_cap: Option<u32>,
+        #[prost(bool, tag = "5")]
+        pub l0_repair: bool,
+        #[prost(float, tag = "6")]
+        pub prune_alpha: f32,
+        #[prost(bool, tag = "7")]
+        pub qdrant_backlink: bool,
     }
 
     #[derive(Clone, PartialEq, Message)]
@@ -605,28 +654,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_json_fallback_still_works() {
-        let json = serde_json::json!({
-            "version": 7u32,
-            "schema": null,
-            "enable_mmap": true,
-            "persisted_segment_metas": [],
-            "writing_segment_meta": null,
-            "id_map_path_suffix": 3u32,
-            "delete_snapshot_path_suffix": 4u32,
-            "next_segment_id": 10u32
-        });
-        let data = serde_json::to_vec(&json).expect("json encoding should succeed");
-
-        let m = Manifest::decode(&data).expect("legacy json decode should work");
-        assert_eq!(m.version, 7);
-        assert!(m.enable_mmap);
-        assert_eq!(m.id_map_path_suffix, 3);
-        assert_eq!(m.delete_snapshot_path_suffix, 4);
-        assert_eq!(m.next_segment_id, 10);
-    }
-
-    #[test]
     fn decode_protobuf_uses_segment_stats_semantics() {
         let pb_manifest = pb::Manifest {
             version: 1,
@@ -661,6 +688,7 @@ mod tests {
                     columns: vec![],
                 }),
                 indexed_vector_fields: vec![],
+                vector_index_generations: Default::default(),
             }],
             writing_segment_meta: None,
             id_map_path_suffix: 0,
@@ -689,6 +717,7 @@ mod tests {
                 persisted_blocks: vec![],
                 writing_forward_block: None,
                 indexed_vector_fields: vec![],
+                vector_index_generations: Default::default(),
                 min_doc_id: 1000,
                 max_doc_id: 1099,
                 doc_count: 100,
@@ -722,6 +751,7 @@ mod tests {
                 persisted_blocks: vec![],
                 writing_forward_block: None,
                 indexed_vector_fields: vec![],
+                vector_index_generations: Default::default(),
                 min_doc_id: 0,
                 max_doc_id: 0,
                 doc_count: 1,
@@ -762,6 +792,7 @@ mod tests {
                         metric: 2,
                         // proto/manifest.proto QuantizeType: QT_UNDEFINED = 0
                         quantize: 0,
+                        build_tuning: HnswBuildTuning::default(),
                     })),
                 }],
             }),
@@ -786,5 +817,61 @@ mod tests {
         };
         assert_eq!(p.m, 16);
         assert_eq!(p.scaling_factor, 16);
+    }
+
+    fn hnsw_manifest(build_tuning: HnswBuildTuning) -> Manifest {
+        Manifest {
+            version: 1,
+            schema: Some(CollectionSchema {
+                name: "test".to_string(),
+                max_doc_count_per_segment: 1000,
+                fields: vec![FieldSchema {
+                    name: "emb".to_string(),
+                    data_type: 23,
+                    nullable: false,
+                    dimension: 4,
+                    index_params: Some(FieldIndexParams::Hnsw(HnswIndexParams {
+                        m: 16,
+                        ef_construction: 123,
+                        scaling_factor: 16,
+                        metric: 1,
+                        quantize: 0,
+                        build_tuning,
+                    })),
+                }],
+            }),
+            enable_mmap: false,
+            persisted_segment_metas: vec![],
+            writing_segment_meta: None,
+            id_map_path_suffix: 0,
+            delete_snapshot_path_suffix: 0,
+            next_segment_id: 2,
+        }
+    }
+
+    fn decoded_build_tuning(manifest: &Manifest) -> HnswBuildTuning {
+        let data = manifest.encode().expect("protobuf encode should work");
+        let decoded = Manifest::decode(&data).expect("protobuf decode should work");
+        let field = decoded.schema.expect("schema").fields.remove(0);
+        let Some(FieldIndexParams::Hnsw(p)) = field.index_params else {
+            panic!("expected HNSW index params");
+        };
+        p.build_tuning
+    }
+
+    #[test]
+    fn protobuf_round_trips_hnsw_build_tuning() {
+        let tuning = HnswBuildTuning {
+            heuristic_dim: Some(64),
+            simple_neighbor_select: true,
+            keep_pruned_connections: false,
+            l0_refine_candidate_cap: Some(256),
+            l0_repair: false,
+            prune_alpha: 1.2,
+            qdrant_backlink: true,
+        };
+        assert_eq!(decoded_build_tuning(&hnsw_manifest(tuning)), tuning);
+        let default = HnswBuildTuning::default();
+        assert_eq!(decoded_build_tuning(&hnsw_manifest(default)), default);
     }
 }

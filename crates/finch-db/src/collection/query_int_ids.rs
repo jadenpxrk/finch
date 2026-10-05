@@ -1,9 +1,9 @@
 use std::sync::{Arc, OnceLock};
 
-use finch_types::{DataType, Status, VectorQuery, ZResult};
+use finch_types::{DataType, MetricType, Status, VectorQuery, ZResult};
 use rayon::prelude::*;
 
-use crate::segment::persisted::PersistedSegment;
+use crate::segment::persisted::{AnnSearch, IndexQueryParams, PersistedSegment};
 
 use super::Collection;
 
@@ -36,21 +36,7 @@ impl Collection {
                 query.topk, MAX_QUERY_TOPK
             )));
         }
-        if query.id.is_some()
-            || query.query_vector.is_empty()
-            || !query.query_vector_u32.is_empty()
-            || !query.query_vector_u64.is_empty()
-            || !query.sparse_indices.is_empty()
-            || !query.sparse_values.is_empty()
-            || query
-                .filter
-                .as_deref()
-                .is_some_and(|f| !f.trim().is_empty())
-            || query.query_params.bf_pks.is_some()
-            || query.query_params.effective_is_linear()
-            || query.query_params.use_refiner
-            || query.query_params.effective_radius().is_some()
-        {
+        if !is_plain_dense_query(query) {
             return Ok(None);
         }
 
@@ -84,51 +70,19 @@ impl Collection {
             .as_ref()
             .and_then(|p| p.metric())
             .unwrap_or(finch_types::MetricType::InnerProduct);
-        let ef_or_nprobe = query.query_params.ef.or(query.query_params.n_probe);
-        let delete_bitmap = self.delete_store.read().bitmap();
+        let delete_store = self.delete_store.read();
+        let delete_bitmap = delete_store.bitmap();
         let topk = query.topk;
         let mut all_results: Vec<(u64, f32)> = Vec::new();
-
-        {
-            let segs = self.persisted_segments.read();
-            all_results.reserve(topk.saturating_mul(segs.len().saturating_add(1)));
-
-            let search_segment = |seg: &Arc<PersistedSegment>| {
-                seg.search_vectors(
-                    field,
-                    &query.query_vector,
-                    topk,
-                    ef_or_nprobe,
-                    false,
-                    delete_bitmap.clone(),
-                    None,
-                    metric,
-                )
-            };
-
-            let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = if segs.len() <= 1 {
-                segs.iter().map(search_segment).collect()
-            } else if query.query_params.concurrency.is_none() {
-                static FAST_QUERY_SEGMENT_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-                let query_pool = FAST_QUERY_SEGMENT_POOL.get_or_init(|| {
-                    rayon::ThreadPoolBuilder::new()
-                        .num_threads(2)
-                        .build()
-                        .expect("failed to build finch fast query segment pool")
-                });
-                query_pool.install(|| segs.par_iter().map(search_segment).collect())
-            } else {
-                let maybe_query_pool = Self::build_thread_pool(query.query_params.concurrency)?;
-                let query_pool = maybe_query_pool
-                    .as_ref()
-                    .unwrap_or_else(|| crate::config::query_pool());
-                query_pool.install(|| segs.par_iter().map(search_segment).collect())
-            };
-            for res in segment_results {
-                all_results.extend(res?);
-            }
-        }
-
+        let search = FastDenseSearch {
+            query,
+            field,
+            metric,
+            delete_bitmap: &delete_bitmap,
+        };
+        // Hold the persisted list while reading the writing segment so a concurrent flush cannot hide docs.
+        let segs = self.persisted_segments.read();
+        Self::append_fast_persisted_results(&segs, &search, &mut all_results)?;
         {
             let writing = self.writing_segment.read();
             all_results.extend(writing.search_dense_vectors(
@@ -139,10 +93,88 @@ impl Collection {
                 None,
             )?);
         }
+        drop(segs);
 
         all_results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         all_results.truncate(topk);
         let doc_ids: Vec<u64> = all_results.iter().map(|(id, _)| *id).collect();
         self.fetch_i64_pks_by_ids_ordered(&doc_ids).map(Some)
     }
+
+    fn append_fast_persisted_results(
+        segs: &[Arc<PersistedSegment>],
+        search: &FastDenseSearch<'_>,
+        all_results: &mut Vec<(u64, f32)>,
+    ) -> ZResult<()> {
+        let query = search.query;
+        let index_params = IndexQueryParams::from(&query.query_params);
+        let topk = query.topk;
+        all_results.reserve(topk.saturating_mul(segs.len().saturating_add(1)));
+
+        let search_segment = |seg: &Arc<PersistedSegment>| {
+            seg.search_vectors(
+                search.field,
+                &query.query_vector,
+                AnnSearch {
+                    topk,
+                    index_params,
+                    force_linear: false,
+                    delete_bitmap: search.delete_bitmap.clone(),
+                    filter_expr: None,
+                },
+                search.metric,
+            )
+        };
+
+        let segment_results: Vec<ZResult<Vec<(u64, f32)>>> = if segs.len() <= 1 {
+            segs.iter().map(search_segment).collect()
+        } else if query.query_params.concurrency.is_none() {
+            fast_query_segment_pool().install(|| segs.par_iter().map(search_segment).collect())
+        } else {
+            let maybe_query_pool = Self::build_thread_pool(query.query_params.concurrency)?;
+            let query_pool = maybe_query_pool
+                .as_ref()
+                .unwrap_or_else(|| crate::config::query_pool());
+            query_pool.install(|| segs.par_iter().map(search_segment).collect())
+        };
+        for res in segment_results {
+            all_results.extend(res?);
+        }
+        Ok(())
+    }
+}
+
+struct FastDenseSearch<'a> {
+    query: &'a VectorQuery,
+    field: &'a str,
+    metric: MetricType,
+    delete_bitmap: &'a Arc<roaring::RoaringTreemap>,
+}
+
+// Plain dense top-k with no id lookup, filter, brute-force keys, refine, or radius.
+fn is_plain_dense_query(query: &VectorQuery) -> bool {
+    !(query.id.is_some()
+        || query.query_vector.is_empty()
+        || !query.query_vector_u32.is_empty()
+        || !query.query_vector_u64.is_empty()
+        || !query.sparse_indices.is_empty()
+        || !query.sparse_values.is_empty()
+        || query
+            .filter
+            .as_deref()
+            .is_some_and(|f| !f.trim().is_empty())
+        || query.query_params.bf_pks.is_some()
+        || query.query_params.effective_is_linear()
+        || query.query_params.use_refiner
+        || query.query_params.effective_radius().is_some())
+}
+
+fn fast_query_segment_pool() -> &'static rayon::ThreadPool {
+    static FAST_QUERY_SEGMENT_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    FAST_QUERY_SEGMENT_POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("failed to build finch fast query segment pool")
+    })
 }

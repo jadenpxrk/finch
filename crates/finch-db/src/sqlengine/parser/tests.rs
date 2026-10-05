@@ -87,7 +87,7 @@ fn test_keyword_identifiers_parse_in_identifier_positions() {
 }
 
 #[test]
-fn test_enforce_max_filter_terms_matches_reference_limit() {
+fn test_enforce_max_filter_terms_limit() {
     // Build a balanced AND tree with 4097 leaf predicates, which should be rejected.
     fn leaf(i: i64) -> FilterExpr {
         FilterExpr::Compare {
@@ -99,7 +99,7 @@ fn test_enforce_max_filter_terms_matches_reference_limit() {
 
     let mut nodes: Vec<FilterExpr> = (0..4097).map(leaf).collect();
     while nodes.len() > 1 {
-        let mut next: Vec<FilterExpr> = Vec::with_capacity((nodes.len() + 1) / 2);
+        let mut next: Vec<FilterExpr> = Vec::with_capacity(nodes.len().div_ceil(2));
         for chunk in nodes.chunks(2) {
             if chunk.len() == 2 {
                 next.push(FilterExpr::And(
@@ -122,7 +122,7 @@ fn test_enforce_max_filter_terms_matches_reference_limit() {
 
 #[test]
 fn test_parse_double_quoted_string_literals_are_accepted() {
-    // normalize_reference_string_escapes rewrites them so
+    // normalize_string_escapes rewrites them so
     // sqlparser can parse under GenericDialect.
     let expr = parse_filter(r#"name IN ("user_1", "user_2")"#).unwrap();
     match expr {
@@ -170,7 +170,7 @@ fn test_parse_contain_empty_list_infix_is_accepted() {
 }
 
 #[test]
-fn test_rewrite_contain_empty_list_matches_reference_semantics() {
+fn test_rewrite_contain_empty_list_semantics() {
     let expr = rewrite_expressions(parse_filter("tags contain_any ()").unwrap());
     assert!(matches!(expr, FilterExpr::AlwaysFalse));
 
@@ -196,11 +196,13 @@ fn test_rewrite_eq_or_becomes_in_list() {
 
 #[test]
 fn test_rewrite_ne_or_becomes_not_in_list() {
+    // `age != 10 OR age != 20` holds for every non-null age, so it must stay an OR.
     let expr = rewrite_expressions(parse_filter("age != 10 OR age != 20").unwrap());
     assert!(matches!(
         expr,
-        FilterExpr::InList { field, values, negated: true }
-        if field == "age" && values.len() == 2
+        FilterExpr::Or(a, b)
+        if matches!(&*a, FilterExpr::Compare { field, op: CompareOp::NotEqual, .. } if field == "age")
+            && matches!(&*b, FilterExpr::Compare { field, op: CompareOp::NotEqual, .. } if field == "age")
     ));
 }
 
@@ -209,11 +211,13 @@ fn test_rewrite_eq_and_ne_or_becomes_or_of_lists() {
     let expr = rewrite_expressions(
         parse_filter("age != 10 OR age != 20 OR age = 30 OR age = 40").unwrap(),
     );
-    // Order matters: NOT IN list first, then IN list.
+    // Only the `=` terms merge; the `!=` terms stay as an OR ahead of the IN list.
     assert!(matches!(
         expr,
         FilterExpr::Or(a, b)
-        if matches!(&*a, FilterExpr::InList { field, negated: true, values } if field == "age" && values.len() == 2)
+        if matches!(&*a, FilterExpr::Or(x, y)
+            if matches!(&**x, FilterExpr::Compare { op: CompareOp::NotEqual, .. })
+                && matches!(&**y, FilterExpr::Compare { op: CompareOp::NotEqual, .. }))
             && matches!(&*b, FilterExpr::InList { field, negated: false, values } if field == "age" && values.len() == 2)
     ));
 }
@@ -297,7 +301,7 @@ fn test_rewrite_eq_or_merges_empty_string_literals() {
 }
 
 #[test]
-fn test_rewrite_eq_or_does_not_merge_mixed_eq_and_ne_like_reference() {
+fn test_rewrite_eq_or_does_not_merge_mixed_eq_and_ne() {
     // NotChanged4: (a = 1 or a != 2) should not be rewritten.
     let expr = rewrite_expressions(parse_filter("a = 1 OR a != 2").unwrap());
     assert!(matches!(expr, FilterExpr::Or(_, _)));
@@ -308,7 +312,7 @@ fn test_rewrite_eq_or_does_not_merge_mixed_eq_and_ne_like_reference() {
 }
 
 #[test]
-fn test_rewrite_contain_empty_list_simplifies_away_in_or_like_reference_misc_or() {
+fn test_rewrite_empty_contain_any_drops_out_of_or() {
     // MiscOr: `... OR contain_any ()` simplifies away (contain_any() == false).
     let expr = rewrite_expressions(
         parse_filter("a = 1 OR a = 2 OR a = 3 OR tags contain_any ()").unwrap(),
@@ -321,7 +325,7 @@ fn test_rewrite_contain_empty_list_simplifies_away_in_or_like_reference_misc_or(
 }
 
 #[test]
-fn test_rewrite_contain_empty_list_makes_and_unsatisfiable_like_reference_misc_and() {
+fn test_rewrite_empty_contain_any_makes_and_always_false() {
     // MiscAnd: `(a=... OR ...) AND contain_any()` is unsatisfiable.
     let expr = rewrite_expressions(
         parse_filter("(a = 1 OR a = 2 OR a = 3) AND tags contain_any ()").unwrap(),
@@ -330,7 +334,7 @@ fn test_rewrite_contain_empty_list_makes_and_unsatisfiable_like_reference_misc_a
 }
 
 #[test]
-fn test_parse_string_backslash_quote_escape_matches_reference() {
+fn test_parse_string_backslash_quote_escape() {
     let expr = parse_filter("name = 'it\\'s'").unwrap();
     assert!(matches!(
         expr,
@@ -347,7 +351,25 @@ fn test_parse_string_backslash_quote_escape_matches_reference() {
 }
 
 #[test]
-fn test_parse_string_sql_standard_quote_doubling_is_rejected_like_reference() {
+fn test_parse_string_backslash_run_before_quote_reads_in_pairs() {
+    let cases = [
+        (r"name = 'a\\'", r"a\"),
+        (r#"name = "a\\""#, r"a\"),
+        (r"name = 'a\\\\\'b'", r"a\\'b"),
+        (r"name = 'a\\\'b'", r"a\'b"),
+        (r"name = 'a\\b'", r"a\\b"),
+    ];
+    for (sql, want) in cases {
+        let expr = parse_filter(sql).unwrap();
+        assert!(
+            matches!(&expr, FilterExpr::Compare { value: Value::String(s), .. } if s == want),
+            "{sql} parsed as {expr:?}"
+        );
+    }
+}
+
+#[test]
+fn test_parse_string_sql_standard_quote_doubling_is_rejected() {
     // only backslash escapes are supported inside strings.
     // SQL-standard quote doubling (e.g. 'it''s') is not accepted by the lexer.
     let err = parse_filter("name = 'it''s'").unwrap_err();
@@ -358,7 +380,7 @@ fn test_parse_string_sql_standard_quote_doubling_is_rejected_like_reference() {
 }
 
 #[test]
-fn test_parse_filter_ignores_single_line_comments_like_reference() {
+fn test_parse_filter_ignores_single_line_comments() {
     // `-- ...` comments are ignored, and any dialect-shaper
     // checks must not fire on tokens that appear only inside comments.
     let expr = parse_filter("age = 1 -- this contains == and `backticks`\nAND name = 'x'").unwrap();
@@ -370,14 +392,14 @@ fn test_parse_filter_ignores_single_line_comments_like_reference() {
 }
 
 #[test]
-fn test_parse_filter_ignores_block_comments_like_reference() {
+fn test_parse_filter_ignores_block_comments() {
     let expr =
         parse_filter("age = 1 /* this contains == and `backticks` */ AND name = 'x'").unwrap();
     assert!(matches!(expr, FilterExpr::And(_, _)));
 }
 
 #[test]
-fn test_parse_filter_unterminated_strings_and_comments_are_rejected_like_reference() {
+fn test_parse_filter_unterminated_strings_and_comments_are_rejected() {
     // unterminated quote/comment is a lexer error; surface as syntax error.
     let err = parse_filter("name = 'unterminated").unwrap_err();
     assert!(err.to_string().contains("syntax error"));
@@ -480,36 +502,36 @@ fn test_parse_is_not_null_rejects_compound_identifier() {
 }
 
 #[test]
-fn test_parse_backtick_quoted_dot_identifier_is_rejected_like_reference() {
+fn test_parse_backtick_quoted_dot_identifier_is_rejected() {
     let err = parse_filter("`a.b` is null").unwrap_err();
     assert_eq!(err.code, StatusCode::InvalidArgument);
 }
 
 #[test]
-fn test_parse_angle_bracket_not_equal_is_rejected_like_reference() {
+fn test_parse_angle_bracket_not_equal_is_rejected() {
     let err = parse_filter("age <> 1").unwrap_err();
     assert_eq!(err.code, StatusCode::InvalidArgument);
 }
 
 #[test]
-fn test_parse_double_equals_is_rejected_like_reference() {
+fn test_parse_double_equals_is_rejected() {
     let err = parse_filter("age == 1").unwrap_err();
     assert_eq!(err.code, StatusCode::InvalidArgument);
 }
 
 #[test]
-fn test_parse_contain_any_function_call_is_rejected_like_reference() {
+fn test_parse_contain_any_function_call_is_rejected() {
     let err = parse_filter("contain_any(tags, 'x')").unwrap_err();
     assert_eq!(err.code, StatusCode::InvalidArgument);
 }
 
 #[test]
-fn test_in_list_size_limit_matches_reference() {
+fn test_in_list_size_limit() {
     let schema = CollectionSchema::new("test")
         .with_field(FieldSchema::new("age", DataType::Int32))
         .with_field(FieldSchema::new("name", DataType::String));
 
-    let values = (0..=20_000).map(|v| Value::I64(v)).collect::<Vec<_>>();
+    let values = (0..=20_000).map(Value::I64).collect::<Vec<_>>();
     let expr = FilterExpr::InList {
         field: "age".to_string(),
         values,
@@ -520,4 +542,21 @@ fn test_in_list_size_limit_matches_reference() {
     assert!(err
         .message
         .contains("In rel expr only support list size no more than 20000"));
+}
+
+#[test]
+fn test_parse_like_custom_escape() {
+    let expr = parse_filter(r"name LIKE 'a\b!%' ESCAPE '!'").unwrap();
+    assert!(matches!(
+        expr,
+        FilterExpr::Compare { field, op: CompareOp::Equal, value: Value::String(s) }
+        if field == "name" && s == r"a\b%"
+    ));
+    let expr = parse_filter(r"name LIKE 'a\_%' ESCAPE '\\'").unwrap();
+    assert!(matches!(
+        expr,
+        FilterExpr::HasPrefix { field, prefix } if field == "name" && prefix == "a_"
+    ));
+    assert!(parse_filter("name LIKE 'ab!' ESCAPE '!'").is_err());
+    assert!(parse_filter("name LIKE 'ab' ESCAPE '!!'").is_err());
 }

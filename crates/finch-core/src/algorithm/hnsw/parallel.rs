@@ -56,51 +56,69 @@ pub(super) struct SharedGraph {
     pub(super) dim: usize,
     pub(super) vec_stride_floats: usize,
     pub(super) heuristic_dim: usize,
+    pub(super) tuning: HnswBuildTuning,
     pub(super) m: usize,
     pub(super) ef_construction: usize,
     pub(super) l0_m: usize,
     pub(super) metric_type: MetricType,
 }
 
-// SAFETY: SharedGraph is safe to share across threads.
-// - `vectors`, `keys`, `levels` are read-only after construction.
-// - `l0_neighbors` uses AtomicU32 for concurrent access.
-// - `l0_locks` and upper level `locks` use parking_lot::Mutex for backlink writes.
-// - `entry_point` and `max_level` use atomics.
-unsafe impl Sync for SharedGraph {}
+struct EntrySnapshot {
+    node: u32,
+    max_level: usize,
+}
+
+/// A node's slot on one upper level.
+struct UpperSlot<'a> {
+    level: &'a SharedUpperLevel,
+    links: &'a [AtomicU32],
+}
+
+/// Links a pending node publishes on one level after all its levels are connected.
+struct PendingBacklinks {
+    level: usize,
+    max_m: usize,
+    selected: Vec<u32>,
+}
+
+/// How much of a full slot is re-scored and how many links survive pruning.
+struct PruneLimits {
+    score_len: usize,
+    select_m: usize,
+}
 
 impl SharedGraph {
     #[inline]
     fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
-        match self.metric_type {
-            MetricType::InnerProduct => -simd::ip_f32(a, b),
-            MetricType::Cosine => 1.0 - simd::ip_f32(a, b),
-            MetricType::MipsL2 => simd::mips_l2_f32(a, b),
-            MetricType::L2 | MetricType::Undefined | MetricType::Hamming => simd::l2_f32(a, b),
-        }
+        hnsw_distance(self.metric_type, a, b)
     }
 
     #[inline]
     fn heuristic_distance(&self, a: &[f32], b: &[f32]) -> f32 {
-        let d = self.heuristic_dim;
-        if d == self.dim {
-            self.distance(a, b)
-        } else {
-            self.distance(&a[..d], &b[..d])
-        }
+        hnsw_heuristic_distance(self.metric_type, self.heuristic_dim, self.dim, a, b)
     }
 
     #[inline]
     fn vec_slice(&self, node_id: u32) -> &[f32] {
-        let start = (node_id as usize) * self.vec_stride_floats;
-        &self.vectors[start..start + self.dim]
+        vec_slice_raw(&self.vectors, self.vec_stride_floats, self.dim, node_id)
     }
 
     /// Raw pointer to the start of a node's vector data, for prefetching.
     #[inline]
     fn vec_ptr(&self, node_id: u32) -> *const u8 {
         let start = (node_id as usize) * self.vec_stride_floats;
-        unsafe { (self.vectors.as_ptr() as *const u8).add(start * std::mem::size_of::<f32>()) }
+        (self.vectors.as_ptr() as *const u8).wrapping_add(start * std::mem::size_of::<f32>())
+    }
+
+    fn view(&self) -> VectorView<'_> {
+        VectorView {
+            metric_type: self.metric_type,
+            vectors: &self.vectors,
+            vec_stride_floats: self.vec_stride_floats,
+            dim: self.dim,
+            heuristic_dim: self.heuristic_dim,
+            tuning: self.tuning,
+        }
     }
 
     fn node_count(&self) -> usize {
@@ -114,34 +132,38 @@ impl SharedGraph {
             .is_some_and(|ready| ready.load(Ordering::Acquire))
     }
 
-    /// Read L0 neighbors for a node (relaxed atomic loads — may see partial updates from
-    /// concurrent writers, but each individual u32 is always valid).
-    fn read_l0_neighbors(&self, node: u32, buf: &mut Vec<u32>) {
-        buf.clear();
+    fn l0_links(&self, node: u32) -> &[AtomicU32] {
         let start = (node as usize) * self.l0_m;
-        for i in 0..self.l0_m {
-            let v = self.l0_neighbors[start + i].load(Ordering::Relaxed);
-            if v != u32::MAX && self.is_ready(v) {
-                buf.push(v);
-            }
-        }
+        &self.l0_neighbors[start..start + self.l0_m]
     }
 
-    /// Read upper-level neighbors for a node.
-    fn read_upper_neighbors(&self, node: u32, level: usize, buf: &mut Vec<u32>) {
-        buf.clear();
-        let lv_idx = level - 1;
-        if lv_idx >= self.upper_neighbors.len() {
-            return;
-        }
-        let ul = &self.upper_neighbors[lv_idx];
+    fn upper_slot(&self, node: u32, level: usize) -> Option<UpperSlot<'_>> {
+        let ul = self.upper_neighbors.get(level - 1)?;
         let off = ul.offsets.get(node as usize).copied().unwrap_or(u32::MAX);
         if off == u32::MAX {
-            return;
+            return None;
         }
         let off = off as usize;
-        for i in 0..self.m {
-            let v = ul.neighbors[off + i].load(Ordering::Relaxed);
+        Some(UpperSlot {
+            level: ul,
+            links: &ul.neighbors[off..off + self.m],
+        })
+    }
+
+    /// Read a node's ready neighbors at `level` (relaxed atomic loads: may see
+    /// partial updates from concurrent writers, but each individual u32 is always valid).
+    fn read_neighbors(&self, node: u32, level: usize, buf: &mut Vec<u32>) {
+        buf.clear();
+        let links = if level == 0 {
+            self.l0_links(node)
+        } else {
+            match self.upper_slot(node, level) {
+                Some(slot) => slot.links,
+                None => return,
+            }
+        };
+        for link in links {
+            let v = link.load(Ordering::Relaxed);
             if v != u32::MAX && self.is_ready(v) {
                 buf.push(v);
             }
@@ -151,27 +173,33 @@ impl SharedGraph {
     /// Set neighbors for a newly inserted node (only the inserting thread writes to its own slots).
     fn set_neighbors(&self, node: u32, level: usize, neighbors: &[u32]) {
         if level == 0 {
-            let start = (node as usize) * self.l0_m;
-            for i in 0..self.l0_m {
-                let val = neighbors.get(i).copied().unwrap_or(u32::MAX);
-                self.l0_neighbors[start + i].store(val, Ordering::Relaxed);
-            }
-        } else {
-            let lv_idx = level - 1;
-            if lv_idx >= self.upper_neighbors.len() {
-                return;
-            }
-            let ul = &self.upper_neighbors[lv_idx];
-            let off = ul.offsets.get(node as usize).copied().unwrap_or(u32::MAX);
-            if off == u32::MAX {
-                return;
-            }
-            let off = off as usize;
-            for i in 0..self.m {
-                let val = neighbors.get(i).copied().unwrap_or(u32::MAX);
-                ul.neighbors[off + i].store(val, Ordering::Relaxed);
+            store_links(self.l0_links(node), neighbors);
+        } else if let Some(slot) = self.upper_slot(node, level) {
+            store_links(slot.links, neighbors);
+        }
+    }
+
+    /// Entry point and max level read as a consistent pair.
+    fn entry_snapshot(&self) -> EntrySnapshot {
+        loop {
+            let max_level_before = self.max_level.load(Ordering::Acquire);
+            let node = self.entry_point.load(Ordering::Acquire);
+            let max_level_after = self.max_level.load(Ordering::Acquire);
+            if max_level_before == max_level_after {
+                return EntrySnapshot {
+                    node,
+                    max_level: max_level_after,
+                };
             }
         }
+    }
+}
+
+/// Overwrites `links` with `values`, padding with u32::MAX.
+fn store_links(links: &[AtomicU32], values: &[u32]) {
+    for (i, link) in links.iter().enumerate() {
+        let val = values.get(i).copied().unwrap_or(u32::MAX);
+        link.store(val, Ordering::Relaxed);
     }
 }
 
@@ -179,92 +207,37 @@ impl SharedGraph {
 pub(super) fn par_insert_node(graph: &SharedGraph, node_id: u32, scratch: &mut BuildScratch) {
     let level = graph.levels[node_id as usize] as usize;
     let query = graph.vec_slice(node_id);
-    let m = graph.m;
-    let ef = graph.ef_construction;
 
-    let (ep_id, current_max_level) = loop {
-        let max_level_before = graph.max_level.load(Ordering::Acquire);
-        let ep_id = graph.entry_point.load(Ordering::Acquire);
-        let max_level_after = graph.max_level.load(Ordering::Acquire);
-        if max_level_before == max_level_after {
-            break (ep_id, max_level_after);
-        }
-    };
+    let snapshot = graph.entry_snapshot();
+    let (ep_id, current_max_level) = (snapshot.node, snapshot.max_level);
     if ep_id == u32::MAX {
         // Should not happen in normal flow (first node handled separately).
         return;
     }
 
     // Phase 1: Greedy descent from max_level to level+1
-    let mut ep = ep_id;
-    let mut ep_dist = graph.distance(query, graph.vec_slice(ep));
-
-    let mut nb_buf: Vec<u32> = Vec::with_capacity(m * 2);
-
+    let mut ep = Entry {
+        node: ep_id,
+        dist: graph.distance(query, graph.vec_slice(ep_id)),
+    };
+    let mut nb_buf: Vec<u32> = Vec::with_capacity(graph.m * 2);
     for lv in (level + 1..=current_max_level).rev() {
-        let mut changed = true;
-        while changed {
-            changed = false;
-            if lv == 0 {
-                graph.read_l0_neighbors(ep, &mut nb_buf);
-            } else {
-                graph.read_upper_neighbors(ep, lv, &mut nb_buf);
-            }
-            // Prefetch all valid neighbor vectors before computing distances.
-            for &nb in &nb_buf {
-                if nb != u32::MAX {
-                    unsafe {
-                        prefetch_read(graph.vec_ptr(nb));
-                    }
-                }
-            }
-            for &nb in &nb_buf {
-                if nb == u32::MAX {
-                    continue;
-                }
-                let d = graph.distance(query, graph.vec_slice(nb));
-                if d < ep_dist {
-                    ep_dist = d;
-                    ep = nb;
-                    changed = true;
-                }
-            }
-        }
+        ep = par_descend_level(graph, query, ep, lv, &mut nb_buf);
     }
 
     // Phase 2: Beam search + connect at each level from min(level, max_level) down to 0.
     // Defer backlink publication until all levels of the new node are connected so
     // concurrent inserts do not route through a partially constructed node.
-    scratch.selected.clear();
-    let mut pending_backlinks: Vec<(usize, usize, Vec<u32>)> =
-        Vec::with_capacity(level.min(current_max_level) + 1);
-
-    for lv in (0..=level.min(current_max_level)).rev() {
-        par_beam_search(graph, query, ep, ef, lv, scratch);
-
-        let next_ep = scratch.out.first().map(|(_, id)| *id);
-
-        // Select best M neighbors using heuristic
-        let max_m = if lv == 0 { m * 2 } else { m };
-        scratch.selected.clear();
-        par_select_neighbors(graph, &scratch.out, max_m, query, &mut scratch.selected);
-
-        // Connect new node to selected neighbors
-        graph.set_neighbors(node_id, lv, &scratch.selected);
-        pending_backlinks.push((lv, max_m, scratch.selected.clone()));
-
-        if let Some(next_ep) = next_ep {
-            ep = next_ep;
-        }
-    }
+    let top_level = level.min(current_max_level);
+    let pending = par_connect_levels(graph, node_id, query, ep.node, top_level, scratch);
 
     // Publish reverse links only after the new node has all of its levels connected.
-    for (lv, max_m, selected) in pending_backlinks.into_iter().rev() {
-        for nb in selected {
+    for links in pending.into_iter().rev() {
+        for nb in links.selected {
             if nb == u32::MAX {
                 continue;
             }
-            par_add_backlink(graph, nb, lv, node_id, max_m, scratch);
+            par_add_backlink(graph, nb, links.level, node_id, links.max_m, scratch);
         }
     }
 
@@ -278,6 +251,82 @@ pub(super) fn par_insert_node(graph: &SharedGraph, node_id: u32, scratch: &mut B
             graph.max_level.store(level, Ordering::Release);
         }
     }
+}
+
+/// Greedy walk on one level of the shared graph until no neighbor is closer to `query`.
+fn par_descend_level(
+    graph: &SharedGraph,
+    query: &[f32],
+    mut ep: Entry,
+    level: usize,
+    nb_buf: &mut Vec<u32>,
+) -> Entry {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        graph.read_neighbors(ep.node, level, nb_buf);
+        // Prefetch all valid neighbor vectors before computing distances.
+        for &nb in nb_buf.iter() {
+            if nb != u32::MAX {
+                prefetch_read(graph.vec_ptr(nb));
+            }
+        }
+        for &nb in nb_buf.iter() {
+            if nb == u32::MAX {
+                continue;
+            }
+            let d = graph.distance(query, graph.vec_slice(nb));
+            if d < ep.dist {
+                ep = Entry { node: nb, dist: d };
+                changed = true;
+            }
+        }
+    }
+    ep
+}
+
+/// Connects `node_id` on levels `top_level..=0` and returns the backlinks still to publish.
+fn par_connect_levels(
+    graph: &SharedGraph,
+    node_id: u32,
+    query: &[f32],
+    mut ep: u32,
+    top_level: usize,
+    scratch: &mut BuildScratch,
+) -> Vec<PendingBacklinks> {
+    let m = graph.m;
+    scratch.selected.clear();
+    let mut pending: Vec<PendingBacklinks> = Vec::with_capacity(top_level + 1);
+
+    for lv in (0..=top_level).rev() {
+        par_beam_search(graph, query, ep, graph.ef_construction, lv, scratch);
+
+        let next_ep = scratch.out.first().map(|(_, id)| *id);
+
+        // Select best M neighbors using heuristic
+        let max_m = if lv == 0 { m * 2 } else { m };
+        scratch.selected.clear();
+        select_neighbors_query_into(
+            &graph.view(),
+            &scratch.out,
+            max_m,
+            query,
+            &mut scratch.selected,
+        );
+
+        // Connect new node to selected neighbors
+        graph.set_neighbors(node_id, lv, &scratch.selected);
+        pending.push(PendingBacklinks {
+            level: lv,
+            max_m,
+            selected: scratch.selected.clone(),
+        });
+
+        if let Some(next_ep) = next_ep {
+            ep = next_ep;
+        }
+    }
+    pending
 }
 
 /// Beam search on the shared graph, writing results into scratch.out (sorted by ascending distance).
@@ -311,20 +360,14 @@ pub(super) fn par_beam_search(
             }
         }
 
-        if level == 0 {
-            graph.read_l0_neighbors(node, &mut nb_buf);
-        } else {
-            graph.read_upper_neighbors(node, level, &mut nb_buf);
-        }
+        graph.read_neighbors(node, level, &mut nb_buf);
 
         // Phase 1: filter unvisited neighbors and issue prefetches.
         scratch.unvisited.clear();
         for &nb in &nb_buf {
             if nb != u32::MAX && scratch.visited.insert_if_absent(nb) {
                 scratch.unvisited.push(nb);
-                unsafe {
-                    prefetch_read(graph.vec_ptr(nb));
-                }
+                prefetch_read(graph.vec_ptr(nb));
             }
         }
 
@@ -353,63 +396,6 @@ pub(super) fn par_beam_search(
         .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 }
 
-/// Select neighbors using the HNSW heuristic (diversification), reading from shared graph.
-pub(super) fn par_select_neighbors(
-    graph: &SharedGraph,
-    candidates: &[(f32, u32)],
-    m: usize,
-    query: &[f32],
-    out: &mut Vec<u32>,
-) {
-    out.reserve(m);
-    if simple_neighbor_select_enabled() {
-        for &(_, cand) in candidates.iter() {
-            if cand == u32::MAX {
-                continue;
-            }
-            out.push(cand);
-            if out.len() >= m {
-                break;
-            }
-        }
-        return;
-    }
-    let mut pruned: Vec<u32> = Vec::new();
-    for &(_, cand) in candidates.iter() {
-        if cand == u32::MAX {
-            continue;
-        }
-        let cand_vec = graph.vec_slice(cand);
-        let dist_to_query = graph.heuristic_distance(cand_vec, query);
-
-        let mut ok = true;
-        for &s in out.iter() {
-            let s_vec = graph.vec_slice(s);
-            let d = graph.heuristic_distance(cand_vec, s_vec);
-            if should_prune_neighbor(d, dist_to_query) {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            out.push(cand);
-            if out.len() >= m {
-                break;
-            }
-        } else {
-            pruned.push(cand);
-        }
-    }
-    if keep_pruned_connections_enabled() && out.len() < m {
-        for &cand in &pruned {
-            out.push(cand);
-            if out.len() >= m {
-                break;
-            }
-        }
-    }
-}
-
 /// Add a backlink from `node` to `new_node` at `level`, pruning if full. Holds per-node lock.
 pub(super) fn par_add_backlink(
     graph: &SharedGraph,
@@ -421,222 +407,82 @@ pub(super) fn par_add_backlink(
 ) {
     if level == 0 {
         let _lock = graph.l0_locks[node as usize].lock();
-        let start = (node as usize) * graph.l0_m;
-
-        // Check if already linked.
-        for i in 0..graph.l0_m {
-            if graph.l0_neighbors[start + i].load(Ordering::Relaxed) == new_node {
-                return;
-            }
-        }
-
-        // Try to find an empty slot.
-        for i in 0..graph.l0_m {
-            if graph.l0_neighbors[start + i].load(Ordering::Relaxed) == u32::MAX {
-                graph.l0_neighbors[start + i].store(new_node, Ordering::Relaxed);
-                return;
-            }
-        }
-
-        // Slot is full — prune using heuristic.
-        let node_vec = graph.vec_slice(node);
-        scratch.backlink_scored.clear();
-        scratch.backlink_scored.reserve(max_m + 1);
-
-        // Prefetch neighbor vectors before scoring.
-        for i in 0..graph.l0_m.min(max_m) {
-            let nb = graph.l0_neighbors[start + i].load(Ordering::Relaxed);
-            if nb != u32::MAX {
-                unsafe {
-                    prefetch_read(graph.vec_ptr(nb));
-                }
-            }
-        }
-        for i in 0..graph.l0_m.min(max_m) {
-            let nb = graph.l0_neighbors[start + i].load(Ordering::Relaxed);
-            if nb == u32::MAX {
-                continue;
-            }
-            let d = graph.heuristic_distance(node_vec, graph.vec_slice(nb));
-            scratch.backlink_scored.push((d, nb));
-        }
-        let d_new = graph.heuristic_distance(node_vec, graph.vec_slice(new_node));
-
-        scratch.backlink_selected.clear();
-        if qdrant_backlink_heuristic_enabled() {
-            select_backlink_preserving_existing_order(
-                &scratch.backlink_scored,
-                (d_new, new_node),
-                max_m,
-                &mut scratch.backlink_selected,
-                &mut scratch.backlink_selected_is_new,
-                |a, b| graph.heuristic_distance(graph.vec_slice(a), graph.vec_slice(b)),
-            );
-        } else {
-            scratch.backlink_scored.push((d_new, new_node));
-            scratch.backlink_scored.sort_unstable_by(|a, b| {
-                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-            });
-
-            par_select_neighbors_precomputed(
-                graph,
-                &scratch.backlink_scored,
-                max_m,
-                &mut scratch.backlink_selected,
-            );
-        }
-
-        // Write back.
-        for i in 0..graph.l0_m {
-            let val = scratch
-                .backlink_selected
-                .get(i)
-                .copied()
-                .unwrap_or(u32::MAX);
-            graph.l0_neighbors[start + i].store(val, Ordering::Relaxed);
-        }
-    } else {
-        let lv_idx = level - 1;
-        if lv_idx >= graph.upper_neighbors.len() {
-            return;
-        }
-        let ul = &graph.upper_neighbors[lv_idx];
-        let off = ul.offsets.get(node as usize).copied().unwrap_or(u32::MAX);
-        if off == u32::MAX {
-            return;
-        }
-        let off = off as usize;
-
-        let _lock = ul.locks[node as usize].lock();
-
-        // Check duplicate.
-        for i in 0..graph.m {
-            if ul.neighbors[off + i].load(Ordering::Relaxed) == new_node {
-                return;
-            }
-        }
-
-        // Try empty slot.
-        for i in 0..graph.m {
-            if ul.neighbors[off + i].load(Ordering::Relaxed) == u32::MAX {
-                ul.neighbors[off + i].store(new_node, Ordering::Relaxed);
-                return;
-            }
-        }
-
-        // Full — prune.
-        let node_vec = graph.vec_slice(node);
-        scratch.backlink_scored.clear();
-        scratch.backlink_scored.reserve(graph.m + 1);
-
-        // Prefetch neighbor vectors before scoring.
-        for i in 0..graph.m {
-            let nb = ul.neighbors[off + i].load(Ordering::Relaxed);
-            if nb != u32::MAX {
-                unsafe {
-                    prefetch_read(graph.vec_ptr(nb));
-                }
-            }
-        }
-        for i in 0..graph.m {
-            let nb = ul.neighbors[off + i].load(Ordering::Relaxed);
-            if nb == u32::MAX {
-                continue;
-            }
-            let d = graph.heuristic_distance(node_vec, graph.vec_slice(nb));
-            scratch.backlink_scored.push((d, nb));
-        }
-        let d_new = graph.heuristic_distance(node_vec, graph.vec_slice(new_node));
-
-        scratch.backlink_selected.clear();
-        if qdrant_backlink_heuristic_enabled() {
-            select_backlink_preserving_existing_order(
-                &scratch.backlink_scored,
-                (d_new, new_node),
-                graph.m,
-                &mut scratch.backlink_selected,
-                &mut scratch.backlink_selected_is_new,
-                |a, b| graph.heuristic_distance(graph.vec_slice(a), graph.vec_slice(b)),
-            );
-        } else {
-            scratch.backlink_scored.push((d_new, new_node));
-            scratch.backlink_scored.sort_unstable_by(|a, b| {
-                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-            });
-
-            par_select_neighbors_precomputed(
-                graph,
-                &scratch.backlink_scored,
-                graph.m,
-                &mut scratch.backlink_selected,
-            );
-        }
-
-        for i in 0..graph.m {
-            let val = scratch
-                .backlink_selected
-                .get(i)
-                .copied()
-                .unwrap_or(u32::MAX);
-            ul.neighbors[off + i].store(val, Ordering::Relaxed);
-        }
-    }
-}
-
-/// Heuristic neighbor selection for backlink pruning (parallel variant).
-pub(super) fn par_select_neighbors_precomputed(
-    graph: &SharedGraph,
-    candidates: &[(f32, u32)],
-    m: usize,
-    out: &mut Vec<u32>,
-) {
-    out.reserve(m);
-    if simple_neighbor_select_enabled() {
-        for &(_, cand) in candidates.iter() {
-            if cand == u32::MAX {
-                continue;
-            }
-            out.push(cand);
-            if out.len() >= m {
-                break;
-            }
-        }
+        let limits = PruneLimits {
+            score_len: graph.l0_m.min(max_m),
+            select_m: max_m,
+        };
+        link_or_prune(
+            graph,
+            graph.l0_links(node),
+            node,
+            new_node,
+            &limits,
+            scratch,
+        );
         return;
     }
-    let mut pruned: Vec<usize> = Vec::new();
-    for (idx, &(dist_to_query, cand)) in candidates.iter().enumerate() {
-        if cand == u32::MAX {
+    let Some(slot) = graph.upper_slot(node, level) else {
+        return;
+    };
+    let _lock = slot.level.locks[node as usize].lock();
+    let limits = PruneLimits {
+        score_len: graph.m,
+        select_m: graph.m,
+    };
+    link_or_prune(graph, slot.links, node, new_node, &limits, scratch);
+}
+
+/// Adds `new_node` to `node`'s locked slot, re-running the heuristic when the slot is full.
+fn link_or_prune(
+    graph: &SharedGraph,
+    links: &[AtomicU32],
+    node: u32,
+    new_node: u32,
+    limits: &PruneLimits,
+    scratch: &mut BuildScratch,
+) {
+    for link in links {
+        if link.load(Ordering::Relaxed) == new_node {
+            return;
+        }
+    }
+
+    for link in links {
+        if link.load(Ordering::Relaxed) == u32::MAX {
+            link.store(new_node, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    // Slot is full: prune using heuristic.
+    let node_vec = graph.vec_slice(node);
+    scratch.backlink_scored.clear();
+    scratch.backlink_scored.reserve(limits.select_m + 1);
+
+    // Prefetch neighbor vectors before scoring.
+    let scored_links = &links[..limits.score_len];
+    for link in scored_links {
+        let nb = link.load(Ordering::Relaxed);
+        if nb != u32::MAX {
+            prefetch_read(graph.vec_ptr(nb));
+        }
+    }
+    for link in scored_links {
+        let nb = link.load(Ordering::Relaxed);
+        if nb == u32::MAX {
             continue;
         }
-        let cand_vec = graph.vec_slice(cand);
-        let mut ok = true;
-        for &s in out.iter() {
-            let s_vec = graph.vec_slice(s);
-            let d = graph.heuristic_distance(cand_vec, s_vec);
-            if should_prune_neighbor(d, dist_to_query) {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            out.push(cand);
-            if out.len() >= m {
-                break;
-            }
-        } else {
-            pruned.push(idx);
-        }
+        let d = graph.heuristic_distance(node_vec, graph.vec_slice(nb));
+        scratch.backlink_scored.push((d, nb));
     }
-    if keep_pruned_connections_enabled() && out.len() < m {
-        for &idx in &pruned {
-            let (_, cand) = candidates[idx];
-            if cand == u32::MAX {
-                continue;
-            }
-            out.push(cand);
-            if out.len() >= m {
-                break;
-            }
-        }
-    }
+    let d_new = graph.heuristic_distance(node_vec, graph.vec_slice(new_node));
+
+    let buf = BacklinkBuffers {
+        scored: &mut scratch.backlink_scored,
+        selected: &mut scratch.backlink_selected,
+        selected_is_new: &mut scratch.backlink_selected_is_new,
+    };
+    select_backlinks_into(&graph.view(), (d_new, new_node), limits.select_m, buf);
+
+    store_links(links, &scratch.backlink_selected);
 }

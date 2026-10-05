@@ -43,8 +43,8 @@ pub fn span_active_at(span: &SpanRecord, at_ms: Option<i64>) -> bool {
     let Some(at_ms) = at_ms else {
         return true;
     };
-    span.valid_from_ms.map_or(true, |from| from <= at_ms)
-        && span.valid_to_ms.map_or(true, |to| at_ms < to)
+    span.valid_from_ms.is_none_or(|from| from <= at_ms)
+        && span.valid_to_ms.is_none_or(|to| at_ms < to)
 }
 
 pub fn search_spans<'a>(
@@ -63,7 +63,7 @@ pub fn search_spans<'a>(
                 && options
                     .scope
                     .as_ref()
-                    .map_or(true, |scope| candidate.span.scope.matches_filter(scope))
+                    .is_none_or(|scope| candidate.span.scope.matches_filter(scope))
         })
         .filter_map(|candidate| {
             cosine_similarity(query_embedding, candidate.embedding).map(|score| SpanSearchHit {
@@ -103,7 +103,7 @@ pub fn search_spans_keyword<'a>(
                 && options
                     .scope
                     .as_ref()
-                    .map_or(true, |scope| span.scope.matches_filter(scope))
+                    .is_none_or(|scope| span.scope.matches_filter(scope))
         })
         .map(|span| {
             let text = if span.lexical_text.is_empty() {
@@ -204,7 +204,7 @@ pub fn apply_corrections_to_span_hits_at(
         .iter()
         .filter(|correction| matches!(correction.status, MemoryStatus::Active))
         .filter(|correction| correction.target_type == "span")
-        .filter(|correction| at_ms.map_or(true, |at| correction.effective_at_ms <= at))
+        .filter(|correction| at_ms.is_none_or(|at| correction.effective_at_ms <= at))
         .collect::<Vec<_>>();
     ordered.sort_by(|a, b| {
         a.effective_at_ms
@@ -214,28 +214,26 @@ pub fn apply_corrections_to_span_hits_at(
 
     let mut excluded = HashSet::new();
     for correction in ordered {
-        match correction.operation {
-            CorrectionOperation::Restore => {
-                for hit in hits {
-                    if correction_targets_span_hit(correction, hit) {
-                        excluded.remove(&hit.span.id);
-                    }
-                }
-            }
+        let excludes = match correction.operation {
+            CorrectionOperation::Restore => false,
             CorrectionOperation::Retract
             | CorrectionOperation::Replace
             | CorrectionOperation::Tombstone
             | CorrectionOperation::Forget
-            | CorrectionOperation::MarkStale => {
-                for hit in hits {
-                    if correction_targets_span_hit(correction, hit) {
-                        excluded.insert(hit.span.id.clone());
-                    }
-                }
-            }
+            | CorrectionOperation::MarkStale => true,
             CorrectionOperation::Assert
             | CorrectionOperation::Merge
-            | CorrectionOperation::Split => {}
+            | CorrectionOperation::Split => continue,
+        };
+        for hit in hits
+            .iter()
+            .filter(|hit| correction_targets_span_hit(correction, hit))
+        {
+            if excludes {
+                excluded.insert(hit.span.id.clone());
+            } else {
+                excluded.remove(&hit.span.id);
+            }
         }
     }
 
@@ -246,11 +244,14 @@ pub fn apply_corrections_to_span_hits_at(
 }
 
 fn correction_targets_span_hit(correction: &CorrectionRecord, hit: &SpanSearchHit) -> bool {
+    // A selector sweeps text, so it only reaches spans of the correction's exact scope.
     correction.target_ids.iter().any(|id| id == &hit.span.id)
         || correction
             .target_selector
             .as_deref()
-            .map_or(false, |selector| span_matches_selector(&hit.span, selector))
+            .is_some_and(|selector| {
+                hit.span.scope == correction.scope && span_matches_selector(&hit.span, selector)
+            })
 }
 
 fn span_matches_selector(span: &SpanRecord, selector: &str) -> bool {
@@ -547,7 +548,8 @@ mod tests {
         }];
         let tombstone = correction("c1", CorrectionOperation::Tombstone, "removed", 20);
 
-        let before = apply_corrections_to_span_hits_at(&hits, &[tombstone.clone()], Some(10));
+        let before =
+            apply_corrections_to_span_hits_at(&hits, std::slice::from_ref(&tombstone), Some(10));
         let after = apply_corrections_to_span_hits_at(&hits, &[tombstone], Some(21));
 
         assert_eq!(before.len(), 1);

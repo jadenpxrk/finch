@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── Lifecycle ─────────────────────────────────────────────────────────────────
-
 #[test]
 fn test_collection_lifecycle() {
     let path = temp_dir("lifecycle");
@@ -154,10 +152,13 @@ fn test_open_fails_when_segment_invert_index_is_missing() {
     col.flush().unwrap();
     drop(col);
 
-    // Persisted segment layout is deterministic: seg_{id}/{field}_invert
-    let invert_dir = path.join("seg_0").join("name_invert");
-    assert!(invert_dir.exists(), "expected invert dir at {invert_dir:?}");
-    std::fs::remove_dir_all(&invert_dir).unwrap();
+    // Persisted segment layout is deterministic: seg_{id}/{field}_invert.keys
+    let invert_file = path.join("seg_0").join("name_invert.keys");
+    assert!(
+        invert_file.exists(),
+        "expected invert file at {invert_file:?}"
+    );
+    std::fs::remove_file(&invert_file).unwrap();
 
     assert!(Collection::open(&path, CollectionOptions::default()).is_err());
 }
@@ -181,7 +182,7 @@ fn test_open_fails_when_segment_vector_index_is_missing() {
     assert!(st.iter().all(|s| s.is_ok()));
     col.flush().unwrap();
 
-    // Build persisted vector indexes (reference parity: optimize builds declared schema indexes).
+    // optimize builds the vector indexes the schema declares.
     col.optimize(OptimizeOptions::default()).unwrap();
     drop(col);
 
@@ -260,7 +261,7 @@ fn test_open_fails_when_delete_bitmap_missing_for_manifest_suffix() {
     col.insert(vec![make_doc("d0", vec![1.0, 0.0, 0.0, 0.0], "d0")])
         .unwrap();
 
-    // Advance delete suffix to 1 and remove suffix 0 (reference parity: delete() snapshots).
+    // delete() snapshots the bitmap: advance the delete suffix to 1 and remove suffix 0.
     let st = col.delete(vec!["d0".to_string()]).unwrap();
     assert!(
         st.iter().all(|s| s.is_ok()),
@@ -360,7 +361,7 @@ fn test_open_ignores_orphan_segment_dirs_not_in_manifest() {
 }
 
 #[test]
-fn test_collection_path_validation_matches_reference() {
+fn test_collection_path_validation() {
     let base = temp_dir("path_val");
     std::fs::create_dir_all(&base).unwrap();
 
@@ -413,7 +414,7 @@ fn test_schema_rejects_reserved_system_and_internal_names() {
     let err = schema.validate().unwrap_err();
     assert!(err.message.contains("reserved"), "err={err:?}");
 
-    // reference SQL engine internal/planner columns must also be reserved.
+    // SQL engine internal/planner columns must also be reserved.
     let schema = CollectionSchema::new("test")
         .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(1))
         .with_field(FieldSchema::new("_finch_vector", DataType::Bytes));

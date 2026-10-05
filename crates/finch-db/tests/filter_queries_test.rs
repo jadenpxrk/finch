@@ -1,15 +1,15 @@
 mod common;
 use common::*;
 
-// ── Filter queries ────────────────────────────────────────────────────────────
-
-#[path = "filter_queries_test/part_01.rs"]
-mod part_01;
-#[path = "filter_queries_test/part_02.rs"]
-mod part_02;
-#[path = "filter_queries_test/part_03.rs"]
-mod part_03;
-#[path = "filter_queries_test/part_04.rs"]
-mod part_04;
-#[path = "filter_queries_test/part_05.rs"]
-mod part_05;
+#[path = "filter_queries_test/array_filters.rs"]
+mod array_filters;
+#[path = "filter_queries_test/binary_fields.rs"]
+mod binary_fields;
+#[path = "filter_queries_test/filter_semantics.rs"]
+mod filter_semantics;
+#[path = "filter_queries_test/filter_syntax.rs"]
+mod filter_syntax;
+#[path = "filter_queries_test/optimize_deletes.rs"]
+mod optimize_deletes;
+#[path = "filter_queries_test/vector_query_semantics.rs"]
+mod vector_query_semantics;

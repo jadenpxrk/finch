@@ -1,6 +1,10 @@
 //! x86_64 SIMD implementations (AVX-512, AVX2, and SSE4)
 
 pub mod avx512 {
+    use crate::simd::tail::{
+        cosine_finish, ip_tail, l2_tail, scatter_group, scatter_group_finish, CosineSums,
+        SCATTER_PREFETCH_FLOATS as PF_DIST,
+    };
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
@@ -10,6 +14,7 @@ pub mod avx512 {
     /// leveraging 32 ZMM registers to eliminate spills.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f")]
+    // SAFETY: caller checks `avx512f` and guarantees `b.len() >= a.len()`.
     pub unsafe fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
         let a_ptr = a.as_ptr();
@@ -57,17 +62,13 @@ pub mod avx512 {
             acc = _mm512_fmadd_ps(d, d, acc);
         }
 
-        let mut result = _mm512_reduce_add_ps(acc);
-        for i in (chunks * 16)..n {
-            let d = a[i] - b[i];
-            result += d * d;
-        }
-        result
+        l2_tail(a, b, chunks * 16, _mm512_reduce_add_ps(acc))
     }
 
     /// AVX-512 inner product for f32 vectors (4-accumulator unrolled).
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f")]
+    // SAFETY: caller checks `avx512f` and guarantees `b.len() >= a.len()`.
     pub unsafe fn ip_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
         let a_ptr = a.as_ptr();
@@ -113,16 +114,13 @@ pub mod avx512 {
             );
         }
 
-        let mut result = _mm512_reduce_add_ps(acc);
-        for i in (chunks * 16)..n {
-            result += a[i] * b[i];
-        }
-        result
+        ip_tail(a, b, chunks * 16, _mm512_reduce_add_ps(acc))
     }
 
     /// AVX-512 cosine distance
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f")]
+    // SAFETY: caller checks `avx512f` and guarantees `b.len() >= a.len()`.
     pub unsafe fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
         let a_ptr = a.as_ptr();
@@ -162,38 +160,26 @@ pub mod avx512 {
             vnorm_b = _mm512_fmadd_ps(vb, vb, vnorm_b);
         }
 
-        let mut dot = _mm512_reduce_add_ps(vdot);
-        let mut norm_a = _mm512_reduce_add_ps(vnorm_a);
-        let mut norm_b = _mm512_reduce_add_ps(vnorm_b);
-        for i in (chunks * 16)..n {
-            dot += a[i] * b[i];
-            norm_a += a[i] * a[i];
-            norm_b += b[i] * b[i];
-        }
-
-        let denom = (norm_a * norm_b).sqrt();
-        if denom < 1e-10 {
-            0.0
-        } else {
-            1.0 - (dot / denom)
-        }
+        let sums = CosineSums {
+            dot: _mm512_reduce_add_ps(vdot),
+            norm_a: _mm512_reduce_add_ps(vnorm_a),
+            norm_b: _mm512_reduce_add_ps(vnorm_b),
+        };
+        cosine_finish(a, b, chunks * 16, sums)
     }
 
     /// AVX-512 scatter L2 batch
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f")]
+    // SAFETY: caller checks `avx512f` and guarantees each `ptrs[i]` has `dim` readable f32s and `query.len() >= dim`.
     pub unsafe fn l2_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
         let n = ptrs.len();
         let chunks = dim / 16;
         let q_ptr = query.as_ptr();
-        const PF_DIST: usize = 256;
 
         let quads = n / 4;
         for g in 0..quads {
-            let p0 = ptrs[g * 4];
-            let p1 = ptrs[g * 4 + 1];
-            let p2 = ptrs[g * 4 + 2];
-            let p3 = ptrs[g * 4 + 3];
+            let [p0, p1, p2, p3] = scatter_group!(ptrs, g);
             if g + 1 < quads {
                 _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4] as *const i8);
                 _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4 + 1] as *const i8);
@@ -206,14 +192,12 @@ pub mod avx512 {
             let mut s3 = _mm512_setzero_ps();
             for c in 0..chunks {
                 let off = c * 16;
-                if c & 1 == 0 {
-                    let pf = off + PF_DIST;
-                    if pf < dim {
-                        _mm_prefetch::<_MM_HINT_T0>(p0.add(pf) as *const i8);
-                        _mm_prefetch::<_MM_HINT_T0>(p1.add(pf) as *const i8);
-                        _mm_prefetch::<_MM_HINT_T0>(p2.add(pf) as *const i8);
-                        _mm_prefetch::<_MM_HINT_T0>(p3.add(pf) as *const i8);
-                    }
+                let pf = off + PF_DIST;
+                if c & 1 == 0 && pf < dim {
+                    _mm_prefetch::<_MM_HINT_T0>(p0.add(pf) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(p1.add(pf) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(p2.add(pf) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(p3.add(pf) as *const i8);
                 }
                 let q = _mm512_loadu_ps(q_ptr.add(off));
                 let d0 = _mm512_sub_ps(_mm512_loadu_ps(p0.add(off)), q);
@@ -229,21 +213,15 @@ pub mod avx512 {
             let mut r1 = _mm512_reduce_add_ps(s1);
             let mut r2 = _mm512_reduce_add_ps(s2);
             let mut r3 = _mm512_reduce_add_ps(s3);
-            for j in (chunks * 16)..dim {
-                let qv = *q_ptr.add(j);
-                let d0 = *p0.add(j) - qv;
-                let d1 = *p1.add(j) - qv;
-                let d2 = *p2.add(j) - qv;
-                let d3 = *p3.add(j) - qv;
-                r0 += d0 * d0;
-                r1 += d1 * d1;
-                r2 += d2 * d2;
-                r3 += d3 * d3;
-            }
-            out[g * 4] = r0;
-            out[g * 4 + 1] = r1;
-            out[g * 4 + 2] = r2;
-            out[g * 4 + 3] = r3;
+            scatter_group_finish!(
+                l2,
+                q_ptr,
+                [p0, p1, p2, p3],
+                [r0, r1, r2, r3],
+                chunks * 16,
+                dim,
+                out[g]
+            );
         }
         for i in (quads * 4)..n {
             let vec = std::slice::from_raw_parts(ptrs[i], dim);
@@ -254,18 +232,15 @@ pub mod avx512 {
     /// AVX-512 scatter IP batch
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f")]
+    // SAFETY: caller checks `avx512f` and guarantees each `ptrs[i]` has `dim` readable f32s and `query.len() >= dim`.
     pub unsafe fn ip_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
         let n = ptrs.len();
         let chunks = dim / 16;
         let q_ptr = query.as_ptr();
-        const PF_DIST: usize = 256;
 
         let quads = n / 4;
         for g in 0..quads {
-            let p0 = ptrs[g * 4];
-            let p1 = ptrs[g * 4 + 1];
-            let p2 = ptrs[g * 4 + 2];
-            let p3 = ptrs[g * 4 + 3];
+            let [p0, p1, p2, p3] = scatter_group!(ptrs, g);
             if g + 1 < quads {
                 _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4] as *const i8);
                 _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4 + 1] as *const i8);
@@ -278,14 +253,12 @@ pub mod avx512 {
             let mut s3 = _mm512_setzero_ps();
             for c in 0..chunks {
                 let off = c * 16;
-                if c & 1 == 0 {
-                    let pf = off + PF_DIST;
-                    if pf < dim {
-                        _mm_prefetch::<_MM_HINT_T0>(p0.add(pf) as *const i8);
-                        _mm_prefetch::<_MM_HINT_T0>(p1.add(pf) as *const i8);
-                        _mm_prefetch::<_MM_HINT_T0>(p2.add(pf) as *const i8);
-                        _mm_prefetch::<_MM_HINT_T0>(p3.add(pf) as *const i8);
-                    }
+                let pf = off + PF_DIST;
+                if c & 1 == 0 && pf < dim {
+                    _mm_prefetch::<_MM_HINT_T0>(p0.add(pf) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(p1.add(pf) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(p2.add(pf) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(p3.add(pf) as *const i8);
                 }
                 let q = _mm512_loadu_ps(q_ptr.add(off));
                 s0 = _mm512_fmadd_ps(_mm512_loadu_ps(p0.add(off)), q, s0);
@@ -297,17 +270,15 @@ pub mod avx512 {
             let mut r1 = _mm512_reduce_add_ps(s1);
             let mut r2 = _mm512_reduce_add_ps(s2);
             let mut r3 = _mm512_reduce_add_ps(s3);
-            for j in (chunks * 16)..dim {
-                let qv = *q_ptr.add(j);
-                r0 += *p0.add(j) * qv;
-                r1 += *p1.add(j) * qv;
-                r2 += *p2.add(j) * qv;
-                r3 += *p3.add(j) * qv;
-            }
-            out[g * 4] = r0;
-            out[g * 4 + 1] = r1;
-            out[g * 4 + 2] = r2;
-            out[g * 4 + 3] = r3;
+            scatter_group_finish!(
+                ip,
+                q_ptr,
+                [p0, p1, p2, p3],
+                [r0, r1, r2, r3],
+                chunks * 16,
+                dim,
+                out[g]
+            );
         }
         for i in (quads * 4)..n {
             let vec = std::slice::from_raw_parts(ptrs[i], dim);
@@ -317,6 +288,10 @@ pub mod avx512 {
 }
 
 pub mod avx2 {
+    use crate::simd::tail::{
+        cosine_finish, ip_tail, l2_tail, scatter_group, scatter_group_finish, CosineSums,
+        SCATTER_PREFETCH_FLOATS as PF_DIST,
+    };
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
@@ -327,6 +302,7 @@ pub mod avx2 {
     /// 4-cycle latency; a single accumulator achieves ~25% of throughput.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
+    // SAFETY: caller checks `avx2` and guarantees `b.len() >= a.len()`.
     pub unsafe fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
         let a_ptr = a.as_ptr();
@@ -374,17 +350,13 @@ pub mod avx2 {
             acc = _mm256_fmadd_ps(d, d, acc);
         }
 
-        let mut result = hsum256_ps(acc);
-        for i in (chunks * 8)..n {
-            let d = a[i] - b[i];
-            result += d * d;
-        }
-        result
+        l2_tail(a, b, chunks * 8, hsum256_ps(acc))
     }
 
     /// AVX2 inner product for f32 vectors (4-accumulator unrolled).
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
+    // SAFETY: caller checks `avx2` and guarantees `b.len() >= a.len()`.
     pub unsafe fn ip_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
         let a_ptr = a.as_ptr();
@@ -430,16 +402,13 @@ pub mod avx2 {
             );
         }
 
-        let mut result = hsum256_ps(acc);
-        for i in (chunks * 8)..n {
-            result += a[i] * b[i];
-        }
-        result
+        ip_tail(a, b, chunks * 8, hsum256_ps(acc))
     }
 
     /// AVX2 cosine distance
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
+    // SAFETY: caller checks `avx2` and guarantees `b.len() >= a.len()`.
     pub unsafe fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
         let a_ptr = a.as_ptr();
@@ -481,21 +450,12 @@ pub mod avx2 {
             vnorm_b = _mm256_fmadd_ps(vb, vb, vnorm_b);
         }
 
-        let mut dot = hsum256_ps(vdot);
-        let mut norm_a = hsum256_ps(vnorm_a);
-        let mut norm_b = hsum256_ps(vnorm_b);
-        for i in (chunks * 8)..n {
-            dot += a[i] * b[i];
-            norm_a += a[i] * a[i];
-            norm_b += b[i] * b[i];
-        }
-
-        let denom = (norm_a * norm_b).sqrt();
-        if denom < 1e-10 {
-            0.0
-        } else {
-            1.0 - (dot / denom)
-        }
+        let sums = CosineSums {
+            dot: hsum256_ps(vdot),
+            norm_a: hsum256_ps(vnorm_a),
+            norm_b: hsum256_ps(vnorm_b),
+        };
+        cosine_finish(a, b, chunks * 8, sums)
     }
 
     /// AVX2 batch L2 with query vector hoisting.
@@ -504,6 +464,7 @@ pub mod avx2 {
     /// halving memory traffic for the query.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
+    // SAFETY: caller checks `avx2` and guarantees `matrix` has `m * dim` f32s, `query` `dim`, `out` `m`.
     pub unsafe fn l2_batch_f32(
         matrix: &[f32],
         query: &[f32],
@@ -531,9 +492,9 @@ pub mod avx2 {
             }
             let mut res0 = hsum256_ps(s0);
             let mut res1 = hsum256_ps(s1);
-            for j in (chunks * 8)..dim {
-                let d0 = *m_ptr.add(p * 2 * dim + j) - query[j];
-                let d1 = *m_ptr.add((p * 2 + 1) * dim + j) - query[j];
+            for (j, &q) in query.iter().enumerate().take(dim).skip(chunks * 8) {
+                let d0 = *m_ptr.add(p * 2 * dim + j) - q;
+                let d1 = *m_ptr.add((p * 2 + 1) * dim + j) - q;
                 res0 += d0 * d0;
                 res1 += d1 * d1;
             }
@@ -541,7 +502,7 @@ pub mod avx2 {
             out[p * 2 + 1] = res1;
         }
         // Handle odd remainder row
-        if m % 2 != 0 {
+        if !m.is_multiple_of(2) {
             let i = m - 1;
             out[i] = l2_f32(&matrix[i * dim..(i + 1) * dim], query);
         }
@@ -550,6 +511,7 @@ pub mod avx2 {
     /// AVX2 batch inner product with query vector hoisting.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
+    // SAFETY: caller checks `avx2` and guarantees `matrix` has `m * dim` f32s, `query` `dim`, `out` `m`.
     pub unsafe fn ip_batch_f32(
         matrix: &[f32],
         query: &[f32],
@@ -574,14 +536,14 @@ pub mod avx2 {
             }
             let mut res0 = hsum256_ps(s0);
             let mut res1 = hsum256_ps(s1);
-            for j in (chunks * 8)..dim {
-                res0 += *m_ptr.add(p * 2 * dim + j) * query[j];
-                res1 += *m_ptr.add((p * 2 + 1) * dim + j) * query[j];
+            for (j, &q) in query.iter().enumerate().take(dim).skip(chunks * 8) {
+                res0 += *m_ptr.add(p * 2 * dim + j) * q;
+                res1 += *m_ptr.add((p * 2 + 1) * dim + j) * q;
             }
             out[p * 2] = res0;
             out[p * 2 + 1] = res1;
         }
-        if m % 2 != 0 {
+        if !m.is_multiple_of(2) {
             let i = m - 1;
             out[i] = ip_f32(&matrix[i * dim..(i + 1) * dim], query);
         }
@@ -590,6 +552,7 @@ pub mod avx2 {
     /// Horizontal sum of 8 f32 lanes in a __m256 register
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
+    // SAFETY: caller checks `avx2`.
     unsafe fn hsum256_ps(v: __m256) -> f32 {
         let hi = _mm256_extractf128_ps(v, 1);
         let lo = _mm256_castps256_ps128(v);
@@ -601,14 +564,12 @@ pub mod avx2 {
         _mm_cvtss_f32(final_sum)
     }
 
-    // -----------------------------------------------------------------------
     // Scatter-pointer batch: vectors at arbitrary (non-contiguous) addresses.
     //
     // Processes 4 vectors at a time, sharing the query vector in registers
     // across all 4 distance computations.  This gives 4 independent FMA
     // chains, keeping both FMA units busy and hiding memory latency from
     // the scattered vector loads.
-    // -----------------------------------------------------------------------
 
     /// AVX2 scatter L2 batch: computes L2 distance from `query` to each
     /// vector pointed to by `ptrs`.
@@ -617,20 +578,16 @@ pub mod avx2 {
     /// Each `ptrs[i]` must point to at least `dim` readable f32s.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
+    // SAFETY: caller checks `avx2` and guarantees each `ptrs[i]` has `dim` readable f32s and `query.len() >= dim`.
     pub unsafe fn l2_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
         let n = ptrs.len();
         let chunks = dim / 8;
         let q_ptr = query.as_ptr();
-        // Prefetch distance: 16 cache lines ahead (1024 bytes = 256 floats).
-        const PF_DIST: usize = 256;
 
         // Process groups of 4 vectors at a time.
         let quads = n / 4;
         for g in 0..quads {
-            let p0 = ptrs[g * 4];
-            let p1 = ptrs[g * 4 + 1];
-            let p2 = ptrs[g * 4 + 2];
-            let p3 = ptrs[g * 4 + 3];
+            let [p0, p1, p2, p3] = scatter_group!(ptrs, g);
             // Prefetch first cache lines of NEXT group's vectors.
             if g + 1 < quads {
                 _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4] as *const i8);
@@ -645,14 +602,12 @@ pub mod avx2 {
             for c in 0..chunks {
                 let off = c * 8;
                 // Prefetch ahead within each vector on cache-line boundaries.
-                if c & 1 == 0 {
-                    let pf = off + PF_DIST;
-                    if pf < dim {
-                        _mm_prefetch::<_MM_HINT_T0>(p0.add(pf) as *const i8);
-                        _mm_prefetch::<_MM_HINT_T0>(p1.add(pf) as *const i8);
-                        _mm_prefetch::<_MM_HINT_T0>(p2.add(pf) as *const i8);
-                        _mm_prefetch::<_MM_HINT_T0>(p3.add(pf) as *const i8);
-                    }
+                let pf = off + PF_DIST;
+                if c & 1 == 0 && pf < dim {
+                    _mm_prefetch::<_MM_HINT_T0>(p0.add(pf) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(p1.add(pf) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(p2.add(pf) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(p3.add(pf) as *const i8);
                 }
                 let q = _mm256_loadu_ps(q_ptr.add(off));
                 let d0 = _mm256_sub_ps(_mm256_loadu_ps(p0.add(off)), q);
@@ -668,21 +623,15 @@ pub mod avx2 {
             let mut r1 = hsum256_ps(s1);
             let mut r2 = hsum256_ps(s2);
             let mut r3 = hsum256_ps(s3);
-            for j in (chunks * 8)..dim {
-                let qv = *q_ptr.add(j);
-                let d0 = *p0.add(j) - qv;
-                let d1 = *p1.add(j) - qv;
-                let d2 = *p2.add(j) - qv;
-                let d3 = *p3.add(j) - qv;
-                r0 += d0 * d0;
-                r1 += d1 * d1;
-                r2 += d2 * d2;
-                r3 += d3 * d3;
-            }
-            out[g * 4] = r0;
-            out[g * 4 + 1] = r1;
-            out[g * 4 + 2] = r2;
-            out[g * 4 + 3] = r3;
+            scatter_group_finish!(
+                l2,
+                q_ptr,
+                [p0, p1, p2, p3],
+                [r0, r1, r2, r3],
+                chunks * 8,
+                dim,
+                out[g]
+            );
         }
         // Handle remaining vectors one at a time.
         for i in (quads * 4)..n {
@@ -698,18 +647,15 @@ pub mod avx2 {
     /// Each `ptrs[i]` must point to at least `dim` readable f32s.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
+    // SAFETY: caller checks `avx2` and guarantees each `ptrs[i]` has `dim` readable f32s and `query.len() >= dim`.
     pub unsafe fn ip_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
         let n = ptrs.len();
         let chunks = dim / 8;
         let q_ptr = query.as_ptr();
-        const PF_DIST: usize = 256;
 
         let quads = n / 4;
         for g in 0..quads {
-            let p0 = ptrs[g * 4];
-            let p1 = ptrs[g * 4 + 1];
-            let p2 = ptrs[g * 4 + 2];
-            let p3 = ptrs[g * 4 + 3];
+            let [p0, p1, p2, p3] = scatter_group!(ptrs, g);
             if g + 1 < quads {
                 _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4] as *const i8);
                 _mm_prefetch::<_MM_HINT_T0>(ptrs[(g + 1) * 4 + 1] as *const i8);
@@ -722,14 +668,12 @@ pub mod avx2 {
             let mut s3 = _mm256_setzero_ps();
             for c in 0..chunks {
                 let off = c * 8;
-                if c & 1 == 0 {
-                    let pf = off + PF_DIST;
-                    if pf < dim {
-                        _mm_prefetch::<_MM_HINT_T0>(p0.add(pf) as *const i8);
-                        _mm_prefetch::<_MM_HINT_T0>(p1.add(pf) as *const i8);
-                        _mm_prefetch::<_MM_HINT_T0>(p2.add(pf) as *const i8);
-                        _mm_prefetch::<_MM_HINT_T0>(p3.add(pf) as *const i8);
-                    }
+                let pf = off + PF_DIST;
+                if c & 1 == 0 && pf < dim {
+                    _mm_prefetch::<_MM_HINT_T0>(p0.add(pf) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(p1.add(pf) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(p2.add(pf) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(p3.add(pf) as *const i8);
                 }
                 let q = _mm256_loadu_ps(q_ptr.add(off));
                 s0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(off)), q, s0);
@@ -741,17 +685,15 @@ pub mod avx2 {
             let mut r1 = hsum256_ps(s1);
             let mut r2 = hsum256_ps(s2);
             let mut r3 = hsum256_ps(s3);
-            for j in (chunks * 8)..dim {
-                let qv = *q_ptr.add(j);
-                r0 += *p0.add(j) * qv;
-                r1 += *p1.add(j) * qv;
-                r2 += *p2.add(j) * qv;
-                r3 += *p3.add(j) * qv;
-            }
-            out[g * 4] = r0;
-            out[g * 4 + 1] = r1;
-            out[g * 4 + 2] = r2;
-            out[g * 4 + 3] = r3;
+            scatter_group_finish!(
+                ip,
+                q_ptr,
+                [p0, p1, p2, p3],
+                [r0, r1, r2, r3],
+                chunks * 8,
+                dim,
+                out[g]
+            );
         }
         for i in (quads * 4)..n {
             let vec = std::slice::from_raw_parts(ptrs[i], dim);
@@ -761,12 +703,14 @@ pub mod avx2 {
 }
 
 pub mod sse4 {
+    use crate::simd::tail::{cosine_finish, ip_tail, l2_tail, CosineSums};
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
     /// SSE4 L2 squared distance
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "sse4.1")]
+    // SAFETY: caller checks `sse4.1` and guarantees `b.len() >= a.len()`.
     pub unsafe fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
         let mut sum = _mm_setzero_ps();
@@ -777,17 +721,13 @@ pub mod sse4 {
             let diff = _mm_sub_ps(va, vb);
             sum = _mm_add_ps(sum, _mm_mul_ps(diff, diff));
         }
-        let mut result = hsum128_ps(sum);
-        for i in (chunks * 4)..n {
-            let d = a[i] - b[i];
-            result += d * d;
-        }
-        result
+        l2_tail(a, b, chunks * 4, hsum128_ps(sum))
     }
 
     /// SSE4 inner product
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "sse4.1")]
+    // SAFETY: caller checks `sse4.1` and guarantees `b.len() >= a.len()`.
     pub unsafe fn ip_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
         let mut sum = _mm_setzero_ps();
@@ -797,16 +737,13 @@ pub mod sse4 {
             let vb = _mm_loadu_ps(b.as_ptr().add(i * 4));
             sum = _mm_add_ps(sum, _mm_mul_ps(va, vb));
         }
-        let mut result = hsum128_ps(sum);
-        for i in (chunks * 4)..n {
-            result += a[i] * b[i];
-        }
-        result
+        ip_tail(a, b, chunks * 4, hsum128_ps(sum))
     }
 
     /// SSE4 cosine distance
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "sse4.1")]
+    // SAFETY: caller checks `sse4.1` and guarantees `b.len() >= a.len()`.
     pub unsafe fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
         let mut vdot = _mm_setzero_ps();
@@ -820,24 +757,17 @@ pub mod sse4 {
             vnorm_a = _mm_add_ps(vnorm_a, _mm_mul_ps(va, va));
             vnorm_b = _mm_add_ps(vnorm_b, _mm_mul_ps(vb, vb));
         }
-        let mut dot = hsum128_ps(vdot);
-        let mut norm_a = hsum128_ps(vnorm_a);
-        let mut norm_b = hsum128_ps(vnorm_b);
-        for i in (chunks * 4)..n {
-            dot += a[i] * b[i];
-            norm_a += a[i] * a[i];
-            norm_b += b[i] * b[i];
-        }
-        let denom = (norm_a * norm_b).sqrt();
-        if denom < 1e-10 {
-            0.0
-        } else {
-            1.0 - (dot / denom)
-        }
+        let sums = CosineSums {
+            dot: hsum128_ps(vdot),
+            norm_a: hsum128_ps(vnorm_a),
+            norm_b: hsum128_ps(vnorm_b),
+        };
+        cosine_finish(a, b, chunks * 4, sums)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "sse4.1")]
+    // SAFETY: caller checks `sse4.1`.
     unsafe fn hsum128_ps(v: __m128) -> f32 {
         let shuf = _mm_movehdup_ps(v);
         let sums = _mm_add_ps(v, shuf);

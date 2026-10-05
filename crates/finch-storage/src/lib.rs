@@ -1,3 +1,7 @@
+//! Columnar storage for segment documents (Arrow IPC or Parquet files, read through mmap or
+//! heap buffers) and the file, mmap, and in-memory byte stores that vector index files are
+//! written to and read from. Used by `finch-db`.
+
 pub mod arrow_schema;
 pub mod forward;
 pub mod storage;

@@ -10,15 +10,14 @@ use std::cell::RefCell;
 use std::collections::BinaryHeap;
 use std::io::Cursor;
 
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use rand::Rng;
 
 use finch_types::{HnswIndexParams, QuantizeType, Status, ZResult};
 
-use super::flat::{
-    segment_array_u32, segment_array_u64, SegmentArray, SegmentBytes, StorageReader, StorageWriter,
-};
-use super::flat_sparse::SparseVector;
+use super::codec::{u32s_to_le, UpperRun};
+use super::flat::{segment_array_u32, SegmentArray, SegmentBytes, StorageReader, StorageWriter};
+use super::flat_sparse::{dump_sparse_rows, SparseRows, SparseSegments, SparseVector};
+use super::hnsw::{l0_links, reserve_upper_slots, DistNode, MinDistNode, UpperLevelNeighbors};
 use super::{doc_filter_allows, DocFilter, TopkHeap};
 
 const SEG_KEYS: &str = "HNSW_SPARSE_KEYS";
@@ -29,118 +28,25 @@ const SEG_L0_NEIGHBORS: &str = "HNSW_SPARSE_L0";
 const SEG_UPPER_NEIGHBORS: &str = "HNSW_SPARSE_UPPER";
 const SEG_META: &str = "HNSW_SPARSE_META";
 
+const SEGMENTS: SparseSegments = SparseSegments {
+    label: "HNSW_SPARSE",
+    keys: SEG_KEYS,
+    vectors: SEG_VECTORS,
+    offsets: SEG_OFFSETS,
+};
+
 /// Negative sparse dot product (so smaller = more similar).
 #[inline]
 fn sparse_neg_ip(a: &SparseVector, b: &SparseVector) -> f32 {
     -a.dot(b)
 }
 
+/// Like `sparse_neg_ip` against an encoded vector; malformed or empty input scores 0.
 #[inline]
 fn sparse_neg_ip_encoded(query: &SparseVector, encoded: &[u8], quantize: QuantizeType) -> f32 {
-    #[inline]
-    fn get_query_value(q: &SparseVector, i: usize) -> f32 {
-        match &q.values {
-            super::flat_sparse::SparseValues::F32(v) => v[i],
-            super::flat_sparse::SparseValues::F16(v) => v[i].to_f32(),
-        }
-    }
-
-    if encoded.len() < 4 {
-        return 0.0;
-    }
-    let n = u32::from_le_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]) as usize;
-    let idx_bytes = n.saturating_mul(4);
-    let val_bytes = match quantize {
-        QuantizeType::Fp16 => n.saturating_mul(2),
-        _ => n.saturating_mul(4),
-    };
-    let total = 4usize.saturating_add(idx_bytes).saturating_add(val_bytes);
-    if total != encoded.len() {
-        return 0.0;
-    }
-
-    let q_idx = query.indices.as_slice();
-    if q_idx.is_empty() || n == 0 {
-        return 0.0;
-    }
-
-    // Stream indices + values in lockstep (no per-vector allocations).
-    let mut idx_pos = 4usize;
-    let mut val_pos = 4usize + idx_bytes;
-    let mut qi = 0usize;
-    let mut dot = 0.0f32;
-
-    for _ in 0..n {
-        if qi >= q_idx.len() {
-            break;
-        }
-        let b = &encoded[idx_pos..idx_pos + 4];
-        let idx = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        idx_pos += 4;
-
-        while qi < q_idx.len() && q_idx[qi] < idx {
-            qi += 1;
-        }
-        if qi >= q_idx.len() {
-            break;
-        }
-
-        match quantize {
-            QuantizeType::Fp16 => {
-                let bits = u16::from_le_bytes([encoded[val_pos], encoded[val_pos + 1]]);
-                let v = half::f16::from_bits(bits).to_f32();
-                if q_idx[qi] == idx {
-                    dot += get_query_value(query, qi) * v;
-                    qi += 1;
-                }
-                val_pos += 2;
-            }
-            _ => {
-                let vb = &encoded[val_pos..val_pos + 4];
-                let v = f32::from_le_bytes([vb[0], vb[1], vb[2], vb[3]]);
-                if q_idx[qi] == idx {
-                    dot += get_query_value(query, qi) * v;
-                    qi += 1;
-                }
-                val_pos += 4;
-            }
-        }
-    }
-
-    -dot
-}
-
-#[derive(PartialEq)]
-struct MinDistNode(f32, u32);
-impl Eq for MinDistNode {}
-impl PartialOrd for MinDistNode {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for MinDistNode {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .0
-            .partial_cmp(&self.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    }
-}
-
-#[derive(PartialEq)]
-struct DistNode(f32, u32);
-impl Eq for DistNode {}
-impl PartialOrd for DistNode {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for DistNode {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0
-            .partial_cmp(&other.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    }
+    query
+        .dot_encoded_checked(encoded, quantize)
+        .map_or(0.0, |dot| -dot)
 }
 
 struct VisitedList {
@@ -206,20 +112,14 @@ impl SearchScratch {
         }
     }
 
-    fn reset(&mut self, ef: usize) {
-        self.candidates.clear();
-        self.results.clear();
-        self.out.clear();
-        self.candidates.reserve(ef + 8);
-        self.results.reserve(ef + 8);
-        self.out.reserve(ef);
+    fn beam<'a>(&'a mut self, visited: &'a mut VisitedList) -> Beam<'a> {
+        Beam {
+            visited,
+            candidates: &mut self.candidates,
+            results: &mut self.results,
+            out: &mut self.out,
+        }
     }
-}
-
-#[derive(Clone)]
-struct UpperLevelNeighbors {
-    offsets: Vec<u32>,   // aligned by node_id; u32::MAX means absent at this level
-    neighbors: Vec<u32>, // packed (slot_count × m)
 }
 
 #[derive(Default)]
@@ -231,6 +131,116 @@ struct BuilderScratch {
     selected: Vec<u32>,
     backlink_scored: Vec<(f32, u32)>,
     backlink_selected: Vec<u32>,
+}
+
+impl BuilderScratch {
+    fn beam(&mut self) -> Beam<'_> {
+        Beam {
+            visited: &mut self.visited,
+            candidates: &mut self.candidates,
+            results: &mut self.results,
+            out: &mut self.out,
+        }
+    }
+}
+
+/// Heaps and output buffer of one sparse beam search.
+struct Beam<'a> {
+    visited: &'a mut VisitedList,
+    candidates: &'a mut BinaryHeap<MinDistNode>,
+    results: &'a mut BinaryHeap<DistNode>,
+    out: &'a mut Vec<(f32, u32)>,
+}
+
+/// Best-first search from `entry`; leaves `beam.out` sorted nearest first.
+fn beam_search<'g, D, N>(
+    beam: Beam<'_>,
+    entry: u32,
+    ef: usize,
+    count: usize,
+    mut distance: D,
+    neighbors: N,
+) where
+    D: FnMut(u32) -> f32,
+    N: Fn(u32) -> &'g [u32],
+{
+    let entry_dist = distance(entry);
+    beam.visited.reset_for_len(count);
+    beam.candidates.clear();
+    beam.results.clear();
+    beam.out.clear();
+    beam.candidates.reserve(ef + 8);
+    beam.results.reserve(ef + 8);
+    beam.out.reserve(ef);
+
+    beam.candidates.push(MinDistNode(entry_dist, entry));
+    beam.results.push(DistNode(entry_dist, entry));
+    beam.visited.insert(entry);
+
+    while let Some(MinDistNode(dist, node)) = beam.candidates.pop() {
+        if let Some(DistNode(worst, _)) = beam.results.peek() {
+            if dist > *worst && beam.results.len() >= ef {
+                break;
+            }
+        }
+
+        for &nb in neighbors(node) {
+            if nb == u32::MAX || beam.visited.contains(nb) {
+                continue;
+            }
+            beam.visited.insert(nb);
+            let d = distance(nb);
+            if let Some(DistNode(worst, _)) = beam.results.peek() {
+                if d > *worst && beam.results.len() >= ef {
+                    continue;
+                }
+            }
+            beam.candidates.push(MinDistNode(d, nb));
+            beam.results.push(DistNode(d, nb));
+            if beam.results.len() > ef {
+                beam.results.pop();
+            }
+        }
+    }
+
+    while let Some(DistNode(d, n)) = beam.results.pop() {
+        beam.out.push((d, n));
+    }
+    beam.out
+        .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+}
+
+/// Greedy walk from `entry` through `levels` (highest first); returns the closest node reached.
+fn greedy_descend<'g, D, N>(
+    entry: u32,
+    levels: impl Iterator<Item = usize>,
+    mut distance: D,
+    neighbors: N,
+) -> u32
+where
+    D: FnMut(u32) -> f32,
+    N: Fn(u32, usize) -> &'g [u32],
+{
+    let mut ep = entry;
+    let mut ep_dist = distance(entry);
+    for lv in levels {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &nb in neighbors(ep, lv) {
+                if nb == u32::MAX {
+                    continue;
+                }
+                let d = distance(nb);
+                if d < ep_dist {
+                    ep_dist = d;
+                    ep = nb;
+                    changed = true;
+                }
+            }
+        }
+    }
+    ep
 }
 
 pub struct HnswSparseBuilder {
@@ -264,7 +274,8 @@ impl HnswSparseBuilder {
     fn random_level(&self) -> usize {
         let mut rng = rand::thread_rng();
         let mut level = 0;
-        let scale = 1.0 / (self.params.scaling_factor as f64).ln();
+        // At scaling_factor <= e, 1/ln is >= 1: every draw promotes and every node reaches level 32.
+        let scale = (1.0 / (self.params.scaling_factor.max(2) as f64).ln()).min(0.5);
         while rng.gen::<f64>() < scale && level < 32 {
             level += 1;
         }
@@ -274,26 +285,12 @@ impl HnswSparseBuilder {
     #[inline]
     fn get_neighbors(&self, node: u32, level: usize) -> &[u32] {
         if level == 0 {
-            let l0_m = self.params.m * 2;
-            let start = node as usize * l0_m;
-            let end = start + l0_m;
-            return &self.l0_neighbors[start..end];
+            return l0_links(&self.l0_neighbors, self.params.m, node);
         }
-        let lv_idx = level - 1;
-        if lv_idx >= self.upper_neighbors.len() {
-            return &[];
+        match self.upper_neighbors.get(level - 1) {
+            Some(ul) => ul.slot(node, self.params.m),
+            None => &[],
         }
-        let off = self.upper_neighbors[lv_idx]
-            .offsets
-            .get(node as usize)
-            .copied()
-            .unwrap_or(u32::MAX);
-        if off == u32::MAX {
-            return &[];
-        }
-        let off = off as usize;
-        let end = off + self.params.m;
-        &self.upper_neighbors[lv_idx].neighbors[off..end]
     }
 
     #[inline]
@@ -304,21 +301,10 @@ impl HnswSparseBuilder {
             let end = start + l0_m;
             return Some(&mut self.l0_neighbors[start..end]);
         }
-        let lv_idx = level - 1;
-        if lv_idx >= self.upper_neighbors.len() {
-            return None;
-        }
-        let off = self.upper_neighbors[lv_idx]
-            .offsets
-            .get(node as usize)
-            .copied()
-            .unwrap_or(u32::MAX);
-        if off == u32::MAX {
-            return None;
-        }
-        let off = off as usize;
-        let end = off + self.params.m;
-        Some(&mut self.upper_neighbors[lv_idx].neighbors[off..end])
+        let m = self.params.m;
+        let ul = self.upper_neighbors.get_mut(level - 1)?;
+        let range = ul.slot_range(node, m)?;
+        Some(&mut ul.neighbors[range])
     }
 
     fn beam_search_into(
@@ -329,53 +315,14 @@ impl HnswSparseBuilder {
         level: usize,
         scratch: &mut BuilderScratch,
     ) {
-        let entry_dist = sparse_neg_ip(query, &self.vectors[entry as usize]);
-        let count = self.vectors.len();
-
-        scratch.visited.reset_for_len(count);
-        scratch.candidates.clear();
-        scratch.results.clear();
-        scratch.out.clear();
-        scratch.candidates.reserve(ef + 8);
-        scratch.results.reserve(ef + 8);
-        scratch.out.reserve(ef);
-
-        scratch.candidates.push(MinDistNode(entry_dist, entry));
-        scratch.results.push(DistNode(entry_dist, entry));
-        scratch.visited.insert(entry);
-
-        while let Some(MinDistNode(dist, node)) = scratch.candidates.pop() {
-            if let Some(DistNode(worst, _)) = scratch.results.peek() {
-                if dist > *worst && scratch.results.len() >= ef {
-                    break;
-                }
-            }
-
-            for &nb in self.get_neighbors(node, level) {
-                if nb == u32::MAX || scratch.visited.contains(nb) {
-                    continue;
-                }
-                scratch.visited.insert(nb);
-                let d = sparse_neg_ip(query, &self.vectors[nb as usize]);
-                if let Some(DistNode(worst, _)) = scratch.results.peek() {
-                    if d > *worst && scratch.results.len() >= ef {
-                        continue;
-                    }
-                }
-                scratch.candidates.push(MinDistNode(d, nb));
-                scratch.results.push(DistNode(d, nb));
-                if scratch.results.len() > ef {
-                    scratch.results.pop();
-                }
-            }
-        }
-
-        while let Some(DistNode(d, n)) = scratch.results.pop() {
-            scratch.out.push((d, n));
-        }
-        scratch
-            .out
-            .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        beam_search(
+            scratch.beam(),
+            entry,
+            ef,
+            self.vectors.len(),
+            |nb| sparse_neg_ip(query, &self.vectors[nb as usize]),
+            |node| self.get_neighbors(node, level),
+        );
     }
 
     fn select_neighbors_heuristic(
@@ -512,22 +459,7 @@ impl HnswSparseBuilder {
         let l0_m = self.params.m * 2;
         self.l0_neighbors
             .resize(self.l0_neighbors.len() + l0_m, u32::MAX);
-
-        while self.upper_neighbors.len() < level {
-            self.upper_neighbors.push(UpperLevelNeighbors {
-                offsets: vec![u32::MAX; node_id as usize],
-                neighbors: Vec::new(),
-            });
-        }
-        for lv in 0..self.upper_neighbors.len() {
-            self.upper_neighbors[lv].offsets.push(u32::MAX);
-        }
-        for lv in 0..level {
-            let off = self.upper_neighbors[lv].neighbors.len() as u32;
-            let new_len = self.upper_neighbors[lv].neighbors.len() + self.params.m;
-            self.upper_neighbors[lv].neighbors.resize(new_len, u32::MAX);
-            self.upper_neighbors[lv].offsets[node_id as usize] = off;
-        }
+        reserve_upper_slots(&mut self.upper_neighbors, node_id, level, self.params.m);
 
         let entry = self.entry_point;
         if entry == u32::MAX {
@@ -540,35 +472,37 @@ impl HnswSparseBuilder {
         let mut scratch = std::mem::take(&mut self.scratch);
 
         // Phase 1: greedy descent from max_level to level+1.
-        let mut ep = entry;
-        let query_id = node_id as usize;
-        let mut ep_dist = sparse_neg_ip(&self.vectors[query_id], &self.vectors[ep as usize]);
-        for lv in (level + 1..=current_max_level).rev() {
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for &nb in self.get_neighbors(ep, lv) {
-                    if nb == u32::MAX {
-                        continue;
-                    }
-                    let d = sparse_neg_ip(&self.vectors[query_id], &self.vectors[nb as usize]);
-                    if d < ep_dist {
-                        ep_dist = d;
-                        ep = nb;
-                        changed = true;
-                    }
-                }
-            }
+        let query = &self.vectors[node_id as usize];
+        let ep = greedy_descend(
+            entry,
+            (level + 1..=current_max_level).rev(),
+            |nb| sparse_neg_ip(query, &self.vectors[nb as usize]),
+            |node, lv| self.get_neighbors(node, lv),
+        );
+
+        self.connect_levels(node_id, ep, level.min(current_max_level), &mut scratch);
+
+        if level > current_max_level {
+            self.entry_point = node_id;
+            self.max_level = level;
         }
 
-        // Phase 2: beam search + connect from min(level, max_level) down to 0.
+        self.scratch = scratch;
+        Ok(())
+    }
+
+    /// Phase 2: beam search + connect from `top_level` down to 0.
+    fn connect_levels(
+        &mut self,
+        node_id: u32,
+        mut ep: u32,
+        top_level: usize,
+        scratch: &mut BuilderScratch,
+    ) {
         let m = self.params.m;
         let ef = self.params.ef_construction.max(m * 2);
-        for lv in (0..=level.min(current_max_level)).rev() {
-            {
-                let query = &self.vectors[query_id];
-                self.beam_search_into(query, ep, ef, lv, &mut scratch);
-            }
+        for lv in (0..=top_level).rev() {
+            self.beam_search_into(&self.vectors[node_id as usize], ep, ef, lv, scratch);
             let next_ep = scratch.out.first().map(|(_, id)| *id);
 
             scratch.selected.clear();
@@ -587,111 +521,66 @@ impl HnswSparseBuilder {
                     continue;
                 }
                 let max_m = if lv == 0 { m * 2 } else { m };
-                self.add_backlink(nb, lv, node_id, max_m, &mut scratch);
+                self.add_backlink(nb, lv, node_id, max_m, scratch);
             }
 
             if let Some(nep) = next_ep {
                 ep = nep;
             }
         }
-
-        if level > current_max_level {
-            self.entry_point = node_id;
-            self.max_level = level;
-        }
-
-        self.scratch = scratch;
-        Ok(())
     }
 
     pub fn dump(&self, storage: &mut dyn StorageWriter) -> ZResult<()> {
         let n = self.keys.len();
+        dump_sparse_rows(
+            storage,
+            &SEGMENTS,
+            &self.keys,
+            &self.vectors,
+            self.params.quantize,
+        )?;
+        storage.write_segment(SEG_LEVELS, &u32s_to_le(&self.levels))?;
+        storage.write_segment(SEG_L0_NEIGHBORS, &u32s_to_le(&self.l0_neighbors))?;
+        storage.write_segment(SEG_UPPER_NEIGHBORS, &self.encode_upper())?;
 
-        // Keys
-        let mut keys_buf = Vec::with_capacity(n * 8);
-        for &k in &self.keys {
-            keys_buf.write_u64::<LittleEndian>(k).unwrap();
-        }
-        storage.write_segment(SEG_KEYS, &keys_buf)?;
-
-        // Vectors + offsets
-        let mut vec_buf = Vec::new();
-        let mut offsets = Vec::with_capacity(n + 1);
-        offsets.push(0u64);
-        for v in &self.vectors {
-            let bytes = v.serialize_with_quantize(self.params.quantize)?;
-            offsets.push(offsets.last().unwrap() + bytes.len() as u64);
-            vec_buf.extend_from_slice(&bytes);
-        }
-        storage.write_segment(SEG_VECTORS, &vec_buf)?;
-        let mut off_buf = Vec::with_capacity(offsets.len() * 8);
-        for &o in &offsets {
-            off_buf.write_u64::<LittleEndian>(o).unwrap();
-        }
-        storage.write_segment(SEG_OFFSETS, &off_buf)?;
-
-        // Levels
-        let mut lev_buf = Vec::with_capacity(n * 4);
-        for &lv in &self.levels {
-            lev_buf.write_u32::<LittleEndian>(lv).unwrap();
-        }
-        storage.write_segment(SEG_LEVELS, &lev_buf)?;
-
-        // L0 neighbors
-        let mut l0_buf = Vec::with_capacity(self.l0_neighbors.len() * 4);
-        for &nb in &self.l0_neighbors {
-            l0_buf.write_u32::<LittleEndian>(nb).unwrap();
-        }
-        storage.write_segment(SEG_L0_NEIGHBORS, &l0_buf)?;
-
-        // Upper neighbors
-        let mut upper_buf: Vec<u8> = Vec::new();
-        upper_buf
-            .write_u32::<LittleEndian>(self.max_level as u32)
-            .unwrap();
-        for lv_idx in 0..self.upper_neighbors.len() {
-            upper_buf
-                .write_u32::<LittleEndian>(self.upper_neighbors[lv_idx].offsets.len() as u32)
-                .unwrap();
-            for node in 0..self.upper_neighbors[lv_idx].offsets.len() {
-                let off = self.upper_neighbors[lv_idx].offsets[node];
-                if off == u32::MAX {
-                    upper_buf.write_u32::<LittleEndian>(0).unwrap();
-                    continue;
-                }
-                upper_buf
-                    .write_u32::<LittleEndian>(self.params.m as u32)
-                    .unwrap();
-                let off = off as usize;
-                for &nb in self.upper_neighbors[lv_idx].neighbors[off..off + self.params.m].iter() {
-                    upper_buf.write_u32::<LittleEndian>(nb).unwrap();
-                }
-            }
-        }
-        storage.write_segment(SEG_UPPER_NEIGHBORS, &upper_buf)?;
-
-        // Meta (append-only for compatibility)
         let mut meta = Vec::new();
-        meta.write_u64::<LittleEndian>(n as u64).unwrap();
-        meta.write_u32::<LittleEndian>(self.entry_point).unwrap();
-        meta.write_u32::<LittleEndian>(self.max_level as u32)
-            .unwrap();
-        meta.write_u32::<LittleEndian>(self.params.m as u32)
-            .unwrap();
-        meta.write_u32::<LittleEndian>(self.params.quantize as u32)
-            .unwrap();
-        meta.write_u32::<LittleEndian>(self.params.ef_construction as u32)
-            .unwrap();
-        meta.write_u32::<LittleEndian>(self.params.scaling_factor as u32)
-            .unwrap();
+        meta.extend_from_slice(&(n as u64).to_le_bytes());
+        meta.extend_from_slice(&self.entry_point.to_le_bytes());
+        meta.extend_from_slice(&(self.max_level as u32).to_le_bytes());
+        meta.extend_from_slice(&(self.params.m as u32).to_le_bytes());
+        meta.extend_from_slice(&(self.params.quantize as u32).to_le_bytes());
+        meta.extend_from_slice(&(self.params.ef_construction as u32).to_le_bytes());
+        meta.extend_from_slice(&(self.params.scaling_factor as u32).to_le_bytes());
         storage.write_segment(SEG_META, &meta)?;
 
         Ok(())
     }
+
+    /// Upper levels in the `[num_levels]([node_count]([count][ids...])*)*` layout.
+    fn encode_upper(&self) -> Vec<u8> {
+        let m = self.params.m;
+        let mut upper_buf: Vec<u8> = Vec::new();
+        upper_buf.extend_from_slice(&(self.max_level as u32).to_le_bytes());
+        for level in &self.upper_neighbors {
+            upper_buf.extend_from_slice(&(level.offsets.len() as u32).to_le_bytes());
+            for &off in &level.offsets {
+                if off == u32::MAX {
+                    upper_buf.extend_from_slice(&0u32.to_le_bytes());
+                    continue;
+                }
+                upper_buf.extend_from_slice(&(m as u32).to_le_bytes());
+                let off = off as usize;
+                for &nb in level.neighbors[off..off + m].iter() {
+                    upper_buf.extend_from_slice(&nb.to_le_bytes());
+                }
+            }
+        }
+        upper_buf
+    }
 }
 
 struct UpperLevelIndex {
-    node_offsets: Vec<(u32, u32)>, // (byte_offset, nb_count)
+    node_offsets: Vec<UpperRun>,
 }
 
 mod searcher;

@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use finch_types::{Doc, Status, VectorQuery, ZResult};
 
+type ScoredPkList = (String, Vec<(String, f32)>);
+
 #[derive(Clone)]
 pub(crate) struct MultiQueryOutput {
     pub(crate) include_vector: bool,
@@ -75,11 +77,11 @@ impl MultiQuerySetup {
         self,
         topk: usize,
         mut execute: F,
-    ) -> ZResult<Vec<(String, Vec<(String, f32)>)>>
+    ) -> ZResult<Vec<ScoredPkList>>
     where
         F: FnMut(VectorQuery) -> ZResult<Vec<Arc<Doc>>>,
     {
-        let mut lists: Vec<(String, Vec<(String, f32)>)> = Vec::with_capacity(self.queries.len());
+        let mut lists: Vec<ScoredPkList> = Vec::with_capacity(self.queries.len());
         for query in self.into_pk_only_queries(topk) {
             let name = query.field_name.clone();
             let docs = execute(query)?;

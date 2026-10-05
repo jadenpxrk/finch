@@ -28,25 +28,61 @@ pub(super) fn build_rendered_context_with_raw_reserve(
     raw_start: usize,
     required_raw_items: usize,
 ) -> CompiledMemoryContext {
+    let raw_reserve = raw_evidence_reserve(&items, token_budget, raw_start, required_raw_items);
+    let mut seen = HashSet::new();
+    let mut subjects_with_specific_state = HashSet::new();
+    let mut packet = Packet::default();
+    for (idx, item) in items.into_iter().enumerate() {
+        let card_superseded = item.kind == "state_entity_card"
+            && item
+                .subject_key
+                .as_ref()
+                .is_some_and(|subject_key| subjects_with_specific_state.contains(subject_key));
+        if card_superseded || !seen.insert(item.id.clone()) {
+            continue;
+        }
+        let tokens = estimate_tokens(&item.rendered);
+        let limit = if idx < raw_start {
+            token_budget.saturating_sub(raw_reserve)
+        } else {
+            token_budget
+        };
+        if packet.used + tokens > limit {
+            packet.truncated = true;
+            continue;
+        }
+        if is_specific_state_kind(item.kind) {
+            subjects_with_specific_state.extend(item.subject_key.clone());
+        }
+        packet.include(item, tokens);
+    }
+    packet.into_context(token_budget)
+}
+
+/// Tokens kept free for raw evidence while packing the items before `raw_start`: the required
+/// proof items (or the first raw item), and at least the evidence's share of the budget.
+fn raw_evidence_reserve(
+    items: &[RenderedContextItem],
+    token_budget: usize,
+    raw_start: usize,
+    required_raw_items: usize,
+) -> usize {
+    let tokens = |item: &RenderedContextItem| estimate_tokens(&item.rendered);
     let required_reserve = if required_raw_items == 0 {
         items
             .iter()
             .skip(raw_start)
-            .map(|item| estimate_tokens(&item.rendered))
+            .map(tokens)
             .next()
             .map(|tokens| tokens.min(token_budget / 2))
             .unwrap_or(0)
     } else {
-        let prefix_tokens = items
-            .iter()
-            .take(raw_start)
-            .map(|item| estimate_tokens(&item.rendered))
-            .sum::<usize>();
+        let prefix_tokens = items.iter().take(raw_start).map(tokens).sum::<usize>();
         items
             .iter()
             .skip(raw_start)
             .take(required_raw_items)
-            .map(|item| estimate_tokens(&item.rendered))
+            .map(tokens)
             .sum::<usize>()
             .min(token_budget.saturating_sub(prefix_tokens))
     };
@@ -56,55 +92,30 @@ pub(super) fn build_rendered_context_with_raw_reserve(
         .iter()
         .take(raw_start)
         .filter(|item| item.kind == "state_resolved")
-        .map(|item| estimate_tokens(&item.rendered))
+        .map(tokens)
         .sum::<usize>();
-    let raw_available = items
-        .iter()
-        .skip(raw_start)
-        .map(|item| estimate_tokens(&item.rendered))
-        .sum::<usize>();
+    let raw_available = items.iter().skip(raw_start).map(tokens).sum::<usize>();
     let evidence_share = (token_budget / 2)
         .min(raw_available)
         .min(token_budget.saturating_sub(target_tokens));
-    let raw_reserve = required_reserve.max(evidence_share);
-    let mut seen = HashSet::new();
-    let mut subjects_with_specific_state = HashSet::new();
-    let mut included = Vec::new();
-    let mut body = String::new();
-    let mut used = 0usize;
-    let mut truncated = false;
+    required_reserve.max(evidence_share)
+}
 
-    for (idx, item) in items.into_iter().enumerate() {
-        if item.kind == "state_entity_card"
-            && item
-                .subject_key
-                .as_ref()
-                .is_some_and(|subject_key| subjects_with_specific_state.contains(subject_key))
-        {
-            continue;
-        }
-        if !seen.insert(item.id.clone()) {
-            continue;
-        }
-        let tokens = estimate_tokens(&item.rendered);
-        let limit = if idx < raw_start {
-            token_budget.saturating_sub(raw_reserve)
-        } else {
-            token_budget
-        };
-        if used + tokens > limit {
-            truncated = true;
-            continue;
-        }
-        used += tokens;
-        body.push_str(&item.rendered);
-        body.push('\n');
-        if is_specific_state_kind(item.kind) {
-            if let Some(subject_key) = &item.subject_key {
-                subjects_with_specific_state.insert(subject_key.clone());
-            }
-        }
-        included.push(ContextItem {
+/// A packet being filled: its text, the items it includes, and their token count.
+#[derive(Default)]
+struct Packet {
+    body: String,
+    included: Vec<ContextItem>,
+    used: usize,
+    truncated: bool,
+}
+
+impl Packet {
+    fn include(&mut self, item: RenderedContextItem, tokens: usize) {
+        self.used += tokens;
+        self.body.push_str(&item.rendered);
+        self.body.push('\n');
+        self.included.push(ContextItem {
             id: item.id,
             kind: item.kind.to_string(),
             estimated_tokens: tokens,
@@ -113,14 +124,16 @@ pub(super) fn build_rendered_context_with_raw_reserve(
         });
     }
 
-    CompiledMemoryContext {
-        body,
-        estimated_tokens: used,
-        budget: token_budget,
-        included,
-        truncated,
-        support: AnswerSupportContract::default(),
-        rule_outcomes: Vec::new(),
+    fn into_context(self, token_budget: usize) -> CompiledMemoryContext {
+        CompiledMemoryContext {
+            body: self.body,
+            estimated_tokens: self.used,
+            budget: token_budget,
+            included: self.included,
+            truncated: self.truncated,
+            support: AnswerSupportContract::default(),
+            rule_outcomes: Vec::new(),
+        }
     }
 }
 
@@ -129,54 +142,32 @@ pub(super) fn build_rendered_context(
     token_budget: usize,
 ) -> CompiledMemoryContext {
     let mut seen = HashSet::new();
-    let mut included = Vec::new();
-    let mut body = String::new();
-    let mut used = 0usize;
-    let mut truncated = false;
-
+    let mut packet = Packet::default();
     for item in items {
         if !seen.insert(item.id.clone()) {
             continue;
         }
         let tokens = estimate_tokens(&item.rendered);
-        if used + tokens > token_budget {
-            truncated = true;
-            if included.is_empty() && token_budget > 0 {
+        if packet.used + tokens > token_budget {
+            packet.truncated = true;
+            if packet.included.is_empty() && token_budget > 0 {
                 let clipped = clip_to_budget(&item.rendered, token_budget);
                 let clipped_tokens = estimate_tokens(&clipped);
-                body.push_str(&clipped);
-                included.push(ContextItem {
+                packet.body.push_str(&clipped);
+                packet.included.push(ContextItem {
                     id: item.id,
                     kind: item.kind.to_string(),
                     estimated_tokens: clipped_tokens,
                     slot_ids: Vec::new(),
                     source_text: None,
                 });
-                used += clipped_tokens;
+                packet.used += clipped_tokens;
             }
             break;
         }
-        body.push_str(&item.rendered);
-        body.push('\n');
-        included.push(ContextItem {
-            id: item.id,
-            kind: item.kind.to_string(),
-            estimated_tokens: tokens,
-            slot_ids: item.slot_ids,
-            source_text: item.source_text,
-        });
-        used += tokens;
+        packet.include(item, tokens);
     }
-
-    CompiledMemoryContext {
-        body,
-        estimated_tokens: used,
-        budget: token_budget,
-        included,
-        truncated,
-        support: AnswerSupportContract::default(),
-        rule_outcomes: Vec::new(),
-    }
+    packet.into_context(token_budget)
 }
 
 pub(super) fn render_entity_state_cards(
@@ -383,15 +374,15 @@ pub(super) fn render_span_text(
             .map(|actor| format!("source_actor: {}\n", actor.as_str()))
             .unwrap_or_default();
         format!(
-            "### Memory {}\nsource_type: {:?}\nsource_id: {}\n{}span_index: {}\nscore: {:.4}\nvalid_from_ms: {:?}\nvalid_to_ms: {:?}\n\n{}\n",
+            "### Memory {}\nsource_type: {:?}\nsource_id: {}\n{}span_index: {}\nscore: {:.4}\nvalid_from: {}\nvalid_to: {}\n\n{}\n",
             span.id,
             span.source_type,
             span.source_id,
             source_actor,
             span.span_index,
             hit.score,
-            span.valid_from_ms,
-            span.valid_to_ms,
+            display_time(span.valid_from_ms),
+            display_time(span.valid_to_ms),
             text
         )
     } else {
@@ -419,6 +410,39 @@ pub(super) fn render_profile(profile: &ProfileRecord, include_provenance: bool) 
             profile.id, profile.profile_key, profile.profile_text
         )
     }
+}
+
+/// Epoch-millis rendered with a human-readable UTC date so a reader can reason
+/// about ordering and elapsed time ("which came first, March or July?").
+pub(super) fn display_time(value: Option<i64>) -> String {
+    match value {
+        Some(ms) => format!("{} ({})", civil_date_utc(ms), ms),
+        None => String::new(),
+    }
+}
+
+pub(super) fn civil_date_utc(ms: i64) -> String {
+    // Howard Hinnant's civil-from-days algorithm; avoids a chrono dependency.
+    let days = ms.div_euclid(86_400_000);
+    let secs = ms.rem_euclid(86_400_000) / 1000;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}Z",
+        y,
+        m,
+        d,
+        secs / 3600,
+        (secs % 3600) / 60
+    )
 }
 
 pub(super) fn render_resolved_answer_slot(
@@ -458,8 +482,8 @@ pub(super) fn render_resolved_answer_slot(
     let mut rendered = format!(
         "### ResolvedAnswerState {}\nslot: {rendered_slot}\nread_view: {read_view}\nsupport_state: {support_state}\nanswer_disposition: {answer_disposition}\nstate_kind: {state_kind}\nauthoritative_state: true\nauthoritative_current_value: {authoritative_value}\ncurrent_value: {current_value}\nmembers: {members}\nvalid_from_ms: {}\nvalid_to_ms: {}\n",
         slot.slot_id,
-        display_i64(slot.valid_from_ms),
-        display_i64(slot.valid_to_ms),
+        display_time(slot.valid_from_ms),
+        display_time(slot.valid_to_ms),
     );
     if slot.facets.len() > 1 {
         rendered.push_str(&format!("co_current_facets: {}\n", slot.facets.len()));
@@ -474,8 +498,8 @@ pub(super) fn render_resolved_answer_slot(
                 "- facet: {} | support_state: {facet_state} | value: {} | valid_from_ms: {} | valid_to_ms: {}\n",
                 render_slot(facet.subject.as_deref(), facet.predicate.as_deref()),
                 facet.value.as_deref().unwrap_or("null"),
-                display_i64(facet.valid_from_ms),
-                display_i64(facet.valid_to_ms),
+                display_time(facet.valid_from_ms),
+                display_time(facet.valid_to_ms),
             ));
             if include_provenance {
                 rendered.push_str(&format!(
@@ -867,4 +891,18 @@ pub(super) fn clip_to_budget(text: &str, budget: usize) -> String {
         out = candidate;
     }
     out
+}
+
+#[cfg(test)]
+mod time_render_tests {
+    #[test]
+    fn civil_date_renders_known_epochs() {
+        assert_eq!(super::civil_date_utc(1678406400000), "2023-03-10 00:00Z");
+        assert_eq!(super::civil_date_utc(0), "1970-01-01 00:00Z");
+        assert_eq!(
+            super::display_time(Some(1678406400000)),
+            "2023-03-10 00:00Z (1678406400000)"
+        );
+        assert_eq!(super::display_time(None), "");
+    }
 }

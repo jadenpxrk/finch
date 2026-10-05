@@ -1,9 +1,7 @@
-//! Finch-native agent memory primitives.
-//!
-//! `finch-memory` is a layer on top of Finch collections. The active foundation
-//! is raw evidence plus deterministic retrieval units and corrections:
-//! episodes, artifacts, spans, and corrections. Claims, profiles, entities, and
-//! edges are defined as future vocabulary, not as authoritative truth.
+//! Agent memory stored in `finch-db` collections. Records evidence and the claims drawn from it,
+//! keeps each claim's history on two timelines (when it held and when Finch learned it), and
+//! packs the current state into a context for a language model. Used by the Python and Node
+//! bindings and by `finch-memory-bench`.
 
 pub mod context;
 pub mod eval;
@@ -12,6 +10,7 @@ pub mod json_api;
 pub mod retrieval;
 pub mod row;
 pub mod schema;
+pub mod source_index;
 pub mod state;
 pub mod store;
 pub mod types;
@@ -22,6 +21,7 @@ pub use ingest::*;
 pub use retrieval::*;
 pub use row::*;
 pub use schema::*;
+pub use source_index::*;
 pub use state::*;
 pub use store::*;
 pub use types::*;

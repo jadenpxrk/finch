@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── Create Index ──────────────────────────────────────────────────────────────
-
 #[test]
 fn test_create_flat_index_and_search() {
     let path = temp_dir("flat_index");
@@ -106,4 +104,30 @@ fn test_optimize_index_build_failure_does_not_commit_segment_metadata() {
 
     drop(col);
     std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn vector_index_on_a_scalar_field_is_rejected_in_an_empty_collection() {
+    // Invalid index kinds must be rejected even when there are no segments to build.
+    let path = temp_dir("vector_index_on_scalar_field");
+    let schema =
+        CollectionSchema::new("test").with_field(FieldSchema::new("value", DataType::Int64));
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    let result = col.create_index(
+        "value",
+        IndexParams::Flat(FlatIndexParams {
+            metric: MetricType::L2,
+            quantize: Default::default(),
+            column_major: false,
+        }),
+        CreateIndexOptions::default(),
+    );
+    let validation = col.schema_info().validate();
+    drop(col);
+    let reopened_validation = Collection::open(&path, CollectionOptions::default())
+        .map(|reopened| reopened.schema_info().validate());
+    std::fs::remove_dir_all(path).unwrap();
+    assert!(result.is_err(), "index creation returned {result:?}; schema validation: {validation:?}; reopened schema validation: {reopened_validation:?}");
+    assert!(validation.is_ok());
+    assert!(matches!(reopened_validation, Ok(Ok(()))));
 }

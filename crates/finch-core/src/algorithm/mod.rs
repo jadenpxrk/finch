@@ -1,4 +1,5 @@
 pub mod cluster;
+mod codec;
 pub mod flat;
 pub mod flat_sparse;
 pub mod hnsw;
@@ -18,6 +19,26 @@ impl DocFilter for AllowAllFilter {
     fn is_valid(&self, _doc_id: u64) -> ZResult<bool> {
         Ok(true)
     }
+}
+
+pub(crate) fn check_query_dim(query_len: usize, dim: usize) -> ZResult<()> {
+    if query_len != dim {
+        return Err(finch_types::Status::invalid_argument(format!(
+            "query dim {} != index dim {}",
+            query_len, dim
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_vector_dim(len: usize, dim: usize) -> ZResult<()> {
+    if len != dim {
+        return Err(finch_types::Status::invalid_argument(format!(
+            "dim mismatch: expected {}, got {}",
+            dim, len
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn doc_filter_allows(filter: Option<&dyn DocFilter>, doc_id: u64) -> ZResult<bool> {
@@ -75,7 +96,7 @@ impl TopkHeap {
         } else if let Some(mut top) = self.heap.peek_mut() {
             if dist < top.0 {
                 *top = OrderedPair(dist, key);
-                // PeekMut::drop sifts down automatically — one sift instead of two
+                // PeekMut::drop sifts down automatically: one sift instead of two
             }
         }
     }

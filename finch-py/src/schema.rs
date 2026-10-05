@@ -1,11 +1,23 @@
 //! Python schema and index param classes
 
 use crate::types::{PyDataType, PyIndexType, PyMetricType, PyQuantizeType};
+use crate::PyResult;
 use finch_types::{CollectionSchema, FieldSchema, IndexParams};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-// ── reference-ish option wrappers ────────────────────────────────────────────────
+// Pickled `PyQueryParam` fields, in `__getstate__` order.
+pub(crate) type QueryParamState = (
+    Option<u32>,
+    Option<u32>,
+    Option<usize>,
+    Option<Vec<String>>,
+    Option<f32>,
+    Option<bool>,
+    bool,
+    Option<u32>,
+    Option<f32>,
+);
 
 #[pyclass(module = "finch._finch")]
 #[derive(Clone, Debug)]
@@ -232,11 +244,12 @@ impl PyHnswIndexParam {
             inner: finch_types::HnswIndexParams {
                 m,
                 ef_construction,
-                // reference parity: scaling factor is not exposed in DB HNSW params; it defaults to `m`.
+                // Python does not expose the scaling factor; it equals `m`.
                 scaling_factor: m,
                 metric: metric.into(),
                 quantize: quantize.into(),
                 build_concurrency: None,
+                build_tuning: Default::default(),
             },
         }
     }
@@ -658,8 +671,6 @@ impl PyQueryParam {
         }
     }
 
-    // ── reference-ish getters for query params ─────────────────────────────────
-
     #[getter]
     fn ef(&self) -> u32 {
         self.ef.unwrap_or(0)
@@ -723,17 +734,7 @@ impl PyQueryParam {
             use_refiner,
             refiner_k,
             refiner_scale_factor,
-        ): (
-            Option<u32>,
-            Option<u32>,
-            Option<usize>,
-            Option<Vec<String>>,
-            Option<f32>,
-            Option<bool>,
-            bool,
-            Option<u32>,
-            Option<f32>,
-        ) = state.extract()?;
+        ): QueryParamState = state.extract()?;
         self.ef = ef;
         self.n_probe = n_probe;
         self.concurrency = concurrency;
@@ -844,18 +845,6 @@ impl PyCollectionOption {
     }
 
     fn __setstate__(&mut self, state: &Bound<'_, PyAny>) -> PyResult<()> {
-        // Backward compat: older pickles stored a 3-tuple.
-        if let Ok((read_only, enable_mmap, max_buffer_size)) = state.extract::<(bool, bool, u32)>()
-        {
-            self.inner.read_only = read_only;
-            self.inner.enable_mmap = enable_mmap;
-            self.inner.index_storage = None;
-            self.inner.forward_storage = None;
-            self.inner.max_buffer_size = max_buffer_size;
-            self.inner.forward_file_format = None;
-            return Ok(());
-        }
-
         let (
             read_only,
             enable_mmap,

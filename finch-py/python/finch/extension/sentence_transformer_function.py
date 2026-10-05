@@ -68,7 +68,3 @@ class SentenceTransformerFunctionBase:
                 f"Failed to load Sentence Transformer model '{self._model_name}' "
                 f"from {self._model_source}: {e!s}"
             ) from e
-
-    def _is_sparse_model(self) -> bool:
-        model = self._get_model()
-        return hasattr(model, "encode_query") or hasattr(model, "encode_document")

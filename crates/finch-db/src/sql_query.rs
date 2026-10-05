@@ -7,15 +7,17 @@ use finch_types::{
     SYS_LOCAL_ROW_ID, SYS_SCORE, SYS_USER_ID,
 };
 
+use crate::collection::MAX_QUERY_TOPK;
 use crate::row_locator::RowLocator;
 use crate::sqlengine::query::{
     CmpOp, LogicExpr, RelExpr, SelectItem as SqlSelectItem, SqlSelect, ValueExpr, VectorCond,
     VectorLiteral as SqlVectorLiteral,
 };
-use crate::system_projection::SystemColumnOutputs;
+use crate::system_projection::{resolve_row_id, SystemColumnOutputs};
 use crate::vector_literal::{
     parse_vector_literal_f32, parse_vector_literal_u32, parse_vector_literal_u64,
 };
+use crate::vector_normalization::has_query_vector_payload;
 
 const DEFAULT_SQL_TOPN: usize = 20;
 
@@ -36,8 +38,10 @@ impl SqlQueryPlan {
         }
 
         let topk = match select.limit {
-            Some(n) if n > 0 => n as usize,
-            _ => DEFAULT_SQL_TOPN,
+            None => DEFAULT_SQL_TOPN,
+            Some(n) => usize::try_from(n).map_err(|_| {
+                Status::invalid_argument(format!("LIMIT must not be negative: {n}"))
+            })?,
         };
 
         let (vector_cond, scalar_expr) = match select.where_expr.clone() {
@@ -56,17 +60,8 @@ impl SqlQueryPlan {
                 }
             });
 
-        let (order_by, order_by_scalar_fetch, needs_row_id_base, needs_doc_id_for_order_by) =
-            prepare_order_by(schema, &select)?;
-
-        let projection = SqlProjection::prepare(
-            schema,
-            &select,
-            order_by,
-            order_by_scalar_fetch,
-            needs_row_id_base,
-            needs_doc_id_for_order_by,
-        )?;
+        let order_by = prepare_order_by(schema, &select)?;
+        let mut projection = SqlProjection::prepare(schema, &select, order_by)?;
 
         let mut query = VectorQuery {
             topk,
@@ -85,6 +80,15 @@ impl SqlQueryPlan {
         };
 
         apply_vector_condition(schema, vector_cond, &mut query)?;
+        if !projection.order_by.is_empty() && !has_query_vector_payload(&query) {
+            // The scan path skips `query`'s top-k check, so keep the same cap here.
+            if topk > MAX_QUERY_TOPK {
+                return Err(Status::invalid_argument(format!(
+                    "query validate failed: topk[{topk}] is too large, max is {MAX_QUERY_TOPK}"
+                )));
+            }
+            projection.limit_after_sort = Some(topk);
+        }
 
         Ok(Self { query, projection })
     }
@@ -94,111 +98,139 @@ impl SqlQueryPlan {
     }
 }
 
+/// Selected scalar or vector columns: sources, `(source, output)` renames, and
+/// sources that stay under their own name.
+#[derive(Default)]
+struct ProjectedColumns {
+    sources: Vec<String>,
+    selects: Vec<(String, String)>,
+    keep_sources: HashSet<String>,
+}
+
+impl ProjectedColumns {
+    fn add(&mut self, name: &str, out_name: &str) {
+        self.sources.push(name.to_string());
+        self.selects.push((name.to_string(), out_name.to_string()));
+        if out_name == name {
+            self.keep_sources.insert(name.to_string());
+        }
+    }
+
+    fn sort_sources(&mut self) {
+        self.sources.sort();
+        self.sources.dedup();
+    }
+
+    fn renames_any(&self) -> bool {
+        self.selects.iter().any(|(source, out)| source != out)
+    }
+
+    #[inline]
+    fn copy_to_outputs(&self, doc: &mut Doc, drop_renamed_sources: bool) {
+        // Read all sources first so 'a AS b, b AS a' copies original values.
+        let values: Vec<(String, Value)> = self
+            .selects
+            .iter()
+            .filter_map(|(source, out_name)| {
+                let value = doc.fields.get(source)?.clone();
+                Some((out_name.clone(), value))
+            })
+            .collect();
+        if drop_renamed_sources {
+            for source in &self.sources {
+                if !self.keep_sources.contains(source) {
+                    doc.fields.remove(source);
+                }
+            }
+        }
+        doc.fields.extend(values);
+    }
+}
+
+/// Columns named by the SELECT list, split by kind.
+#[derive(Default)]
+struct SelectedColumns {
+    saw_asterisk: bool,
+    scalar: ProjectedColumns,
+    vector: ProjectedColumns,
+    system_outputs: SystemColumnOutputs,
+}
+
+impl SelectedColumns {
+    fn collect(schema: &CollectionSchema, items: &[SqlSelectItem]) -> ZResult<Self> {
+        let mut columns = Self::default();
+        for item in items {
+            let SqlSelectItem::Field { name, alias } = item else {
+                columns.saw_asterisk = true;
+                continue;
+            };
+            let out_name = alias.clone().unwrap_or_else(|| name.clone());
+            if let Some(names) = columns.system_outputs.output_names_mut(name) {
+                names.push(out_name);
+                continue;
+            }
+            let fs = schema
+                .get_field(name)
+                .ok_or_else(|| Status::invalid_argument(format!("{name} not defined in schema")))?;
+            if fs.data_type.is_vector() {
+                columns.vector.add(name, &out_name);
+            } else {
+                columns.scalar.add(name, &out_name);
+            }
+        }
+        Ok(columns)
+    }
+}
+
 pub(crate) struct SqlProjection {
     include_vector: bool,
     include_doc_id: bool,
     output_fields: Option<Vec<String>>,
     saw_asterisk: bool,
-    scalar_sources: Vec<String>,
-    vector_sources: Vec<String>,
-    scalar_selects: Vec<(String, String)>,
-    vector_selects: Vec<(String, String)>,
-    scalar_keep_sources: HashSet<String>,
-    vector_keep_sources: HashSet<String>,
+    scalar: ProjectedColumns,
+    vector: ProjectedColumns,
     system_outputs: SystemColumnOutputs,
     expose_doc_id_member: bool,
     order_by: Vec<(OrderByField, bool)>,
+    /// Set when a scalar ORDER BY must see every matching row before LIMIT applies.
+    limit_after_sort: Option<usize>,
 }
 
 impl SqlProjection {
     fn prepare(
         schema: &CollectionSchema,
         select: &SqlSelect,
-        order_by: Vec<(OrderByField, bool)>,
-        order_by_scalar_fetch: Vec<String>,
-        needs_row_id_base: bool,
-        needs_doc_id_for_order_by: bool,
+        order_by: OrderByPlan,
     ) -> ZResult<Self> {
-        let mut saw_asterisk = false;
-        let mut scalar_sources: Vec<String> = Vec::new();
-        let mut vector_sources: Vec<String> = Vec::new();
-        let mut scalar_selects: Vec<(String, String)> = Vec::new();
-        let mut vector_selects: Vec<(String, String)> = Vec::new();
-        let mut scalar_keep_sources: HashSet<String> = HashSet::new();
-        let mut vector_keep_sources: HashSet<String> = HashSet::new();
+        let SelectedColumns {
+            saw_asterisk,
+            mut scalar,
+            mut vector,
+            system_outputs,
+        } = SelectedColumns::collect(schema, &select.selected)?;
 
-        let mut uid_outputs: Vec<String> = Vec::new();
-        let mut row_id_outputs: Vec<String> = Vec::new();
-        let mut global_doc_id_outputs: Vec<String> = Vec::new();
-        let mut score_outputs: Vec<String> = Vec::new();
-
-        for item in &select.selected {
-            match item {
-                SqlSelectItem::Asterisk => {
-                    saw_asterisk = true;
-                }
-                SqlSelectItem::Field { name, alias } => {
-                    let out_name = alias.clone().unwrap_or_else(|| name.clone());
-                    match name.as_str() {
-                        SYS_USER_ID => uid_outputs.push(out_name),
-                        SYS_LOCAL_ROW_ID => row_id_outputs.push(out_name),
-                        SYS_GLOBAL_DOC_ID => global_doc_id_outputs.push(out_name),
-                        SYS_SCORE => score_outputs.push(out_name),
-                        _ => {
-                            let fs = schema.get_field(name).ok_or_else(|| {
-                                Status::invalid_argument(format!("{name} not defined in schema"))
-                            })?;
-                            if fs.data_type.is_vector() {
-                                vector_sources.push(name.clone());
-                                vector_selects.push((name.clone(), out_name.clone()));
-                                if out_name == *name {
-                                    vector_keep_sources.insert(name.clone());
-                                }
-                            } else {
-                                scalar_sources.push(name.clone());
-                                scalar_selects.push((name.clone(), out_name.clone()));
-                                if out_name == *name {
-                                    scalar_keep_sources.insert(name.clone());
-                                }
-                            }
-                        }
-                    }
-                }
+        scalar.sort_sources();
+        vector.sort_sources();
+        for field in &order_by.scalar_fetch {
+            if !scalar.sources.iter().any(|source| source == field) {
+                scalar.sources.push(field.clone());
             }
         }
+        scalar.sort_sources();
 
-        scalar_sources.sort();
-        scalar_sources.dedup();
-        vector_sources.sort();
-        vector_sources.dedup();
-
-        for field in &order_by_scalar_fetch {
-            if !scalar_sources.iter().any(|source| source == field) {
-                scalar_sources.push(field.clone());
-            }
-        }
-        scalar_sources.sort();
-        scalar_sources.dedup();
-
-        let include_vector = !vector_sources.is_empty();
-        let system_outputs = SystemColumnOutputs::new(
-            uid_outputs,
-            row_id_outputs,
-            global_doc_id_outputs,
-            score_outputs,
-        );
+        let include_vector = !vector.sources.is_empty();
         let expose_doc_id_member = system_outputs.wants_global_doc_id();
         let include_doc_id = expose_doc_id_member
             || system_outputs.wants_row_id()
-            || needs_row_id_base
-            || needs_doc_id_for_order_by;
+            || order_by.needs_row_id_base
+            || order_by.needs_doc_id;
 
         let output_fields = if saw_asterisk {
             None
-        } else if scalar_sources.is_empty() {
+        } else if scalar.sources.is_empty() {
             Some(Vec::new())
         } else {
-            Some(scalar_sources.clone())
+            Some(scalar.sources.clone())
         };
 
         Ok(Self {
@@ -206,30 +238,25 @@ impl SqlProjection {
             include_doc_id,
             output_fields,
             saw_asterisk,
-            scalar_sources,
-            vector_sources,
-            scalar_selects,
-            vector_selects,
-            scalar_keep_sources,
-            vector_keep_sources,
+            scalar,
+            vector,
             system_outputs,
             expose_doc_id_member,
-            order_by,
+            order_by: order_by.keys,
+            limit_after_sort: None,
         })
+    }
+
+    pub(crate) fn sorts_all_matches(&self) -> bool {
+        self.limit_after_sort.is_some()
     }
 
     pub(crate) fn needs_projection(&self) -> bool {
         self.include_vector
             || self.system_outputs.wants_any()
             || !self.order_by.is_empty()
-            || self
-                .scalar_selects
-                .iter()
-                .any(|(source, out)| source != out)
-            || self
-                .vector_selects
-                .iter()
-                .any(|(source, out)| source != out)
+            || self.scalar.renames_any()
+            || self.vector.renames_any()
     }
 
     pub(crate) fn apply(
@@ -242,67 +269,65 @@ impl SqlProjection {
         }
 
         let vector_source_set: HashSet<&str> =
-            self.vector_sources.iter().map(String::as_str).collect();
+            self.vector.sources.iter().map(String::as_str).collect();
 
         let mut out: Vec<(Vec<OrderKey>, Arc<Doc>)> = Vec::with_capacity(docs.len());
         for doc in docs.drain(..) {
             let mut doc = (*doc).clone();
             let order_keys = self.order_keys_for_doc(&doc, row_locator)?;
-
-            if self.include_vector {
-                doc.fields.retain(|key, value| {
-                    !value.is_vector() || vector_source_set.contains(key.as_str())
-                });
-                for (source, out_name) in &self.vector_selects {
-                    if let Some(value) = doc.fields.get(source).cloned() {
-                        doc.fields.insert(out_name.clone(), value);
-                    }
-                }
-                for source in &self.vector_sources {
-                    if !self.vector_keep_sources.contains(source) {
-                        doc.fields.remove(source);
-                    }
-                }
-            }
-
-            for (source, out_name) in &self.scalar_selects {
-                if let Some(value) = doc.fields.get(source).cloned() {
-                    doc.fields.insert(out_name.clone(), value);
-                }
-            }
-            if !self.saw_asterisk {
-                for source in &self.scalar_sources {
-                    if !self.scalar_keep_sources.contains(source) {
-                        doc.fields.remove(source);
-                    }
-                }
-            }
-
-            self.system_outputs
-                .insert_into_doc(&mut doc, Some(row_locator))?;
-
-            if !self.expose_doc_id_member {
-                doc.doc_id = 0;
-            }
-
+            self.project_doc(&mut doc, &vector_source_set, row_locator)?;
             out.push((order_keys, Arc::new(doc)));
         }
 
         if !self.order_by.is_empty() {
             out.sort_by(|(left_keys, left_doc), (right_keys, right_doc)| {
-                for (idx, (_field, desc)) in self.order_by.iter().enumerate() {
-                    let left = left_keys.get(idx).unwrap_or(&OrderKey::Null);
-                    let right = right_keys.get(idx).unwrap_or(&OrderKey::Null);
-                    let ord = cmp_order_key(left, right, *desc);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                left_doc.pk.cmp(&right_doc.pk)
+                self.cmp_order_keys(left_keys, right_keys)
+                    .then_with(|| left_doc.pk.cmp(&right_doc.pk))
             });
+        }
+        if let Some(limit) = self.limit_after_sort {
+            out.truncate(limit);
         }
 
         Ok(out.into_iter().map(|(_, doc)| doc).collect())
+    }
+
+    #[inline]
+    fn project_doc(
+        &self,
+        doc: &mut Doc,
+        vector_source_set: &HashSet<&str>,
+        row_locator: &RowLocator,
+    ) -> ZResult<()> {
+        if self.include_vector {
+            doc.fields.retain(|key, value| {
+                !value.is_vector() || vector_source_set.contains(key.as_str())
+            });
+            self.vector.copy_to_outputs(doc, true);
+        }
+
+        self.scalar.copy_to_outputs(doc, !self.saw_asterisk);
+
+        self.system_outputs
+            .insert_into_doc(doc, Some(row_locator))?;
+
+        if !self.expose_doc_id_member {
+            doc.doc_id = 0;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn cmp_order_keys(&self, left_keys: &[OrderKey], right_keys: &[OrderKey]) -> Ordering {
+        for (idx, (_field, desc)) in self.order_by.iter().enumerate() {
+            let left = left_keys.get(idx).unwrap_or(&OrderKey::Null);
+            let right = right_keys.get(idx).unwrap_or(&OrderKey::Null);
+            let ord = cmp_order_key(left, right, *desc);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
     }
 
     fn order_keys_for_doc(&self, doc: &Doc, row_locator: &RowLocator) -> ZResult<Vec<OrderKey>> {
@@ -313,20 +338,7 @@ impl SqlProjection {
         let mut keys = Vec::with_capacity(self.order_by.len());
         for (field, _desc) in &self.order_by {
             let key = match field {
-                OrderByField::System(sys) => match sys {
-                    OrderBySystem::Uid => OrderKey::String(doc.pk.clone()),
-                    OrderBySystem::GlobalDocId => OrderKey::U64(doc.doc_id),
-                    OrderBySystem::Score => OrderKey::F64(doc.score as f64),
-                    OrderBySystem::RowId => {
-                        let row_id = row_locator.row_id(doc.doc_id).ok_or_else(|| {
-                            Status::internal(format!(
-                                "failed to resolve segment for doc_id={}",
-                                doc.doc_id
-                            ))
-                        })?;
-                        OrderKey::U64(row_id)
-                    }
-                },
+                OrderByField::System(sys) => sys.key_for(doc, row_locator)?,
                 OrderByField::Scalar { name, dt } => scalar_order_key(doc.fields.get(name), *dt),
             };
             keys.push(key);
@@ -341,6 +353,17 @@ enum OrderBySystem {
     RowId,
     GlobalDocId,
     Score,
+}
+
+impl OrderBySystem {
+    fn key_for(self, doc: &Doc, row_locator: &RowLocator) -> ZResult<OrderKey> {
+        Ok(match self {
+            OrderBySystem::Uid => OrderKey::String(doc.pk.clone()),
+            OrderBySystem::GlobalDocId => OrderKey::U64(doc.doc_id),
+            OrderBySystem::Score => OrderKey::F64(doc.score as f64),
+            OrderBySystem::RowId => OrderKey::U64(resolve_row_id(Some(row_locator), doc.doc_id)?),
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -360,67 +383,73 @@ enum OrderKey {
     Bytes(Vec<u8>),
 }
 
-fn prepare_order_by(
-    schema: &CollectionSchema,
-    select: &SqlSelect,
-) -> ZResult<(Vec<(OrderByField, bool)>, Vec<String>, bool, bool)> {
-    let mut order_by: Vec<(OrderByField, bool)> = Vec::new();
-    let mut order_by_scalar_fetch: Vec<String> = Vec::new();
-    let mut needs_row_id_base = false;
-    let mut needs_doc_id_for_order_by = false;
+struct OrderByPlan {
+    /// Order-by fields with their `desc` flag.
+    keys: Vec<(OrderByField, bool)>,
+    /// Scalar fields that must be fetched to compute order keys.
+    scalar_fetch: Vec<String>,
+    needs_row_id_base: bool,
+    needs_doc_id: bool,
+}
+
+fn prepare_order_by(schema: &CollectionSchema, select: &SqlSelect) -> ZResult<OrderByPlan> {
+    let mut plan = OrderByPlan {
+        keys: Vec::new(),
+        scalar_fetch: Vec::new(),
+        needs_row_id_base: false,
+        needs_doc_id: false,
+    };
 
     for item in &select.order_by {
         let field = item.field.as_str();
-        let (order_field, scalar_fetch) = match field {
-            SYS_USER_ID => (OrderByField::System(OrderBySystem::Uid), None),
+        let order_field = match field {
+            SYS_USER_ID => OrderByField::System(OrderBySystem::Uid),
             SYS_LOCAL_ROW_ID => {
-                needs_row_id_base = true;
-                needs_doc_id_for_order_by = true;
-                (OrderByField::System(OrderBySystem::RowId), None)
+                plan.needs_row_id_base = true;
+                plan.needs_doc_id = true;
+                OrderByField::System(OrderBySystem::RowId)
             }
             SYS_GLOBAL_DOC_ID => {
-                needs_doc_id_for_order_by = true;
-                (OrderByField::System(OrderBySystem::GlobalDocId), None)
+                plan.needs_doc_id = true;
+                OrderByField::System(OrderBySystem::GlobalDocId)
             }
-            SYS_SCORE => (OrderByField::System(OrderBySystem::Score), None),
+            SYS_SCORE => OrderByField::System(OrderBySystem::Score),
             _ => {
-                let fs = schema.get_field(field).ok_or_else(|| {
-                    Status::invalid_argument(format!("{field} not defined in schema"))
-                })?;
-                if fs.data_type.is_vector() {
-                    return Err(Status::invalid_argument(format!(
-                        "{field} not defined in schema"
-                    )));
+                let dt = require_orderable_scalar_field(
+                    schema,
+                    field,
+                    "order by fields should not be array data type",
+                )?;
+                plan.scalar_fetch.push(field.to_string());
+                OrderByField::Scalar {
+                    name: field.to_string(),
+                    dt,
                 }
-                if fs.data_type.is_array() {
-                    return Err(Status::invalid_argument(
-                        "order by fields should not be array data type",
-                    ));
-                }
-                (
-                    OrderByField::Scalar {
-                        name: field.to_string(),
-                        dt: fs.data_type,
-                    },
-                    Some(field.to_string()),
-                )
             }
         };
-        if let Some(field) = scalar_fetch {
-            order_by_scalar_fetch.push(field);
-        }
-        order_by.push((order_field, item.desc));
+        plan.keys.push((order_field, item.desc));
     }
 
-    order_by_scalar_fetch.sort();
-    order_by_scalar_fetch.dedup();
+    plan.scalar_fetch.sort();
+    plan.scalar_fetch.dedup();
+    Ok(plan)
+}
 
-    Ok((
-        order_by,
-        order_by_scalar_fetch,
-        needs_row_id_base,
-        needs_doc_id_for_order_by,
-    ))
+/// Data type of a non-vector, non-array schema field used for ordering or grouping.
+pub(crate) fn require_orderable_scalar_field(
+    schema: &CollectionSchema,
+    field: &str,
+    array_error: &'static str,
+) -> ZResult<DataType> {
+    let not_defined = || Status::invalid_argument(format!("{field} not defined in schema"));
+    let fs = schema.get_field(field).ok_or_else(not_defined)?;
+    if fs.data_type.is_vector() {
+        return Err(not_defined());
+    }
+    if fs.data_type.is_array() {
+        return Err(Status::invalid_argument(array_error));
+    }
+    Ok(fs.data_type)
 }
 
 fn apply_vector_condition(
@@ -479,6 +508,15 @@ fn apply_vector_literal(
     Ok(())
 }
 
+/// Concatenates the parsed rows of a matrix literal.
+fn parse_matrix_rows<T>(rows: &[String], parse: fn(&str) -> ZResult<Vec<T>>) -> ZResult<Vec<T>> {
+    let mut values = Vec::new();
+    for row in rows {
+        values.extend(parse(row.as_str())?);
+    }
+    Ok(values)
+}
+
 fn apply_matrix_vector_literal(
     data_type: DataType,
     rows: &[String],
@@ -486,42 +524,32 @@ fn apply_matrix_vector_literal(
 ) -> ZResult<()> {
     match data_type {
         DataType::VectorBinary32 => {
-            let mut values = Vec::new();
-            for row in rows {
-                values.extend(parse_vector_literal_u32(row.as_str())?);
-            }
-            query.query_vector_u32 = values;
+            query.query_vector_u32 = parse_matrix_rows(rows, parse_vector_literal_u32)?;
         }
         DataType::VectorBinary64 => {
-            let mut values = Vec::new();
-            for row in rows {
-                values.extend(parse_vector_literal_u64(row.as_str())?);
-            }
-            query.query_vector_u64 = values;
+            query.query_vector_u64 = parse_matrix_rows(rows, parse_vector_literal_u64)?;
         }
         dt if dt.is_sparse() => {
-            let mut values = Vec::new();
-            for row in rows {
-                values.extend(parse_vector_literal_f32(row.as_str())?);
-            }
+            let values = parse_matrix_rows(rows, parse_vector_literal_f32)?;
             query.sparse_indices = (0..values.len() as u32).collect();
             query.sparse_values = values;
         }
         _ => {
-            let mut values = Vec::new();
-            for row in rows {
-                values.extend(parse_vector_literal_f32(row.as_str())?);
-            }
-            query.query_vector = values;
+            query.query_vector = parse_matrix_rows(rows, parse_vector_literal_f32)?;
         }
     }
     Ok(())
 }
 
+/// Extracted vector condition and the remaining scalar expression.
+type VectorSplit = (Option<VectorCond>, Option<LogicExpr>);
+
+const VECTOR_UNDER_OR: &str = "vector condition must NOT be OR ancestor.";
+
 fn split_vector_condition_with_schema(
     expr: LogicExpr,
     schema: &CollectionSchema,
-) -> ZResult<(Option<VectorCond>, Option<LogicExpr>)> {
+) -> ZResult<VectorSplit> {
     let mut first_vector_text: Option<String> = None;
     remove_vector_condition(expr, schema, false, &mut first_vector_text)
 }
@@ -531,7 +559,7 @@ fn remove_vector_condition(
     schema: &CollectionSchema,
     or_ancestor: bool,
     first_vector_text: &mut Option<String>,
-) -> ZResult<(Option<VectorCond>, Option<LogicExpr>)> {
+) -> ZResult<VectorSplit> {
     match expr {
         LogicExpr::Or(left, right) => {
             let (left_vector, left_remaining) =
@@ -540,16 +568,11 @@ fn remove_vector_condition(
                 remove_vector_condition(*right, schema, true, first_vector_text)?;
 
             if left_vector.is_some() || right_vector.is_some() {
-                return Err(Status::invalid_argument(
-                    "vector condition must NOT be OR ancestor.",
-                ));
+                return Err(Status::invalid_argument(VECTOR_UNDER_OR));
             }
 
-            let remaining = match (left_remaining, right_remaining) {
-                (None, None) => None,
-                (Some(expr), None) | (None, Some(expr)) => Some(expr),
-                (Some(left), Some(right)) => Some(LogicExpr::Or(Box::new(left), Box::new(right))),
-            };
+            let remaining =
+                LogicExpr::join_remaining(left_remaining, right_remaining, LogicExpr::Or);
             Ok((None, remaining))
         }
         LogicExpr::And(left, right) => {
@@ -566,11 +589,8 @@ fn remove_vector_condition(
             }
 
             let vector = left_vector.or(right_vector);
-            let remaining = match (left_remaining, right_remaining) {
-                (None, None) => None,
-                (Some(expr), None) | (None, Some(expr)) => Some(expr),
-                (Some(left), Some(right)) => Some(LogicExpr::And(Box::new(left), Box::new(right))),
-            };
+            let remaining =
+                LogicExpr::join_remaining(left_remaining, right_remaining, LogicExpr::And);
             Ok((vector, remaining))
         }
         LogicExpr::Rel(rel) => remove_vector_relation(rel, schema, or_ancestor, first_vector_text),
@@ -582,44 +602,21 @@ fn remove_vector_relation(
     schema: &CollectionSchema,
     or_ancestor: bool,
     first_vector_text: &mut Option<String>,
-) -> ZResult<(Option<VectorCond>, Option<LogicExpr>)> {
+) -> ZResult<VectorSplit> {
     let rel_text = rel.to_filter_string();
     match &rel {
-        RelExpr::Compare { lhs, op, rhs } => {
-            if let ValueExpr::Ident(field) = lhs {
-                if field_is_vector(schema, field.as_str()) {
-                    if or_ancestor {
-                        return Err(Status::invalid_argument(
-                            "vector condition must NOT be OR ancestor.",
-                        ));
-                    }
-                    if *op != CmpOp::Eq {
-                        return Err(Status::invalid_argument(format!(
-                            "vector field only support EQ. {}",
-                            rel_text
-                        )));
-                    }
-                    return vector_compare_condition(field, rhs, rel_text, first_vector_text);
-                }
-
-                if is_vector_lit(rhs) {
-                    if field_exists(schema, field.as_str()) {
-                        return Err(Status::invalid_argument(format!(
-                            "field type and value type not match in relation expr. {}",
-                            rel_text
-                        )));
-                    }
-                    return Err(Status::invalid_argument(format!(
-                        "vector vector not supported for schema free field in relation expr: {}",
-                        rel_text
-                    )));
-                }
-            } else if is_vector_lit(rhs) {
-                return Err(Status::invalid_argument(format!(
-                    "left side in relation expr must be single field name or function call. {}",
-                    rel_text
-                )));
+        RelExpr::Compare {
+            lhs: ValueExpr::Ident(field),
+            op,
+            rhs,
+        } if field_is_vector(schema, field.as_str()) => {
+            if or_ancestor || *op != CmpOp::Eq {
+                return Err(vector_relation_error(or_ancestor, &rel_text));
             }
+            return vector_compare_condition(field, rhs, rel_text, first_vector_text);
+        }
+        RelExpr::Compare { lhs, rhs, .. } => {
+            reject_scalar_vector_compare(schema, lhs, rhs, &rel_text)?;
         }
         RelExpr::Like { field, pattern } => {
             if is_vector_lit(pattern) {
@@ -639,35 +636,61 @@ fn remove_vector_relation(
     Ok((None, Some(LogicExpr::Rel(rel))))
 }
 
+/// A vector literal compared against a non-vector left side.
+fn reject_scalar_vector_compare(
+    schema: &CollectionSchema,
+    lhs: &ValueExpr,
+    rhs: &ValueExpr,
+    rel_text: &str,
+) -> ZResult<()> {
+    if !is_vector_lit(rhs) {
+        return Ok(());
+    }
+    let ValueExpr::Ident(field) = lhs else {
+        return Err(Status::invalid_argument(format!(
+            "left side in relation expr must be single field name or function call. {}",
+            rel_text
+        )));
+    };
+    if field_exists(schema, field.as_str()) {
+        return Err(Status::invalid_argument(format!(
+            "field type and value type not match in relation expr. {}",
+            rel_text
+        )));
+    }
+    Err(Status::invalid_argument(format!(
+        "vector vector not supported for schema free field in relation expr: {}",
+        rel_text
+    )))
+}
+
 fn vector_compare_condition(
     field: &str,
     rhs: &ValueExpr,
     rel_text: String,
     first_vector_text: &mut Option<String>,
-) -> ZResult<(Option<VectorCond>, Option<LogicExpr>)> {
-    match rhs {
-        ValueExpr::VectorLiteral(vector) => {
-            first_vector_text.get_or_insert_with(|| rel_text.clone());
-            Ok((
-                Some(VectorCond {
-                    field: field.to_string(),
-                    literal: SqlVectorLiteral::Vector(vector.clone()),
-                }),
-                None,
-            ))
-        }
-        ValueExpr::MatrixLiteral(rows) => {
-            first_vector_text.get_or_insert_with(|| rel_text.clone());
-            Ok((
-                Some(VectorCond {
-                    field: field.to_string(),
-                    literal: SqlVectorLiteral::Matrix(rows.clone()),
-                }),
-                None,
-            ))
-        }
-        _ => Err(Status::invalid_argument("invalid vector value node.")),
+) -> ZResult<VectorSplit> {
+    let literal = match rhs {
+        ValueExpr::VectorLiteral(vector) => SqlVectorLiteral::Vector(vector.clone()),
+        ValueExpr::MatrixLiteral(rows) => SqlVectorLiteral::Matrix(rows.clone()),
+        _ => return Err(Status::invalid_argument("invalid vector value node.")),
+    };
+    first_vector_text.get_or_insert(rel_text);
+    Ok((
+        Some(VectorCond {
+            field: field.to_string(),
+            literal,
+        }),
+        None,
+    ))
+}
+
+/// A vector field may only appear in a top-level `=` relation.
+fn vector_relation_error(or_ancestor: bool, rel_text: &str) -> Status {
+    if or_ancestor {
+        return Status::invalid_argument(VECTOR_UNDER_OR);
     }
+    Status::invalid_argument(format!("vector field only support EQ. {}", rel_text))
 }
 
 fn reject_vector_non_eq_relation(
@@ -678,15 +701,7 @@ fn reject_vector_non_eq_relation(
 ) -> ZResult<()> {
     if let ValueExpr::Ident(name) = field {
         if field_is_vector(schema, name.as_str()) {
-            if or_ancestor {
-                return Err(Status::invalid_argument(
-                    "vector condition must NOT be OR ancestor.",
-                ));
-            }
-            return Err(Status::invalid_argument(format!(
-                "vector field only support EQ. {}",
-                rel_text
-            )));
+            return Err(vector_relation_error(or_ancestor, rel_text));
         }
     }
     Ok(())

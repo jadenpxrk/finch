@@ -29,21 +29,149 @@ pub struct HnswBuilder {
     pub(super) backlink_selected_is_new: Vec<bool>,
 }
 
-pub(super) struct UpperLevelNeighbors {
-    // offsets[node_id] = start index into `neighbors` (in u32 units), or u32::MAX when node has no slot at this level.
-    pub(super) offsets: Vec<u32>,
-    // Concatenated fixed-size chunks (m entries per present node).
-    pub(super) neighbors: Vec<u32>,
+/// Where a node's neighbor slot lives: the flat L0 array or one upper level.
+struct SlotRef {
+    upper_idx: Option<usize>,
+    range: std::ops::Range<usize>,
+}
+
+/// Deduplicated L0 repair candidates of one node; `marks[id] == mark` means picked.
+struct RepairCandidates {
+    list: Vec<u32>,
+    marks: Vec<u32>,
+    mark: u32,
+    cap: usize,
+}
+
+impl RepairCandidates {
+    fn start_node(&mut self) {
+        self.mark = self.mark.wrapping_add(1);
+        if self.mark == 0 {
+            self.marks.fill(0);
+            self.mark = 1;
+        }
+        self.list.clear();
+    }
+
+    fn is_full(&self) -> bool {
+        self.list.len() >= self.cap
+    }
+
+    /// Adds `candidate` unless it is empty, `self_node`, or already picked; returns whether the list is full.
+    #[inline]
+    fn push(&mut self, self_node: u32, candidate: u32) -> bool {
+        if self.list.len() >= self.cap || candidate == u32::MAX || candidate == self_node {
+            return self.list.len() >= self.cap;
+        }
+        let idx = candidate as usize;
+        let Some(slot) = self.marks.get_mut(idx) else {
+            return false;
+        };
+        if *slot == self.mark {
+            return false;
+        }
+        *slot = self.mark;
+        self.list.push(candidate);
+        self.list.len() >= self.cap
+    }
+
+    /// Direct links, reverse links, then two-hop links of `node`, up to `cap`.
+    fn collect_graph(&mut self, current: &[u32], incoming: &[u32], node: usize, l0_m: usize) {
+        let node_id = node as u32;
+        let n = self.marks.len();
+        let base = node * l0_m;
+        for &nb in &current[base..base + l0_m] {
+            if self.push(node_id, nb) {
+                break;
+            }
+        }
+        if !self.is_full() {
+            for &nb in incoming {
+                if self.push(node_id, nb) {
+                    break;
+                }
+            }
+        }
+
+        let direct_len = self.list.len();
+        for idx in 0..direct_len {
+            if self.is_full() {
+                break;
+            }
+            let nb = self.list[idx] as usize;
+            if nb >= n {
+                continue;
+            }
+            let nb_base = nb * l0_m;
+            for &hop2 in &current[nb_base..nb_base + l0_m] {
+                if self.push(node_id, hop2) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct L0RepairSearch {
+    visited: VisitedList,
+    candidates: BinaryHeap<MinDistNode>,
+    results: BinaryHeap<DistNode>,
+}
+
+/// Double-buffered L0 graph plus per-node scratch for `repair_l0_neighbors`.
+struct L0RepairState {
+    current: Vec<u32>,
+    next: Vec<u32>,
+    incoming: Vec<Vec<u32>>,
+    picks: RepairCandidates,
+    scored: Vec<(f32, u32)>,
+    selected: Vec<u32>,
+    search: L0RepairSearch,
+}
+
+impl L0RepairState {
+    fn new(current: Vec<u32>, n: usize, l0_m: usize) -> Self {
+        let cap = L0_REPAIR_CANDIDATE_CAP.max(l0_m);
+        L0RepairState {
+            next: vec![u32::MAX; current.len()],
+            current,
+            incoming: (0..n).map(|_| Vec::new()).collect(),
+            picks: RepairCandidates {
+                list: Vec::with_capacity(cap),
+                marks: vec![0u32; n],
+                mark: 1,
+                cap,
+            },
+            scored: Vec::with_capacity(cap),
+            selected: Vec::with_capacity(l0_m),
+            search: L0RepairSearch {
+                visited: VisitedList::new(),
+                candidates: BinaryHeap::new(),
+                results: BinaryHeap::new(),
+            },
+        }
+    }
+
+    fn rebuild_incoming(&mut self, l0_m: usize) {
+        let n = self.incoming.len();
+        for links in self.incoming.iter_mut() {
+            links.clear();
+        }
+        for (node, links) in self.current.chunks_exact(l0_m).enumerate().take(n) {
+            for &nb in links {
+                if nb == u32::MAX || nb as usize >= n {
+                    continue;
+                }
+                self.incoming[nb as usize].push(node as u32);
+            }
+        }
+    }
 }
 
 impl HnswBuilder {
     pub fn new(dim: usize, params: HnswIndexParams) -> Self {
         let metric_type = params.metric;
-        let heuristic_dim = std::env::var("FINCH_HNSW_HEURISTIC_DIM")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(dim)
-            .min(dim);
+        let heuristic_dim = heuristic_dim(&params.build_tuning, dim);
         // align the in-memory vector stride and avoid 1024-byte
         // multiples which can cause severe cache conflict slowdowns (notably at
         // 1536-dim f32 = 6144 bytes).
@@ -51,11 +179,6 @@ impl HnswBuilder {
         HnswBuilder {
             params,
             dim,
-            // Heuristic neighbor selection can be very expensive at high dims
-            // (it requires many distance computations between candidates).
-            // Use a prefix of dimensions to approximate those pairwise distances.
-            // This preserves exact search-time distances while dramatically
-            // reducing build cost for large embeddings.
             heuristic_dim,
             vec_stride_floats,
             normalize_cosine: metric_type == MetricType::Cosine,
@@ -77,18 +200,10 @@ impl HnswBuilder {
         }
     }
 
+    /// Builder distances run on normalized vectors, so cosine is `1 - ip`.
     #[inline]
     fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
-        match self.metric_type {
-            MetricType::InnerProduct => -simd::ip_f32(a, b),
-            // cosine uses normalized vectors + inner product.
-            MetricType::Cosine => 1.0 - simd::ip_f32(a, b),
-            MetricType::MipsL2 => simd::mips_l2_f32(a, b),
-            MetricType::L2 | MetricType::Undefined | MetricType::Hamming => {
-                // Hamming doesn't make sense for dense f32; treat as L2 for parity with quantized path.
-                simd::l2_f32(a, b)
-            }
-        }
+        hnsw_distance(self.metric_type, a, b)
     }
 
     /// Assign a random level to a new node
@@ -99,181 +214,165 @@ impl HnswBuilder {
 
     #[inline]
     fn vec_slice<'a>(&self, vectors: &'a [f32], node_id: u32) -> &'a [f32] {
-        let start = (node_id as usize) * self.vec_stride_floats;
-        &vectors[start..start + self.dim]
+        vec_slice_raw(vectors, self.vec_stride_floats, self.dim, node_id)
     }
 
     #[inline]
     fn heuristic_distance(&self, a: &[f32], b: &[f32]) -> f32 {
-        let d = self.heuristic_dim;
-        if d == self.dim {
-            self.distance(a, b)
-        } else {
-            self.distance(&a[..d], &b[..d])
+        hnsw_heuristic_distance(self.metric_type, self.heuristic_dim, self.dim, a, b)
+    }
+
+    fn view(&self) -> VectorView<'_> {
+        VectorView {
+            metric_type: self.metric_type,
+            vectors: &self.vectors,
+            vec_stride_floats: self.vec_stride_floats,
+            dim: self.dim,
+            heuristic_dim: self.heuristic_dim,
+            tuning: self.params.build_tuning,
         }
     }
 
-    pub fn add(&mut self, key: u64, vector: &[f32]) -> ZResult<()> {
-        if vector.len() != self.dim {
-            return Err(Status::invalid_argument(format!(
-                "dim mismatch: expected {}, got {}",
-                self.dim,
-                vector.len()
-            )));
+    #[inline]
+    fn upper_slot(&self, node: u32, level: usize) -> &[u32] {
+        match self.upper_neighbors.get(level - 1) {
+            Some(ul) => ul.slot(node, self.params.m),
+            None => &[],
         }
+    }
+
+    fn slot_ref(&self, node: u32, level: usize) -> Option<SlotRef> {
+        if level == 0 {
+            let l0_m = self.params.m * 2;
+            let start = (node as usize) * l0_m;
+            return Some(SlotRef {
+                upper_idx: None,
+                range: start..start + l0_m,
+            });
+        }
+        let lv_idx = level - 1;
+        let range = self
+            .upper_neighbors
+            .get(lv_idx)?
+            .slot_range(node, self.params.m)?;
+        Some(SlotRef {
+            upper_idx: Some(lv_idx),
+            range,
+        })
+    }
+
+    pub fn add(&mut self, key: u64, vector: &[f32]) -> ZResult<()> {
+        check_vector_dim(vector.len(), self.dim)?;
 
         let level = self.random_level();
         let node_id = (self.vectors.len() / self.vec_stride_floats) as u32;
-        let mut maybe_normalized_query = None;
-        let res = {
-            let query_local: &[f32] = if self.normalize_cosine {
-                let mut buf = std::mem::take(&mut self.normalize_buf);
-                buf.clear();
-                buf.extend_from_slice(vector);
-                normalize_l2(&mut buf);
-                self.vectors.extend_from_slice(&buf);
-                maybe_normalized_query = Some(buf);
-                maybe_normalized_query.as_deref().unwrap_or(vector)
-            } else {
-                self.vectors.extend_from_slice(vector);
-                vector
-            };
-            if self.vec_stride_floats > self.dim {
-                self.vectors.resize(
-                    self.vectors.len() + (self.vec_stride_floats - self.dim),
-                    0.0,
-                );
-            }
-            self.keys.push(key);
-            self.levels.push(level as u32);
-
-            // Initialize L0 neighbors (2*m slots, initialized to u32::MAX = invalid)
-            let l0_m = self.params.m * 2;
-            self.l0_neighbors
-                .resize(self.l0_neighbors.len() + l0_m, u32::MAX);
-
-            // Initialize upper-level neighbors
-            while self.upper_neighbors.len() < level {
-                self.upper_neighbors.push(UpperLevelNeighbors {
-                    offsets: vec![u32::MAX; node_id as usize],
-                    neighbors: Vec::new(),
-                });
-            }
-            for lv in 0..self.upper_neighbors.len() {
-                self.upper_neighbors[lv].offsets.push(u32::MAX);
-            }
-            for lv in 0..level {
-                let off = self.upper_neighbors[lv].neighbors.len() as u32;
-                let new_len = self.upper_neighbors[lv].neighbors.len() + self.params.m;
-                self.upper_neighbors[lv].neighbors.resize(new_len, u32::MAX);
-                self.upper_neighbors[lv].offsets[node_id as usize] = off;
-            }
-
-            let entry = self.entry_point;
-            if entry == u32::MAX {
-                // First node
-                self.entry_point = node_id;
-                self.max_level = level;
-                return Ok(());
-            }
-
-            let current_max_level = self.max_level;
-
-            // Phase 1: Greedy descent from max_level to level+1
-            let mut ep = entry;
-            {
-                let vecs = &self.vectors;
-                let upper = &self.upper_neighbors;
-                let mut ep_dist = self.distance(query_local, self.vec_slice(vecs, ep));
-
-                for lv in (level + 1..=current_max_level).rev() {
-                    let mut changed = true;
-                    while changed {
-                        changed = false;
-                        let lv_idx = lv - 1;
-                        let neighbors: &[u32] = if lv_idx < upper.len() {
-                            let off = upper[lv_idx]
-                                .offsets
-                                .get(ep as usize)
-                                .copied()
-                                .unwrap_or(u32::MAX);
-                            if off == u32::MAX {
-                                &[]
-                            } else {
-                                let off = off as usize;
-                                &upper[lv_idx].neighbors[off..off + self.params.m]
-                            }
-                        } else {
-                            &[]
-                        };
-                        for &nb in neighbors {
-                            if nb == u32::MAX {
-                                continue;
-                            }
-                            let d = self.distance(query_local, self.vec_slice(vecs, nb));
-                            if d < ep_dist {
-                                ep_dist = d;
-                                ep = nb;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Phase 2: Beam search at each level from min(level, max_level) down to 0
-            let m = self.params.m;
-            let ef = self.params.ef_construction;
-            let mut selected: Vec<u32> = Vec::with_capacity(m * 2);
-
-            for lv in (0..=level.min(current_max_level)).rev() {
-                self.beam_search_into(query_local, ep, ef, lv);
-                let next_ep = self.beam_out.first().map(|(_, id)| *id);
-                // Select best M neighbors
-                selected.clear();
-                self.select_neighbors_into(
-                    &self.beam_out,
-                    if lv == 0 { m * 2 } else { m },
-                    query_local,
-                    &mut selected,
-                );
-
-                // Connect new node to selected neighbors
-                let new_node = node_id;
-                self.set_neighbors(new_node, lv, &selected);
-
-                // Update reverse links (backlinks)
-                for &nb in &selected {
-                    if nb == u32::MAX {
-                        continue;
-                    }
-                    let max_m = if lv == 0 { m * 2 } else { m };
-                    self.add_backlink(nb, lv, new_node, max_m);
-                }
-
-                if let Some(next_ep) = next_ep {
-                    ep = next_ep;
-                }
-            }
-
-            // Update entry point if new node has higher level
-            if level > current_max_level {
-                self.entry_point = node_id;
-                self.max_level = level;
-            }
-
-            Ok(())
-        };
-        if let Some(buf) = maybe_normalized_query {
+        let normalized = self.normalize_cosine.then(|| {
+            let mut buf = std::mem::take(&mut self.normalize_buf);
+            buf.clear();
+            buf.extend_from_slice(vector);
+            normalize_l2(&mut buf);
+            buf
+        });
+        let query = normalized.as_deref().unwrap_or(vector);
+        self.append_node(key, query, node_id, level);
+        self.link_new_node(query, node_id, level);
+        if let Some(buf) = normalized {
             self.normalize_buf = buf;
         }
-        res
+        Ok(())
+    }
+
+    /// Stores the vector, key, and level, and allocates empty neighbor slots.
+    fn append_node(&mut self, key: u64, vector: &[f32], node_id: u32, level: usize) {
+        self.vectors.extend_from_slice(vector);
+        if self.vec_stride_floats > self.dim {
+            self.vectors.resize(
+                self.vectors.len() + (self.vec_stride_floats - self.dim),
+                0.0,
+            );
+        }
+        self.keys.push(key);
+        self.levels.push(level as u32);
+
+        // Initialize L0 neighbors (2*m slots, initialized to u32::MAX = invalid)
+        let l0_m = self.params.m * 2;
+        self.l0_neighbors
+            .resize(self.l0_neighbors.len() + l0_m, u32::MAX);
+        reserve_upper_slots(&mut self.upper_neighbors, node_id, level, self.params.m);
+    }
+
+    fn link_new_node(&mut self, query: &[f32], node_id: u32, level: usize) {
+        let entry = self.entry_point;
+        if entry == u32::MAX {
+            self.entry_point = node_id;
+            self.max_level = level;
+            return;
+        }
+        let current_max_level = self.max_level;
+
+        // Phase 1: Greedy descent from max_level to level+1
+        let mut ep = Entry {
+            node: entry,
+            dist: self.distance(query, self.vec_slice(&self.vectors, entry)),
+        };
+        for lv in (level + 1..=current_max_level).rev() {
+            ep = self.descend_level(query, ep, lv);
+        }
+
+        // Phase 2: Beam search at each level from min(level, max_level) down to 0
+        let m = self.params.m;
+        let ef = self.params.ef_construction;
+        let mut ep = ep.node;
+        let mut selected: Vec<u32> = Vec::with_capacity(m * 2);
+        for lv in (0..=level.min(current_max_level)).rev() {
+            self.beam_search_into(query, ep, ef, lv);
+            let next_ep = self.beam_out.first().map(|(_, id)| *id);
+            let max_m = if lv == 0 { m * 2 } else { m };
+            selected.clear();
+            select_neighbors_query_into(&self.view(), &self.beam_out, max_m, query, &mut selected);
+
+            self.set_neighbors(node_id, lv, &selected);
+            for &nb in &selected {
+                if nb == u32::MAX {
+                    continue;
+                }
+                self.add_backlink(nb, lv, node_id, max_m);
+            }
+
+            if let Some(next_ep) = next_ep {
+                ep = next_ep;
+            }
+        }
+
+        // Update entry point if new node has higher level
+        if level > current_max_level {
+            self.entry_point = node_id;
+            self.max_level = level;
+        }
+    }
+
+    /// Greedy walk on one upper level until no neighbor is closer to `query`.
+    fn descend_level(&self, query: &[f32], mut ep: Entry, level: usize) -> Entry {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &nb in self.upper_slot(ep.node, level) {
+                if nb == u32::MAX {
+                    continue;
+                }
+                let d = self.distance(query, self.vec_slice(&self.vectors, nb));
+                if d < ep.dist {
+                    ep = Entry { node: nb, dist: d };
+                    changed = true;
+                }
+            }
+        }
+        ep
     }
 
     fn beam_search_into(&mut self, query: &[f32], entry: u32, ef: usize, level: usize) {
         let entry_dist = self.distance(query, self.vec_slice(&self.vectors, entry));
         let count = self.vectors.len() / self.vec_stride_floats;
-        let l0_m = self.params.m * 2;
 
         VISITED_LIST.with(|visited_cell| {
             let mut visited = visited_cell.borrow_mut();
@@ -288,68 +387,59 @@ impl HnswBuilder {
             self.beam_candidates.push(MinDistNode(entry_dist, entry));
             self.beam_results.push(DistNode(entry_dist, entry));
             visited.insert(entry);
+            self.expand_beam(query, ef, level, &mut visited);
+        });
 
-            while let Some(MinDistNode(dist, node)) = self.beam_candidates.pop() {
-                if let Some(DistNode(worst, _)) = self.beam_results.peek() {
-                    if dist > *worst && self.beam_results.len() >= ef {
-                        break;
-                    }
-                }
-
-                let neighbors: &[u32] = if level == 0 {
-                    let start = (node as usize) * l0_m;
-                    &self.l0_neighbors[start..start + l0_m]
-                } else {
-                    let lv_idx = level - 1;
-                    if lv_idx < self.upper_neighbors.len() {
-                        let off = self.upper_neighbors[lv_idx]
-                            .offsets
-                            .get(node as usize)
-                            .copied()
-                            .unwrap_or(u32::MAX);
-                        if off == u32::MAX {
-                            &[]
-                        } else {
-                            let off = off as usize;
-                            &self.upper_neighbors[lv_idx].neighbors[off..off + self.params.m]
-                        }
-                    } else {
-                        &[]
-                    }
-                };
-                for &nb in neighbors {
-                    if nb == u32::MAX || !visited.insert_if_absent(nb) {
-                        continue;
-                    }
-                    let nb_dist = self.distance(query, self.vec_slice(&self.vectors, nb));
-
-                    let worst = self
-                        .beam_results
-                        .peek()
-                        .map(|d| d.0)
-                        .unwrap_or(f32::INFINITY);
-                    if nb_dist < worst || self.beam_results.len() < ef {
-                        self.beam_candidates.push(MinDistNode(nb_dist, nb));
-                        self.beam_results.push(DistNode(nb_dist, nb));
-                        if self.beam_results.len() > ef {
-                            self.beam_results.pop();
-                        }
-                    }
-                }
-            }
-
-            self.beam_out.clear();
-            self.beam_out.reserve(self.beam_results.len());
-            while let Some(d) = self.beam_results.pop() {
-                self.beam_out.push((d.0, d.1));
-            }
-            self.beam_out.sort_unstable_by(|a, b| {
-                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-            });
-        })
+        self.beam_out.clear();
+        self.beam_out.reserve(self.beam_results.len());
+        while let Some(d) = self.beam_results.pop() {
+            self.beam_out.push((d.0, d.1));
+        }
+        self.beam_out
+            .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     }
 
-    #[allow(dead_code)]
+    /// Best-first expansion of the seeded beam heaps at `level`.
+    fn expand_beam(&mut self, query: &[f32], ef: usize, level: usize, visited: &mut VisitedList) {
+        while let Some(MinDistNode(dist, node)) = self.beam_candidates.pop() {
+            if let Some(DistNode(worst, _)) = self.beam_results.peek() {
+                if dist > *worst && self.beam_results.len() >= ef {
+                    break;
+                }
+            }
+
+            let neighbors = graph_neighbors(
+                &self.l0_neighbors,
+                &self.upper_neighbors,
+                self.params.m,
+                node,
+                level,
+            );
+            for &nb in neighbors {
+                if nb == u32::MAX || !visited.insert_if_absent(nb) {
+                    continue;
+                }
+                let nb_dist = self.distance(query, self.vec_slice(&self.vectors, nb));
+
+                let worst = self
+                    .beam_results
+                    .peek()
+                    .map(|d| d.0)
+                    .unwrap_or(f32::INFINITY);
+                let improves = nb_dist < worst || self.beam_results.len() < ef;
+                if !improves {
+                    continue;
+                }
+                self.beam_candidates.push(MinDistNode(nb_dist, nb));
+                self.beam_results.push(DistNode(nb_dist, nb));
+                if self.beam_results.len() > ef {
+                    self.beam_results.pop();
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn select_neighbors_heuristic<F>(
         candidates: &[(f32, u32)],
         m: usize,
@@ -371,7 +461,7 @@ impl HnswBuilder {
             let mut ok = true;
             for &s in selected.iter() {
                 let d = dist_between(cand, s);
-                if should_prune_neighbor(d, dist_to_query) {
+                if should_prune_neighbor(1.0, d, dist_to_query) {
                     ok = false;
                     break;
                 }
@@ -386,279 +476,112 @@ impl HnswBuilder {
         selected
     }
 
-    fn select_neighbors_into(
-        &self,
-        candidates: &[(f32, u32)],
-        m: usize,
-        query: &[f32],
-        out: &mut Vec<u32>,
-    ) {
-        // See comment on `heuristic_dim`: use approximate distances for the
-        // heuristic's pairwise comparisons, and also compute dist-to-query
-        // using the same approximation so the shadowing condition remains
-        // comparable.
-        let vecs = &self.vectors;
-        out.reserve(m);
-        if simple_neighbor_select_enabled() {
-            for &(_, cand) in candidates.iter() {
-                if cand == u32::MAX {
-                    continue;
-                }
-                out.push(cand);
-                if out.len() >= m {
-                    break;
-                }
-            }
-            return;
-        }
-        let mut pruned: Vec<usize> = Vec::new();
-        for (idx, &(_, cand)) in candidates.iter().enumerate() {
-            if cand == u32::MAX {
-                continue;
-            }
-            let cand_vec = self.vec_slice(vecs, cand);
-            let dist_to_query = self.heuristic_distance(cand_vec, query);
-
-            let mut ok = true;
-            for &s in out.iter() {
-                let s_vec = self.vec_slice(vecs, s);
-                let d = self.heuristic_distance(cand_vec, s_vec);
-                if should_prune_neighbor(d, dist_to_query) {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                out.push(cand);
-                if out.len() >= m {
-                    break;
-                }
-            } else {
-                pruned.push(idx);
-            }
-        }
-        // keepPrunedConnections backfill.
-        if keep_pruned_connections_enabled() && out.len() < m {
-            for &idx in &pruned {
-                let (_, cand) = candidates[idx];
-                if cand != u32::MAX {
-                    out.push(cand);
-                    if out.len() >= m {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
     /// Add a backlink to `node` at `level`, pruning to `max_m` when full.
     fn add_backlink(&mut self, node: u32, level: usize, new_node: u32, max_m: usize) {
-        if level == 0 {
-            let l0_m = self.params.m * 2;
-            let start = (node as usize) * l0_m;
-            if self.l0_neighbors[start..start + l0_m].contains(&new_node) {
-                return;
-            }
-            if let Some(pos) = self.l0_neighbors[start..start + l0_m]
-                .iter()
-                .position(|&x| x == u32::MAX)
-            {
-                self.l0_neighbors[start + pos] = new_node;
-                return;
-            }
-
-            let vecs = &self.vectors;
-            let node_vec = self.vec_slice(vecs, node);
-            self.backlink_scored.clear();
-            self.backlink_scored.reserve(max_m + 1);
-
-            // Existing neighbors (full).
-            let slot = &self.l0_neighbors[start..start + l0_m];
-            for &nb in slot.iter().take(max_m) {
-                if nb == u32::MAX {
-                    continue;
-                }
-                let d = self.heuristic_distance(node_vec, self.vec_slice(vecs, nb));
-                self.backlink_scored.push((d, nb));
-            }
-            // Candidate new node.
-            let d_new = self.heuristic_distance(node_vec, self.vec_slice(vecs, new_node));
-
-            self.backlink_selected.clear();
-            if qdrant_backlink_heuristic_enabled() {
-                let metric_type = self.metric_type;
-                let vec_stride_floats = self.vec_stride_floats;
-                let dim = self.dim;
-                let heuristic_dim = self.heuristic_dim;
-                let vectors = &self.vectors;
-                select_backlink_preserving_existing_order(
-                    &self.backlink_scored,
-                    (d_new, new_node),
-                    max_m,
-                    &mut self.backlink_selected,
-                    &mut self.backlink_selected_is_new,
-                    |a, b| {
-                        hnsw_heuristic_distance(
-                            metric_type,
-                            heuristic_dim,
-                            dim,
-                            vec_slice_raw(vectors, vec_stride_floats, dim, a),
-                            vec_slice_raw(vectors, vec_stride_floats, dim, b),
-                        )
-                    },
-                );
-            } else {
-                self.backlink_scored.push((d_new, new_node));
-                self.backlink_scored.sort_unstable_by(|a, b| {
-                    a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                });
-
-                select_neighbors_precomputed_into(
-                    self.metric_type,
-                    &self.vectors,
-                    self.vec_stride_floats,
-                    self.dim,
-                    self.heuristic_dim,
-                    &self.backlink_scored,
-                    max_m,
-                    &mut self.backlink_selected,
-                );
-            }
-
-            {
-                let slot = &mut self.l0_neighbors[start..start + l0_m];
-                slot.fill(u32::MAX);
-                for (i, &nb) in self.backlink_selected.iter().enumerate().take(max_m) {
-                    slot[i] = nb;
-                }
-            }
+        let Some(slot) = self.slot_ref(node, level) else {
+            return;
+        };
+        let HnswBuilder {
+            vectors,
+            l0_neighbors,
+            upper_neighbors,
+            backlink_scored,
+            backlink_selected,
+            backlink_selected_is_new,
+            metric_type,
+            vec_stride_floats,
+            dim,
+            heuristic_dim,
+            params,
+            ..
+        } = self;
+        let links = match slot.upper_idx {
+            None => &mut l0_neighbors[slot.range],
+            Some(lv_idx) => &mut upper_neighbors[lv_idx].neighbors[slot.range],
+        };
+        if links.contains(&new_node) {
+            return;
+        }
+        if let Some(pos) = links.iter().position(|&x| x == u32::MAX) {
+            links[pos] = new_node;
             return;
         }
 
-        let lv_idx = level - 1;
-        let m = self.params.m;
-        if lv_idx >= self.upper_neighbors.len()
-            || (node as usize) >= self.upper_neighbors[lv_idx].offsets.len()
-        {
-            return;
-        }
-        let off = self.upper_neighbors[lv_idx].offsets[node as usize];
-        if off == u32::MAX {
-            return;
-        }
-        let off = off as usize;
-        let slot_range = off..off + m;
-
-        if self.upper_neighbors[lv_idx].neighbors[slot_range.clone()].contains(&new_node) {
-            return;
-        }
-        if let Some(pos) = self.upper_neighbors[lv_idx].neighbors[slot_range.clone()]
-            .iter()
-            .position(|&x| x == u32::MAX)
-        {
-            self.upper_neighbors[lv_idx].neighbors[slot_range.start + pos] = new_node;
-            return;
-        }
-
-        let vecs = &self.vectors;
-        let node_vec = self.vec_slice(vecs, node);
-        self.backlink_scored.clear();
-        self.backlink_scored.reserve(max_m + 1);
-
-        let slot = &self.upper_neighbors[lv_idx].neighbors[slot_range.clone()];
-        for &nb in slot.iter().take(max_m) {
+        let view = VectorView {
+            metric_type: *metric_type,
+            vectors,
+            vec_stride_floats: *vec_stride_floats,
+            dim: *dim,
+            heuristic_dim: *heuristic_dim,
+            tuning: params.build_tuning,
+        };
+        let vectors = view.vectors;
+        let node_vec = vec_slice_raw(vectors, view.vec_stride_floats, view.dim, node);
+        let score = |nb: u32| {
+            let nb_vec = vec_slice_raw(vectors, view.vec_stride_floats, view.dim, nb);
+            hnsw_heuristic_distance(
+                view.metric_type,
+                view.heuristic_dim,
+                view.dim,
+                node_vec,
+                nb_vec,
+            )
+        };
+        backlink_scored.clear();
+        backlink_scored.reserve(max_m + 1);
+        for &nb in links.iter().take(max_m) {
             if nb == u32::MAX {
                 continue;
             }
-            let d = self.heuristic_distance(node_vec, self.vec_slice(vecs, nb));
-            self.backlink_scored.push((d, nb));
+            backlink_scored.push((score(nb), nb));
         }
-        let d_new = self.heuristic_distance(node_vec, self.vec_slice(vecs, new_node));
+        let d_new = score(new_node);
 
-        self.backlink_selected.clear();
-        if qdrant_backlink_heuristic_enabled() {
-            let metric_type = self.metric_type;
-            let vec_stride_floats = self.vec_stride_floats;
-            let dim = self.dim;
-            let heuristic_dim = self.heuristic_dim;
-            let vectors = &self.vectors;
-            select_backlink_preserving_existing_order(
-                &self.backlink_scored,
-                (d_new, new_node),
-                max_m,
-                &mut self.backlink_selected,
-                &mut self.backlink_selected_is_new,
-                |a, b| {
-                    hnsw_heuristic_distance(
-                        metric_type,
-                        heuristic_dim,
-                        dim,
-                        vec_slice_raw(vectors, vec_stride_floats, dim, a),
-                        vec_slice_raw(vectors, vec_stride_floats, dim, b),
-                    )
-                },
-            );
-        } else {
-            self.backlink_scored.push((d_new, new_node));
-            self.backlink_scored.sort_unstable_by(|a, b| {
-                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-            });
-
-            select_neighbors_precomputed_into(
-                self.metric_type,
-                &self.vectors,
-                self.vec_stride_floats,
-                self.dim,
-                self.heuristic_dim,
-                &self.backlink_scored,
-                max_m,
-                &mut self.backlink_selected,
-            );
-        }
-
-        {
-            let slot = &mut self.upper_neighbors[lv_idx].neighbors[slot_range];
-            slot.fill(u32::MAX);
-            for (i, &nb) in self.backlink_selected.iter().enumerate().take(m.min(max_m)) {
-                slot[i] = nb;
-            }
-        }
+        let buf = BacklinkBuffers {
+            scored: backlink_scored,
+            selected: backlink_selected,
+            selected_is_new: backlink_selected_is_new,
+        };
+        select_backlinks_into(&view, (d_new, new_node), max_m, buf);
+        write_links(links, backlink_selected, max_m);
     }
 
     fn set_neighbors(&mut self, node: u32, level: usize, neighbors: &[u32]) {
-        if level == 0 {
-            let max_m = self.params.m * 2;
-            let start = (node as usize) * max_m;
-            let slot = &mut self.l0_neighbors[start..start + max_m];
-            slot.iter_mut().for_each(|x| *x = u32::MAX);
-            for (i, &nb) in neighbors.iter().enumerate().take(max_m) {
-                slot[i] = nb;
-            }
-        } else {
-            let lv_idx = level - 1;
-            if lv_idx >= self.upper_neighbors.len()
-                || (node as usize) >= self.upper_neighbors[lv_idx].offsets.len()
-            {
-                return;
-            }
-            let off = self.upper_neighbors[lv_idx].offsets[node as usize];
-            if off == u32::MAX {
-                return;
-            }
-            let off = off as usize;
-            let m = self.params.m;
-            let slot = &mut self.upper_neighbors[lv_idx].neighbors[off..off + m];
-            slot.iter_mut().for_each(|x| *x = u32::MAX);
-            for (i, &nb) in neighbors.iter().enumerate().take(m) {
-                slot[i] = nb;
-            }
+        let Some(slot) = self.slot_ref(node, level) else {
+            return;
+        };
+        let links = match slot.upper_idx {
+            None => &mut self.l0_neighbors[slot.range],
+            Some(lv_idx) => &mut self.upper_neighbors[lv_idx].neighbors[slot.range],
+        };
+        let len = links.len();
+        write_links(links, neighbors, len);
+    }
+
+    /// Scores `candidates` against `node_vec` and runs the pruning heuristic into `selected`.
+    fn rescore_select(
+        &self,
+        node_vec: &[f32],
+        candidates: &[u32],
+        scored: &mut Vec<(f32, u32)>,
+        selected: &mut Vec<u32>,
+    ) {
+        scored.clear();
+        for &cand in candidates {
+            let d = self.heuristic_distance(node_vec, self.vec_slice(&self.vectors, cand));
+            scored.push((d, cand));
         }
+        scored.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        selected.clear();
+        select_neighbors_precomputed_into(&self.view(), scored, self.params.m * 2, selected);
     }
 
     pub(super) fn refine_l0_neighbors(&mut self) {
-        let Some(candidate_cap) = l0_refinement_candidate_cap() else {
+        let Some(candidate_cap) = self.params.build_tuning.l0_refine_candidate_cap else {
             return;
         };
+        let candidate_cap = candidate_cap.max(1);
         let n = self.keys.len();
         if n <= 1 {
             return;
@@ -671,124 +594,52 @@ impl HnswBuilder {
 
         for node in 0..n {
             let node_id = node as u32;
-            candidates.clear();
             let base = node * l0_m;
-
-            for &nb in &original[base..base + l0_m] {
-                if nb != u32::MAX && nb != node_id && !candidates.contains(&nb) {
-                    candidates.push(nb);
-                }
-            }
-
-            let direct_len = candidates.len();
-            for i in 0..direct_len {
-                if candidates.len() >= candidate_cap {
-                    break;
-                }
-                let nb = candidates[i] as usize;
-                let nb_base = nb * l0_m;
-                for &hop2 in &original[nb_base..nb_base + l0_m] {
-                    if hop2 == u32::MAX || hop2 == node_id || candidates.contains(&hop2) {
-                        continue;
-                    }
-                    candidates.push(hop2);
-                    if candidates.len() >= candidate_cap {
-                        break;
-                    }
-                }
-            }
+            collect_two_hop(&original, node, l0_m, candidate_cap, &mut candidates);
 
             let node_vec = self.vec_slice(&self.vectors, node_id);
-            scored.clear();
-            for &cand in &candidates {
-                let d = self.heuristic_distance(node_vec, self.vec_slice(&self.vectors, cand));
-                scored.push((d, cand));
-            }
-            scored.sort_unstable_by(|a, b| {
-                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-            });
-
-            selected.clear();
-            select_neighbors_precomputed_into(
-                self.metric_type,
-                &self.vectors,
-                self.vec_stride_floats,
-                self.dim,
-                self.heuristic_dim,
-                &scored,
-                l0_m,
-                &mut selected,
-            );
-
-            let slot = &mut self.l0_neighbors[base..base + l0_m];
-            slot.fill(u32::MAX);
-            for (i, &nb) in selected.iter().enumerate().take(l0_m) {
-                slot[i] = nb;
-            }
+            self.rescore_select(node_vec, &candidates, &mut scored, &mut selected);
+            write_links(&mut self.l0_neighbors[base..base + l0_m], &selected, l0_m);
         }
     }
 
     fn repair_l0_entry_for_query(&self, query: &[f32]) -> u32 {
-        let mut ep = self.entry_point;
+        let ep = self.entry_point;
         if ep == u32::MAX {
             return ep;
         }
 
-        let mut ep_dist = self.distance(query, self.vec_slice(&self.vectors, ep));
+        let mut ep = Entry {
+            node: ep,
+            dist: self.distance(query, self.vec_slice(&self.vectors, ep)),
+        };
         for lv in (1..=self.max_level).rev() {
-            let lv_idx = lv - 1;
-            let mut changed = true;
-            while changed {
-                changed = false;
-                if lv_idx >= self.upper_neighbors.len() {
-                    continue;
-                }
-                let off = self.upper_neighbors[lv_idx]
-                    .offsets
-                    .get(ep as usize)
-                    .copied()
-                    .unwrap_or(u32::MAX);
-                if off == u32::MAX {
-                    continue;
-                }
-                let off = off as usize;
-                for &nb in &self.upper_neighbors[lv_idx].neighbors[off..off + self.params.m] {
-                    if nb == u32::MAX {
-                        continue;
-                    }
-                    let d = self.distance(query, self.vec_slice(&self.vectors, nb));
-                    if d < ep_dist {
-                        ep_dist = d;
-                        ep = nb;
-                        changed = true;
-                    }
-                }
-            }
+            ep = self.descend_level(query, ep, lv);
         }
-        ep
+        ep.node
     }
 
+    /// Adds the nodes an L0 beam search from `entry` finds for `query` to `picks`.
     fn collect_l0_repair_search_candidates(
         &self,
         current: &[u32],
         query: &[f32],
         entry: u32,
         self_node: u32,
-        ef: usize,
-        candidates: &mut Vec<u32>,
-        marks: &mut [u32],
-        mark: u32,
-        cap: usize,
-        visited: &mut VisitedList,
-        search_candidates: &mut BinaryHeap<MinDistNode>,
-        search_results: &mut BinaryHeap<DistNode>,
+        picks: &mut RepairCandidates,
+        search: &mut L0RepairSearch,
     ) {
+        let ef = self.params.ef_construction;
         let n = self.keys.len();
-        if entry == u32::MAX || entry as usize >= n || ef == 0 || candidates.len() >= cap {
+        if entry == u32::MAX || entry as usize >= n || ef == 0 || picks.is_full() {
             return;
         }
 
-        let l0_m = self.params.m * 2;
+        let L0RepairSearch {
+            visited,
+            candidates: search_candidates,
+            results: search_results,
+        } = search;
         visited.reset_for_len(n);
         search_candidates.clear();
         search_results.clear();
@@ -799,7 +650,30 @@ impl HnswBuilder {
         search_candidates.push(MinDistNode(entry_dist, entry));
         search_results.push(DistNode(entry_dist, entry));
         visited.insert(entry);
+        self.expand_repair_search(current, query, ef, search);
 
+        while let Some(DistNode(_, node)) = search.results.pop() {
+            if picks.push(self_node, node) {
+                break;
+            }
+        }
+    }
+
+    /// Best-first expansion over the in-progress L0 graph `current`.
+    fn expand_repair_search(
+        &self,
+        current: &[u32],
+        query: &[f32],
+        ef: usize,
+        search: &mut L0RepairSearch,
+    ) {
+        let n = self.keys.len();
+        let l0_m = self.params.m * 2;
+        let L0RepairSearch {
+            visited,
+            candidates: search_candidates,
+            results: search_results,
+        } = search;
         while let Some(MinDistNode(dist, node)) = search_candidates.pop() {
             if let Some(DistNode(worst, _)) = search_results.peek() {
                 if dist > *worst && search_results.len() >= ef {
@@ -817,19 +691,15 @@ impl HnswBuilder {
                 }
                 let nb_dist = self.distance(query, self.vec_slice(&self.vectors, nb));
                 let worst = search_results.peek().map(|d| d.0).unwrap_or(f32::INFINITY);
-                if nb_dist < worst || search_results.len() < ef {
-                    search_candidates.push(MinDistNode(nb_dist, nb));
-                    search_results.push(DistNode(nb_dist, nb));
-                    if search_results.len() > ef {
-                        search_results.pop();
-                    }
+                let improves = nb_dist < worst || search_results.len() < ef;
+                if !improves {
+                    continue;
                 }
-            }
-        }
-
-        while let Some(DistNode(_, node)) = search_results.pop() {
-            if push_l0_repair_candidate(candidates, marks, mark, self_node, node, cap) {
-                break;
+                search_candidates.push(MinDistNode(nb_dist, nb));
+                search_results.push(DistNode(nb_dist, nb));
+                if search_results.len() > ef {
+                    search_results.pop();
+                }
             }
         }
     }
@@ -841,147 +711,95 @@ impl HnswBuilder {
         }
 
         let l0_m = self.params.m * 2;
-        let candidate_cap = L0_REPAIR_CANDIDATE_CAP.max(l0_m);
-        let mut current = self.l0_neighbors.clone();
-        let mut next = vec![u32::MAX; current.len()];
-        let mut incoming: Vec<Vec<u32>> = (0..n).map(|_| Vec::new()).collect();
-        let mut marks = vec![0u32; n];
-        let mut mark = 1u32;
-        let mut candidates: Vec<u32> = Vec::with_capacity(candidate_cap);
-        let mut scored: Vec<(f32, u32)> = Vec::with_capacity(candidate_cap);
-        let mut selected: Vec<u32> = Vec::with_capacity(l0_m);
-        let mut search_visited = VisitedList::new();
-        let mut search_candidates: BinaryHeap<MinDistNode> = BinaryHeap::new();
-        let mut search_results: BinaryHeap<DistNode> = BinaryHeap::new();
-
+        let mut state = L0RepairState::new(self.l0_neighbors.clone(), n, l0_m);
         for pass in 0..L0_REPAIR_PASSES {
-            for links in incoming.iter_mut() {
-                links.clear();
+            state.rebuild_incoming(l0_m);
+            state.next.fill(u32::MAX);
+            let use_search = pass + L0_REPAIR_SEARCH_PASSES >= L0_REPAIR_PASSES;
+            for node in 0..n {
+                self.repair_node(&mut state, node, use_search);
             }
-            for (node, links) in current.chunks_exact(l0_m).enumerate().take(n) {
-                for &nb in links {
-                    if nb == u32::MAX || nb as usize >= n {
-                        continue;
-                    }
-                    incoming[nb as usize].push(node as u32);
-                }
-            }
-
-            next.fill(u32::MAX);
-            for (node, incoming_links) in incoming.iter().enumerate().take(n) {
-                mark = mark.wrapping_add(1);
-                if mark == 0 {
-                    marks.fill(0);
-                    mark = 1;
-                }
-
-                let node_id = node as u32;
-                candidates.clear();
-                let base = node * l0_m;
-                let node_vec = self.vec_slice(&self.vectors, node_id);
-
-                for &nb in &current[base..base + l0_m] {
-                    if push_l0_repair_candidate(
-                        &mut candidates,
-                        &mut marks,
-                        mark,
-                        node_id,
-                        nb,
-                        candidate_cap,
-                    ) {
-                        break;
-                    }
-                }
-                if candidates.len() < candidate_cap {
-                    for &nb in incoming_links {
-                        if push_l0_repair_candidate(
-                            &mut candidates,
-                            &mut marks,
-                            mark,
-                            node_id,
-                            nb,
-                            candidate_cap,
-                        ) {
-                            break;
-                        }
-                    }
-                }
-
-                let direct_len = candidates.len();
-                for idx in 0..direct_len {
-                    if candidates.len() >= candidate_cap {
-                        break;
-                    }
-                    let nb = candidates[idx] as usize;
-                    if nb >= n {
-                        continue;
-                    }
-                    let nb_base = nb * l0_m;
-                    for &hop2 in &current[nb_base..nb_base + l0_m] {
-                        if push_l0_repair_candidate(
-                            &mut candidates,
-                            &mut marks,
-                            mark,
-                            node_id,
-                            hop2,
-                            candidate_cap,
-                        ) {
-                            break;
-                        }
-                    }
-                }
-
-                if pass + L0_REPAIR_SEARCH_PASSES >= L0_REPAIR_PASSES
-                    && candidates.len() < candidate_cap
-                {
-                    let entry = self.repair_l0_entry_for_query(node_vec);
-                    self.collect_l0_repair_search_candidates(
-                        &current,
-                        node_vec,
-                        entry,
-                        node_id,
-                        self.params.ef_construction,
-                        &mut candidates,
-                        &mut marks,
-                        mark,
-                        candidate_cap,
-                        &mut search_visited,
-                        &mut search_candidates,
-                        &mut search_results,
-                    );
-                }
-
-                scored.clear();
-                for &cand in &candidates {
-                    let d = self.heuristic_distance(node_vec, self.vec_slice(&self.vectors, cand));
-                    scored.push((d, cand));
-                }
-                scored.sort_unstable_by(|a, b| {
-                    a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                });
-
-                selected.clear();
-                select_neighbors_precomputed_into(
-                    self.metric_type,
-                    &self.vectors,
-                    self.vec_stride_floats,
-                    self.dim,
-                    self.heuristic_dim,
-                    &scored,
-                    l0_m,
-                    &mut selected,
-                );
-
-                let out = &mut next[base..base + l0_m];
-                out.fill(u32::MAX);
-                for (i, &nb) in selected.iter().enumerate().take(l0_m) {
-                    out[i] = nb;
-                }
-            }
-
-            std::mem::swap(&mut current, &mut next);
+            std::mem::swap(&mut state.current, &mut state.next);
         }
 
-        self.l0_neighbors = current;
+        self.l0_neighbors = state.current;
+    }
+
+    /// Re-picks `node`'s L0 links from its graph neighborhood (and optionally a search) into `state.next`.
+    fn repair_node(&self, state: &mut L0RepairState, node: usize, use_search: bool) {
+        let l0_m = self.params.m * 2;
+        let node_id = node as u32;
+        let base = node * l0_m;
+        let node_vec = self.vec_slice(&self.vectors, node_id);
+
+        state.picks.start_node();
+        state
+            .picks
+            .collect_graph(&state.current, &state.incoming[node], node, l0_m);
+        if use_search && !state.picks.is_full() {
+            let entry = self.repair_l0_entry_for_query(node_vec);
+            self.collect_l0_repair_search_candidates(
+                &state.current,
+                node_vec,
+                entry,
+                node_id,
+                &mut state.picks,
+                &mut state.search,
+            );
+        }
+
+        self.rescore_select(
+            node_vec,
+            &state.picks.list,
+            &mut state.scored,
+            &mut state.selected,
+        );
+        write_links(&mut state.next[base..base + l0_m], &state.selected, l0_m);
+    }
+}
+
+#[inline]
+fn graph_neighbors<'a>(
+    l0_neighbors: &'a [u32],
+    upper_neighbors: &'a [UpperLevelNeighbors],
+    m: usize,
+    node: u32,
+    level: usize,
+) -> &'a [u32] {
+    if level == 0 {
+        return l0_links(l0_neighbors, m, node);
+    }
+    match upper_neighbors.get(level - 1) {
+        Some(ul) => ul.slot(node, m),
+        None => &[],
+    }
+}
+
+/// Direct then two-hop L0 links of `node` in `graph`, deduplicated, up to `cap`.
+fn collect_two_hop(graph: &[u32], node: usize, l0_m: usize, cap: usize, out: &mut Vec<u32>) {
+    let node_id = node as u32;
+    let base = node * l0_m;
+    out.clear();
+    for &nb in &graph[base..base + l0_m] {
+        if nb != u32::MAX && nb != node_id && !out.contains(&nb) {
+            out.push(nb);
+        }
+    }
+
+    let direct_len = out.len();
+    for i in 0..direct_len {
+        if out.len() >= cap {
+            break;
+        }
+        let nb_base = out[i] as usize * l0_m;
+        for &hop2 in &graph[nb_base..nb_base + l0_m] {
+            if hop2 == u32::MAX || hop2 == node_id || out.contains(&hop2) {
+                continue;
+            }
+            out.push(hop2);
+            if out.len() >= cap {
+                break;
+            }
+        }
     }
 }

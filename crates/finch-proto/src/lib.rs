@@ -1,4 +1,5 @@
-//! Manifest serialization types (JSON-based, no protoc required)
+//! The collection manifest and its codec. Writes protobuf through `prost` messages declared in
+//! Rust, so the build does not need `protoc`. Used by `finch-db`.
 
 pub mod convert;
 pub mod manifest;

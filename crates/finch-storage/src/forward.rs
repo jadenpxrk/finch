@@ -64,7 +64,7 @@ pub fn ipc_schema_for_collection(schema: &CollectionSchema) -> Arc<Schema> {
         arrow_fields.push(Field::new(&field.name, arrow_dt, field.nullable));
     }
 
-    // Vector field columns — stored as LargeBinary (dtype-dependent raw bytes).
+    // Vector field columns: stored as LargeBinary (dtype-dependent raw bytes).
     for field in schema.vector_fields() {
         match field.data_type {
             dt if is_persisted_dense_vector(dt) => {
@@ -92,7 +92,7 @@ pub fn ipc_schema_for_collection(schema: &CollectionSchema) -> Arc<Schema> {
         }
     }
 
-    // Sparse vector field columns — stored as LargeBinary (serialized sparse bytes)
+    // Sparse vector field columns: stored as LargeBinary (serialized sparse bytes)
     for field in schema.vector_fields() {
         if !matches!(field.data_type, DataType::SparseFp32 | DataType::SparseFp16) {
             continue;
@@ -183,6 +183,7 @@ impl I64PkSidecar {
     fn open(forward_path: &Path) -> Option<Self> {
         let path = pk_i64_sidecar_path(forward_path);
         let file = File::open(path).ok()?;
+        // SAFETY: the sidecar is written once and not modified while mapped.
         let mmap = unsafe { memmap2::Mmap::map(&file).ok()? };
         let raw = mmap.as_ref();
         if raw.len() < PK_I64_SIDECAR_HEADER_LEN || &raw[..8] != PK_I64_SIDECAR_MAGIC {
@@ -202,6 +203,7 @@ impl I64PkSidecar {
         };
         let doc_ids = {
             let raw = &raw[PK_I64_SIDECAR_HEADER_LEN..PK_I64_SIDECAR_HEADER_LEN + len * 8];
+            // SAFETY: `raw` is `len * 8` bytes at page start + 16, so it is u64-aligned.
             unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u64, len) }
         };
         let contiguous_doc_ids = doc_ids
@@ -219,12 +221,14 @@ impl I64PkSidecar {
 
     fn doc_ids(&self) -> &[u64] {
         let raw = &self.mmap[PK_I64_SIDECAR_HEADER_LEN..PK_I64_SIDECAR_HEADER_LEN + self.len * 8];
+        // SAFETY: `open` checked the map holds `len` u64s at page start + 16, which is u64-aligned.
         unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u64, self.len) }
     }
 
     fn pks(&self) -> &[i64] {
         let start = PK_I64_SIDECAR_HEADER_LEN + self.len * 8;
         let raw = &self.mmap[start..start + self.len * 8];
+        // SAFETY: `open` checked the map holds `len` i64s after the doc ids, at an 8-byte-aligned offset.
         unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const i64, self.len) }
     }
 

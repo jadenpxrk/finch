@@ -1,6 +1,10 @@
 //! AArch64 NEON SIMD implementations
 
 pub mod neon {
+    use crate::simd::tail::{
+        cosine_finish, ip_tail, l2_tail, scatter_group, scatter_group_finish, CosineSums,
+        SCATTER_PREFETCH_FLOATS as PF_DIST,
+    };
     #[cfg(target_arch = "aarch64")]
     use std::arch::aarch64::*;
 
@@ -11,6 +15,7 @@ pub mod neon {
     /// keep both units fed and approach theoretical throughput (~8 f32/cycle).
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
+    // SAFETY: caller guarantees `b.len() >= a.len()`; NEON is baseline on aarch64.
     pub unsafe fn l2_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
         let a_ptr = a.as_ptr();
@@ -52,17 +57,13 @@ pub mod neon {
             acc = vfmaq_f32(acc, d, d);
         }
 
-        let mut result = vaddvq_f32(acc);
-        for i in (chunks * 4)..n {
-            let d = a[i] - b[i];
-            result += d * d;
-        }
-        result
+        l2_tail(a, b, chunks * 4, vaddvq_f32(acc))
     }
 
     /// Inner product with 4-accumulator unrolling.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
+    // SAFETY: caller guarantees `b.len() >= a.len()`; NEON is baseline on aarch64.
     pub unsafe fn ip_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
         let a_ptr = a.as_ptr();
@@ -104,11 +105,7 @@ pub mod neon {
             );
         }
 
-        let mut result = vaddvq_f32(acc);
-        for i in (chunks * 4)..n {
-            result += a[i] * b[i];
-        }
-        result
+        ip_tail(a, b, chunks * 4, vaddvq_f32(acc))
     }
 
     /// Cosine distance with 2-accumulator unrolling.
@@ -117,6 +114,7 @@ pub mod neon {
     /// dependencies; unrolling by 2 additionally hides memory latency.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
+    // SAFETY: caller guarantees `b.len() >= a.len()`; NEON is baseline on aarch64.
     pub unsafe fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
         let a_ptr = a.as_ptr();
@@ -156,21 +154,12 @@ pub mod neon {
             vnorm_b = vfmaq_f32(vnorm_b, vb, vb);
         }
 
-        let mut dot = vaddvq_f32(vdot);
-        let mut norm_a = vaddvq_f32(vnorm_a);
-        let mut norm_b = vaddvq_f32(vnorm_b);
-        for i in (chunks * 4)..n {
-            dot += a[i] * b[i];
-            norm_a += a[i] * a[i];
-            norm_b += b[i] * b[i];
-        }
-
-        let denom = (norm_a * norm_b).sqrt();
-        if denom < 1e-10 {
-            0.0
-        } else {
-            1.0 - (dot / denom)
-        }
+        let sums = CosineSums {
+            dot: vaddvq_f32(vdot),
+            norm_a: vaddvq_f32(vnorm_a),
+            norm_b: vaddvq_f32(vnorm_b),
+        };
+        cosine_finish(a, b, chunks * 4, sums)
     }
 
     /// Batch L2 distances with query vector hoisting.
@@ -179,6 +168,7 @@ pub mod neon {
     /// query memory traffic and interleaving two rows to hide load latency.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
+    // SAFETY: caller guarantees `matrix` has `m * dim` f32s, `query` `dim`, `out` `m`; NEON is baseline on aarch64.
     pub unsafe fn l2_batch_f32(
         matrix: &[f32],
         query: &[f32],
@@ -223,6 +213,7 @@ pub mod neon {
     /// Batch inner product distances with query vector hoisting.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
+    // SAFETY: caller guarantees `matrix` has `m * dim` f32s, `query` `dim`, `out` `m`; NEON is baseline on aarch64.
     pub unsafe fn ip_batch_f32(
         matrix: &[f32],
         query: &[f32],
@@ -260,12 +251,10 @@ pub mod neon {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Scatter-pointer batch: vectors at arbitrary (non-contiguous) addresses.
     //
     // Processes 4 vectors simultaneously, sharing the query vector in registers
     // across all 4 distance computations (4 independent FMA chains).
-    // -----------------------------------------------------------------------
 
     /// NEON scatter L2 batch.
     ///
@@ -273,20 +262,16 @@ pub mod neon {
     /// Each `ptrs[i]` must point to at least `dim` readable f32s.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
+    // SAFETY: caller guarantees each `ptrs[i]` has `dim` readable f32s and `query.len() >= dim`; NEON is baseline on aarch64.
     pub unsafe fn l2_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
         let n = ptrs.len();
         let chunks = dim / 4;
         let q_ptr = query.as_ptr();
-        // Prefetch distance: 16 cache lines ahead (1024 bytes = 256 floats).
-        const PF_DIST: usize = 256;
 
         // Process groups of 4 vectors at a time.
         let quads = n / 4;
         for g in 0..quads {
-            let p0 = ptrs[g * 4];
-            let p1 = ptrs[g * 4 + 1];
-            let p2 = ptrs[g * 4 + 2];
-            let p3 = ptrs[g * 4 + 3];
+            let [p0, p1, p2, p3] = scatter_group!(ptrs, g);
             // Prefetch first cache lines of next group's vectors.
             if g + 1 < quads {
                 std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptrs[(g+1)*4], options(nostack, preserves_flags));
@@ -301,14 +286,12 @@ pub mod neon {
             for c in 0..chunks {
                 let off = c * 4;
                 // Prefetch ahead every 4 chunks (every cache line boundary).
-                if c & 3 == 0 {
-                    let pf = off + PF_DIST;
-                    if pf < dim {
-                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p0.add(pf), options(nostack, preserves_flags));
-                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p1.add(pf), options(nostack, preserves_flags));
-                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p2.add(pf), options(nostack, preserves_flags));
-                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p3.add(pf), options(nostack, preserves_flags));
-                    }
+                let pf = off + PF_DIST;
+                if c & 3 == 0 && pf < dim {
+                    std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p0.add(pf), options(nostack, preserves_flags));
+                    std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p1.add(pf), options(nostack, preserves_flags));
+                    std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p2.add(pf), options(nostack, preserves_flags));
+                    std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p3.add(pf), options(nostack, preserves_flags));
                 }
                 let q = vld1q_f32(q_ptr.add(off));
                 let d0 = vsubq_f32(vld1q_f32(p0.add(off)), q);
@@ -324,21 +307,15 @@ pub mod neon {
             let mut r1 = vaddvq_f32(s1);
             let mut r2 = vaddvq_f32(s2);
             let mut r3 = vaddvq_f32(s3);
-            for j in (chunks * 4)..dim {
-                let qv = *q_ptr.add(j);
-                let d0 = *p0.add(j) - qv;
-                let d1 = *p1.add(j) - qv;
-                let d2 = *p2.add(j) - qv;
-                let d3 = *p3.add(j) - qv;
-                r0 += d0 * d0;
-                r1 += d1 * d1;
-                r2 += d2 * d2;
-                r3 += d3 * d3;
-            }
-            out[g * 4] = r0;
-            out[g * 4 + 1] = r1;
-            out[g * 4 + 2] = r2;
-            out[g * 4 + 3] = r3;
+            scatter_group_finish!(
+                l2,
+                q_ptr,
+                [p0, p1, p2, p3],
+                [r0, r1, r2, r3],
+                chunks * 4,
+                dim,
+                out[g]
+            );
         }
         for i in (quads * 4)..n {
             let vec = std::slice::from_raw_parts(ptrs[i], dim);
@@ -352,18 +329,15 @@ pub mod neon {
     /// Each `ptrs[i]` must point to at least `dim` readable f32s.
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
+    // SAFETY: caller guarantees each `ptrs[i]` has `dim` readable f32s and `query.len() >= dim`; NEON is baseline on aarch64.
     pub unsafe fn ip_scatter_f32(ptrs: &[*const f32], query: &[f32], dim: usize, out: &mut [f32]) {
         let n = ptrs.len();
         let chunks = dim / 4;
         let q_ptr = query.as_ptr();
-        const PF_DIST: usize = 256;
 
         let quads = n / 4;
         for g in 0..quads {
-            let p0 = ptrs[g * 4];
-            let p1 = ptrs[g * 4 + 1];
-            let p2 = ptrs[g * 4 + 2];
-            let p3 = ptrs[g * 4 + 3];
+            let [p0, p1, p2, p3] = scatter_group!(ptrs, g);
             if g + 1 < quads {
                 std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptrs[(g+1)*4], options(nostack, preserves_flags));
                 std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptrs[(g+1)*4+1], options(nostack, preserves_flags));
@@ -376,14 +350,12 @@ pub mod neon {
             let mut s3 = vdupq_n_f32(0.0);
             for c in 0..chunks {
                 let off = c * 4;
-                if c & 3 == 0 {
-                    let pf = off + PF_DIST;
-                    if pf < dim {
-                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p0.add(pf), options(nostack, preserves_flags));
-                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p1.add(pf), options(nostack, preserves_flags));
-                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p2.add(pf), options(nostack, preserves_flags));
-                        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p3.add(pf), options(nostack, preserves_flags));
-                    }
+                let pf = off + PF_DIST;
+                if c & 3 == 0 && pf < dim {
+                    std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p0.add(pf), options(nostack, preserves_flags));
+                    std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p1.add(pf), options(nostack, preserves_flags));
+                    std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p2.add(pf), options(nostack, preserves_flags));
+                    std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p3.add(pf), options(nostack, preserves_flags));
                 }
                 let q = vld1q_f32(q_ptr.add(off));
                 s0 = vfmaq_f32(s0, vld1q_f32(p0.add(off)), q);
@@ -395,17 +367,15 @@ pub mod neon {
             let mut r1 = vaddvq_f32(s1);
             let mut r2 = vaddvq_f32(s2);
             let mut r3 = vaddvq_f32(s3);
-            for j in (chunks * 4)..dim {
-                let qv = *q_ptr.add(j);
-                r0 += *p0.add(j) * qv;
-                r1 += *p1.add(j) * qv;
-                r2 += *p2.add(j) * qv;
-                r3 += *p3.add(j) * qv;
-            }
-            out[g * 4] = r0;
-            out[g * 4 + 1] = r1;
-            out[g * 4 + 2] = r2;
-            out[g * 4 + 3] = r3;
+            scatter_group_finish!(
+                ip,
+                q_ptr,
+                [p0, p1, p2, p3],
+                [r0, r1, r2, r3],
+                chunks * 4,
+                dim,
+                out[g]
+            );
         }
         for i in (quads * 4)..n {
             let vec = std::slice::from_raw_parts(ptrs[i], dim);

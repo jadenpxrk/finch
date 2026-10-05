@@ -46,6 +46,14 @@ def _validate_ratio(name: str, v: object | None) -> float | None:
     return fv
 
 
+def _log_to_file(log_type: object) -> bool | None:
+    if log_type is None:
+        return None
+    if not isinstance(log_type, LogType):
+        raise TypeError("log_type must be LogType")
+    return log_type == LogType.FILE
+
+
 def init(
     *,
     log_type: Optional[LogType] = LogType.CONSOLE,
@@ -70,13 +78,9 @@ def init(
     if _INIT_DONE:
         return None
 
-    if memory_limit_mb is not None:
-        if not _is_int_like(memory_limit_mb):
-            raise TypeError("memory_limit_mb must be int")
-        if int(memory_limit_mb) <= 0:
-            raise ValueError("memory_limit_mb must be > 0")
-        if int(memory_limit_mb) < _MIN_MEMORY_LIMIT_MB:
-            raise RuntimeError(f"memory_limit_mb must be >= {_MIN_MEMORY_LIMIT_MB}")
+    memory_limit_mb = _validate_positive_int("memory_limit_mb", memory_limit_mb)
+    if memory_limit_mb is not None and memory_limit_mb < _MIN_MEMORY_LIMIT_MB:
+        raise RuntimeError(f"memory_limit_mb must be >= {_MIN_MEMORY_LIMIT_MB}")
 
     memory_limit_bytes = (
         None if memory_limit_mb is None else int(memory_limit_mb) * 1024 * 1024
@@ -97,24 +101,10 @@ def init(
         raise TypeError("log_dir must be str")
     if log_basename is not None and not isinstance(log_basename, str):
         raise TypeError("log_basename must be str")
-    if log_file_size is not None:
-        if not _is_int_like(log_file_size):
-            raise TypeError("log_file_size must be int")
-        if int(log_file_size) <= 0:
-            raise ValueError("log_file_size must be > 0")
-        log_file_size = int(log_file_size)
-    if log_overdue_days is not None:
-        if not _is_int_like(log_overdue_days):
-            raise TypeError("log_overdue_days must be int")
-        if int(log_overdue_days) <= 0:
-            raise ValueError("log_overdue_days must be > 0")
-        log_overdue_days = int(log_overdue_days)
+    log_file_size = _validate_positive_int("log_file_size", log_file_size)
+    log_overdue_days = _validate_positive_int("log_overdue_days", log_overdue_days)
 
-    log_to_file = None
-    if log_type is not None:
-        if not isinstance(log_type, LogType):
-            raise TypeError("log_type must be LogType")
-        log_to_file = log_type == LogType.FILE
+    log_to_file = _log_to_file(log_type)
 
     if log_level is not None and not isinstance(log_level, LogLevel):
         raise TypeError("log_level must be LogLevel")

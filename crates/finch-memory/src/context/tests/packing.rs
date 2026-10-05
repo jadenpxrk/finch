@@ -111,17 +111,12 @@ fn supplemental_slot_history_does_not_reorder_raw_evidence() {
         hit_at("span_later", 0.9, "Evidencia posterior.", 20),
     ];
 
-    let compiled = build_query_state_context_with_raw_reserve(
-        &[],
-        &[],
-        &[],
-        &[history],
-        &[],
-        &[],
-        &[],
-        &[],
-        &[],
-        &hits,
+    let compiled = build_query_state_context(
+        &ContextInput {
+            slot_histories: &[history],
+            hits: &hits,
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 500,
             include_provenance: false,
@@ -169,7 +164,6 @@ fn build_typed_context_packs_state_before_evidence() {
         predicate: Some("matters".to_string()),
         object_value: Some("ABC-123".to_string()),
         subject_entity_id: None,
-        subject_entity_type: None,
         slot_id: None,
         slot_facet: None,
         claim_kind: ClaimKind::Fact,
@@ -206,11 +200,14 @@ fn build_typed_context_packs_state_before_evidence() {
         extracted_text_ref: Some("span_1".to_string()),
         metadata_json: None,
     };
-    let compiled = build_typed_context(
-        &[profile],
-        &[claim],
-        &[artifact],
-        &[hit("span_1", 0.9, "Raw evidence.")],
+    let compiled = build_state_context(
+        &ContextInput {
+            profiles: &[profile],
+            claims: &[claim],
+            artifacts: &[artifact],
+            hits: &[hit("span_1", 0.9, "Raw evidence.")],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 200,
             include_provenance: false,
@@ -243,7 +240,6 @@ fn sourced_state_without_retrieved_evidence_does_not_crowd_out_hits() {
         predicate: Some("status".to_string()),
         object_value: Some("green".to_string()),
         subject_entity_id: None,
-        subject_entity_type: None,
         slot_id: None,
         slot_facet: None,
         claim_kind: ClaimKind::Fact,
@@ -269,11 +265,12 @@ fn sourced_state_without_retrieved_evidence_does_not_crowd_out_hits() {
     unrelated.source_span_ids = vec!["span_other".to_string()];
     unrelated.source_episode_ids = vec!["episode_office".to_string()];
 
-    let compiled = build_typed_context(
-        &[],
-        &[relevant, unrelated],
-        &[],
-        &[hit("span_hit", 0.9, "Raw project evidence.")],
+    let compiled = build_state_context(
+        &ContextInput {
+            claims: &[relevant, unrelated],
+            hits: &[hit("span_hit", 0.9, "Raw project evidence.")],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 32,
             include_provenance: false,
@@ -303,7 +300,6 @@ fn query_state_context_admits_query_selected_sourced_state() {
         predicate: Some("status".to_string()),
         object_value: Some("green".to_string()),
         subject_entity_id: None,
-        subject_entity_type: None,
         slot_id: None,
         slot_facet: None,
         claim_kind: ClaimKind::Fact,
@@ -321,11 +317,11 @@ fn query_state_context_admits_query_selected_sourced_state() {
     };
 
     let compiled = build_query_state_context(
-        &[],
-        &[claim],
-        &[],
-        &[],
-        &[hit("span_hit", 0.9, "Raw project planning notes.")],
+        &ContextInput {
+            claims: &[claim],
+            hits: &[hit("span_hit", 0.9, "Raw project planning notes.")],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 100,
             include_provenance: false,
@@ -366,11 +362,10 @@ fn compact_specific_state_avoids_entity_card_fallback() {
     );
 
     let compiled = build_query_state_context(
-        &[],
-        &[small, huge],
-        &[],
-        &[],
-        &[],
+        &ContextInput {
+            claims: &[small, huge],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 140,
             include_provenance: false,
@@ -491,7 +486,11 @@ fn coverage_after_an_answer_target_keeps_half_of_the_remaining_budget_for_eviden
     target.slot_id = Some("slot_proyecto_responsable".to_string());
     target.source_span_ids = vec!["span_objetivo".to_string()];
     let mut claims = vec![target];
-    let mut hits = vec![hit("span_objetivo", 1.0, "Ana es la responsable del proyecto.")];
+    let mut hits = vec![hit(
+        "span_objetivo",
+        1.0,
+        "Ana es la responsable del proyecto.",
+    )];
     for index in 0..12 {
         let span_id = format!("span_cobertura_{index}");
         let mut record = claim(
@@ -554,7 +553,9 @@ fn coverage_after_an_answer_target_keeps_half_of_the_remaining_budget_for_eviden
             include_provenance: false,
         },
     );
-    assert!(compiled.body.contains("### ResolvedAnswerState slot_proyecto_responsable"));
+    assert!(compiled
+        .body
+        .contains("### ResolvedAnswerState slot_proyecto_responsable"));
     let span_tokens = compiled
         .included
         .iter()

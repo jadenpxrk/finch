@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── bf_pks query restriction ─────────────────────────────────────────────────
-
 #[test]
 fn test_query_bf_pks_restricts_results() {
     let path = temp_dir("bf_pks");
@@ -70,7 +68,7 @@ fn test_query_validation_rejects_bad_inputs() {
 }
 
 #[test]
-fn test_query_empty_query_vector_is_treated_as_filter_only_like_reference() {
+fn test_query_empty_query_vector_is_treated_as_filter_only() {
     let path = temp_dir("empty_query_vector_filter_only");
     let schema = basic_schema(4);
     let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();

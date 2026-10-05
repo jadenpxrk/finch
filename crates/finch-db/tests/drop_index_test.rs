@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── drop_index ────────────────────────────────────────────────────────────────
-
 #[test]
 fn test_drop_index() {
     let path = temp_dir("drop_idx");
@@ -28,7 +26,6 @@ fn test_drop_index() {
     )
     .unwrap();
 
-    // Drop the index
     col.drop_index("emb").unwrap();
 
     // Schema should have no index_params for emb
@@ -353,8 +350,10 @@ fn test_create_index_rebuild_semantics() {
     ));
 
     // is_linear should still allow brute-force fallback even if index exists.
-    let mut qp = QueryParams::default();
-    qp.is_linear = Some(true);
+    let qp = QueryParams {
+        is_linear: Some(true),
+        ..QueryParams::default()
+    };
     let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 1).with_params(qp);
     let results = col.query(q).unwrap();
     assert_eq!(results.len(), 1);
@@ -381,7 +380,7 @@ fn test_create_index_rebuild_updates_writing_segment_metric_even_with_invert_ind
     let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
 
     // Switch vector index params to L2 HNSW. This should update the active writing segment's
-    // in-memory vector store metric without re-opening invert RocksDB handles.
+    // in-memory vector store metric without re-opening invert fjall handles.
     col.create_index(
         "emb",
         IndexParams::Hnsw(HnswIndexParams::new(MetricType::L2)),

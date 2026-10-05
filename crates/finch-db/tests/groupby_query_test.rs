@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── GroupBy query ─────────────────────────────────────────────────────────────
-
 #[test]
 fn test_group_by_query() {
     let path = temp_dir("group_by");
@@ -91,7 +89,7 @@ fn test_group_by_system_column_does_not_leak_doc_id_by_default() {
 }
 
 #[test]
-fn test_group_by_validation_matches_reference() {
+fn test_group_by_validation() {
     let path = temp_dir("group_by_validation");
     let schema = CollectionSchema::new("test")
         .with_field(FieldSchema::new("emb", DataType::VectorFp32).with_dimension(4))
@@ -147,7 +145,7 @@ fn test_group_by_validation_matches_reference() {
         .message
         .contains("group by fields should not be array data type"));
 
-    // Vector group-by field is treated as "not defined in schema" (reference analyzer behavior).
+    // A vector field cannot be a group-by field, so validation reports it as "not defined in schema".
     let group_query = GroupByVectorQuery {
         base: VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 10),
         group_by_field: "emb".to_string(),
@@ -159,4 +157,42 @@ fn test_group_by_validation_matches_reference() {
 
     drop(col);
     std::fs::remove_dir_all(&path).ok();
+}
+
+#[test]
+fn group_by_puts_positive_and_negative_zero_in_one_group() {
+    // Float values that compare equal must occupy one group, including signed zero.
+    let path = temp_dir("group_by_signed_zero");
+    let schema = basic_schema(2).with_field(FieldSchema::new("key", DataType::Float64));
+    let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
+    let statuses = col
+        .insert(vec![
+            make_doc("positive", vec![1.0, 0.0], "value").set("key", 0.0f64),
+            make_doc("negative", vec![1.0, 0.1], "value").set("key", -0.0f64),
+        ])
+        .unwrap();
+    assert!(statuses.iter().all(|status| status.ok()));
+    let matching = col
+        .query(VectorQuery::new("emb", vec![1.0, 0.0], 10).with_filter("key = 0"))
+        .unwrap();
+    let query = GroupByVectorQuery {
+        base: VectorQuery::new("emb", vec![1.0, 0.0], 10),
+        group_by_field: "key".to_string(),
+        group_count: 2,
+        group_topk: 2,
+    };
+    let writing_groups = col.group_by_query(query.clone()).unwrap();
+    col.flush().unwrap();
+    drop(col);
+    let reopened = Collection::open(&path, CollectionOptions::default()).unwrap();
+    let persisted_groups = reopened.group_by_query(query).unwrap();
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+    assert_eq!(matching.len(), 2);
+    assert_eq!(
+        (writing_groups.len(), persisted_groups.len()),
+        (1, 1),
+        "both zero-valued documents belong to the same group"
+    );
+    assert_eq!(persisted_groups[0].docs.len(), 2);
 }

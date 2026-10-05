@@ -69,11 +69,13 @@ fn crash_helper_write_wal_and_exit() {
     let path = std::path::PathBuf::from(path);
 
     // Ensure WAL is flushed/fsynced for durability in this test.
-    let mut cfg = finch_types::GlobalConfigData::default();
-    cfg.wal_flush_every_docs = 1;
-    cfg.wal_fsync_every_docs = 1;
-    cfg.query_thread_count = 1;
-    cfg.optimize_thread_count = 1;
+    let cfg = finch_types::GlobalConfigData {
+        wal_flush_every_docs: 1,
+        wal_fsync_every_docs: 1,
+        query_thread_count: 1,
+        optimize_thread_count: 1,
+        ..finch_types::GlobalConfigData::default()
+    };
     finch_db::initialize_global_config(cfg).expect("init global config");
 
     let schema = crash_schema();

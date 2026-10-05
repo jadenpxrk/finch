@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── IVF index ─────────────────────────────────────────────────────────────────
-
 #[test]
 fn test_ivf_index_search() {
     let path = temp_dir("ivf");
@@ -42,7 +40,7 @@ fn test_ivf_index_search() {
     });
     let results = col.query(q).unwrap();
     assert!(!results.is_empty());
-    // d0 and d4/d8/d12/d16 all have [1,0,0,0] — top result must be one of them
+    // d0 and d4/d8/d12/d16 all have [1,0,0,0]: top result must be one of them
     let top_idx: usize = results[0].pk[1..].parse().unwrap();
     assert_eq!(
         top_idx % 4,

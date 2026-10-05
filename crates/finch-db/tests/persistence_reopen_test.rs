@@ -1,14 +1,11 @@
 mod common;
 use common::*;
 
-// ── Persistence / reopen ──────────────────────────────────────────────────────
-
 #[test]
 fn test_reopen_collection() {
     let path = temp_dir("reopen");
     let schema = basic_schema(4);
 
-    // Create and populate
     {
         let col = Collection::create_and_open(&path, schema, CollectionOptions::default()).unwrap();
         col.insert(vec![make_doc("d1", vec![1.0, 0.0, 0.0, 0.0], "alpha")])
@@ -17,7 +14,6 @@ fn test_reopen_collection() {
         // col dropped here, lock released
     }
 
-    // Reopen and verify
     {
         let col = Collection::open(&path, CollectionOptions::default()).unwrap();
         let stats = col.stats().unwrap();

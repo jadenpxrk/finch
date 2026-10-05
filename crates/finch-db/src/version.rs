@@ -3,13 +3,16 @@
 use finch_proto::manifest::{CollectionSchema as MSchema, Manifest, SegmentMeta};
 use finch_types::{CollectionSchema, Status, ZResult};
 use parking_lot::{Mutex, RwLock};
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MANIFEST_PREFIX: &str = "manifest";
 const MANIFEST_TMP: &str = "manifest.tmp";
-const LEGACY_MANIFEST_FILE: &str = "MANIFEST";
+/// On-disk format of the collection's indexes; open rejects any other value.
+pub const FORMAT_VERSION: u32 = 1;
 
 /// Snapshot of collection state
 #[derive(Debug, Clone)]
@@ -21,6 +24,8 @@ pub struct Version {
     pub delete_suffix: u32,
     pub next_segment_id: u32,
     pub enable_mmap: bool,
+    /// Index format the persisted segments were written in; see `FORMAT_VERSION`.
+    pub format_version: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +35,17 @@ pub struct PersistedSegmentVersion {
     pub max_doc_id: u64,
     pub doc_count: u64,
     pub indexed_vector_fields: Vec<String>,
+    /// Directory generation per indexed vector field; absent means 0.
+    pub vector_index_generations: BTreeMap<String, u32>,
+}
+
+impl PersistedSegmentVersion {
+    pub fn vector_index_generation(&self, field: &str) -> u32 {
+        self.vector_index_generations
+            .get(field)
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 impl Version {
@@ -42,6 +58,7 @@ impl Version {
             delete_suffix: 0,
             next_segment_id: 1,
             enable_mmap,
+            format_version: FORMAT_VERSION,
         }
     }
 }
@@ -92,31 +109,25 @@ impl VersionManager {
         let tmp_path = self.path.join(MANIFEST_TMP);
         let manifest_path = manifest_path_for_id(&self.path, next_id);
 
-        fs::write(&tmp_path, &buf).map_err(|e| Status::io_error(e.to_string()))?;
-
-        // Sync tmp file to disk
         {
-            let file = fs::File::open(&tmp_path).map_err(|e| Status::io_error(e.to_string()))?;
-            let _ = file.sync_all();
+            let mut file =
+                fs::File::create(&tmp_path).map_err(|e| Status::io_error(e.to_string()))?;
+            file.write_all(&buf)
+                .and_then(|()| file.sync_all())
+                .map_err(|e| Status::io_error(format!("manifest write failed: {}", e)))?;
         }
 
-        // Atomic rename
         fs::rename(&tmp_path, &manifest_path).map_err(|e| Status::io_error(e.to_string()))?;
-
-        // Keep only the newest manifest file, rolling manifest behavior.
-        if next_id > 0 {
-            let prev_manifest_path = manifest_path_for_id(&self.path, next_id - 1);
-            let _ = fs::remove_file(prev_manifest_path);
-        } else {
-            let _ = fs::remove_file(self.path.join(LEGACY_MANIFEST_FILE));
-            let _ = fs::remove_file(self.path.join(MANIFEST_PREFIX));
-        }
+        // The new manifest must be durable before the previous one goes away or callers act on it.
+        sync_dir(&self.path)?;
 
         *next_id_guard = next_id + 1;
         *self.current.write() = Arc::new(version.clone());
 
-        // Sync the collection directory so the rename is durable (crash safety).
-        sync_dir(&self.path)?;
+        // Keep only the newest manifest file; load picks the newest, so a leftover older one is harmless.
+        if next_id > 0 {
+            let _ = fs::remove_file(manifest_path_for_id(&self.path, next_id - 1));
+        }
         Ok(())
     }
 
@@ -157,6 +168,7 @@ fn encode_manifest(v: &Version) -> ZResult<Manifest> {
             persisted_blocks: Vec::new(),
             writing_forward_block: None,
             indexed_vector_fields: seg.indexed_vector_fields.clone(),
+            vector_index_generations: seg.vector_index_generations.clone(),
             min_doc_id: seg.min_doc_id,
             max_doc_id: seg.max_doc_id,
             doc_count: seg.doc_count,
@@ -164,8 +176,7 @@ fn encode_manifest(v: &Version) -> ZResult<Manifest> {
         .collect();
 
     Ok(Manifest {
-        // This field is not set explicitly when persisting manifests.
-        version: 0,
+        version: v.format_version,
         schema: Some(schema),
         enable_mmap: v.enable_mmap,
         persisted_segment_metas: persisted,
@@ -194,6 +205,7 @@ fn decode_manifest(m: Manifest) -> ZResult<Version> {
             max_doc_id: sm.max_doc_id,
             doc_count: sm.doc_count,
             indexed_vector_fields: sm.indexed_vector_fields,
+            vector_index_generations: sm.vector_index_generations,
         })
         .collect();
 
@@ -207,6 +219,7 @@ fn decode_manifest(m: Manifest) -> ZResult<Version> {
         delete_suffix: m.delete_snapshot_path_suffix,
         next_segment_id: m.next_segment_id,
         enable_mmap: m.enable_mmap,
+        format_version: m.version,
     })
 }
 
@@ -231,9 +244,7 @@ fn load_latest_valid_version(path: &Path) -> ZResult<(Version, u64)> {
         }
     }
 
-    if !ids.is_empty() {
-        ids.sort_unstable();
-        let max_id = *ids.last().unwrap();
+    if let Some(&max_id) = ids.iter().max() {
         let next_id = max_id + 1;
 
         // load only the latest (max-id) manifest.
@@ -244,24 +255,6 @@ fn load_latest_valid_version(path: &Path) -> ZResult<(Version, u64)> {
             .map_err(|e| Status::io_error(format!("manifest decode error: {}", e)))?;
         let version = decode_manifest(manifest)?;
         return Ok((version, next_id));
-    }
-
-    // Backward compatibility with legacy finch manifest names.
-    let legacy_upper = path.join(LEGACY_MANIFEST_FILE);
-    if legacy_upper.exists() {
-        let data = fs::read(&legacy_upper).map_err(|e| Status::io_error(e.to_string()))?;
-        let manifest = Manifest::decode(&data)
-            .map_err(|e| Status::io_error(format!("manifest decode error: {}", e)))?;
-        let version = decode_manifest(manifest)?;
-        return Ok((version, 0));
-    }
-    let legacy_lower = path.join(MANIFEST_PREFIX);
-    if legacy_lower.exists() {
-        let data = fs::read(&legacy_lower).map_err(|e| Status::io_error(e.to_string()))?;
-        let manifest = Manifest::decode(&data)
-            .map_err(|e| Status::io_error(format!("manifest decode error: {}", e)))?;
-        let version = decode_manifest(manifest)?;
-        return Ok((version, 0));
     }
 
     Err(Status::not_found("no manifest file found"))
@@ -358,23 +351,36 @@ mod tests {
     }
 
     #[test]
-    fn load_legacy_manifest_name_and_migrates_to_rolling_file() {
-        let dir = test_dir("legacy");
+    fn load_survives_crash_between_rename_and_cleanup() {
+        let dir = test_dir("crash_before_cleanup");
 
-        let initial = Version::new(test_schema(), true);
-        let manifest = encode_manifest(&initial).expect("manifest encode struct should work");
-        let data = manifest
+        let manager =
+            VersionManager::create(&dir, test_schema(), false).expect("create should work");
+        let v0 = (*manager.current()).clone();
+        let mut v1 = v0.clone();
+        v1.next_segment_id += 1;
+        manager.update(v1.clone()).expect("update should work");
+        drop(manager);
+
+        // The crash left the previous manifest and a half-written temp file behind.
+        let buf0 = encode_manifest(&v0)
+            .expect("encode v0")
             .encode()
-            .expect("manifest binary encode should work");
-        fs::write(dir.join(LEGACY_MANIFEST_FILE), data).expect("legacy manifest should be written");
+            .expect("encode bytes");
+        fs::write(dir.join("manifest.0"), buf0).expect("write manifest.0");
+        fs::write(dir.join(MANIFEST_TMP), b"\x01").expect("write manifest.tmp");
 
-        let loaded = VersionManager::load(&dir).expect("load should support legacy MANIFEST");
-        let mut next = (*loaded.current()).clone();
-        next.next_segment_id += 1;
-        loaded.update(next).expect("update should work");
+        let loaded = VersionManager::load(&dir).expect("load should pick the renamed manifest");
+        assert_eq!(loaded.current().next_segment_id, v1.next_segment_id);
 
-        assert!(dir.join("manifest.0").exists());
-        assert!(!dir.join(LEGACY_MANIFEST_FILE).exists());
+        let mut v2 = v1;
+        v2.next_segment_id += 1;
+        loaded
+            .update(v2)
+            .expect("update after recovery should work");
+        assert!(dir.join("manifest.2").exists());
+        assert!(!dir.join("manifest.1").exists());
+        assert!(!dir.join(MANIFEST_TMP).exists());
 
         drop(loaded);
         fs::remove_dir_all(&dir).expect("test temp dir should be removed");

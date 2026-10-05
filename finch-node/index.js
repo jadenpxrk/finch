@@ -66,7 +66,7 @@ class RawMemoryApi {
   }
 
   async call(operation, payload = {}) {
-    const result = this.store[operation](...(payload.args || []));
+    const result = await this.store[operation](...(payload.args || []));
     return typeof result === 'string' ? parse(result) : result;
   }
 }
@@ -94,11 +94,11 @@ class FinchMemory {
   }
 
   static async create({ path, embeddingDim, options }) {
-    return new FinchMemory(native.MemoryStore.create(path, embeddingDim, options));
+    return new FinchMemory(await native.MemoryStore.create(path, embeddingDim, options));
   }
 
   static async open({ path, options }) {
-    return new FinchMemory(native.MemoryStore.open(path, options));
+    return new FinchMemory(await native.MemoryStore.open(path, options));
   }
 
   ingestEpisode(input) {
@@ -120,7 +120,7 @@ class FinchMemory {
       causal_parent_ids: input.causalParentIds ?? [],
       metadata_json: JSON.stringify(input.metadata ?? {}),
     };
-    return Promise.resolve(parse(this.store.ingestEpisodeJson(JSON.stringify(payload), at)));
+    return this.store.ingestEpisodeJson(JSON.stringify(payload), at).then(parse);
   }
 
   ingestArtifact(input) {
@@ -148,7 +148,7 @@ class FinchMemory {
       extracted_text_ref: input.extractedTextRef ?? null,
       metadata_json: JSON.stringify(input.metadata ?? {}),
     };
-    return Promise.resolve(parse(this.store.ingestArtifactTextJson(JSON.stringify(payload), text)));
+    return this.store.ingestArtifactTextJson(JSON.stringify(payload), text).then(parse);
   }
 
   addClaim(input) {
@@ -172,7 +172,7 @@ class FinchMemory {
       valid_from_ms: toMs(input.validFrom),
       valid_to_ms: toMs(input.validTo),
     };
-    return Promise.resolve(parse(this.store.addManualClaimJson(JSON.stringify(payload), input.embedding)));
+    return this.store.addManualClaimJson(JSON.stringify(payload), input.embedding).then(parse);
   }
 
   async listClaims(input) {
@@ -209,7 +209,7 @@ class FinchMemory {
       cascade_policy: input.cascadePolicy ?? null,
       metadata_json: JSON.stringify(input.metadata ?? {}),
     };
-    return Promise.resolve(parse(this.store.addCorrectionJson(JSON.stringify(payload), nowMs())));
+    return this.store.addCorrectionJson(JSON.stringify(payload), nowMs()).then(parse);
   }
 
   tombstone(input) {
@@ -234,7 +234,7 @@ class FinchMemory {
       valid_from_ms: toMs(input.validFrom),
       valid_to_ms: toMs(input.validTo),
     };
-    return Promise.resolve(parse(this.store.addSlotAliasJson(JSON.stringify(payload), nowMs())));
+    return this.store.addSlotAliasJson(JSON.stringify(payload), nowMs()).then(parse);
   }
 
   search(input) {
@@ -258,7 +258,6 @@ class FinchMemory {
   }
 
   async packContext(input) {
-    const scopeJson = JSON.stringify(scope(input.scope));
     const result = await this.search({
       scope: input.scope,
       query: input.query,
@@ -268,40 +267,25 @@ class FinchMemory {
       queryEmbedding: input.queryEmbedding ?? [],
       includeNeighbors: input.completeEvidence ?? true,
     });
-    const args = [
-      scopeJson,
-      input.query,
-      JSON.stringify(result.hits),
-    ];
-    const limits = [
-      input.profileLimit ?? 10,
-      input.claimLimit ?? 20,
-      input.artifactLimit ?? 10,
-      toMs(input.at),
-      input.maxTokens,
-      input.includeProvenance ?? true,
-    ];
-    const selections = normalizeStateSelections(input.stateSelections);
+    let selections = normalizeStateSelections(input.stateSelections);
     if (selections.length && input.preferredSlotIds?.length) {
       throw new TypeError('stateSelections and preferredSlotIds are mutually exclusive');
     }
-    let packed;
-    if (selections.length) {
-      packed = this.store.buildAnswerReadyContextForSelectionsJson(
-        ...args,
-        JSON.stringify(selections),
-        ...limits,
-      );
-    } else if (input.preferredSlotIds?.length) {
-      packed = this.store.buildAnswerReadyContextForSlotsJson(
-        ...args,
-        JSON.stringify(input.preferredSlotIds),
-        ...limits,
-      );
-    } else {
-      packed = this.store.buildAnswerReadyContextJson(...args, ...limits);
+    if (input.preferredSlotIds?.length) {
+      selections = input.preferredSlotIds.map((slotId) => ({ slot_id: String(slotId) }));
     }
-    return parse(packed);
+    return parse(this.store.buildAnswerReadyContextJson(JSON.stringify({
+      scope: scope(input.scope),
+      query_text: input.query,
+      hits: result.hits,
+      selections,
+      profile_limit: input.profileLimit ?? 10,
+      claim_limit: input.claimLimit ?? 20,
+      artifact_limit: input.artifactLimit ?? 10,
+      at_ms: toMs(input.at),
+      token_budget: input.maxTokens,
+      include_provenance: input.includeProvenance ?? true,
+    })));
   }
 
   async projectAnswerReadyState(input) {
@@ -310,16 +294,16 @@ class FinchMemory {
       valid_at_ms: toMs(input.validAt),
       transaction_at_ms: toMs(input.transactionAt),
     };
-    return parse(this.store.projectAnswerReadyStateBitemporalForSelectionsJson(
-      input.projectionSeed,
-      JSON.stringify(scope(input.scope)),
-      input.query,
-      JSON.stringify(input.evidenceHits ?? []),
-      JSON.stringify(selections),
-      input.claimLimit ?? 256,
-      input.entityLimit ?? 256,
-      JSON.stringify(temporal),
-    ));
+    return parse(this.store.projectAnswerReadyStateJson(JSON.stringify({
+      projection_seed: input.projectionSeed,
+      scope: scope(input.scope),
+      query_text: input.query,
+      evidence_hits: input.evidenceHits ?? [],
+      selections,
+      claim_limit: input.claimLimit ?? 256,
+      entity_limit: input.entityLimit ?? 256,
+      temporal,
+    })));
   }
 
   async validateAnswer(input) {
@@ -354,15 +338,15 @@ class FinchMemory {
     const vector = this.store.querySpansJson(scopeJson, embedding, k, at);
     const keyword = this.store.keywordSearchSpansJson(scopeJson, input.query, k, 1000, at);
     const hybrid = this.store.hybridSearchSpansJson(scopeJson, embedding, input.query, k, 1000, at);
-    return Promise.resolve(parse(this.store.evaluateRetrievalBaselineJson(
-      vector,
-      keyword,
-      hybrid,
-      JSON.stringify(input.relevantSpanIds ?? []),
-      JSON.stringify(input.requiredExactTokens ?? []),
-      JSON.stringify(input.staleOrInadmissibleSpanIds ?? []),
+    return Promise.resolve(parse(this.store.evaluateRetrievalBaselineJson(JSON.stringify({
+      vector_hits: parse(vector),
+      keyword_hits: parse(keyword),
+      hybrid_hits: parse(hybrid),
+      relevant_span_ids: input.relevantSpanIds ?? [],
+      required_exact_tokens: input.requiredExactTokens ?? [],
+      stale_or_inadmissible_span_ids: input.staleOrInadmissibleSpanIds ?? [],
       k,
-    )));
+    }))));
   }
 }
 

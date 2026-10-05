@@ -141,7 +141,7 @@ _install_enum_surface(
 
 
 def _install_status_surface() -> None:
-    # Add compatibility methods without changing the underlying type.
+    # Adds Python-side accessors and constructors to the native Status class.
     if not hasattr(Status, "ok"):
         Status.ok = Status.is_ok  # type: ignore[attr-defined]
 

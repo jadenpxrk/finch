@@ -3,6 +3,7 @@ use crate::state::{
     AnswerClaimRejectionReason, AnswerDisposition, AnswerEmission, AnswerEvidence,
     AnswerRefusalReason, BiTemporalQuery, GroundedAnswerClaim, StateMutationBatch,
 };
+use crate::store::state_records::state_record_from_claim;
 use crate::{CompiledMemoryContext, ContextItem};
 
 #[test]
@@ -41,8 +42,7 @@ fn state_mutation_evidence_must_resolve_in_scope() {
         "responsable",
         Some("Lucía"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     claim.source_span_ids = vec![ingested.spans[0].id.clone()];
     claim.source_episode_ids = vec![ingested.episode.id.clone()];
@@ -66,7 +66,7 @@ fn state_mutation_evidence_must_resolve_in_scope() {
 fn evidence_backed_slot_aliases_unify_multilingual_lifecycle_state() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("slot_alias_lifecycle");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let original = make_claim(
         &scope,
@@ -75,8 +75,7 @@ fn evidence_backed_slot_aliases_unify_multilingual_lifecycle_state() {
         "contact de facturation",
         Some("Alice"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let evidence = make_claim(
         &scope,
@@ -85,8 +84,7 @@ fn evidence_backed_slot_aliases_unify_multilingual_lifecycle_state() {
         "équivalence",
         Some("contact facturation = contact de facturation"),
         11,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     store.append_claim(&original, None).unwrap();
     store.append_claim(&evidence, None).unwrap();
@@ -121,8 +119,7 @@ fn evidence_backed_slot_aliases_unify_multilingual_lifecycle_state() {
         "contact facturation",
         Some("Béatrice"),
         20,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     store.append_claim(&replacement, None).unwrap();
 
@@ -156,7 +153,7 @@ fn evidence_backed_slot_aliases_unify_multilingual_lifecycle_state() {
 fn conflicting_slot_aliases_fail_closed() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("slot_alias_ambiguity");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let first = make_claim(
         &scope,
@@ -165,8 +162,7 @@ fn conflicting_slot_aliases_fail_closed() {
         "responsable principal",
         Some("Lina"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let second = make_claim(
         &scope,
@@ -175,8 +171,7 @@ fn conflicting_slot_aliases_fail_closed() {
         "responsable suplente",
         Some("Noé"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let evidence_a = make_claim(
         &scope,
@@ -185,8 +180,7 @@ fn conflicting_slot_aliases_fail_closed() {
         "equivalencia a",
         Some("encargado"),
         11,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let evidence_b = make_claim(
         &scope,
@@ -195,8 +189,7 @@ fn conflicting_slot_aliases_fail_closed() {
         "equivalencia b",
         Some("encargado"),
         12,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     for claim in [&first, &second, &evidence_a, &evidence_b] {
         store.append_claim(claim, None).unwrap();
@@ -239,8 +232,7 @@ fn conflicting_slot_aliases_fail_closed() {
         "encargado",
         Some("Iris"),
         20,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     store.append_claim(&ambiguous, None).unwrap();
     let ambiguous_slot = store.claims_by_ids(&scope, &[ambiguous.id]).unwrap()[0]
@@ -265,7 +257,7 @@ fn conflicting_slot_aliases_fail_closed() {
 fn slot_alias_validity_does_not_rewrite_earlier_claims() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("slot_alias_validity");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let target = make_claim(
         &scope,
@@ -274,8 +266,7 @@ fn slot_alias_validity_does_not_rewrite_earlier_claims() {
         "propietario",
         Some("Ada"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let evidence = make_claim(
         &scope,
@@ -284,8 +275,7 @@ fn slot_alias_validity_does_not_rewrite_earlier_claims() {
         "equivalencia",
         Some("encargado = propietario"),
         40,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     store.append_claim(&target, None).unwrap();
     store.append_claim(&evidence, None).unwrap();
@@ -318,8 +308,7 @@ fn slot_alias_validity_does_not_rewrite_earlier_claims() {
         "encargado",
         Some("Bela"),
         45,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let after = make_claim(
         &scope,
@@ -328,8 +317,7 @@ fn slot_alias_validity_does_not_rewrite_earlier_claims() {
         "encargado",
         Some("Cora"),
         60,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     store.append_claim(&before, None).unwrap();
     store.append_claim(&after, None).unwrap();
@@ -359,8 +347,7 @@ fn invalid_same_batch_slot_alias_rolls_back_claims() {
         "campo",
         Some("valor"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let mut batch = mutation(
         &scope,
@@ -670,7 +657,7 @@ fn answer_finalization_strips_unsupported_claims_and_refuses_when_none_remain() 
 fn answer_projection_builds_support_per_canonical_slot() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("answer_projection_slot_support");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let owner = make_claim(
         &scope,
@@ -679,8 +666,7 @@ fn answer_projection_builds_support_per_canonical_slot() {
         "responsable",
         Some("Lucía"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let vendor = make_claim(
         &scope,
@@ -689,8 +675,7 @@ fn answer_projection_builds_support_per_canonical_slot() {
         "proveedor",
         Some("Norte"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     store
         .apply_state_mutation_batch(mutation(
@@ -740,13 +725,15 @@ fn answer_projection_builds_support_per_canonical_slot() {
 
     let projection = store
         .project_answer_ready_state(
-            "slot_support",
             &scope,
-            "proyecto responsable proveedor",
-            &[],
-            10,
-            0,
-            Some(25),
+            &answer_request(
+                "slot_support",
+                "proyecto responsable proveedor",
+                &[],
+                10,
+                0,
+                Some(25),
+            ),
         )
         .unwrap();
     let owner_support = projection
@@ -772,7 +759,7 @@ fn answer_projection_builds_support_per_canonical_slot() {
 fn packed_context_support_requires_admitted_raw_proof() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("packed_context_support_boundary");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let claim = make_claim(
         &scope,
@@ -781,11 +768,11 @@ fn packed_context_support_requires_admitted_raw_proof() {
         "責任者",
         Some("愛子"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let mut span = span_record(&claim.source_span_ids[0], MemoryStatus::Active, Some(10));
     span.scope = scope.clone();
+    span.source_id = claim.source_episode_ids[0].clone();
     span.text = "プロジェクトの責任者は愛子です。".to_string();
     span.lexical_text = span.text.clone();
     store.append_span(&span, None).unwrap();
@@ -801,13 +788,15 @@ fn packed_context_support_requires_admitted_raw_proof() {
         .unwrap();
     let projection = store
         .project_answer_ready_state(
-            "packed_support",
             &scope,
-            "プロジェクトの責任者",
-            &[],
-            10,
-            0,
-            Some(20),
+            &answer_request(
+                "packed_support",
+                "プロジェクトの責任者",
+                &[],
+                10,
+                0,
+                Some(20),
+            ),
         )
         .unwrap();
 
@@ -1041,8 +1030,7 @@ fn rejected_mutation_batch_does_not_leave_partial_claims() {
         "responsable",
         Some("Ana"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let mut invalid_rule = exact_rule(
         &scope,
@@ -1074,7 +1062,7 @@ fn pending_mutation_journal_is_recovered_on_reopen() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_journal_recovery");
     let scope = scope();
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     store
         .append_claim(
             &make_claim(
@@ -1084,8 +1072,7 @@ fn pending_mutation_journal_is_recovered_on_reopen() {
                 "zona",
                 Some("este"),
                 9,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             ),
             None,
         )
@@ -1101,36 +1088,22 @@ fn pending_mutation_journal_is_recovered_on_reopen() {
     let journal = std::fs::read_to_string(dir.join(".state-mutation-journal.json")).unwrap();
     assert!(journal.contains("claim_interrupted"));
     assert!(!journal.contains("claim_preexisting_unrelated"));
-    store
-        .append_claim(
-            &make_claim(
-                &scope,
-                "claim_interrupted",
-                "proyecto",
-                "responsable",
-                Some("Ana"),
-                10,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
-            ),
-            None,
-        )
-        .unwrap();
-    store
-        .append_claim(
-            &make_claim(
-                &scope,
-                "claim_concurrent_unrelated",
-                "otro",
-                "estado",
-                Some("activo"),
-                11,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
-            ),
-            None,
-        )
-        .unwrap();
+    // A pending journal refuses journaled writes, so the rows land directly, as a crash leaves them.
+    for (id, subject, predicate, value, at) in [
+        ("claim_interrupted", "proyecto", "responsable", "Ana", 10),
+        ("claim_concurrent_unrelated", "otro", "estado", "activo", 11),
+    ] {
+        let claim = make_claim(
+            &scope,
+            id,
+            subject,
+            predicate,
+            Some(value),
+            at,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        );
+        insert_one(&store.claims, claim_doc(&claim, None).unwrap()).unwrap();
+    }
     drop(store);
 
     let store = MemoryStore::open(&dir, CollectionOptions::default()).unwrap();
@@ -1160,8 +1133,7 @@ fn failed_mutation_rolls_back_writes_completed_before_storage_error() {
         "responsable",
         Some("Ana"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
 
     assert!(store
@@ -1181,11 +1153,97 @@ fn failed_mutation_rolls_back_writes_completed_before_storage_error() {
 }
 
 #[test]
+fn failed_mutation_restores_existing_rules_rebound_by_the_batch() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("state_protocol_rebind_rollback");
+    let scope = scope();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    store
+        .apply_state_mutation_batch(mutation(
+            &scope,
+            100,
+            Vec::new(),
+            Vec::new(),
+            vec![exact_rule(
+                &scope,
+                "rule_rebound_then_rolled_back",
+                "proyecto",
+                "responsable",
+                "revisor",
+                RuleAction::DeriveValue,
+            )],
+            Vec::new(),
+        ))
+        .unwrap();
+    let rules_before = store.scan_rules(&scope, 10, None).unwrap();
+
+    let mut correction = crate::ingest::add_correction(
+        CorrectionInput {
+            id: Some("correction_duplicate".to_string()),
+            scope: scope.clone(),
+            visibility: Visibility::Private,
+            policy_tags: Vec::new(),
+            operation: CorrectionOperation::Tombstone,
+            target_type: "claim".to_string(),
+            target_ids: vec!["claim_owner_rolled_back".to_string()],
+            target_selector: None,
+            new_value: None,
+            reason: None,
+            actor: ActorKind::User,
+            authority: CorrectionAuthority::User,
+            effective_at_ms: Some(30),
+            applies_valid_from_ms: None,
+            applies_valid_to_ms: None,
+            cascade_policy: None,
+            metadata_json: None,
+        },
+        200,
+    );
+    correction.source_span_ids = vec!["span_correction".to_string()];
+    correction.source_episode_ids = vec!["episode_correction".to_string()];
+    assert!(store
+        .apply_state_mutation_batch(mutation(
+            &scope,
+            200,
+            vec![make_claim(
+                &scope,
+                "claim_owner_rolled_back",
+                "proyecto",
+                "responsable",
+                Some("Ana"),
+                20,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
+            )],
+            vec![EntityInput {
+                id: None,
+                scope: scope.clone(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                entity_type: "project".to_string(),
+                canonical_name: "proyecto".to_string(),
+                aliases: Vec::new(),
+                source_claim_ids: vec!["claim_owner_rolled_back".to_string()],
+                merge_parent_ids: Vec::new(),
+                split_from_id: None,
+                confidence: None,
+            }],
+            Vec::new(),
+            vec![correction.clone(), correction],
+        ))
+        .is_err());
+
+    assert!(store.scan_claims(&scope, 10, None).unwrap().is_empty());
+    assert_eq!(store.scan_rules(&scope, 10, None).unwrap(), rules_before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn multilingual_multi_hop_state_survives_reopen_and_bitemporal_queries() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_multilingual_cascade");
     let scope = scope();
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let rules = vec![
         exact_rule(
             &scope,
@@ -1215,8 +1273,7 @@ fn multilingual_multi_hop_state_survives_reopen_and_bitemporal_queries() {
                 "責任者",
                 Some("Ana"),
                 10,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             )],
             Vec::new(),
             rules,
@@ -1240,8 +1297,7 @@ fn multilingual_multi_hop_state_survives_reopen_and_bitemporal_queries() {
                 "責任者",
                 Some("Béatrice"),
                 20,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             )],
             Vec::new(),
             Vec::new(),
@@ -1252,25 +1308,21 @@ fn multilingual_multi_hop_state_survives_reopen_and_bitemporal_queries() {
 
     let store = MemoryStore::open(&dir, CollectionOptions::default()).unwrap();
     let historical = store
-        .project_answer_ready_state_bitemporal(
-            "historical",
+        .project_answer_ready_state(
             &scope,
-            "プロジェクト 承認者",
-            &[],
-            20,
-            0,
-            BiTemporalQuery::as_of(15, 150),
+            &AnswerReadyStateRequest {
+                temporal: BiTemporalQuery::as_of(15, 150),
+                ..answer_request("historical", "プロジェクト 承認者", &[], 20, 0, None)
+            },
         )
         .unwrap();
     let current = store
-        .project_answer_ready_state_bitemporal(
-            "current",
+        .project_answer_ready_state(
             &scope,
-            "プロジェクト 承認者",
-            &[],
-            20,
-            0,
-            BiTemporalQuery::as_of(25, 250),
+            &AnswerReadyStateRequest {
+                temporal: BiTemporalQuery::as_of(25, 250),
+                ..answer_request("current", "プロジェクト 承認者", &[], 20, 0, None)
+            },
         )
         .unwrap();
     assert_eq!(projected_value(&historical, "承認者"), Some("Ana"));
@@ -1334,7 +1386,7 @@ fn multilingual_multi_hop_state_survives_reopen_and_bitemporal_queries() {
 fn late_arriving_history_does_not_replace_newer_current_state() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_late_history");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     store
         .apply_state_mutation_batch(mutation(
@@ -1347,8 +1399,7 @@ fn late_arriving_history_does_not_replace_newer_current_state() {
                 "responsable",
                 Some("Ana"),
                 20,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             )],
             Vec::new(),
             Vec::new(),
@@ -1366,8 +1417,7 @@ fn late_arriving_history_does_not_replace_newer_current_state() {
                 "responsable",
                 Some("Bea"),
                 10,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             )],
             Vec::new(),
             Vec::new(),
@@ -1376,36 +1426,44 @@ fn late_arriving_history_does_not_replace_newer_current_state() {
         .unwrap();
 
     let before_history_was_known = store
-        .project_answer_ready_state_bitemporal(
-            "before_history_known",
+        .project_answer_ready_state(
             &scope,
-            "proyecto responsable",
-            &[],
-            10,
-            0,
-            BiTemporalQuery::as_of(15, 250),
+            &AnswerReadyStateRequest {
+                temporal: BiTemporalQuery::as_of(15, 250),
+                ..answer_request(
+                    "before_history_known",
+                    "proyecto responsable",
+                    &[],
+                    10,
+                    0,
+                    None,
+                )
+            },
         )
         .unwrap();
     let historical = store
-        .project_answer_ready_state_bitemporal(
-            "history_known",
+        .project_answer_ready_state(
             &scope,
-            "proyecto responsable",
-            &[],
-            10,
-            0,
-            BiTemporalQuery::as_of(15, 350),
+            &AnswerReadyStateRequest {
+                temporal: BiTemporalQuery::as_of(15, 350),
+                ..answer_request("history_known", "proyecto responsable", &[], 10, 0, None)
+            },
         )
         .unwrap();
     let current = store
-        .project_answer_ready_state_bitemporal(
-            "current_after_history",
+        .project_answer_ready_state(
             &scope,
-            "proyecto responsable",
-            &[],
-            10,
-            0,
-            BiTemporalQuery::as_of(25, 350),
+            &AnswerReadyStateRequest {
+                temporal: BiTemporalQuery::as_of(25, 350),
+                ..answer_request(
+                    "current_after_history",
+                    "proyecto responsable",
+                    &[],
+                    10,
+                    0,
+                    None,
+                )
+            },
         )
         .unwrap();
 
@@ -1427,8 +1485,7 @@ fn late_arriving_history_does_not_replace_newer_current_state() {
                 "responsable",
                 Some("Cora"),
                 15,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             )],
             Vec::new(),
             Vec::new(),
@@ -1437,14 +1494,19 @@ fn late_arriving_history_does_not_replace_newer_current_state() {
         .unwrap();
     for (valid_at, expected) in [(12, "Bea"), (17, "Cora"), (25, "Ana")] {
         let projection = store
-            .project_answer_ready_state_bitemporal(
-                "second_late_history",
+            .project_answer_ready_state(
                 &scope,
-                "proyecto responsable",
-                &[],
-                10,
-                0,
-                BiTemporalQuery::as_of(valid_at, 450),
+                &AnswerReadyStateRequest {
+                    temporal: BiTemporalQuery::as_of(valid_at, 450),
+                    ..answer_request(
+                        "second_late_history",
+                        "proyecto responsable",
+                        &[],
+                        10,
+                        0,
+                        None,
+                    )
+                },
             )
             .unwrap();
         assert_eq!(projected_value(&projection, "responsable"), Some(expected));
@@ -1457,7 +1519,7 @@ fn late_arriving_history_does_not_replace_newer_current_state() {
 fn one_batch_materializes_every_valid_time_boundary() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_batch_boundaries");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
 
     store
@@ -1472,8 +1534,7 @@ fn one_batch_materializes_every_valid_time_boundary() {
                     "responsable",
                     Some("Ana"),
                     10,
-                    ClaimKind::Fact,
-                    ClaimPolarity::Affirmative,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
                 ),
                 make_claim(
                     &scope,
@@ -1482,8 +1543,7 @@ fn one_batch_materializes_every_valid_time_boundary() {
                     "responsable",
                     Some("Bea"),
                     20,
-                    ClaimKind::Fact,
-                    ClaimPolarity::Affirmative,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
                 ),
             ],
             Vec::new(),
@@ -1494,14 +1554,12 @@ fn one_batch_materializes_every_valid_time_boundary() {
 
     for (valid_at, expected) in [(15, "Ana"), (25, "Bea")] {
         let projection = store
-            .project_answer_ready_state_bitemporal(
-                "batch_boundaries",
+            .project_answer_ready_state(
                 &scope,
-                "proyecto responsable",
-                &[],
-                10,
-                0,
-                BiTemporalQuery::as_of(valid_at, 150),
+                &AnswerReadyStateRequest {
+                    temporal: BiTemporalQuery::as_of(valid_at, 150),
+                    ..answer_request("batch_boundaries", "proyecto responsable", &[], 10, 0, None)
+                },
             )
             .unwrap();
         assert_eq!(projected_value(&projection, "responsable"), Some(expected));
@@ -1531,7 +1589,10 @@ fn dependency_trace_reconciliation_preserves_other_active_member_lineage() {
         &mut incoming,
         vec![first],
         &active_claim_ids,
-        200,
+        ProjectionWrite {
+            time_ms: 200,
+            key: "write_200",
+        },
         Some(20),
     );
     assert!(historical.is_empty());
@@ -1542,7 +1603,7 @@ fn dependency_trace_reconciliation_preserves_other_active_member_lineage() {
 fn persisted_rule_binds_when_named_endpoint_appears_later() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_pending_rule_binding");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let mut rule = exact_rule(
         &scope,
@@ -1575,8 +1636,7 @@ fn persisted_rule_binds_when_named_endpoint_appears_later() {
                 "responsable",
                 Some("Ana"),
                 20,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             )],
             Vec::new(),
             Vec::new(),
@@ -1595,7 +1655,7 @@ fn persisted_rule_binds_when_named_endpoint_appears_later() {
 fn persisted_rule_rebinds_through_a_later_evidence_backed_alias() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_pending_rule_alias_binding");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let rule = exact_rule(
         &scope,
@@ -1623,8 +1683,7 @@ fn persisted_rule_rebinds_through_a_later_evidence_backed_alias() {
         "responsable",
         Some("Ana"),
         20,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let result = store
         .apply_state_mutation_batch(mutation(
@@ -1677,7 +1736,7 @@ fn persisted_rule_rebinds_through_a_later_evidence_backed_alias() {
 fn derived_state_uses_the_trigger_rule_interval_intersection() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_rule_interval");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let mut trigger = make_claim(
         &scope,
@@ -1686,8 +1745,7 @@ fn derived_state_uses_the_trigger_rule_interval_intersection() {
         "responsable",
         Some("Ana"),
         16,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     trigger.valid_to_ms = Some(30);
     let mut rule = exact_rule(
@@ -1719,25 +1777,21 @@ fn derived_state_uses_the_trigger_rule_interval_intersection() {
     assert_eq!(derived.valid_to_ms, Some(20));
 
     let during = store
-        .project_answer_ready_state_bitemporal(
-            "rule_interval_during",
+        .project_answer_ready_state(
             &scope,
-            "proyecto revisor",
-            &[],
-            10,
-            0,
-            BiTemporalQuery::as_of(17, 150),
+            &AnswerReadyStateRequest {
+                temporal: BiTemporalQuery::as_of(17, 150),
+                ..answer_request("rule_interval_during", "proyecto revisor", &[], 10, 0, None)
+            },
         )
         .unwrap();
     let after = store
-        .project_answer_ready_state_bitemporal(
-            "rule_interval_after",
+        .project_answer_ready_state(
             &scope,
-            "proyecto revisor",
-            &[],
-            10,
-            0,
-            BiTemporalQuery::as_of(25, 150),
+            &AnswerReadyStateRequest {
+                temporal: BiTemporalQuery::as_of(25, 150),
+                ..answer_request("rule_interval_after", "proyecto revisor", &[], 10, 0, None)
+            },
         )
         .unwrap();
     assert_eq!(projected_value(&during, "revisor"), Some("Ana"));
@@ -1752,7 +1806,7 @@ fn derived_state_uses_the_trigger_rule_interval_intersection() {
 fn repairable_trigger_slots_track_every_transition_of_directly_asserted_state() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_repairable_triggers");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let claim = |id: &str, subject: &str, predicate: &str, value: &str, at_ms: i64| {
         make_claim(
@@ -1762,8 +1816,7 @@ fn repairable_trigger_slots_track_every_transition_of_directly_asserted_state() 
             predicate,
             Some(value),
             at_ms,
-            ClaimKind::Fact,
-            ClaimPolarity::Affirmative,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
         )
     };
     store
@@ -1783,8 +1836,7 @@ fn repairable_trigger_slots_track_every_transition_of_directly_asserted_state() 
                     "disponibilidad",
                     None,
                     10,
-                    ClaimKind::Fact,
-                    ClaimPolarity::Uncertain,
+                    (ClaimKind::Fact, ClaimPolarity::Uncertain),
                 ),
                 claim("claim_agenda", "perfil", "agenda", "pendiente", 5),
             ],
@@ -1854,7 +1906,7 @@ fn repairable_trigger_slots_track_every_transition_of_directly_asserted_state() 
     assert!(store
         .scan_current_claims_for_slot_ids(
             &scope,
-            &HashSet::from([derived_trigger.slot_key.clone()]),
+            &BTreeSet::from([derived_trigger.slot_key.clone()]),
             usize::MAX,
             Some(50),
         )
@@ -1903,7 +1955,7 @@ fn repairable_trigger_slots_track_every_transition_of_directly_asserted_state() 
 fn derive_dependency_becomes_unsupported_when_its_trigger_is_deleted() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_derive_trigger_deleted");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let trigger = make_claim(
         &scope,
@@ -1912,8 +1964,7 @@ fn derive_dependency_becomes_unsupported_when_its_trigger_is_deleted() {
         "responsable",
         Some("Ana"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     store
         .apply_state_mutation_batch(mutation(
@@ -1928,8 +1979,7 @@ fn derive_dependency_becomes_unsupported_when_its_trigger_is_deleted() {
                     "revisor",
                     Some("Morgan"),
                     5,
-                    ClaimKind::Fact,
-                    ClaimPolarity::Affirmative,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
                 ),
             ],
             Vec::new(),
@@ -1981,13 +2031,15 @@ fn derive_dependency_becomes_unsupported_when_its_trigger_is_deleted() {
 
     let projection = store
         .project_answer_ready_state(
-            "derive_trigger_deleted",
             &scope,
-            "proyecto revisor",
-            &[],
-            10,
-            0,
-            Some(25),
+            &answer_request(
+                "derive_trigger_deleted",
+                "proyecto revisor",
+                &[],
+                10,
+                0,
+                Some(25),
+            ),
         )
         .unwrap();
     assert!(projection.claims.iter().any(|claim| {
@@ -2004,7 +2056,7 @@ fn derive_dependency_becomes_unsupported_when_its_trigger_is_deleted() {
 fn expiring_derive_rule_does_not_resurrect_stale_direct_state() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_derive_rule_expiry");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let mut rule = exact_rule(
         &scope,
@@ -2027,8 +2079,7 @@ fn expiring_derive_rule_does_not_resurrect_stale_direct_state() {
                     "revisor",
                     Some("Morgan"),
                     5,
-                    ClaimKind::Fact,
-                    ClaimPolarity::Affirmative,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
                 ),
                 make_claim(
                     &scope,
@@ -2037,8 +2088,7 @@ fn expiring_derive_rule_does_not_resurrect_stale_direct_state() {
                     "responsable",
                     Some("Ana"),
                     10,
-                    ClaimKind::Fact,
-                    ClaimPolarity::Affirmative,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
                 ),
             ],
             Vec::new(),
@@ -2049,13 +2099,15 @@ fn expiring_derive_rule_does_not_resurrect_stale_direct_state() {
 
     let projection = store
         .project_answer_ready_state(
-            "derive_rule_expired",
             &scope,
-            "proyecto revisor",
-            &[],
-            10,
-            0,
-            Some(25),
+            &answer_request(
+                "derive_rule_expired",
+                "proyecto revisor",
+                &[],
+                10,
+                0,
+                Some(25),
+            ),
         )
         .unwrap();
     assert!(projection.claims.iter().any(|claim| {
@@ -2076,7 +2128,7 @@ fn expiring_derive_rule_does_not_resurrect_stale_direct_state() {
 fn propagation_uses_each_trigger_valid_time_instead_of_batch_maximum() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_boundary_local_rules");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let mut rule = exact_rule(
         &scope,
@@ -2100,8 +2152,7 @@ fn propagation_uses_each_trigger_valid_time_instead_of_batch_maximum() {
                     "responsable",
                     Some("Ana"),
                     10,
-                    ClaimKind::Fact,
-                    ClaimPolarity::Affirmative,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
                 ),
                 make_claim(
                     &scope,
@@ -2110,8 +2161,7 @@ fn propagation_uses_each_trigger_valid_time_instead_of_batch_maximum() {
                     "responsable",
                     Some("Bea"),
                     20,
-                    ClaimKind::Fact,
-                    ClaimPolarity::Affirmative,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
                 ),
             ],
             Vec::new(),
@@ -2151,10 +2201,9 @@ fn answer_projection_scores_all_visible_state_before_applying_limit() {
             &predicate,
             Some("valor"),
             i as i64,
-            ClaimKind::Fact,
-            ClaimPolarity::Affirmative,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
         );
-        records.push(state_record_from_claim(&claim, &HashMap::new(), 100));
+        records.push(state_record_from_claim(claim, &BTreeMap::new(), 100));
     }
     upsert_many(
         &store.state_records,
@@ -2166,7 +2215,10 @@ fn answer_projection_scores_all_visible_state_before_applying_limit() {
     .unwrap();
 
     let projection = store
-        .project_answer_ready_state("complete", &scope, "proyecto objetivo", &[], 1, 0, Some(20))
+        .project_answer_ready_state(
+            &scope,
+            &answer_request("complete", "proyecto objetivo", &[], 1, 0, Some(20)),
+        )
         .unwrap();
     assert_eq!(projected_value(&projection, "objetivo"), Some("valor"));
 
@@ -2177,7 +2229,7 @@ fn answer_projection_scores_all_visible_state_before_applying_limit() {
 fn state_selection_matches_unsegmented_unicode_queries_without_translation() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_unsegmented_unicode_query");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     store
         .apply_state_mutation_batch(mutation(
@@ -2190,8 +2242,7 @@ fn state_selection_matches_unsegmented_unicode_queries_without_translation() {
                 "承認者",
                 Some("愛子"),
                 10,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             )],
             Vec::new(),
             Vec::new(),
@@ -2201,13 +2252,15 @@ fn state_selection_matches_unsegmented_unicode_queries_without_translation() {
 
     let projection = store
         .project_answer_ready_state(
-            "unicode_query",
             &scope,
-            "プロジェクトの承認者は誰ですか",
-            &[],
-            10,
-            0,
-            Some(20),
+            &answer_request(
+                "unicode_query",
+                "プロジェクトの承認者は誰ですか",
+                &[],
+                10,
+                0,
+                Some(20),
+            ),
         )
         .unwrap();
     assert_eq!(projected_value(&projection, "承認者"), Some("愛子"));
@@ -2219,7 +2272,7 @@ fn state_selection_matches_unsegmented_unicode_queries_without_translation() {
 fn historical_correction_projects_target_that_expired_before_batch_latest_boundary() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_historical_correction_target");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let mut historical = make_claim(
         &scope,
@@ -2228,8 +2281,7 @@ fn historical_correction_projects_target_that_expired_before_batch_latest_bounda
         "responsable",
         Some("Ana"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     historical.valid_to_ms = Some(15);
     store
@@ -2278,8 +2330,7 @@ fn historical_correction_projects_target_that_expired_before_batch_latest_bounda
                 "estado",
                 Some("activo"),
                 20,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             )],
             Vec::new(),
             Vec::new(),
@@ -2288,14 +2339,19 @@ fn historical_correction_projects_target_that_expired_before_batch_latest_bounda
         .unwrap();
 
     let projection = store
-        .project_answer_ready_state_bitemporal(
-            "historical_correction",
+        .project_answer_ready_state(
             &scope,
-            "proyecto responsable",
-            &[],
-            10,
-            0,
-            BiTemporalQuery::as_of(13, 250),
+            &AnswerReadyStateRequest {
+                temporal: BiTemporalQuery::as_of(13, 250),
+                ..answer_request(
+                    "historical_correction",
+                    "proyecto responsable",
+                    &[],
+                    10,
+                    0,
+                    None,
+                )
+            },
         )
         .unwrap();
     assert!(projection
@@ -2310,7 +2366,7 @@ fn historical_correction_projects_target_that_expired_before_batch_latest_bounda
 fn alias_backed_set_state_is_projected_without_language_specific_routing() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_alias_set");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let member_a = make_claim(
         &scope,
@@ -2319,8 +2375,7 @@ fn alias_backed_set_state_is_projected_without_language_specific_routing() {
         "メンバー",
         Some("アリス"),
         10,
-        ClaimKind::Relationship,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Relationship, ClaimPolarity::Affirmative),
     );
     let member_b = make_claim(
         &scope,
@@ -2329,8 +2384,7 @@ fn alias_backed_set_state_is_projected_without_language_specific_routing() {
         "メンバー",
         Some("ボブ"),
         11,
-        ClaimKind::Relationship,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Relationship, ClaimPolarity::Affirmative),
     );
     store
         .apply_state_mutation_batch(mutation(
@@ -2356,14 +2410,12 @@ fn alias_backed_set_state_is_projected_without_language_specific_routing() {
         .unwrap();
 
     let projection = store
-        .project_answer_ready_state_bitemporal(
-            "alias_set",
+        .project_answer_ready_state(
             &scope,
-            "決済会社 メンバー",
-            &[],
-            20,
-            10,
-            BiTemporalQuery::current(),
+            &AnswerReadyStateRequest {
+                temporal: BiTemporalQuery::current(),
+                ..answer_request("alias_set", "決済会社 メンバー", &[], 20, 10, None)
+            },
         )
         .unwrap();
     assert_eq!(projection.set_states.len(), 1);
@@ -2383,7 +2435,7 @@ fn alias_backed_set_state_is_projected_without_language_specific_routing() {
 fn late_arriving_open_set_member_updates_history_and_current_aggregate() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_late_set_member");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     store
         .apply_state_mutation_batch(mutation(
@@ -2396,8 +2448,7 @@ fn late_arriving_open_set_member_updates_history_and_current_aggregate() {
                 "miembros",
                 Some("Ana"),
                 20,
-                ClaimKind::Relationship,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Relationship, ClaimPolarity::Affirmative),
             )],
             Vec::new(),
             Vec::new(),
@@ -2415,8 +2466,7 @@ fn late_arriving_open_set_member_updates_history_and_current_aggregate() {
                 "miembros",
                 Some("Bea"),
                 10,
-                ClaimKind::Relationship,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Relationship, ClaimPolarity::Affirmative),
             )],
             Vec::new(),
             Vec::new(),
@@ -2425,25 +2475,21 @@ fn late_arriving_open_set_member_updates_history_and_current_aggregate() {
         .unwrap();
 
     let historical = store
-        .project_answer_ready_state_bitemporal(
-            "late_set_history",
+        .project_answer_ready_state(
             &scope,
-            "equipo miembros",
-            &[],
-            10,
-            0,
-            BiTemporalQuery::as_of(15, 350),
+            &AnswerReadyStateRequest {
+                temporal: BiTemporalQuery::as_of(15, 350),
+                ..answer_request("late_set_history", "equipo miembros", &[], 10, 0, None)
+            },
         )
         .unwrap();
     let current = store
-        .project_answer_ready_state_bitemporal(
-            "late_set_current",
+        .project_answer_ready_state(
             &scope,
-            "equipo miembros",
-            &[],
-            10,
-            0,
-            BiTemporalQuery::as_of(25, 350),
+            &AnswerReadyStateRequest {
+                temporal: BiTemporalQuery::as_of(25, 350),
+                ..answer_request("late_set_current", "equipo miembros", &[], 10, 0, None)
+            },
         )
         .unwrap();
     assert_eq!(historical.set_states[0].members, vec!["Bea".to_string()]);
@@ -2479,7 +2525,7 @@ fn late_arriving_open_set_member_updates_history_and_current_aggregate() {
 fn deletion_invalidates_dependent_state_and_direct_readd_restores_it() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_delete_readd");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let responsible = make_claim(
         &scope,
@@ -2488,8 +2534,7 @@ fn deletion_invalidates_dependent_state_and_direct_readd_restores_it() {
         "responsable",
         Some("Ana"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let contact = make_claim(
         &scope,
@@ -2498,8 +2543,7 @@ fn deletion_invalidates_dependent_state_and_direct_readd_restores_it() {
         "contacto",
         Some("Béa"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let mut rule = exact_rule(
         &scope,
@@ -2572,8 +2616,7 @@ fn deletion_invalidates_dependent_state_and_direct_readd_restores_it() {
                     "responsable",
                     Some("Carla"),
                     30,
-                    ClaimKind::Fact,
-                    ClaimPolarity::Affirmative,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
                 ),
                 make_claim(
                     &scope,
@@ -2582,8 +2625,7 @@ fn deletion_invalidates_dependent_state_and_direct_readd_restores_it() {
                     "contacto",
                     Some("Dora"),
                     31,
-                    ClaimKind::Fact,
-                    ClaimPolarity::Affirmative,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
                 ),
             ],
             Vec::new(),
@@ -2592,14 +2634,12 @@ fn deletion_invalidates_dependent_state_and_direct_readd_restores_it() {
         ))
         .unwrap();
     let current = store
-        .project_answer_ready_state_bitemporal(
-            "readd",
+        .project_answer_ready_state(
             &scope,
-            "servicio contacto",
-            &[],
-            20,
-            0,
-            BiTemporalQuery::as_of(40, 350),
+            &AnswerReadyStateRequest {
+                temporal: BiTemporalQuery::as_of(40, 350),
+                ..answer_request("readd", "servicio contacto", &[], 20, 0, None)
+            },
         )
         .unwrap();
     assert_eq!(projected_value(&current, "contacto"), Some("Dora"));
@@ -2611,7 +2651,7 @@ fn deletion_invalidates_dependent_state_and_direct_readd_restores_it() {
 fn unsupported_slot_state_keeps_partial_readd_fail_closed() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_set_unsupported_readd");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let responsible = make_claim(
         &scope,
@@ -2620,8 +2660,7 @@ fn unsupported_slot_state_keeps_partial_readd_fail_closed() {
         "responsable",
         Some("Ana"),
         10,
-        ClaimKind::Fact,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let contact_bea = make_claim(
         &scope,
@@ -2630,8 +2669,7 @@ fn unsupported_slot_state_keeps_partial_readd_fail_closed() {
         "contactos",
         Some("Béa"),
         10,
-        ClaimKind::Relationship,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Relationship, ClaimPolarity::Affirmative),
     );
     let contact_ines = make_claim(
         &scope,
@@ -2640,8 +2678,7 @@ fn unsupported_slot_state_keeps_partial_readd_fail_closed() {
         "contactos",
         Some("Inés"),
         11,
-        ClaimKind::Relationship,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Relationship, ClaimPolarity::Affirmative),
     );
     let mut rule = exact_rule(
         &scope,
@@ -2678,8 +2715,7 @@ fn unsupported_slot_state_keeps_partial_readd_fail_closed() {
                 "responsable",
                 Some("Carla"),
                 20,
-                ClaimKind::Fact,
-                ClaimPolarity::Affirmative,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
             )],
             Vec::new(),
             Vec::new(),
@@ -2688,15 +2724,21 @@ fn unsupported_slot_state_keeps_partial_readd_fail_closed() {
         .unwrap();
 
     let unsupported = store
-        .project_answer_ready_state_for_slots(
-            "set-unsupported",
+        .project_answer_ready_state(
             &scope,
-            "contactos del servicio",
-            &[],
-            std::slice::from_ref(&contacts_slot_id),
-            20,
-            0,
-            Some(21),
+            &AnswerReadyStateRequest {
+                selections: &StateReadSelection::answer_targets(std::slice::from_ref(
+                    &contacts_slot_id,
+                )),
+                ..answer_request(
+                    "set-unsupported",
+                    "contactos del servicio",
+                    &[],
+                    20,
+                    0,
+                    Some(21),
+                )
+            },
         )
         .unwrap();
     assert_eq!(unsupported.support.state, AnswerSupportState::Unsupported);
@@ -2719,8 +2761,7 @@ fn unsupported_slot_state_keeps_partial_readd_fail_closed() {
         "contactos",
         Some("Dora"),
         30,
-        ClaimKind::Relationship,
-        ClaimPolarity::Affirmative,
+        (ClaimKind::Relationship, ClaimPolarity::Affirmative),
     );
     store
         .apply_state_mutation_batch(mutation(
@@ -2733,15 +2774,21 @@ fn unsupported_slot_state_keeps_partial_readd_fail_closed() {
         ))
         .unwrap();
     let partial = store
-        .project_answer_ready_state_for_slots(
-            "set-partial",
+        .project_answer_ready_state(
             &scope,
-            "contactos del servicio",
-            &[],
-            std::slice::from_ref(&contacts_slot_id),
-            20,
-            0,
-            Some(31),
+            &AnswerReadyStateRequest {
+                selections: &StateReadSelection::answer_targets(std::slice::from_ref(
+                    &contacts_slot_id,
+                )),
+                ..answer_request(
+                    "set-partial",
+                    "contactos del servicio",
+                    &[],
+                    20,
+                    0,
+                    Some(31),
+                )
+            },
         )
         .unwrap();
     assert_eq!(partial.support.state, AnswerSupportState::Unsupported);
@@ -2773,9 +2820,13 @@ fn unsupported_slot_state_keeps_partial_readd_fail_closed() {
 fn set_read_over_scalar_history_lists_every_value_the_slot_has_held() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_set_read_scalar_history");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
-    let values = [("claim_hobby_gitarre", "ギター", 10), ("claim_hobby_klettern", "クライミング", 20), ("claim_hobby_comedy", "コメディ", 30)];
+    let values = [
+        ("claim_hobby_gitarre", "ギター", 10),
+        ("claim_hobby_klettern", "クライミング", 20),
+        ("claim_hobby_comedy", "コメディ", 30),
+    ];
     for (id, value, at) in values {
         store
             .apply_state_mutation_batch(mutation(
@@ -2788,8 +2839,7 @@ fn set_read_over_scalar_history_lists_every_value_the_slot_has_held() {
                     "趣味",
                     Some(value),
                     i64::from(at),
-                    ClaimKind::Fact,
-                    ClaimPolarity::Affirmative,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
                 )],
                 Vec::new(),
                 Vec::new(),
@@ -2805,19 +2855,23 @@ fn set_read_over_scalar_history_lists_every_value_the_slot_has_held() {
         .unwrap();
 
     let projection = store
-        .project_answer_ready_state_for_selections(
-            "set_read_history",
+        .project_answer_ready_state(
             &scope,
-            "利用者の趣味を全部",
-            &[],
-            &[StateReadSelection {
-                slot_id: slot_id.clone(),
-                view: StateReadView::Set,
-                role: StateReadRole::AnswerTarget,
-            }],
-            10,
-            0,
-            Some(40),
+            &AnswerReadyStateRequest {
+                selections: &[StateReadSelection {
+                    slot_id: slot_id.clone(),
+                    view: StateReadView::Set,
+                    role: StateReadRole::AnswerTarget,
+                }],
+                ..answer_request(
+                    "set_read_history",
+                    "利用者の趣味を全部",
+                    &[],
+                    10,
+                    0,
+                    Some(40),
+                )
+            },
         )
         .unwrap();
     let resolved = projection
@@ -2830,19 +2884,16 @@ fn set_read_over_scalar_history_lists_every_value_the_slot_has_held() {
 
     // A current read keeps its scalar shape: no synthesized members.
     let current = store
-        .project_answer_ready_state_for_selections(
-            "current_read_history",
+        .project_answer_ready_state(
             &scope,
-            "利用者の趣味",
-            &[],
-            &[StateReadSelection {
-                slot_id: slot_id.clone(),
-                view: StateReadView::Current,
-                role: StateReadRole::AnswerTarget,
-            }],
-            10,
-            0,
-            Some(40),
+            &AnswerReadyStateRequest {
+                selections: &[StateReadSelection {
+                    slot_id: slot_id.clone(),
+                    view: StateReadView::Current,
+                    role: StateReadRole::AnswerTarget,
+                }],
+                ..answer_request("current_read_history", "利用者の趣味", &[], 10, 0, Some(40))
+            },
         )
         .unwrap();
     let current_resolved = current
@@ -2852,6 +2903,12 @@ fn set_read_over_scalar_history_lists_every_value_the_slot_has_held() {
         .unwrap();
     assert!(current_resolved.members.is_empty());
     assert_eq!(current_resolved.current_value.as_deref(), Some("コメディ"));
+    assert_eq!(
+        store
+            .slot_state_version_count(&scope, &slot_id, Some(40))
+            .unwrap(),
+        3
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -2859,25 +2916,26 @@ fn set_read_over_scalar_history_lists_every_value_the_slot_has_held() {
 fn preference_values_accumulate_as_set_members() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_preference_set");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
-    for (id, value, at) in [("claim_gusta_te", "té verde", 10), ("claim_gusta_cafe", "café", 20)] {
+    for (id, value, at) in [
+        ("claim_gusta_te", "té verde", 10),
+        ("claim_gusta_cafe", "café", 20),
+    ] {
         store
             .apply_state_mutation_batch(mutation(
                 &scope,
                 i64::from(at) * 10,
                 vec![{
-                    let mut claim = make_claim(
+                    make_claim(
                         &scope,
                         id,
                         "usuario",
                         "bebida preferida",
                         Some(value),
                         i64::from(at),
-                        ClaimKind::Preference,
-                        ClaimPolarity::Affirmative,
-                    );
-                    claim
+                        (ClaimKind::Preference, ClaimPolarity::Affirmative),
+                    )
                 }],
                 Vec::new(),
                 Vec::new(),
@@ -2885,7 +2943,9 @@ fn preference_values_accumulate_as_set_members() {
             ))
             .unwrap();
     }
-    let states = store.scan_state_records(&scope, 20, Some(30)).unwrap();
+    let states = store
+        .scan_state_records(&scope, state_scan(20, Some(30)))
+        .unwrap();
     let set_state = states
         .iter()
         .find(|state| matches!(state.state_kind, StateRecordKind::Set))
@@ -2899,23 +2959,69 @@ fn preference_values_accumulate_as_set_members() {
 fn standing_dependency_governs_a_transition_stated_before_the_rule() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_retroactive_rule_window");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     // target asserted t=10; trigger holds v1 at t=5 and changes at t=20; rule stated t=30
     let batch = |t, claims, rules| mutation(&scope, t, claims, Vec::new(), rules, Vec::new());
-    store.apply_state_mutation_batch(batch(50, vec![
-        make_claim(&scope, "claim_ciudad_v1", "usuario", "ciudad", Some("Lima"), 5, ClaimKind::Fact, ClaimPolarity::Affirmative),
-        make_claim(&scope, "claim_gimnasio", "usuario", "gimnasio", Some("Club Andino"), 10, ClaimKind::Fact, ClaimPolarity::Affirmative),
-    ], Vec::new())).unwrap();
-    store.apply_state_mutation_batch(batch(200, vec![
-        make_claim(&scope, "claim_ciudad_v2", "usuario", "ciudad", Some("Cusco"), 20, ClaimKind::Fact, ClaimPolarity::Affirmative),
-    ], Vec::new())).unwrap();
-    let mut rule = exact_rule(&scope, "rule_gimnasio_ciudad", "usuario", "ciudad", "gimnasio", RuleAction::MarkUnsupported);
+    store
+        .apply_state_mutation_batch(batch(
+            50,
+            vec![
+                make_claim(
+                    &scope,
+                    "claim_ciudad_v1",
+                    "usuario",
+                    "ciudad",
+                    Some("Lima"),
+                    5,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
+                ),
+                make_claim(
+                    &scope,
+                    "claim_gimnasio",
+                    "usuario",
+                    "gimnasio",
+                    Some("Club Andino"),
+                    10,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
+                ),
+            ],
+            Vec::new(),
+        ))
+        .unwrap();
+    store
+        .apply_state_mutation_batch(batch(
+            200,
+            vec![make_claim(
+                &scope,
+                "claim_ciudad_v2",
+                "usuario",
+                "ciudad",
+                Some("Cusco"),
+                20,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
+            )],
+            Vec::new(),
+        ))
+        .unwrap();
+    let mut rule = exact_rule(
+        &scope,
+        "rule_gimnasio_ciudad",
+        "usuario",
+        "ciudad",
+        "gimnasio",
+        RuleAction::MarkUnsupported,
+    );
     rule.valid_from_ms = Some(30);
-    store.apply_state_mutation_batch(batch(300, Vec::new(), vec![rule])).unwrap();
+    store
+        .apply_state_mutation_batch(batch(300, Vec::new(), vec![rule]))
+        .unwrap();
 
     let projection = store
-        .project_answer_ready_state("retro_rule", &scope, "usuario gimnasio", &[], 10, 0, Some(40))
+        .project_answer_ready_state(
+            &scope,
+            &answer_request("retro_rule", "usuario gimnasio", &[], 10, 0, Some(40)),
+        )
         .unwrap();
     let resolved = projection
         .resolved_answer_slots()
@@ -2930,13 +3036,35 @@ fn standing_dependency_governs_a_transition_stated_before_the_rule() {
 fn rules_bound_to_an_alias_surface_reach_the_canonical_slot() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("state_protocol_alias_rule_reach");
-    let store = MemoryStore::create(&dir, 3, CollectionOptions::default()).unwrap();
+    let store = EvidencedStore::create(&dir, 3, CollectionOptions::default()).unwrap();
     let scope = scope();
     let batch = |t, claims, rules| mutation(&scope, t, claims, Vec::new(), rules, Vec::new());
-    store.apply_state_mutation_batch(batch(100, vec![
-        make_claim(&scope, "claim_estado_salud", "利用者", "健康状態", Some("良好"), 5, ClaimKind::Fact, ClaimPolarity::Affirmative),
-        make_claim(&scope, "claim_medicacion", "利用者", "薬", Some("A錠"), 10, ClaimKind::Fact, ClaimPolarity::Affirmative),
-    ], Vec::new())).unwrap();
+    store
+        .apply_state_mutation_batch(batch(
+            100,
+            vec![
+                make_claim(
+                    &scope,
+                    "claim_estado_salud",
+                    "利用者",
+                    "健康状態",
+                    Some("良好"),
+                    5,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
+                ),
+                make_claim(
+                    &scope,
+                    "claim_medicacion",
+                    "利用者",
+                    "薬",
+                    Some("A錠"),
+                    10,
+                    (ClaimKind::Fact, ClaimPolarity::Affirmative),
+                ),
+            ],
+            Vec::new(),
+        ))
+        .unwrap();
     let med_slot = store
         .claims_by_ids(&scope, &["claim_medicacion".to_string()])
         .unwrap()[0]
@@ -2962,23 +3090,45 @@ fn rules_bound_to_an_alias_surface_reach_the_canonical_slot() {
         )
         .unwrap();
     // rule targets the ALIAS surface, trigger changes after the rule
-    let mut rule = exact_rule(&scope, "rule_salud_medicacion", "利用者", "健康状態", "服用薬", RuleAction::MarkUnsupported);
+    let mut rule = exact_rule(
+        &scope,
+        "rule_salud_medicacion",
+        "利用者",
+        "健康状態",
+        "服用薬",
+        RuleAction::MarkUnsupported,
+    );
     rule.valid_from_ms = Some(12);
-    store.apply_state_mutation_batch(batch(200, Vec::new(), vec![rule])).unwrap();
-    store.apply_state_mutation_batch(batch(300, vec![
-        make_claim(&scope, "claim_estado_salud_v2", "利用者", "健康状態", Some("高血圧"), 20, ClaimKind::Fact, ClaimPolarity::Affirmative),
-    ], Vec::new())).unwrap();
+    store
+        .apply_state_mutation_batch(batch(200, Vec::new(), vec![rule]))
+        .unwrap();
+    store
+        .apply_state_mutation_batch(batch(
+            300,
+            vec![make_claim(
+                &scope,
+                "claim_estado_salud_v2",
+                "利用者",
+                "健康状態",
+                Some("高血圧"),
+                20,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
+            )],
+            Vec::new(),
+        ))
+        .unwrap();
 
     let projection = store
-        .project_answer_ready_state_for_selections(
-            "alias_rule_reach",
+        .project_answer_ready_state(
             &scope,
-            "利用者の薬",
-            &[],
-            &[StateReadSelection { slot_id: med_slot.clone(), view: StateReadView::Current, role: StateReadRole::AnswerTarget }],
-            10,
-            0,
-            Some(40),
+            &AnswerReadyStateRequest {
+                selections: &[StateReadSelection {
+                    slot_id: med_slot.clone(),
+                    view: StateReadView::Current,
+                    role: StateReadRole::AnswerTarget,
+                }],
+                ..answer_request("alias_rule_reach", "利用者の薬", &[], 10, 0, Some(40))
+            },
         )
         .unwrap();
     let resolved = projection
@@ -2988,4 +3138,147 @@ fn rules_bound_to_an_alias_surface_reach_the_canonical_slot() {
         .expect("target slot resolved");
     assert_eq!(resolved.support_state, AnswerSupportState::Unsupported);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// One claim and one derived rule leave claims, state records and a dependency trace on slots.
+fn store_with_derived_state(name: &str) -> (EvidencedStore, MemoryScope) {
+    let store = EvidencedStore::create(&temp_dir(name), 3, CollectionOptions::default()).unwrap();
+    let scope = scope();
+    let claim = make_claim(
+        &scope,
+        "claim_decode",
+        "servicio",
+        "responsable",
+        Some("Ana"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    let rule = exact_rule(
+        &scope,
+        "rule_decode",
+        "servicio",
+        "responsable",
+        "contacto",
+        RuleAction::DeriveValue,
+    );
+    store
+        .apply_state_mutation_batch(mutation(
+            &scope,
+            100,
+            vec![claim],
+            Vec::new(),
+            vec![rule],
+            Vec::new(),
+        ))
+        .unwrap();
+    (store, scope)
+}
+
+fn corrupt_stored_row(collection: &Collection, pk: &str) {
+    let stored = collection.fetch(vec![pk.to_string()]).unwrap()[pk].clone();
+    let corrupt = (*stored).clone().set("status", "not_a_status");
+    assert!(collection.upsert(vec![corrupt]).unwrap()[0].is_ok());
+}
+
+#[test]
+fn state_record_scans_fail_on_undecodable_row() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let (store, scope) = store_with_derived_state("state_record_decode_error");
+    let record = store
+        .scan_state_records(&scope, state_scan(10, None))
+        .unwrap()
+        .into_iter()
+        .find(|record| record.slot_id.is_some())
+        .unwrap();
+    let slot_id = record.slot_id.clone().unwrap();
+    let slot_ids = BTreeSet::from([slot_id.clone()]);
+    corrupt_stored_row(&store.state_records, &record.id);
+
+    let temporal = BiTemporalQuery::default();
+    assert!(store
+        .scan_state_records_bitemporal_for_slot_ids(&scope, &slot_ids, 10, temporal)
+        .is_err());
+    assert!(store
+        .slot_state_version_count(&scope, &slot_id, None)
+        .is_err());
+    assert!(store
+        .current_state_records_for_slot_ids(&scope, &slot_ids)
+        .is_err());
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn dependency_trace_scan_fails_on_undecodable_row() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let (store, scope) = store_with_derived_state("dependency_trace_decode_error");
+    let trace = store
+        .scan_dependency_traces(&scope, 10, None)
+        .unwrap()
+        .into_iter()
+        .find(|trace| trace.target_slot_id.is_some())
+        .unwrap();
+    let slot_ids = BTreeSet::from([trace.target_slot_id.clone().unwrap()]);
+    corrupt_stored_row(&store.dependency_traces, &trace.id);
+
+    assert!(store
+        .current_dependency_traces_for_slot_ids(&scope, &slot_ids)
+        .is_err());
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn claim_scans_fail_on_undecodable_row() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let (store, scope) = store_with_derived_state("claim_decode_error");
+    let claim = store
+        .scan_claims(&scope, 10, None)
+        .unwrap()
+        .into_iter()
+        .find(|claim| claim.id == "claim_decode")
+        .unwrap();
+    let slot_ids = BTreeSet::from([claim.slot_id.clone().unwrap()]);
+    let subjects = BTreeSet::from([(claim.subject_entity_id.clone(), "servicio".to_string())]);
+    corrupt_stored_row(&store.claims, &claim.id);
+
+    assert!(store
+        .scan_claim_versions_for_slot_ids(&scope, &slot_ids, 10, None)
+        .is_err());
+    assert!(store
+        .scan_current_claims_for_subjects(&scope, &subjects, 10, None)
+        .is_err());
+
+    let _ = std::fs::remove_dir_all(&store.path);
+}
+
+#[test]
+fn scope_rebuild_does_not_retire_a_narrower_scopes_state() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("rebuild_keeps_tenant_state");
+    let store = MemoryStore::create(&path, 3, CollectionOptions::default()).unwrap();
+    let mut tenant = scope();
+    tenant.tenant_id = Some("tenant_a".to_string());
+    let mut claim = make_claim(
+        &tenant,
+        "tenant_claim",
+        "project",
+        "owner",
+        Some("private"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    claim.source_span_ids.clear();
+    claim.source_episode_ids.clear();
+    store.append_claim(&claim, None).unwrap();
+
+    // At valid time 5 the tenant claim does not hold yet, so its slot is outside the frontier.
+    store.refresh_state_projection(&scope(), Some(5)).unwrap();
+    let tenant_states = store
+        .scan_state_records(&tenant, state_scan(10, Some(30)))
+        .unwrap();
+
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    assert_eq!(tenant_states.len(), 1);
 }

@@ -82,11 +82,6 @@ pub(super) fn json_vec<T: serde::de::DeserializeOwned>(doc: &Doc, field: &str) -
     serde_json::from_str(&text).map_err(|err| row_error(format!("`{field}` JSON: {err}")))
 }
 
-pub(super) fn json_field<T: serde::de::DeserializeOwned>(doc: &Doc, field: &str) -> ZResult<T> {
-    let text = required_string(doc, field)?;
-    serde_json::from_str(&text).map_err(|err| row_error(format!("`{field}` JSON: {err}")))
-}
-
 pub(super) fn parse_status(value: &str) -> ZResult<MemoryStatus> {
     match value {
         "active" => Ok(MemoryStatus::Active),
@@ -99,17 +94,6 @@ pub(super) fn parse_status(value: &str) -> ZResult<MemoryStatus> {
     }
 }
 
-/// Rows written before the entity registry landed carry no origin; they are extracted by
-/// definition.
-pub(super) fn parse_entity_origin(value: Option<&str>) -> ZResult<EntityOrigin> {
-    match value {
-        None | Some("extracted") => Ok(EntityOrigin::Extracted),
-        Some("directory") => Ok(EntityOrigin::Directory),
-        Some("manual") => Ok(EntityOrigin::Manual),
-        Some(other) => Err(row_error(format!("unknown entity origin `{other}`"))),
-    }
-}
-
 pub(super) fn parse_rule_action(value: &str) -> ZResult<RuleAction> {
     match value {
         "derive_value" => Ok(RuleAction::DeriveValue),
@@ -118,41 +102,29 @@ pub(super) fn parse_rule_action(value: &str) -> ZResult<RuleAction> {
     }
 }
 
-pub(super) fn parse_rule_activation(
-    value: Option<String>,
-    action: RuleAction,
-) -> ZResult<RuleActivation> {
-    match value.as_deref() {
-        None if matches!(action, RuleAction::DeriveValue) => {
-            Ok(RuleActivation::ContinuousProjection)
-        }
-        None => Ok(RuleActivation::OnChange),
-        Some("continuous_projection") => Ok(RuleActivation::ContinuousProjection),
-        Some("on_change") => Ok(RuleActivation::OnChange),
-        Some(other) => Err(row_error(format!("unknown rule activation `{other}`"))),
+pub(super) fn parse_rule_activation(value: &str) -> ZResult<RuleActivation> {
+    match value {
+        "continuous_projection" => Ok(RuleActivation::ContinuousProjection),
+        "on_change" => Ok(RuleActivation::OnChange),
+        other => Err(row_error(format!("unknown rule activation `{other}`"))),
     }
 }
 
-pub(super) fn parse_rule_target_match(value: Option<String>) -> ZResult<RuleTargetMatch> {
-    match value.as_deref().unwrap_or("exact_slot") {
+pub(super) fn parse_rule_target_match(value: &str) -> ZResult<RuleTargetMatch> {
+    match value {
         "exact_slot" => Ok(RuleTargetMatch::ExactSlot),
         "any_active_slot_for_subject" => Ok(RuleTargetMatch::AnyActiveSlotForSubject),
         other => Err(row_error(format!("unknown rule target_match `{other}`"))),
     }
 }
 
-pub(super) fn parse_rule_binding_status(
-    value: Option<String>,
-    slot_id: Option<&str>,
-) -> ZResult<RuleBindingStatus> {
-    match value.as_deref() {
-        Some("pending") => Ok(RuleBindingStatus::Pending),
-        Some("bound") => Ok(RuleBindingStatus::Bound),
-        Some("ambiguous") => Ok(RuleBindingStatus::Ambiguous),
-        Some("invalid") => Ok(RuleBindingStatus::Invalid),
-        None if slot_id.is_some() => Ok(RuleBindingStatus::Bound),
-        None => Ok(RuleBindingStatus::Pending),
-        Some(other) => Err(row_error(format!("unknown rule binding status `{other}`"))),
+pub(super) fn parse_rule_binding_status(value: &str) -> ZResult<RuleBindingStatus> {
+    match value {
+        "pending" => Ok(RuleBindingStatus::Pending),
+        "bound" => Ok(RuleBindingStatus::Bound),
+        "ambiguous" => Ok(RuleBindingStatus::Ambiguous),
+        "invalid" => Ok(RuleBindingStatus::Invalid),
+        other => Err(row_error(format!("unknown rule binding status `{other}`"))),
     }
 }
 

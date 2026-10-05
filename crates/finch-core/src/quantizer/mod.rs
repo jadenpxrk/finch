@@ -41,9 +41,7 @@ pub fn bytes_per_vector(quantize: QuantizeType, dim: usize) -> usize {
 pub fn quantize_append(quantize: QuantizeType, input: &[f32], out: &mut Vec<u8>) {
     match quantize {
         QuantizeType::Undefined => {
-            let bytes: &[u8] =
-                unsafe { std::slice::from_raw_parts(input.as_ptr() as *const u8, input.len() * 4) };
-            out.extend_from_slice(bytes);
+            out.extend(input.iter().flat_map(|x| x.to_le_bytes()));
         }
         QuantizeType::Fp16 => {
             out.reserve(input.len() * 2);
@@ -105,12 +103,18 @@ pub fn distance_to_quantized(
     dim: usize,
     quantize: QuantizeType,
 ) -> f32 {
-    let q_sq_norm = if matches!(metric, MetricType::Cosine | MetricType::MipsL2) {
+    let q_sq_norm = query_sq_norm(metric, query, dim);
+    distance_to_quantized_with_query_sq_norm(metric, query, q_sq_norm, data, dim, quantize)
+}
+
+/// `||query[..dim]||²` for metrics whose quantized distance needs it, else 0.
+#[inline]
+pub(crate) fn query_sq_norm(metric: MetricType, query: &[f32], dim: usize) -> f32 {
+    if matches!(metric, MetricType::Cosine | MetricType::MipsL2) {
         query.iter().take(dim).map(|v| v * v).sum::<f32>()
     } else {
         0.0
-    };
-    distance_to_quantized_with_query_sq_norm(metric, query, q_sq_norm, data, dim, quantize)
+    }
 }
 
 /// Like `distance_to_quantized`, but allows callers to precompute `query_sq_norm`
@@ -180,23 +184,13 @@ fn accumulate_quantized<F: FnMut(usize, f32)>(
     match quantize {
         QuantizeType::Undefined => {
             // Interpret as little-endian f32 bytes.
-            for i in 0..dim {
-                let off = i * 4;
-                if off + 4 > data.len() {
-                    break;
-                }
-                let x = f32::from_le_bytes(data[off..off + 4].try_into().unwrap());
-                f(i, x);
+            for (i, chunk) in data.as_chunks::<4>().0.iter().take(dim).enumerate() {
+                f(i, f32::from_le_bytes(*chunk));
             }
         }
         QuantizeType::Fp16 => {
-            for i in 0..dim {
-                let off = i * 2;
-                if off + 2 > data.len() {
-                    break;
-                }
-                let bits = u16::from_le_bytes(data[off..off + 2].try_into().unwrap());
-                let x = f16::from_bits(bits).to_f32();
+            for (i, chunk) in data.as_chunks::<2>().0.iter().take(dim).enumerate() {
+                let x = f16::from_bits(u16::from_le_bytes(*chunk)).to_f32();
                 f(i, x);
             }
         }
@@ -204,8 +198,7 @@ fn accumulate_quantized<F: FnMut(usize, f32)>(
             if data.len() < 8 {
                 return;
             }
-            let scale = f32::from_le_bytes(data[0..4].try_into().unwrap());
-            let bias = f32::from_le_bytes(data[4..8].try_into().unwrap());
+            let (scale, bias) = f32_pair_header(data);
             let base = 8;
             for i in 0..dim {
                 let off = base + i;
@@ -221,8 +214,7 @@ fn accumulate_quantized<F: FnMut(usize, f32)>(
             if data.len() < 8 {
                 return;
             }
-            let scale = f32::from_le_bytes(data[0..4].try_into().unwrap());
-            let bias = f32::from_le_bytes(data[4..8].try_into().unwrap());
+            let (scale, bias) = f32_pair_header(data);
             let base = 8;
             for i in 0..dim {
                 let off = base + (i / 2);
@@ -242,18 +234,15 @@ fn accumulate_quantized<F: FnMut(usize, f32)>(
     }
 }
 
-// ── FP16 ─────────────────────────────────────────────────────────────────────
-
 pub struct HalfFloatConverter;
 pub struct HalfFloatReformer;
 
 impl Converter for HalfFloatConverter {
     fn convert(&self, input: &[f32]) -> Vec<u8> {
-        let half_vec: Vec<f16> = input.iter().map(|&x| f16::from_f32(x)).collect();
-        let bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(half_vec.as_ptr() as *const u8, half_vec.len() * 2)
-        };
-        bytes.to_vec()
+        input
+            .iter()
+            .flat_map(|&x| f16::from_f32(x).to_le_bytes())
+            .collect()
     }
 
     fn convert_batch(&self, input: &[f32], dim: usize, n: usize) -> Vec<u8> {
@@ -269,19 +258,13 @@ impl Converter for HalfFloatConverter {
 impl Reformer for HalfFloatReformer {
     fn reform(&self, input: &[u8], dim: usize) -> Vec<f32> {
         assert_eq!(input.len(), dim * 2);
-        let halfs: &[f16] =
-            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const f16, dim) };
-        halfs.iter().map(|x| x.to_f32()).collect()
+        decode_f16_le(input, dim)
     }
 
     fn reform_batch(&self, input: &[u8], dim: usize, n: usize) -> Vec<f32> {
-        let halfs: &[f16] =
-            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const f16, dim * n) };
-        halfs.iter().map(|x| x.to_f32()).collect()
+        decode_f16_le(input, dim * n)
     }
 }
-
-// ── INT8 ─────────────────────────────────────────────────────────────────────
 
 /// INT8 linear quantizer: stores scale + bias per block, then quantized bytes
 #[derive(Default)]
@@ -325,11 +308,34 @@ impl Converter for Int8Quantizer {
 
 pub struct Int8Dequantizer;
 
+fn encode_f32_le(input: &[f32]) -> Vec<u8> {
+    input.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn decode_f32_le(input: &[u8], count: usize) -> Vec<f32> {
+    let chunks = input.as_chunks::<4>().0.iter().take(count);
+    chunks.map(|c| f32::from_le_bytes(*c)).collect()
+}
+
+fn decode_f16_le(input: &[u8], count: usize) -> Vec<f32> {
+    let chunks = input.as_chunks::<2>().0.iter().take(count);
+    chunks.map(|c| f16::from_le_bytes(*c).to_f32()).collect()
+}
+
+// Reads the two little-endian f32 values that open int8, int4, and SQ8 encodings.
+#[inline]
+pub(crate) fn f32_pair_header(data: &[u8]) -> (f32, f32) {
+    let h = &data[..8];
+    (
+        f32::from_le_bytes([h[0], h[1], h[2], h[3]]),
+        f32::from_le_bytes([h[4], h[5], h[6], h[7]]),
+    )
+}
+
 impl Reformer for Int8Dequantizer {
     fn reform(&self, input: &[u8], dim: usize) -> Vec<f32> {
         assert!(input.len() >= 8 + dim);
-        let scale = f32::from_le_bytes(input[0..4].try_into().unwrap());
-        let bias = f32::from_le_bytes(input[4..8].try_into().unwrap());
+        let (scale, bias) = f32_pair_header(input);
         input[8..8 + dim]
             .iter()
             .map(|&b| (b as i8 as f32) / scale + bias)
@@ -346,8 +352,6 @@ impl Reformer for Int8Dequantizer {
         out
     }
 }
-
-// ── INT4 ─────────────────────────────────────────────────────────────────────
 
 /// INT4 quantizer: 2 values per byte, 4-bit packing
 pub struct Int4Quantizer;
@@ -396,8 +400,7 @@ pub struct Int4Dequantizer;
 impl Reformer for Int4Dequantizer {
     fn reform(&self, input: &[u8], dim: usize) -> Vec<f32> {
         assert!(input.len() >= 8);
-        let scale = f32::from_le_bytes(input[0..4].try_into().unwrap());
-        let bias = f32::from_le_bytes(input[4..8].try_into().unwrap());
+        let (scale, bias) = f32_pair_header(input);
         let mut out = Vec::with_capacity(dim);
         for byte in &input[8..] {
             if out.len() < dim {
@@ -422,8 +425,6 @@ impl Reformer for Int4Dequantizer {
     }
 }
 
-// ── Cosine Normalizer ─────────────────────────────────────────────────────────
-
 /// Normalize vectors to unit sphere before storage
 pub struct CosineConverter;
 
@@ -435,10 +436,7 @@ impl Converter for CosineConverter {
         } else {
             input.to_vec()
         };
-        let bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(normalized.as_ptr() as *const u8, normalized.len() * 4)
-        };
-        bytes.to_vec()
+        encode_f32_le(&normalized)
     }
 
     fn convert_batch(&self, input: &[f32], dim: usize, n: usize) -> Vec<u8> {
@@ -453,8 +451,6 @@ impl Converter for CosineConverter {
         dim * 4
     }
 }
-
-// ── MIPS Converter ────────────────────────────────────────────────────────────
 
 /// Spherical injection for MIPS: append sqrt(M² - ||x||²) dimension
 pub struct MipsConverter {
@@ -473,10 +469,7 @@ impl Converter for MipsConverter {
         let extra = (self.max_norm * self.max_norm - norm_sq).max(0.0).sqrt();
         let mut extended = input.to_vec();
         extended.push(extra);
-        let bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(extended.as_ptr() as *const u8, extended.len() * 4)
-        };
-        bytes.to_vec()
+        encode_f32_le(&extended)
     }
 
     fn convert_batch(&self, input: &[f32], dim: usize, n: usize) -> Vec<u8> {
@@ -507,15 +500,11 @@ pub struct NullConverter;
 
 impl Converter for NullConverter {
     fn convert(&self, input: &[f32]) -> Vec<u8> {
-        let bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const u8, input.len() * 4) };
-        bytes.to_vec()
+        encode_f32_le(input)
     }
 
     fn convert_batch(&self, input: &[f32], _dim: usize, _n: usize) -> Vec<u8> {
-        let bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const u8, input.len() * 4) };
-        bytes.to_vec()
+        encode_f32_le(input)
     }
 
     fn output_bytes_per_vector(&self, dim: usize) -> usize {
@@ -529,15 +518,11 @@ pub struct NullReformer;
 impl Reformer for NullReformer {
     fn reform(&self, input: &[u8], dim: usize) -> Vec<f32> {
         assert_eq!(input.len(), dim * 4);
-        let floats: &[f32] =
-            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const f32, dim) };
-        floats.to_vec()
+        decode_f32_le(input, dim)
     }
 
     fn reform_batch(&self, input: &[u8], dim: usize, n: usize) -> Vec<f32> {
-        let floats: &[f32] =
-            unsafe { std::slice::from_raw_parts(input.as_ptr() as *const f32, dim * n) };
-        floats.to_vec()
+        decode_f32_le(input, dim * n)
     }
 }
 

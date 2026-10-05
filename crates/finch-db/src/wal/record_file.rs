@@ -2,11 +2,11 @@
 //!
 //! - 64-byte header (version + reserved)
 //! - record format: [u32 length][u32 crc32c][payload bytes]
-//! - `next()` stops and returns empty on any corruption/truncation
-//! - optional auto-flush every N appended records
+//! - `next()` ends at a clean end or a torn final record, and fails on corruption
+//! - optional fsync every N appended records; a failed fsync is returned to the caller
 
 use std::fs;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -15,20 +15,11 @@ use finch_types::{Status, ZResult};
 pub(crate) const WAL_HEADER_SIZE: usize = 64;
 pub(crate) const WAL_MAX_RECORD_SIZE: usize = 4 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct WalFileOptions {
     pub(crate) create_new: bool,
     /// fsync every N appended records (0 disables auto flush).
     pub(crate) max_docs_wal_flush: u32,
-}
-
-impl Default for WalFileOptions {
-    fn default() -> Self {
-        WalFileOptions {
-            create_new: false,
-            max_docs_wal_flush: 0,
-        }
-    }
 }
 
 fn crc32c_table() -> &'static [u32; 256] {
@@ -53,7 +44,7 @@ fn crc32c_table() -> &'static [u32; 256] {
 }
 
 /// CRC32C hash with caller-provided initial crc (no final xor).
-fn crc32c_hash(data: &[u8], mut crc: u32) -> u32 {
+pub fn crc32c_hash(data: &[u8], mut crc: u32) -> u32 {
     let table = crc32c_table();
     for &b in data {
         let idx = ((crc as u8) ^ b) as usize;
@@ -62,13 +53,21 @@ fn crc32c_hash(data: &[u8], mut crc: u32) -> u32 {
     crc
 }
 
-#[derive(Debug)]
+/// Durable byte target for a WAL writer; a test double can fail `sync`.
+pub(crate) trait WalSink: Write + Send {
+    fn sync(&self) -> io::Result<()>;
+}
+
+impl WalSink for fs::File {
+    fn sync(&self) -> io::Result<()> {
+        self.sync_all()
+    }
+}
+
 pub(crate) struct WalRecordFileWriter {
-    #[allow(dead_code)]
-    path: PathBuf,
-    writer: BufWriter<fs::File>,
+    writer: BufWriter<Box<dyn WalSink>>,
     max_docs_wal_flush: u32,
-    docs_since_fsync: u32,
+    pub(super) docs_since_fsync: u32,
 }
 
 impl WalRecordFileWriter {
@@ -90,16 +89,12 @@ impl WalRecordFileWriter {
             file.write_all(&[0u8; WAL_HEADER_SIZE])
                 .map_err(|e| Status::io_error(e.to_string()))?;
             file.flush().map_err(|e| Status::io_error(e.to_string()))?;
-            let _ = file.sync_all();
+            file.sync_all()
+                .map_err(|e| Status::io_error(e.to_string()))?;
             // Seek to end for appends.
             file.seek(SeekFrom::End(0))
                 .map_err(|e| Status::io_error(e.to_string()))?;
-            Ok(WalRecordFileWriter {
-                path,
-                writer: BufWriter::new(file),
-                max_docs_wal_flush: opts.max_docs_wal_flush,
-                docs_since_fsync: 0,
-            })
+            Ok(Self::from_sink(Box::new(file), opts.max_docs_wal_flush))
         } else {
             if !path.exists() {
                 return Err(Status::io_error(format!(
@@ -107,26 +102,43 @@ impl WalRecordFileWriter {
                     path.display()
                 )));
             }
+            // Replay stops at the last whole record, so records appended after a torn tail would be lost.
+            let append_at = Self::append_boundary(&path)?;
             let mut file = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&path)
                 .map_err(|e| Status::io_error(e.to_string()))?;
-            // Append mode: seek to end.
-            file.seek(SeekFrom::End(0))
+            let len = file
+                .metadata()
+                .map_err(|e| Status::io_error(e.to_string()))?
+                .len();
+            if len != append_at {
+                file.set_len(append_at)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| Status::io_error(e.to_string()))?;
+            }
+            file.seek(SeekFrom::Start(append_at))
                 .map_err(|e| Status::io_error(e.to_string()))?;
-            Ok(WalRecordFileWriter {
-                path,
-                writer: BufWriter::new(file),
-                max_docs_wal_flush: opts.max_docs_wal_flush,
-                docs_since_fsync: 0,
-            })
+            Ok(Self::from_sink(Box::new(file), opts.max_docs_wal_flush))
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
+    // End of the last whole record; fails if the log is corrupt before its tail.
+    fn append_boundary(path: &Path) -> ZResult<u64> {
+        let mut reader = WalRecordFileReader::open(path.to_path_buf())?;
+        reader.prepare_for_read()?;
+        while reader.next()?.is_some() {}
+        Ok(reader.valid_end())
+    }
+
+    /// Appends to `sink`, which must already hold a WAL header.
+    pub(crate) fn from_sink(sink: Box<dyn WalSink>, max_docs_wal_flush: u32) -> Self {
+        WalRecordFileWriter {
+            writer: BufWriter::new(sink),
+            max_docs_wal_flush,
+            docs_since_fsync: 0,
+        }
     }
 
     pub(crate) fn append(&mut self, data: &[u8]) -> ZResult<()> {
@@ -156,7 +168,7 @@ impl WalRecordFileWriter {
         if self.max_docs_wal_flush != 0 {
             self.docs_since_fsync = self.docs_since_fsync.saturating_add(1);
             if self.docs_since_fsync >= self.max_docs_wal_flush {
-                let _ = self.flush_fsync();
+                self.flush_fsync()?;
                 self.docs_since_fsync = 0;
             }
         }
@@ -171,45 +183,40 @@ impl WalRecordFileWriter {
             .map_err(|e| Status::io_error(e.to_string()))
     }
 
-    /// `flush()` is durable (fsync).
+    /// Flush buffered writes and fsync them.
     pub(crate) fn flush_fsync(&mut self) -> ZResult<()> {
         self.writer
             .flush()
             .map_err(|e| Status::io_error(e.to_string()))?;
         self.writer
             .get_ref()
-            .sync_all()
-            .map_err(|e| Status::io_error(e.to_string()))?;
-        Ok(())
+            .sync()
+            .map_err(|e| Status::io_error(e.to_string()))
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn close(mut self) -> ZResult<()> {
-        let _ = self.flush_fsync();
-        Ok(())
+        self.flush_fsync()
     }
+}
 
-    #[allow(dead_code)]
-    pub(crate) fn remove(mut self) -> ZResult<()> {
-        let _ = self.flush_fsync();
-        let path = self.path.clone();
-        drop(self);
-        let _ = fs::remove_file(&path);
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn has_record(&self) -> bool {
-        fs::metadata(&self.path)
-            .map(|m| m.len() as usize > WAL_HEADER_SIZE)
-            .unwrap_or(false)
-    }
+// A crash tears only the last record, so a whole record after a truncated one means corruption.
+fn whole_record_follows(tail: &[u8]) -> bool {
+    (1..tail.len()).any(|start| {
+        let Some((frame, rest)) = tail[start..].split_first_chunk::<8>() else {
+            return false;
+        };
+        let length = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+        let crc = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+        length != 0 && length <= rest.len() && crc32c_hash(&rest[..length], 0) == crc
+    })
 }
 
 pub(crate) struct WalRecordFileReader {
     path: PathBuf,
     reader: BufReader<fs::File>,
-    done: bool,
+    // Offset just past the last whole record read; appends must start here.
+    valid_end: u64,
 }
 
 impl WalRecordFileReader {
@@ -227,7 +234,7 @@ impl WalRecordFileReader {
         Ok(WalRecordFileReader {
             path,
             reader: BufReader::new(file),
-            done: false,
+            valid_end: WAL_HEADER_SIZE as u64,
         })
     }
 
@@ -251,66 +258,63 @@ impl WalRecordFileReader {
                 self.path.display()
             )));
         }
-        self.done = false;
+        self.valid_end = WAL_HEADER_SIZE as u64;
         Ok(())
     }
 
-    /// returns empty vec on EOF or read/corruption error.
-    pub(crate) fn next(&mut self) -> Vec<u8> {
-        if self.done {
-            return Vec::new();
+    /// The next record, or `None` at a clean end or a final record cut short by a crash.
+    /// A bad length or checksum is corruption, not an end, and returns an error.
+    pub(crate) fn next(&mut self) -> ZResult<Option<Vec<u8>>> {
+        let mut frame = [0u8; 8];
+        if self.read_until_eof(&mut frame)? < frame.len() {
+            return Ok(None);
         }
-
-        let mut len_bytes = [0u8; 4];
-        let mut filled = 0usize;
-        while filled < len_bytes.len() {
-            match self.reader.read(&mut len_bytes[filled..]) {
-                Ok(0) => {
-                    // EOF: clean if we haven't read anything, otherwise truncated.
-                    self.done = true;
-                    return Vec::new();
-                }
-                Ok(n) => {
-                    filled += n;
-                }
-                Err(_) => {
-                    self.done = true;
-                    return Vec::new();
-                }
-            }
-        }
-
-        let length = u32::from_le_bytes(len_bytes) as usize;
-        let mut crc_bytes = [0u8; 4];
-        if self.reader.read_exact(&mut crc_bytes).is_err() {
-            self.done = true;
-            return Vec::new();
-        }
-        let expected_crc = u32::from_le_bytes(crc_bytes);
-
+        let length = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+        let expected_crc = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
         if length == 0 || length > WAL_MAX_RECORD_SIZE {
-            self.done = true;
-            return Vec::new();
+            return Err(self.corruption(&format!("invalid record length {length}")));
         }
 
         let mut content = vec![0u8; length];
-        if self.reader.read_exact(&mut content).is_err() {
-            self.done = true;
-            return Vec::new();
+        let read = self.read_until_eof(&mut content)?;
+        if read < length {
+            if whole_record_follows(&[&frame[..], &content[..read]].concat()) {
+                return Err(self.corruption("truncated record followed by a whole record"));
+            }
+            return Ok(None);
         }
-
-        let got_crc = crc32c_hash(&content, 0);
-        if got_crc != expected_crc {
-            self.done = true;
-            return Vec::new();
+        if crc32c_hash(&content, 0) != expected_crc {
+            return Err(self.corruption("record checksum mismatch"));
         }
-
-        content
+        self.valid_end += (frame.len() + length) as u64;
+        Ok(Some(content))
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn close(self) -> ZResult<()> {
-        Ok(())
+    pub(crate) fn valid_end(&self) -> u64 {
+        self.valid_end
+    }
+
+    // Fills `buf` unless the file ends first; returns how many bytes were read.
+    fn read_until_eof(&mut self, buf: &mut [u8]) -> ZResult<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.reader.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(Status::io_error(e.to_string())),
+            }
+        }
+        Ok(filled)
+    }
+
+    fn corruption(&self, what: &str) -> Status {
+        Status::io_error(format!(
+            "WAL {} is corrupt at offset {}: {}; inspect or move it aside before reopening",
+            self.path.display(),
+            self.valid_end,
+            what
+        ))
     }
 }
 
@@ -329,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn referenceish_general_append_reopen_read() {
+    fn general_append_reopen_read() {
         let path = tmp_path("general");
         let mut wal = WalRecordFileWriter::open(
             path.clone(),
@@ -396,10 +400,9 @@ mod tests {
         reader.prepare_for_read().unwrap();
         let mut idx = 0u32;
         loop {
-            let rec = reader.next();
-            if rec.is_empty() {
+            let Some(rec) = reader.next().unwrap() else {
                 break;
-            }
+            };
             let s = String::from_utf8(rec).unwrap();
             if idx < 100 {
                 assert_eq!(s, "hello");
@@ -409,12 +412,12 @@ mod tests {
             idx += 1;
         }
         assert_eq!(idx, 400);
-        reader.close().unwrap();
+        drop(reader);
         let _ = fs::remove_file(path);
     }
 
     #[test]
-    fn referenceish_multi_thread_append_and_read_count() {
+    fn multi_thread_append_and_read_count() {
         let path = tmp_path("mt");
         let wal = WalRecordFileWriter::open(
             path.clone(),
@@ -522,11 +525,7 @@ mod tests {
         let mut reader = WalRecordFileReader::open(path.clone()).unwrap();
         reader.prepare_for_read().unwrap();
         let mut count = 0u32;
-        loop {
-            let rec = reader.next();
-            if rec.is_empty() {
-                break;
-            }
+        while reader.next().unwrap().is_some() {
             count += 1;
         }
         assert_eq!(count, 30_000);
@@ -534,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn referenceish_boundary_conditions() {
+    fn boundary_conditions() {
         let path = tmp_path("boundary");
 
         // empty file read
@@ -550,7 +549,7 @@ mod tests {
         let mut reader = WalRecordFileReader::open(path.clone()).unwrap();
         reader.prepare_for_read().unwrap();
         let mut count = 0u32;
-        while !reader.next().is_empty() {
+        while reader.next().unwrap().is_some() {
             count += 1;
         }
         assert_eq!(count, 0);
@@ -570,9 +569,9 @@ mod tests {
         wal.close().unwrap();
         let mut reader = WalRecordFileReader::open(path.clone()).unwrap();
         reader.prepare_for_read().unwrap();
-        let rec = reader.next();
+        let rec = reader.next().unwrap().unwrap();
         assert_eq!(rec, vec![0, 1, 2, 3]);
-        assert!(reader.next().is_empty());
+        assert!(reader.next().unwrap().is_none());
         let _ = fs::remove_file(&path);
 
         // write very large record 4MB
@@ -593,7 +592,7 @@ mod tests {
         wal.close().unwrap();
         let mut reader = WalRecordFileReader::open(path.clone()).unwrap();
         reader.prepare_for_read().unwrap();
-        let got = reader.next();
+        let got = reader.next().unwrap().unwrap();
         assert_eq!(got.len(), WAL_MAX_RECORD_SIZE);
         assert_eq!(got, big);
         let _ = fs::remove_file(&path);
@@ -616,10 +615,9 @@ mod tests {
         reader.prepare_for_read().unwrap();
         let mut idx = 0u32;
         loop {
-            let rec = reader.next();
-            if rec.is_empty() {
+            let Some(rec) = reader.next().unwrap() else {
                 break;
-            }
+            };
             assert_eq!(String::from_utf8(rec).unwrap(), format!("hello{}", idx));
             idx += 1;
         }
@@ -628,263 +626,215 @@ mod tests {
     }
 
     #[test]
-    fn referenceish_not_exist_open_errors() {
+    fn not_exist_open_errors() {
         let path = tmp_path("notexist");
-        let err = WalRecordFileWriter::open(
+        let Err(err) = WalRecordFileWriter::open(
             path,
             WalFileOptions {
                 create_new: false,
                 max_docs_wal_flush: 0,
             },
-        )
-        .unwrap_err();
+        ) else {
+            panic!("opening a missing WAL must fail");
+        };
         assert_eq!(err.code, finch_types::StatusCode::IoError);
     }
 
+    fn write_hello_records(path: &Path, count: usize) {
+        let _ = fs::remove_file(path);
+        let mut wal = WalRecordFileWriter::open(
+            path.to_path_buf(),
+            WalFileOptions {
+                create_new: true,
+                max_docs_wal_flush: 1,
+            },
+        )
+        .unwrap();
+        for _ in 0..count {
+            wal.append(b"hello").unwrap();
+        }
+        wal.close().unwrap();
+    }
+
+    fn overwrite_at(path: &Path, offset: usize, bytes: &[u8]) {
+        let mut f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.seek(SeekFrom::Start(offset as u64)).unwrap();
+        f.write_all(bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    // Records read before the reader stopped, and the error when it stopped on corruption.
+    fn read_until_stop(path: &Path) -> (usize, Option<Status>) {
+        let mut reader = WalRecordFileReader::open(path.to_path_buf()).unwrap();
+        reader.prepare_for_read().unwrap();
+        let mut count = 0;
+        loop {
+            match reader.next() {
+                Ok(Some(_)) => count += 1,
+                Ok(None) => return (count, None),
+                Err(e) => return (count, Some(e)),
+            }
+        }
+    }
+
+    // Each "hello" record is 8 frame bytes plus 5 payload bytes.
+    const HELLO_RECORD: usize = 13;
+
     #[test]
-    fn referenceish_corruption_cases_stop_at_first_error() {
+    fn corrupt_records_fail_and_torn_tails_end_replay() {
         let path = tmp_path("corrupt");
+        let corrupt_at = |offset: usize| format!("corrupt at offset {offset}");
 
-        // write 10 records ("hello")
-        {
-            let mut wal = WalRecordFileWriter::open(
-                path.clone(),
-                WalFileOptions {
-                    create_new: true,
-                    max_docs_wal_flush: 1,
-                },
-            )
+        // Clean end.
+        write_hello_records(&path, 10);
+        let (count, err) = read_until_stop(&path);
+        assert_eq!((count, err.is_none()), (10, true));
+
+        // Checksum mismatch in the first record's payload.
+        write_hello_records(&path, 10);
+        overwrite_at(&path, WAL_HEADER_SIZE + 8, b"nihao");
+        let (count, err) = read_until_stop(&path);
+        assert_eq!(count, 0);
+        assert!(err.unwrap().message.contains(&corrupt_at(WAL_HEADER_SIZE)));
+
+        // Checksum mismatch in the sixth record, with records after it.
+        write_hello_records(&path, 10);
+        overwrite_at(&path, WAL_HEADER_SIZE + 5 * HELLO_RECORD + 8, b"nihao");
+        let (count, err) = read_until_stop(&path);
+        assert_eq!(count, 5);
+        assert!(err
+            .unwrap()
+            .message
+            .contains(&corrupt_at(WAL_HEADER_SIZE + 5 * HELLO_RECORD)));
+
+        // Checksum field damaged in the second record.
+        write_hello_records(&path, 10);
+        overwrite_at(
+            &path,
+            WAL_HEADER_SIZE + HELLO_RECORD + 4,
+            &123u32.to_le_bytes(),
+        );
+        let (count, err) = read_until_stop(&path);
+        assert_eq!(count, 1);
+        assert!(err
+            .unwrap()
+            .message
+            .contains(&corrupt_at(WAL_HEADER_SIZE + HELLO_RECORD)));
+
+        // A shorter length makes the checksum cover the wrong bytes.
+        write_hello_records(&path, 10);
+        overwrite_at(&path, WAL_HEADER_SIZE, &2u32.to_le_bytes());
+        let (count, err) = read_until_stop(&path);
+        assert_eq!(count, 0);
+        assert!(err.unwrap().message.contains("checksum mismatch"));
+
+        // A zero length can never be written.
+        write_hello_records(&path, 10);
+        overwrite_at(&path, WAL_HEADER_SIZE, &0u32.to_le_bytes());
+        let (count, err) = read_until_stop(&path);
+        assert_eq!(count, 0);
+        assert!(err.unwrap().message.contains("invalid record length 0"));
+
+        // Final record cut short inside its payload: a torn tail.
+        write_hello_records(&path, 10);
+        let len = fs::metadata(&path).unwrap().len();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 4)
             .unwrap();
-            for _ in 0..10 {
-                wal.append(b"hello").unwrap();
-            }
-            wal.flush_fsync().unwrap();
-            wal.close().unwrap();
-        }
+        let (count, err) = read_until_stop(&path);
+        assert_eq!((count, err.is_none()), (9, true));
 
-        // destroy first record payload bytes
-        {
-            let mut f = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap();
-            f.seek(SeekFrom::Start((WAL_HEADER_SIZE + 8) as u64))
-                .unwrap();
-            f.write_all(b"nihao").unwrap();
-            f.flush().unwrap();
-            let _ = f.sync_all();
-        }
-        {
-            let mut r = WalRecordFileReader::open(path.clone()).unwrap();
-            r.prepare_for_read().unwrap();
-            let mut idx = 0u32;
-            while !r.next().is_empty() {
-                idx += 1;
-            }
-            assert_eq!(idx, 0);
-        }
-
-        // rewrite clean WAL
-        {
-            let _ = fs::remove_file(&path);
-            let mut wal = WalRecordFileWriter::open(
-                path.clone(),
-                WalFileOptions {
-                    create_new: true,
-                    max_docs_wal_flush: 1,
-                },
-            )
+        // Final record cut short inside its frame: a torn tail.
+        write_hello_records(&path, 10);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&[0xff, 0xff])
             .unwrap();
-            for _ in 0..10 {
-                wal.append(b"hello").unwrap();
-            }
-            wal.flush_fsync().unwrap();
-            wal.close().unwrap();
-        }
+        let (count, err) = read_until_stop(&path);
+        assert_eq!((count, err.is_none()), (10, true));
 
-        // destroy middle record (6th record payload)
-        {
-            let mut f = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap();
-            let offset = WAL_HEADER_SIZE + (13 * 5) + 8;
-            f.seek(SeekFrom::Start(offset as u64)).unwrap();
-            f.write_all(b"nihao").unwrap();
-            f.flush().unwrap();
-            let _ = f.sync_all();
-        }
-        {
-            let mut r = WalRecordFileReader::open(path.clone()).unwrap();
-            r.prepare_for_read().unwrap();
-            let mut idx = 0u32;
-            while !r.next().is_empty() {
-                idx += 1;
-            }
-            assert_eq!(idx, 5);
-        }
+        // A length running past the end of the file reads as a torn final record.
+        write_hello_records(&path, 10);
+        overwrite_at(
+            &path,
+            WAL_HEADER_SIZE + 9 * HELLO_RECORD,
+            &200u32.to_le_bytes(),
+        );
+        let (count, err) = read_until_stop(&path);
+        assert_eq!((count, err.is_none()), (9, true));
 
-        // rewrite clean WAL
-        {
-            let _ = fs::remove_file(&path);
-            let mut wal = WalRecordFileWriter::open(
-                path.clone(),
-                WalFileOptions {
-                    create_new: true,
-                    max_docs_wal_flush: 1,
-                },
-            )
+        // A truncated record followed by a whole record is corruption, not a torn tail.
+        write_hello_records(&path, 2);
+        let mut bytes = fs::read(&path).unwrap();
+        let second = bytes.split_off(WAL_HEADER_SIZE + HELLO_RECORD);
+        bytes.extend_from_slice(&100u32.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, 0, b'p', b'a', b'r']);
+        bytes.extend_from_slice(&second);
+        fs::write(&path, &bytes).unwrap();
+        let (count, err) = read_until_stop(&path);
+        assert_eq!(count, 1);
+        assert!(err
+            .unwrap()
+            .message
+            .contains("truncated record followed by a whole record"));
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reopening_truncates_a_torn_tail_before_appending() {
+        let path = tmp_path("torn_append");
+        write_hello_records(&path, 3);
+        let valid_len = fs::metadata(&path).unwrap().len();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&[5, 0, 0, 0, 1, 2, 3])
             .unwrap();
-            for _ in 0..10 {
-                wal.append(b"hello").unwrap();
-            }
-            wal.flush_fsync().unwrap();
-            wal.close().unwrap();
-        }
 
-        // truncate last record
-        {
-            let m = fs::metadata(&path).unwrap();
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_len(m.len() - 4)
-                .unwrap();
-        }
-        {
-            let mut r = WalRecordFileReader::open(path.clone()).unwrap();
-            r.prepare_for_read().unwrap();
-            let mut idx = 0u32;
-            while !r.next().is_empty() {
-                idx += 1;
-            }
-            assert_eq!(idx, 9);
-        }
+        let mut wal = WalRecordFileWriter::open(
+            path.clone(),
+            WalFileOptions {
+                create_new: false,
+                max_docs_wal_flush: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), valid_len);
+        wal.append(b"after").unwrap();
+        wal.close().unwrap();
 
-        // rewrite clean WAL
-        {
-            let _ = fs::remove_file(&path);
-            let mut wal = WalRecordFileWriter::open(
-                path.clone(),
-                WalFileOptions {
-                    create_new: true,
-                    max_docs_wal_flush: 1,
-                },
-            )
-            .unwrap();
-            for _ in 0..10 {
-                wal.append(b"hello").unwrap();
-            }
-            wal.flush_fsync().unwrap();
-            wal.close().unwrap();
-        }
+        let (count, err) = read_until_stop(&path);
+        assert_eq!((count, err.is_none()), (4, true));
+        let _ = fs::remove_file(&path);
+    }
 
-        // length too small
-        {
-            let mut f = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap();
-            f.seek(SeekFrom::Start(WAL_HEADER_SIZE as u64)).unwrap();
-            f.write_all(&(2u32).to_le_bytes()).unwrap();
-            f.flush().unwrap();
-            let _ = f.sync_all();
-        }
-        {
-            let mut r = WalRecordFileReader::open(path.clone()).unwrap();
-            r.prepare_for_read().unwrap();
-            let mut idx = 0u32;
-            while !r.next().is_empty() {
-                idx += 1;
-            }
-            assert_eq!(idx, 0);
-        }
+    #[test]
+    fn reopening_a_corrupt_wal_for_append_fails() {
+        let path = tmp_path("corrupt_append");
+        write_hello_records(&path, 3);
+        overwrite_at(&path, WAL_HEADER_SIZE + 8, b"nihao");
+        let len = fs::metadata(&path).unwrap().len();
 
-        // rewrite clean WAL
-        {
-            let _ = fs::remove_file(&path);
-            let mut wal = WalRecordFileWriter::open(
-                path.clone(),
-                WalFileOptions {
-                    create_new: true,
-                    max_docs_wal_flush: 1,
-                },
-            )
-            .unwrap();
-            for _ in 0..10 {
-                wal.append(b"hello").unwrap();
-            }
-            wal.flush_fsync().unwrap();
-            wal.close().unwrap();
-        }
-
-        // length too big for file size (but still <= max record size)
-        {
-            let mut f = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap();
-            f.seek(SeekFrom::Start(WAL_HEADER_SIZE as u64)).unwrap();
-            f.write_all(&(200u32).to_le_bytes()).unwrap();
-            f.flush().unwrap();
-            let _ = f.sync_all();
-        }
-        {
-            let mut r = WalRecordFileReader::open(path.clone()).unwrap();
-            r.prepare_for_read().unwrap();
-            let mut idx = 0u32;
-            while !r.next().is_empty() {
-                idx += 1;
-            }
-            assert_eq!(idx, 0);
-        }
-
-        // rewrite clean WAL
-        {
-            let _ = fs::remove_file(&path);
-            let mut wal = WalRecordFileWriter::open(
-                path.clone(),
-                WalFileOptions {
-                    create_new: true,
-                    max_docs_wal_flush: 1,
-                },
-            )
-            .unwrap();
-            for _ in 0..10 {
-                wal.append(b"hello").unwrap();
-            }
-            wal.flush_fsync().unwrap();
-            wal.close().unwrap();
-        }
-
-        // CRC error in second record
-        {
-            let mut f = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap();
-            let crc_offset = WAL_HEADER_SIZE + 17;
-            f.seek(SeekFrom::Start(crc_offset as u64)).unwrap();
-            f.write_all(&(123u32).to_le_bytes()).unwrap();
-            f.flush().unwrap();
-            let _ = f.sync_all();
-        }
-        {
-            let mut r = WalRecordFileReader::open(path.clone()).unwrap();
-            r.prepare_for_read().unwrap();
-            let mut idx = 0u32;
-            while !r.next().is_empty() {
-                idx += 1;
-            }
-            assert_eq!(idx, 1);
-        }
-
+        let result = WalRecordFileWriter::open(
+            path.clone(),
+            WalFileOptions {
+                create_new: false,
+                max_docs_wal_flush: 1,
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            len,
+            "corrupt WAL must not be truncated"
+        );
         let _ = fs::remove_file(&path);
     }
 }

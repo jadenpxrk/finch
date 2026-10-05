@@ -6,6 +6,7 @@ pub use ast::{
     CmpOp, ContainOp, LogicExpr, OrderByItem, RelExpr, SelectItem, SqlSelect, ValueExpr,
     VectorCond, VectorLiteral,
 };
+pub(super) use lexer::{is_identifier_keyword, scan_numeric_token};
 
 #[cfg(test)]
 mod tests {
@@ -37,7 +38,7 @@ mod tests {
     }
 
     #[test]
-    fn test_limit_accepts_signed_integers_like_reference_lexer() {
+    fn test_limit_accepts_zero_and_negative_integers() {
         let zero = SqlSelect::parse("SELECT * FROM tbl LIMIT 0").unwrap();
         assert_eq!(zero.limit, Some(0));
 

@@ -1,6 +1,6 @@
 use super::*;
 use finch_types::{
-    CollectionSchema, FieldSchema, FlatIndexParams, IndexParams, MetricType, QuantizeType,
+    CollectionSchema, FieldSchema, FlatIndexParams, IndexParams, MetricType, QuantizeType, Value,
 };
 
 #[test]

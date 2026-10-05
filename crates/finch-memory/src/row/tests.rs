@@ -119,9 +119,9 @@ fn span_from_doc_round_trips_scalar_fields() {
 }
 
 #[test]
-fn provenance_without_actor_remains_readable() {
+fn provenance_without_actor_decodes() {
     let provenance: ProvenanceRef =
-        serde_json::from_str(r#"{"source_type":"episode","source_id":"ep_legacy","span_id":null}"#)
+        serde_json::from_str(r#"{"source_type":"episode","source_id":"ep_1","span_id":null}"#)
             .unwrap();
 
     assert_eq!(provenance.actor, None);
@@ -204,7 +204,6 @@ fn claim_doc_validates_and_round_trips() {
         predicate: Some("prefers".to_string()),
         object_value: Some("concise Rust explanations".to_string()),
         subject_entity_id: Some("entity_user".to_string()),
-        subject_entity_type: Some("person".to_string()),
         slot_id: Some("slot_user_prefers".to_string()),
         slot_facet: None,
         claim_kind: ClaimKind::Preference,
@@ -335,13 +334,6 @@ fn rule_doc_validates_and_round_trips_binding_status() {
     let doc = rule_doc(&record).unwrap();
     doc.validate(&rule_schema(), false).unwrap();
     assert_eq!(rule_from_doc(&doc).unwrap(), record);
-
-    let mut legacy_doc = doc;
-    legacy_doc.fields.remove("trigger_binding_status");
-    legacy_doc.fields.remove("target_binding_status");
-    let legacy = rule_from_doc(&legacy_doc).unwrap();
-    assert_eq!(legacy.trigger_binding_status, RuleBindingStatus::Bound);
-    assert_eq!(legacy.target_binding_status, RuleBindingStatus::Bound);
 }
 
 #[test]
@@ -413,11 +405,6 @@ fn entity_and_edge_docs_validate_and_round_trip() {
         merge_parent_ids: Vec::new(),
         split_from_id: None,
         confidence: Some(0.9),
-        origin: EntityOrigin::Extracted,
-        confirmed: true,
-        external_source: None,
-        external_id: None,
-        merged_into_id: None,
     };
     let doc = entity_doc(&entity, Some(&[1.0, 0.0, 0.0])).unwrap();
     doc.validate(&entity_schema(3), false).unwrap();

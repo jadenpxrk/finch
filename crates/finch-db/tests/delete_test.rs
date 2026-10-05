@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// ── Delete ────────────────────────────────────────────────────────────────────
-
 #[test]
 fn test_delete_by_pk() {
     let path = temp_dir("delete");
@@ -26,7 +24,7 @@ fn test_delete_by_pk() {
     let stats = col.stats().unwrap();
     assert_eq!(stats.doc_count, 1);
 
-    // d1 should no longer appear in query results
+    // Deleted d1 must not appear in query results.
     let q = VectorQuery::new("emb", vec![1.0, 0.0, 0.0, 0.0], 5);
     let results = col.query(q).unwrap();
     assert!(

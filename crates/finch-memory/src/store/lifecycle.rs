@@ -1,44 +1,7 @@
 use super::*;
 
-pub(super) fn filter_claims_for_state_query(
-    claims: Vec<ClaimRecord>,
-    query_text: &str,
-    limit: usize,
-) -> Vec<ClaimRecord> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    let normalized_query = canonical_slot_part(query_text);
-    if normalized_query.is_empty() {
-        return claims.into_iter().take(limit).collect();
-    }
-    let mut scored = claims
-        .into_iter()
-        .map(|claim| {
-            let score = [
-                claim.claim_text.as_str(),
-                claim.subject.as_deref().unwrap_or(""),
-                claim.predicate.as_deref().unwrap_or(""),
-                claim.object_value.as_deref().unwrap_or(""),
-            ]
-            .into_iter()
-            .filter(|field| normalized_phrase_present(&normalized_query, field))
-            .count();
-            (score, claim)
-        })
-        .collect::<Vec<_>>();
-    scored.sort_by(|(a_score, a), (b_score, b)| b_score.cmp(a_score).then_with(|| a.id.cmp(&b.id)));
-    scored
-        .into_iter()
-        .filter(|(score, _)| *score > 0)
-        .map(|(_, claim)| claim)
-        .take(limit)
-        .collect()
-}
-
-pub(super) fn dedupe_claims_by_id(claims: &mut Vec<ClaimRecord>) {
-    let mut seen = HashSet::new();
-    claims.retain(|claim| seen.insert(claim.id.clone()));
+pub(crate) fn dedupe_claims_by_id(claims: &mut Vec<ClaimRecord>) {
+    retain_first_by_id(claims, |claim| &claim.id);
 }
 
 pub(super) fn apply_corrections_to_claims(
@@ -46,11 +9,30 @@ pub(super) fn apply_corrections_to_claims(
     corrections: &[CorrectionRecord],
     at_ms: Option<i64>,
 ) -> Vec<ClaimRecord> {
+    let mut effects = BTreeMap::<MemoryId, ClaimCorrectionEffect<'_>>::new();
+    for correction in ordered_claim_corrections(corrections, at_ms) {
+        let replacements = record_correction_effects(correction, &claims, &mut effects);
+        claims.extend(replacements);
+    }
+    claims
+        .into_iter()
+        .map(|claim| {
+            let effect = effects.get(&claim.id);
+            apply_correction_effect(claim, effect)
+        })
+        .collect()
+}
+
+/// Active claim corrections in effect at `at_ms`, in the order they took effect.
+fn ordered_claim_corrections(
+    corrections: &[CorrectionRecord],
+    at_ms: Option<i64>,
+) -> Vec<&CorrectionRecord> {
     let mut ordered = corrections
         .iter()
         .filter(|correction| matches!(correction.status, MemoryStatus::Active))
         .filter(|correction| correction.target_type == "claim")
-        .filter(|correction| at_ms.map_or(true, |at| correction.effective_at_ms <= at))
+        .filter(|correction| at_ms.is_none_or(|at| correction.effective_at_ms <= at))
         .collect::<Vec<_>>();
     ordered.sort_by(|a, b| {
         a.effective_at_ms
@@ -61,115 +43,82 @@ pub(super) fn apply_corrections_to_claims(
             })
             .then_with(|| a.id.cmp(&b.id))
     });
+    ordered
+}
 
-    let mut states = HashMap::<String, MemoryStatus>::new();
-    let mut correction_ids = HashMap::<String, Vec<MemoryId>>::new();
-    let mut correction_effective_at = HashMap::<String, i64>::new();
-    let mut correction_sources =
-        HashMap::<String, (Vec<MemoryId>, Vec<MemoryId>, Option<i64>)>::new();
-    for correction in ordered {
-        match correction.operation {
-            CorrectionOperation::Restore => {
-                for claim in &claims {
-                    if correction_targets_claim(correction, claim) {
-                        states.insert(claim.id.clone(), MemoryStatus::Active);
-                        correction_ids
-                            .entry(claim.id.clone())
-                            .or_default()
-                            .push(correction.id.clone());
-                        correction_effective_at
-                            .insert(claim.id.clone(), correction.effective_at_ms);
-                        correction_sources.insert(
-                            claim.id.clone(),
-                            (
-                                correction.source_span_ids.clone(),
-                                correction.source_episode_ids.clone(),
-                                correction.source_sequence_no,
-                            ),
-                        );
-                    }
-                }
-            }
-            CorrectionOperation::Replace => {
-                let original_len = claims.len();
-                let mut replacements = Vec::new();
-                for claim in claims.iter().take(original_len) {
-                    if correction_targets_claim(correction, claim) {
-                        states.insert(claim.id.clone(), correction_claim_status(correction));
-                        correction_ids
-                            .entry(claim.id.clone())
-                            .or_default()
-                            .push(correction.id.clone());
-                        if let Some(replacement) =
-                            replacement_claim_from_correction(correction, claim)
-                        {
-                            replacements.push(replacement);
-                        }
-                    }
-                }
-                claims.extend(replacements);
-            }
-            CorrectionOperation::Retract
-            | CorrectionOperation::Tombstone
-            | CorrectionOperation::Forget
-            | CorrectionOperation::MarkStale => {
-                for claim in &claims {
-                    if correction_targets_claim(correction, claim) {
-                        states.insert(claim.id.clone(), correction_claim_status(correction));
-                        correction_ids
-                            .entry(claim.id.clone())
-                            .or_default()
-                            .push(correction.id.clone());
-                        correction_effective_at
-                            .insert(claim.id.clone(), correction.effective_at_ms);
-                        correction_sources.insert(
-                            claim.id.clone(),
-                            (
-                                correction.source_span_ids.clone(),
-                                correction.source_episode_ids.clone(),
-                                correction.source_sequence_no,
-                            ),
-                        );
-                    }
-                }
-            }
-            CorrectionOperation::Assert
-            | CorrectionOperation::Merge
-            | CorrectionOperation::Split => {}
+/// What the applied corrections do to one claim.
+#[derive(Default)]
+struct ClaimCorrectionEffect<'c> {
+    status: Option<MemoryStatus>,
+    correction_ids: Vec<MemoryId>,
+    /// The latest lifecycle correction: the claim takes its effective time and provenance.
+    lifecycle_source: Option<&'c CorrectionRecord>,
+}
+
+/// Records what `correction` does to each claim it targets. Returns the replacement claims a
+/// replace correction introduces.
+fn record_correction_effects<'c>(
+    correction: &'c CorrectionRecord,
+    claims: &[ClaimRecord],
+    effects: &mut BTreeMap<MemoryId, ClaimCorrectionEffect<'c>>,
+) -> Vec<ClaimRecord> {
+    let status = match correction.operation {
+        CorrectionOperation::Restore => MemoryStatus::Active,
+        CorrectionOperation::Replace
+        | CorrectionOperation::Retract
+        | CorrectionOperation::Tombstone
+        | CorrectionOperation::Forget
+        | CorrectionOperation::MarkStale => correction_claim_status(correction),
+        CorrectionOperation::Assert | CorrectionOperation::Merge | CorrectionOperation::Split => {
+            return Vec::new();
+        }
+    };
+    let mut replacements = Vec::new();
+    for claim in claims
+        .iter()
+        .filter(|claim| correction_targets_claim(correction, claim))
+    {
+        let effect = effects.entry(claim.id.clone()).or_default();
+        effect.status = Some(status);
+        effect.correction_ids.push(correction.id.clone());
+        if matches!(correction.operation, CorrectionOperation::Replace) {
+            replacements.extend(replacement_claim_from_correction(correction, claim));
+        } else {
+            effect.lifecycle_source = Some(correction);
         }
     }
+    replacements
+}
 
-    claims
-        .into_iter()
-        .map(|mut claim| {
-            if let Some(status) = states.get(&claim.id) {
-                claim.status = *status;
-            }
-            if let Some(effective_at_ms) = correction_effective_at.get(&claim.id) {
-                claim.valid_from_ms = Some(*effective_at_ms);
-                claim.observed_at_ms = claim.observed_at_ms.max(*effective_at_ms);
-            }
-            if let Some((span_ids, episode_ids, source_sequence_no)) =
-                correction_sources.get(&claim.id)
-            {
-                if !span_ids.is_empty() {
-                    claim.source_span_ids = span_ids.clone();
-                }
-                if !episode_ids.is_empty() {
-                    claim.source_episode_ids = episode_ids.clone();
-                }
-                if source_sequence_no.is_some() {
-                    claim.source_sequence_no = *source_sequence_no;
-                }
-            }
-            if let Some(ids) = correction_ids.get(&claim.id) {
-                claim.correction_ids.extend(ids.iter().cloned());
-                claim.correction_ids.sort();
-                claim.correction_ids.dedup();
-            }
-            claim
-        })
-        .collect()
+fn apply_correction_effect(
+    mut claim: ClaimRecord,
+    effect: Option<&ClaimCorrectionEffect<'_>>,
+) -> ClaimRecord {
+    let Some(effect) = effect else {
+        return claim;
+    };
+    if let Some(status) = effect.status {
+        claim.status = status;
+    }
+    if let Some(correction) = effect.lifecycle_source {
+        claim.valid_from_ms = Some(correction.effective_at_ms);
+        claim.observed_at_ms = claim.observed_at_ms.max(correction.effective_at_ms);
+        if !correction.source_span_ids.is_empty() {
+            claim.source_span_ids = correction.source_span_ids.clone();
+        }
+        if !correction.source_episode_ids.is_empty() {
+            claim.source_episode_ids = correction.source_episode_ids.clone();
+        }
+        if correction.source_sequence_no.is_some() {
+            claim.source_sequence_no = correction.source_sequence_no;
+        }
+    }
+    claim
+        .correction_ids
+        .extend(effect.correction_ids.iter().cloned());
+    claim.correction_ids.sort();
+    claim.correction_ids.dedup();
+    claim
 }
 
 pub(super) fn replacement_claim_from_correction(
@@ -199,7 +148,6 @@ pub(super) fn replacement_claim_from_correction(
         predicate,
         object_value: Some(new_value.clone()),
         subject_entity_id: target.subject_entity_id.clone(),
-        subject_entity_type: target.subject_entity_type.clone(),
         slot_id: target.slot_id.clone(),
         slot_facet: target.slot_facet.clone(),
         claim_kind: target.claim_kind,
@@ -221,7 +169,7 @@ pub(super) fn materialize_rule_application(
     trigger: &ClaimRecord,
     rule: &RuleRecord,
     force_unsupported: bool,
-    known_ids: &HashSet<String>,
+    known_ids: &BTreeSet<String>,
 ) -> ZResult<Option<ClaimRecord>> {
     let (observed_at_ms, valid_to_ms) = if force_unsupported {
         (
@@ -276,7 +224,6 @@ pub(super) fn materialize_rule_application(
         predicate: Some(target_predicate),
         object_value,
         subject_entity_id: rule.target_subject_entity_id.clone(),
-        subject_entity_type: None,
         slot_id: rule.target_slot_id.clone(),
         slot_facet: slot_facet_for_surface(
             rule.target_subject_entity_id.as_deref(),
@@ -311,12 +258,6 @@ pub(super) fn claim_slot(claim: &ClaimRecord) -> Option<CanonicalSlot> {
                 .unwrap_or_else(|| canonical_slot_part(subject)),
             predicate_key: canonical_slot_part(predicate),
         })
-}
-
-pub(super) fn target_slot_exists(claims: &[ClaimRecord], rule: &RuleRecord) -> bool {
-    claims.iter().any(|claim| {
-        matches!(claim.status, MemoryStatus::Active) && rule_target_matches_claim(rule, claim)
-    })
 }
 
 pub(super) fn rule_trigger_matches_claim(rule: &RuleRecord, claim: &ClaimRecord) -> bool {
@@ -445,6 +386,31 @@ pub(super) fn materialized_rule_value(
     )))
 }
 
+pub(super) fn active_correction_filter(at_ms: Option<i64>) -> String {
+    match at_ms {
+        Some(at) => format!("status = 'active' AND effective_at_ms <= {at}"),
+        None => "status = 'active'".to_string(),
+    }
+}
+
+pub(super) fn insert_scoped_correction(
+    corrections: &mut BTreeMap<String, CorrectionRecord>,
+    scope: &MemoryScope,
+    correction: CorrectionRecord,
+) {
+    if correction.scope.matches_filter(scope) {
+        corrections.insert(correction.id.clone(), correction);
+    }
+}
+
+pub(super) fn sort_corrections_by_effect(corrections: &mut [CorrectionRecord]) {
+    corrections.sort_by(|a, b| {
+        a.effective_at_ms
+            .cmp(&b.effective_at_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 pub(super) fn correction_claim_status(correction: &CorrectionRecord) -> MemoryStatus {
     match correction.operation {
         CorrectionOperation::Retract => MemoryStatus::Retracted,
@@ -469,25 +435,31 @@ pub(super) fn correction_already_projected(
         records.iter().any(|record| {
             record.state_kind == kind
                 && record.valid_from_ms == Some(correction.effective_at_ms)
-                && match correction.target_match {
-                    CorrectionTargetMatch::CanonicalSlot => correction
-                        .target_slot_id
-                        .as_ref()
-                        .is_some_and(|slot_id| record.slot_id.as_ref() == Some(slot_id)),
-                    CorrectionTargetMatch::ClaimVersions => {
-                        correction.target_ids.is_empty()
-                            || correction
-                                .target_ids
-                                .iter()
-                                .any(|id| record.claim_ids.contains(id))
-                    }
-                }
+                && correction_targets_state(correction, record)
         })
     })
 }
 
+fn correction_targets_state(correction: &CorrectionRecord, record: &StateRecord) -> bool {
+    match correction.target_match {
+        CorrectionTargetMatch::CanonicalSlot => correction
+            .target_slot_id
+            .as_ref()
+            .is_some_and(|slot_id| record.slot_id.as_ref() == Some(slot_id)),
+        CorrectionTargetMatch::ClaimVersions => {
+            correction.target_ids.is_empty()
+                || correction
+                    .target_ids
+                    .iter()
+                    .any(|id| record.claim_ids.contains(id))
+        }
+    }
+}
+
+/// A correction reaches claims of its exact scope only, whatever its authority: reads never load
+/// a parent scope's corrections, so a wider reach would answer differently at each level.
 pub(super) fn correction_targets_claim(correction: &CorrectionRecord, claim: &ClaimRecord) -> bool {
-    if !correction_applies_to_claim_time(correction, claim) {
+    if claim.scope != correction.scope || !correction_applies_to_claim_time(correction, claim) {
         return false;
     }
     match correction.target_match {
@@ -535,10 +507,10 @@ pub(super) fn correction_applies_to_claim_time(
     }
     correction
         .applies_valid_from_ms
-        .map_or(true, |from| claim_from >= from)
+        .is_none_or(|from| claim_from >= from)
         && correction
             .applies_valid_to_ms
-            .map_or(true, |to| claim_from < to)
+            .is_none_or(|to| claim_from < to)
 }
 
 pub(super) fn claim_matches_selector(claim: &ClaimRecord, selector: &str) -> bool {
@@ -550,21 +522,22 @@ pub(super) fn claim_matches_selector(claim: &ClaimRecord, selector: &str) -> boo
         || claim
             .subject
             .as_deref()
-            .map_or(false, |value| value.to_lowercase().contains(&selector))
+            .is_some_and(|value| value.to_lowercase().contains(&selector))
         || claim
             .predicate
             .as_deref()
-            .map_or(false, |value| value.to_lowercase().contains(&selector))
+            .is_some_and(|value| value.to_lowercase().contains(&selector))
         || claim
             .object_value
             .as_deref()
-            .map_or(false, |value| value.to_lowercase().contains(&selector))
+            .is_some_and(|value| value.to_lowercase().contains(&selector))
 }
 
 pub(super) fn resolve_current_claims(claims: Vec<ClaimRecord>, limit: usize) -> Vec<ClaimRecord> {
-    let mut by_key = HashMap::<String, ClaimRecord>::new();
+    // Exact scope is part of the key: one scope's newer claim must not hide another scope's.
+    let mut by_key = BTreeMap::<(String, MemoryScope), ClaimRecord>::new();
     for claim in claims {
-        let key = claim_projection_key(&claim);
+        let key = (claim_projection_key(&claim), claim.scope.clone());
         by_key
             .entry(key)
             .and_modify(|current| {
@@ -590,8 +563,8 @@ pub(super) fn claim_projection_key(claim: &ClaimRecord) -> String {
         ClaimKind::Relationship | ClaimKind::Event | ClaimKind::Preference
     ) {
         return format!(
-            "{}\u{0}{}\u{0}{}",
-            format!("{:?}", claim.claim_kind),
+            "{:?}\u{0}{}\u{0}{}",
+            claim.claim_kind,
             claim_facet_lifecycle_key(claim),
             canonical_slot_part(claim.object_value.as_deref().unwrap_or(""))
         );
@@ -638,6 +611,39 @@ pub(super) fn claim_slot_lifecycle_key(claim: &ClaimRecord) -> String {
             &subject_key,
             &predicate_key,
         )
+    })
+}
+
+/// Whether a validity interval holds at `at_ms`; every interval holds when no time is given.
+pub(super) fn interval_holds_at(
+    valid_from_ms: Option<i64>,
+    valid_to_ms: Option<i64>,
+    at_ms: Option<i64>,
+) -> bool {
+    at_ms.is_none_or(|at| {
+        valid_from_ms.is_none_or(|from| from <= at) && valid_to_ms.is_none_or(|to| at < to)
+    })
+}
+
+/// `interval_holds_at` as a filter clause, so rows invalid at `at_ms` cannot consume a limit.
+pub(super) fn interval_filter_clause(at_ms: Option<i64>) -> String {
+    at_ms.map_or_else(String::new, |at| {
+        format!(
+            " AND (valid_from_ms IS NULL OR valid_from_ms <= {at}) AND (valid_to_ms IS NULL OR valid_to_ms > {at})"
+        )
+    })
+}
+
+/// The newest of `claims` by `claim_is_newer`; a tie keeps the earlier claim.
+pub(super) fn newest_claim<'a>(
+    claims: impl IntoIterator<Item = &'a ClaimRecord>,
+) -> Option<&'a ClaimRecord> {
+    claims.into_iter().reduce(|current, candidate| {
+        if claim_is_newer(candidate, current) {
+            candidate
+        } else {
+            current
+        }
     })
 }
 

@@ -30,8 +30,8 @@ fn status_comparison_operators() {
     let s1 = Status::new(StatusCode::InvalidArgument, "Error 1");
     let s2 = Status::new(StatusCode::InvalidArgument, "Error 1");
     let s3 = Status::new(StatusCode::NotFound, "Error 2");
-    let ok1 = Status::OK();
-    let ok2 = Status::OK();
+    let ok1 = Status::default();
+    let ok2 = Status::default();
 
     assert_eq!(s1, s2);
     assert_ne!(s1, s3);
@@ -41,27 +41,27 @@ fn status_comparison_operators() {
 
 #[test]
 fn status_factories_and_display() {
-    let invalid = Status::InvalidArgument("Invalid arg: 42");
+    let invalid = Status::invalid_argument("Invalid arg: 42");
     assert_eq!(invalid.code(), StatusCode::InvalidArgument);
     assert!(!invalid.message().is_empty());
 
-    let not_found = Status::NotFound("Not found: key");
+    let not_found = Status::not_found("Not found: key");
     assert_eq!(not_found.code(), StatusCode::NotFound);
     assert!(!not_found.message().is_empty());
 
-    let already_exists = Status::AlreadyExists("Already exists: item");
+    let already_exists = Status::already_exists("Already exists: item");
     assert_eq!(already_exists.code(), StatusCode::AlreadyExists);
     assert!(!already_exists.message().is_empty());
 
-    let internal_error = Status::InternalError("Internal error: details");
+    let internal_error = Status::internal("Internal error: details");
     assert_eq!(internal_error.code(), StatusCode::Internal);
     assert!(!internal_error.message().is_empty());
 
-    let permission_denied = Status::PermissionDenied("Permission denied: resource");
+    let permission_denied = Status::permission_denied("Permission denied: resource");
     assert_eq!(permission_denied.code(), StatusCode::PermissionDenied);
     assert!(!permission_denied.message().is_empty());
 
-    let ok = Status::OK();
+    let ok = Status::default();
     assert!(ok.ok());
     assert_eq!(ok.code(), StatusCode::Ok);
     assert_eq!(ok.message(), "");
@@ -71,6 +71,6 @@ fn status_factories_and_display() {
     assert!(rendered.contains(Status::default_message(StatusCode::InvalidArgument)));
     assert!(rendered.contains("Stream test"));
 
-    let ok_rendered = Status::OK().to_string();
+    let ok_rendered = Status::default().to_string();
     assert!(ok_rendered.contains("OK"));
 }

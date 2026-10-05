@@ -60,8 +60,7 @@ class FieldSchema:
     _core: _CoreFieldSchema
 
     def __setattr__(self, name: str, value: object) -> None:
-        # mutation should raise AttributeError with messages that
-        # match upstream tests ("can't set attribute" / "has no setter").
+        # FieldSchema is immutable once built.
         raise AttributeError("can't set attribute")
 
     def __delattr__(self, name: str) -> None:
@@ -107,9 +106,6 @@ class FieldSchema:
         nullable: bool = False,
         dimension: Optional[int] = None,
         index_param: Optional[object] = None,
-        *,
-        dtype: Optional[DataType] = None,  # compatibility alias
-        is_primary: bool = False,  # accepted for compatibility; not used
     ):
         if name is None or not isinstance(name, str):
             raise ValueError(
@@ -117,11 +113,7 @@ class FieldSchema:
             )
 
         if data_type is None:
-            data_type = dtype
-        if data_type is None:
             raise TypeError("missing required argument: 'data_type'")
-        if dtype is not None and data_type != dtype:
-            raise ValueError("dtype and data_type must match when both are provided")
 
         if data_type in _VECTOR_TYPES:
             raise ValueError("FieldSchema is for scalar fields; use VectorSchema for vectors")

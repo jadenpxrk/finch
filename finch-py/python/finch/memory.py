@@ -279,28 +279,16 @@ class FinchMemory:
             "valid_at_ms": _ms(valid_at),
             "transaction_at_ms": _ms(transaction_at),
         }
-        selections = _state_selections(state_selections)
-        if selections:
-            result = self._store.project_answer_ready_state_bitemporal_for_selections_json(
-                projection_seed,
-                _json(_scope(scope)),
-                query,
-                _json(list(evidence_hits)),
-                _json(selections),
-                claim_limit,
-                entity_limit,
-                _json(temporal),
-            )
-        else:
-            result = self._store.project_answer_ready_state_bitemporal_json(
-                projection_seed,
-                _json(_scope(scope)),
-                query,
-                _json(list(evidence_hits)),
-                claim_limit,
-                entity_limit,
-                _json(temporal),
-            )
+        result = self._store.project_answer_ready_state_json(_json({
+            "projection_seed": projection_seed,
+            "scope": _scope(scope),
+            "query_text": query,
+            "evidence_hits": list(evidence_hits),
+            "selections": _state_selections(state_selections),
+            "claim_limit": claim_limit,
+            "entity_limit": entity_limit,
+            "temporal": temporal,
+        }))
         return _parse(result)
 
     def ingest_episode(self, input: Union[EpisodeInput, Mapping[str, Any]]) -> Dict[str, Any]:
@@ -461,8 +449,6 @@ class FinchMemory:
 
     def pack_context(self, input: Union[PackContextRequest, Mapping[str, Any]]) -> Dict[str, Any]:
         raw = _raw(input)
-        scope = _json(_scope(raw["scope"]))
-        at_ms = _ms(raw.get("at"))
         search = self.search({
             "scope": raw["scope"],
             "query": raw["query"],
@@ -472,37 +458,24 @@ class FinchMemory:
             "query_embedding": raw.get("query_embedding", []),
             "include_neighbors": raw.get("complete_evidence", True),
         })
-        args = (
-            scope,
-            raw["query"],
-            _json(search["hits"]),
-        )
-        limits = (
-            int(raw.get("profile_limit", 10)),
-            int(raw.get("claim_limit", 20)),
-            int(raw.get("artifact_limit", 10)),
-            at_ms,
-            int(raw["max_tokens"]),
-            bool(raw.get("include_provenance", True)),
-        )
         preferred_slot_ids = list(raw.get("preferred_slot_ids", []))
         state_selections = _state_selections(raw.get("state_selections", []))
         if preferred_slot_ids and state_selections:
             raise ValueError("state_selections and preferred_slot_ids are mutually exclusive")
-        if state_selections:
-            packed = self._store.build_answer_ready_context_for_selections_json(
-                *args,
-                _json(state_selections),
-                *limits,
-            )
-        elif preferred_slot_ids:
-            packed = self._store.build_answer_ready_context_for_slots_json(
-                *args,
-                _json(preferred_slot_ids),
-                *limits,
-            )
-        else:
-            packed = self._store.build_answer_ready_context_json(*args, *limits)
+        if preferred_slot_ids:
+            state_selections = [{"slot_id": str(slot_id)} for slot_id in preferred_slot_ids]
+        packed = self._store.build_answer_ready_context_json(_json({
+            "scope": _scope(raw["scope"]),
+            "query_text": raw["query"],
+            "hits": search["hits"],
+            "selections": state_selections,
+            "profile_limit": int(raw.get("profile_limit", 10)),
+            "claim_limit": int(raw.get("claim_limit", 20)),
+            "artifact_limit": int(raw.get("artifact_limit", 10)),
+            "at_ms": _ms(raw.get("at")),
+            "token_budget": int(raw["max_tokens"]),
+            "include_provenance": bool(raw.get("include_provenance", True)),
+        }))
         return _parse(packed)
 
     def validate_answer(
@@ -548,13 +521,13 @@ class FinchMemory:
         vector = self._store.query_spans_json(scope, embedding, k, at_ms)
         keyword = self._store.keyword_search_spans_json(scope, query, k, 1000, at_ms)
         hybrid = self._store.hybrid_search_spans_json(scope, embedding, query, k, 1000, at_ms)
-        report = self._store.evaluate_retrieval_baseline_json(
-            vector,
-            keyword,
-            hybrid,
-            _json(list(input.get("relevant_span_ids", []))),
-            _json(list(input.get("required_exact_tokens", []))),
-            _json(list(input.get("stale_or_inadmissible_span_ids", []))),
-            k,
-        )
+        report = self._store.evaluate_retrieval_baseline_json(_json({
+            "vector_hits": _parse(vector),
+            "keyword_hits": _parse(keyword),
+            "hybrid_hits": _parse(hybrid),
+            "relevant_span_ids": list(input.get("relevant_span_ids", [])),
+            "required_exact_tokens": list(input.get("required_exact_tokens", [])),
+            "stale_or_inadmissible_span_ids": list(input.get("stale_or_inadmissible_span_ids", [])),
+            "k": k,
+        }))
         return _parse(report)

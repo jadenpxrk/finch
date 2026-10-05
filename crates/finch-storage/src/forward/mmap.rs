@@ -1,5 +1,8 @@
 use super::*;
 
+// Per-batch doc-id ranges, per-batch row offsets, and the total doc count.
+type BatchRanges = (Vec<(u64, u64)>, Vec<usize>, usize);
+
 impl MmapForwardStore {
     pub fn open(path: &Path) -> ZResult<Self> {
         Self::open_with_options(path, ForwardStoreOpenOptions::default())
@@ -47,24 +50,12 @@ impl MmapForwardStore {
 
     pub(super) fn materialized_inner(&self) -> ZResult<&ForwardStoreInner> {
         match &self.inner {
-            ForwardStoreInner::LazyIpc(lazy) => {
-                let loaded = lazy.inner.get_or_init(|| {
-                    Self::open_ipc_inner(&lazy.path, lazy.enable_mmap)
-                        .map(Box::new)
-                        .map_err(|e| e.to_string())
-                });
-                match loaded {
-                    Ok(inner) => Ok(inner.as_ref()),
-                    Err(e) => Err(Status::io_error(e.clone())),
-                }
-            }
+            ForwardStoreInner::LazyIpc(lazy) => lazy.materialize(),
             inner => Ok(inner),
         }
     }
 
-    pub(super) fn compute_batch_ranges(
-        batches: &[RecordBatch],
-    ) -> ZResult<(Vec<(u64, u64)>, Vec<usize>, usize)> {
+    pub(super) fn compute_batch_ranges(batches: &[RecordBatch]) -> ZResult<BatchRanges> {
         let mut batch_doc_id_ranges: Vec<(u64, u64)> = Vec::with_capacity(batches.len());
         let mut batch_row_offsets: Vec<usize> = Vec::with_capacity(batches.len());
         let mut doc_count: usize = 0;
@@ -75,39 +66,27 @@ impl MmapForwardStore {
             let len = batch.num_rows();
             doc_count = doc_count.saturating_add(len);
 
-            let col = batch.column_by_name("__doc_id__").ok_or_else(|| {
-                Status::io_error("forward store missing __doc_id__ column".to_string())
-            })?;
-            let id_col = col.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| {
-                Status::io_error("forward store __doc_id__ column has wrong type".to_string())
-            })?;
-            if id_col.null_count() != 0 {
-                return Err(Status::io_error(
-                    "forward store __doc_id__ column must not contain NULLs",
-                ));
-            }
+            let id_col = non_null_doc_id_column(batch)?;
             if id_col.is_empty() {
                 batch_doc_id_ranges.push((0, 0));
-            } else {
-                let min = id_col.value(0);
-                let max = id_col.value(id_col.len() - 1);
-                if max < min {
-                    return Err(Status::io_error(format!(
-                        "forward store __doc_id__ column range is invalid (batch={})",
-                        batch_idx,
-                    )));
-                }
-                if let Some(prev_max) = prev_max_doc_id {
-                    if prev_max >= min {
-                        return Err(Status::io_error(format!(
-                            "forward store record batches must be ordered and non-overlapping (prev_max={}, this_min={})",
-                            prev_max, min
-                        )));
-                    }
-                }
-                prev_max_doc_id = Some(max);
-                batch_doc_id_ranges.push((min, max));
+                continue;
             }
+            let min = id_col.value(0);
+            let max = id_col.value(id_col.len() - 1);
+            if max < min {
+                return Err(Status::io_error(format!(
+                    "forward store __doc_id__ column range is invalid (batch={})",
+                    batch_idx,
+                )));
+            }
+            if let Some(prev_max) = prev_max_doc_id.filter(|&prev_max| prev_max >= min) {
+                return Err(Status::io_error(format!(
+                    "forward store record batches must be ordered and non-overlapping (prev_max={}, this_min={})",
+                    prev_max, min
+                )));
+            }
+            prev_max_doc_id = Some(max);
+            batch_doc_id_ranges.push((min, max));
         }
 
         Ok((batch_doc_id_ranges, batch_row_offsets, doc_count))
@@ -117,25 +96,12 @@ impl MmapForwardStore {
         // Bounded row-group cache to avoid reading the full Parquet file on open.
         const PARQUET_ROW_GROUP_CACHE_CAP: usize = 8;
 
-        use parquet::file::statistics::Statistics;
-
         let file = File::open(path).map_err(|e| Status::io_error(e.to_string()))?;
         let metadata = ArrowReaderMetadata::load(&file, Default::default())
             .map_err(|e| Status::io_error(e.to_string()))?;
 
         let parquet_md = metadata.metadata();
         let num_row_groups = parquet_md.num_row_groups();
-        let parquet_schema = metadata.parquet_schema();
-
-        // Find the leaf-column index for __doc_id__ so we can query row-group statistics.
-        let doc_id_leaf_idx = parquet_schema
-            .columns()
-            .iter()
-            .enumerate()
-            .find_map(|(i, c)| (c.path().string() == "__doc_id__").then_some(i))
-            .ok_or_else(|| {
-                Status::io_error("Parquet forward store missing __doc_id__ column".to_string())
-            })?;
 
         let mut row_group_row_offsets: Vec<usize> = Vec::with_capacity(num_row_groups);
         let mut doc_count: usize = 0;
@@ -149,109 +115,7 @@ impl MmapForwardStore {
             doc_count = doc_count.saturating_add(rg_rows);
         }
 
-        let mut row_group_doc_id_ranges: Vec<(u64, u64)> = Vec::with_capacity(num_row_groups);
-        let mut prev_max_doc_id: Option<u64> = None;
-
-        for rg_idx in 0..num_row_groups {
-            let rg = parquet_md.row_group(rg_idx);
-            let stats = rg.column(doc_id_leaf_idx).statistics();
-
-            let mut range_from_stats: Option<(u64, u64)> = None;
-            if let Some(stats) = stats {
-                match stats {
-                    Statistics::Int64(s) if s.min_is_exact() && s.max_is_exact() => {
-                        if let (Some(min), Some(max)) = (s.min_opt(), s.max_opt()) {
-                            if *min >= 0 && *max >= 0 {
-                                range_from_stats = Some((*min as u64, *max as u64));
-                            }
-                        }
-                    }
-                    Statistics::Int32(s) if s.min_is_exact() && s.max_is_exact() => {
-                        if let (Some(min), Some(max)) = (s.min_opt(), s.max_opt()) {
-                            if *min >= 0 && *max >= 0 {
-                                range_from_stats = Some((*min as u64, *max as u64));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            let range = if let Some(r) = range_from_stats {
-                r
-            } else {
-                // Fallback: read __doc_id__ for this row group only.
-                //
-                // This should be rare for our own files (ArrowWriter typically
-                // writes statistics for primitive columns), but keeps correctness
-                // when stats are missing.
-                let file = File::open(path).map_err(|e| Status::io_error(e.to_string()))?;
-                let builder =
-                    ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata.clone())
-                        .with_batch_size(4096)
-                        .with_row_groups(vec![rg_idx])
-                        .with_projection(ProjectionMask::columns(parquet_schema, ["__doc_id__"]));
-
-                let reader = builder
-                    .build()
-                    .map_err(|e| Status::io_error(e.to_string()))?;
-                let mut min: Option<u64> = None;
-                let mut max: Option<u64> = None;
-                let mut prev: Option<u64> = None;
-
-                for batch in reader {
-                    let batch = batch.map_err(|e| Status::io_error(e.to_string()))?;
-                    let col = batch.column_by_name("__doc_id__").ok_or_else(|| {
-                        Status::io_error("forward store missing __doc_id__ column".to_string())
-                    })?;
-                    let id_col = col.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| {
-                        Status::io_error(
-                            "forward store __doc_id__ column has wrong type".to_string(),
-                        )
-                    })?;
-                    if id_col.null_count() != 0 {
-                        return Err(Status::io_error(
-                            "forward store __doc_id__ column must not contain NULLs",
-                        ));
-                    }
-                    if id_col.is_empty() {
-                        continue;
-                    }
-
-                    for row in 0..id_col.len() {
-                        let v = id_col.value(row);
-                        if let Some(p) = prev {
-                            if v <= p {
-                                return Err(Status::io_error(format!(
-                                    "forward store __doc_id__ column must be strictly increasing (row_group={}, row={})",
-                                    rg_idx, row
-                                )));
-                            }
-                        } else {
-                            min = Some(v);
-                        }
-                        prev = Some(v);
-                        max = Some(v);
-                    }
-                }
-
-                match (min, max) {
-                    (Some(a), Some(b)) => (a, b),
-                    _ => (0, 0),
-                }
-            };
-
-            if let Some(prev_max) = prev_max_doc_id {
-                if prev_max >= range.0 {
-                    return Err(Status::io_error(format!(
-                        "forward store row groups must be ordered and non-overlapping (prev_max={}, this_min={})",
-                        prev_max, range.0
-                    )));
-                }
-            }
-            prev_max_doc_id = Some(range.1);
-            row_group_doc_id_ranges.push(range);
-        }
+        let row_group_doc_id_ranges = parquet_row_group_doc_id_ranges(path, &metadata)?;
 
         Ok(MmapForwardStore {
             inner: ForwardStoreInner::ParquetBuffered(ParquetBufferedForwardStore {
@@ -274,15 +138,7 @@ impl MmapForwardStore {
         let mut builder = ParquetRecordBatchReaderBuilder::try_new(file)
             .map_err(|e| Status::io_error(e.to_string()))?;
         builder = builder.with_batch_size(4096);
-        let reader = builder
-            .build()
-            .map_err(|e| Status::io_error(e.to_string()))?;
-
-        let mut batches: Vec<RecordBatch> = Vec::new();
-        for batch in reader {
-            let batch = batch.map_err(|e| Status::io_error(e.to_string()))?;
-            batches.push(batch);
-        }
+        let batches = read_parquet_batches(builder)?;
 
         let (batch_doc_id_ranges, batch_row_offsets, doc_count) =
             Self::compute_batch_ranges(&batches)?;
@@ -305,78 +161,8 @@ impl MmapForwardStore {
     }
 
     pub(super) fn open_ipc_inner(path: &Path, enable_mmap: bool) -> ZResult<ForwardStoreInner> {
-        let bytes = if enable_mmap {
-            // Zero-copy IPC read:
-            // - mmap the IPC file
-            // - decode record batches against `Buffer` slices (no per-process copies)
-            let file = File::open(path).map_err(|e| Status::io_error(e.to_string()))?;
-            let mmap = unsafe { memmap2::Mmap::map(&file) }
-                .map_err(|e| Status::io_error(e.to_string()))?;
-            bytes::Bytes::from_owner(mmap)
-        } else {
-            // Heap-backed IPC read (no memory-mapping).
-            let data = std::fs::read(path).map_err(|e| Status::io_error(e.to_string()))?;
-            bytes::Bytes::from(data)
-        };
-        let buffer = Buffer::from(bytes);
-
-        if buffer.len() < 10 {
-            return Err(Status::io_error("invalid Arrow IPC file (too small)"));
-        }
-
-        let trailer_start = buffer.len() - 10;
-        let footer_len = read_footer_length(
-            buffer[trailer_start..]
-                .try_into()
-                .map_err(|_| Status::io_error("invalid Arrow IPC trailer"))?,
-        )
-        .map_err(|e| Status::io_error(e.to_string()))?;
-        if footer_len > trailer_start {
-            return Err(Status::io_error("invalid Arrow IPC footer length"));
-        }
-
-        let footer = ipc::root_as_footer(&buffer[trailer_start - footer_len..trailer_start])
-            .map_err(|e| Status::io_error(format!("invalid Arrow IPC footer: {e:?}")))?;
-        let ipc_schema = footer
-            .schema()
-            .ok_or_else(|| Status::io_error("Arrow IPC footer missing schema"))?;
-        let schema = fb_to_schema(ipc_schema);
-
-        let mut decoder = FileDecoder::new(Arc::new(schema), footer.version());
-
-        // Read dictionaries (if present).
-        if let Some(dicts) = footer.dictionaries() {
-            for block in dicts {
-                let block_len = (block.bodyLength() as usize)
-                    .checked_add(block.metaDataLength() as usize)
-                    .ok_or_else(|| Status::io_error("Arrow IPC dictionary block overflow"))?;
-                let data = buffer.slice_with_length(block.offset() as _, block_len);
-                decoder
-                    .read_dictionary(block, &data)
-                    .map_err(|e| Status::io_error(e.to_string()))?;
-            }
-        }
-
-        let batch_blocks: Vec<ipc::Block> = footer
-            .recordBatches()
-            .map(|b| b.iter().copied().collect())
-            .unwrap_or_default();
-
-        let mut batches: Vec<RecordBatch> = Vec::with_capacity(batch_blocks.len());
-
-        for block in &batch_blocks {
-            let block_len = (block.bodyLength() as usize)
-                .checked_add(block.metaDataLength() as usize)
-                .ok_or_else(|| Status::io_error("Arrow IPC record batch block overflow"))?;
-            let data = buffer.slice_with_length(block.offset() as _, block_len);
-            let batch = decoder
-                .read_record_batch(block, &data)
-                .map_err(|e| Status::io_error(e.to_string()))?
-                .ok_or_else(|| Status::io_error("unexpected empty record batch"))?;
-
-            batches.push(batch);
-        }
-
+        let buffer = read_ipc_buffer(path, enable_mmap)?;
+        let batches = decode_ipc_batches(&buffer)?;
         let (batch_doc_id_ranges, batch_row_offsets, doc_count) =
             Self::compute_batch_ranges(&batches)?;
 
@@ -459,12 +245,12 @@ impl MmapForwardStore {
         metric: MetricType,
         ids: &[u64],
     ) -> ZResult<Vec<Option<f32>>> {
-        match self.materialized_inner()? {
-            ForwardStoreInner::InMemory(s) => {
-                s.compute_dense_distance_by_doc_ids(field, query, metric, ids)
-            }
+        let inner = self.materialized_inner()?;
+        let query = DenseDistanceQuery::new(field, query, metric);
+        match inner {
+            ForwardStoreInner::InMemory(s) => s.compute_dense_distance_by_doc_ids(&query, ids),
             ForwardStoreInner::ParquetBuffered(s) => {
-                s.compute_dense_distance_by_doc_ids(field, query, metric, ids)
+                s.compute_dense_distance_by_doc_ids(&query, ids)
             }
             ForwardStoreInner::LazyIpc(_) => unreachable!("lazy forward store must materialize"),
         }
@@ -542,91 +328,405 @@ impl MmapForwardStore {
                 continue;
             }
 
-            if let Some(col) = batch.column_by_name(name) {
-                if col.is_null(row) {
-                    continue;
-                }
+            let Some(col) = batch.column_by_name(name) else {
+                continue;
+            };
+            if col.is_null(row) {
+                continue;
+            }
 
-                // Vector fields stored with __vec__ prefix
-                if let Some(vec_field) = name.strip_prefix("__vec__") {
-                    if let Some(bin_col) = col.as_any().downcast_ref::<LargeBinaryArray>() {
-                        if !bin_col.is_null(row) {
-                            let bytes = bin_col.value(row);
-                            if bytes.len() % 4 == 0 {
-                                let floats: Vec<f32> = bytes
-                                    .chunks_exact(4)
-                                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                                    .collect();
-                                doc.fields
-                                    .insert(vec_field.to_string(), Value::VecF32(floats));
-                            }
-                        }
-                    }
-                    continue;
+            if let Some((vec_field, codec)) = vector_column(name) {
+                if let Some(v) = decode_vector_cell(col.as_ref(), row, codec) {
+                    doc.fields.insert(vec_field.to_string(), v);
                 }
+                continue;
+            }
 
-                // Binary vector fields stored with __bvec32__ / __bvec64__ prefixes
-                if let Some(vec_field) = name.strip_prefix("__bvec32__") {
-                    if let Some(bin_col) = col.as_any().downcast_ref::<LargeBinaryArray>() {
-                        if !bin_col.is_null(row) {
-                            let bytes = bin_col.value(row);
-                            if bytes.len() % 4 == 0 {
-                                let words: Vec<u32> = bytes
-                                    .chunks_exact(4)
-                                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                                    .collect();
-                                doc.fields
-                                    .insert(vec_field.to_string(), Value::VecU32(words));
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                if let Some(vec_field) = name.strip_prefix("__bvec64__") {
-                    if let Some(bin_col) = col.as_any().downcast_ref::<LargeBinaryArray>() {
-                        if !bin_col.is_null(row) {
-                            let bytes = bin_col.value(row);
-                            if bytes.len() % 8 == 0 {
-                                let words: Vec<u64> = bytes
-                                    .chunks_exact(8)
-                                    .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-                                    .collect();
-                                doc.fields
-                                    .insert(vec_field.to_string(), Value::VecU64(words));
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                // Sparse vector fields stored with __svec__ prefix
-                if let Some(vec_field) = name.strip_prefix("__svec__") {
-                    if let Some(bin_col) = col.as_any().downcast_ref::<LargeBinaryArray>() {
-                        if !bin_col.is_null(row) {
-                            let bytes = bin_col.value(row);
-                            if let Ok((indices, values)) = decode_sparse_f32(bytes) {
-                                // an encoded empty sparse vector is treated as not set.
-                                if !indices.is_empty() && !values.is_empty() {
-                                    doc.fields.insert(
-                                        vec_field.to_string(),
-                                        Value::SparseF32 { indices, values },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                let val = extract_scalar_value(col.as_ref(), row, field.data_type());
-                if let Some(v) = val {
-                    doc.fields.insert(name.clone(), v);
-                }
+            let val = extract_scalar_value(col.as_ref(), row, field.data_type());
+            if let Some(v) = val {
+                doc.fields.insert(name.clone(), v);
             }
         }
         doc
     }
+}
+
+impl LazyIpcForwardStore {
+    fn materialize(&self) -> ZResult<&ForwardStoreInner> {
+        let loaded = self.inner.get_or_init(|| {
+            MmapForwardStore::open_ipc_inner(&self.path, self.enable_mmap)
+                .map(Box::new)
+                .map_err(|e| e.to_string())
+        });
+        match loaded {
+            Ok(inner) => Ok(inner.as_ref()),
+            Err(e) => Err(Status::io_error(e.clone())),
+        }
+    }
+}
+
+/// Byte encoding of a persisted vector column.
+#[derive(Clone, Copy)]
+enum VectorCodec {
+    F32,
+    U32,
+    U64,
+    Sparse,
+}
+
+// Checked in this order; a column matching a prefix never falls through to scalar decoding.
+const VECTOR_COLUMN_PREFIXES: [(&str, VectorCodec); 4] = [
+    ("__vec__", VectorCodec::F32),
+    ("__bvec32__", VectorCodec::U32),
+    ("__bvec64__", VectorCodec::U64),
+    ("__svec__", VectorCodec::Sparse),
+];
+
+/// Splits a vector column name into its field name and codec.
+fn vector_column(name: &str) -> Option<(&str, VectorCodec)> {
+    VECTOR_COLUMN_PREFIXES
+        .iter()
+        .find_map(|&(prefix, codec)| Some((name.strip_prefix(prefix)?, codec)))
+}
+
+fn decode_vector_cell(col: &dyn Array, row: usize, codec: VectorCodec) -> Option<Value> {
+    let bin_col = col.as_any().downcast_ref::<LargeBinaryArray>()?;
+    if bin_col.is_null(row) {
+        return None;
+    }
+    let bytes = bin_col.value(row);
+    match codec {
+        VectorCodec::F32 if bytes.len() % 4 == 0 => {
+            let floats: Vec<f32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            Some(Value::VecF32(floats))
+        }
+        VectorCodec::U32 if bytes.len() % 4 == 0 => {
+            let words: Vec<u32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect();
+            Some(Value::VecU32(words))
+        }
+        VectorCodec::U64 if bytes.len() % 8 == 0 => {
+            let words: Vec<u64> = bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| u64::from_le_bytes(*b))
+                .collect();
+            Some(Value::VecU64(words))
+        }
+        VectorCodec::Sparse => {
+            let (indices, values) = decode_sparse_f32(bytes).ok()?;
+            // an encoded empty sparse vector is treated as not set.
+            (!indices.is_empty() && !values.is_empty())
+                .then_some(Value::SparseF32 { indices, values })
+        }
+        _ => None,
+    }
+}
+
+/// The `__doc_id__` column of a forward-store batch.
+pub(super) fn doc_id_column(batch: &RecordBatch) -> ZResult<&UInt64Array> {
+    let col = batch
+        .column_by_name("__doc_id__")
+        .ok_or_else(|| Status::io_error("forward store missing __doc_id__ column".to_string()))?;
+    col.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| {
+        Status::io_error("forward store __doc_id__ column has wrong type".to_string())
+    })
+}
+
+fn non_null_doc_id_column(batch: &RecordBatch) -> ZResult<&UInt64Array> {
+    let id_col = doc_id_column(batch)?;
+    if id_col.null_count() != 0 {
+        return Err(Status::io_error(
+            "forward store __doc_id__ column must not contain NULLs",
+        ));
+    }
+    Ok(id_col)
+}
+
+/// Visits every row of `batch` with its doc id.
+pub(super) fn scan_batch_rows<F>(batch: &RecordBatch, f: &mut F) -> ZResult<()>
+where
+    F: FnMut(u64, &RecordBatch, usize) -> ZResult<()>,
+{
+    let id_col = doc_id_column(batch)?;
+    for row in 0..id_col.len() {
+        let doc_id = id_col.value(row);
+        f(doc_id, batch, row)?;
+    }
+    Ok(())
+}
+
+/// Visits every row of a `LargeBinary` column in `batch` with its doc id.
+pub(super) fn scan_large_binary_batch_rows<F>(
+    batch: &RecordBatch,
+    col_name: &str,
+    f: &mut F,
+) -> ZResult<()>
+where
+    F: FnMut(u64, Option<&[u8]>) -> ZResult<()>,
+{
+    let id_col = batch
+        .column_by_name("__doc_id__")
+        .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+        .ok_or_else(|| Status::io_error("forward store missing __doc_id__ column".to_string()))?;
+
+    let col = batch
+        .column_by_name(col_name)
+        .ok_or_else(|| Status::io_error(format!("forward store missing column '{}'", col_name)))?;
+    let bin = col
+        .as_any()
+        .downcast_ref::<LargeBinaryArray>()
+        .ok_or_else(|| {
+            Status::io_error(format!(
+                "forward store column '{}' has wrong type",
+                col_name
+            ))
+        })?;
+
+    for row in 0..id_col.len() {
+        let doc_id = id_col.value(row);
+        if bin.is_null(row) {
+            f(doc_id, None)?;
+        } else {
+            f(doc_id, Some(bin.value(row)))?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn require_column(present: bool, col_name: &str) -> ZResult<()> {
+    if present {
+        return Ok(());
+    }
+    Err(Status::invalid_argument(format!(
+        "forward store missing column '{}'",
+        col_name
+    )))
+}
+
+pub(super) fn read_parquet_batches(
+    builder: ParquetRecordBatchReaderBuilder<File>,
+) -> ZResult<Vec<RecordBatch>> {
+    let reader = builder
+        .build()
+        .map_err(|e| Status::io_error(e.to_string()))?;
+
+    let mut batches: Vec<RecordBatch> = Vec::new();
+    for batch in reader {
+        let batch = batch.map_err(|e| Status::io_error(e.to_string()))?;
+        batches.push(batch);
+    }
+    Ok(batches)
+}
+
+fn read_ipc_buffer(path: &Path, enable_mmap: bool) -> ZResult<Buffer> {
+    let bytes = if enable_mmap {
+        // Zero-copy IPC read:
+        // - mmap the IPC file
+        // - decode record batches against `Buffer` slices (no per-process copies)
+        let file = File::open(path).map_err(|e| Status::io_error(e.to_string()))?;
+        // SAFETY: forward store files are written once and not modified while mapped.
+        let mmap =
+            unsafe { memmap2::Mmap::map(&file) }.map_err(|e| Status::io_error(e.to_string()))?;
+        bytes::Bytes::from_owner(mmap)
+    } else {
+        // Heap-backed IPC read (no memory-mapping).
+        let data = std::fs::read(path).map_err(|e| Status::io_error(e.to_string()))?;
+        bytes::Bytes::from(data)
+    };
+    Ok(Buffer::from(bytes))
+}
+
+fn decode_ipc_batches(buffer: &Buffer) -> ZResult<Vec<RecordBatch>> {
+    if buffer.len() < 10 {
+        return Err(Status::io_error("invalid Arrow IPC file (too small)"));
+    }
+
+    let trailer_start = buffer.len() - 10;
+    let footer_len = read_footer_length(
+        buffer[trailer_start..]
+            .try_into()
+            .map_err(|_| Status::io_error("invalid Arrow IPC trailer"))?,
+    )
+    .map_err(|e| Status::io_error(e.to_string()))?;
+    if footer_len > trailer_start {
+        return Err(Status::io_error("invalid Arrow IPC footer length"));
+    }
+
+    let footer = ipc::root_as_footer(&buffer[trailer_start - footer_len..trailer_start])
+        .map_err(|e| Status::io_error(format!("invalid Arrow IPC footer: {e:?}")))?;
+    let ipc_schema = footer
+        .schema()
+        .ok_or_else(|| Status::io_error("Arrow IPC footer missing schema"))?;
+    let schema = fb_to_schema(ipc_schema);
+
+    let mut decoder = FileDecoder::new(Arc::new(schema), footer.version());
+
+    // Read dictionaries (if present).
+    for block in footer.dictionaries().into_iter().flatten() {
+        let block_len = (block.bodyLength() as usize)
+            .checked_add(block.metaDataLength() as usize)
+            .ok_or_else(|| Status::io_error("Arrow IPC dictionary block overflow"))?;
+        let data = buffer.slice_with_length(block.offset() as _, block_len);
+        decoder
+            .read_dictionary(block, &data)
+            .map_err(|e| Status::io_error(e.to_string()))?;
+    }
+
+    let batch_blocks: Vec<ipc::Block> = footer
+        .recordBatches()
+        .map(|b| b.iter().copied().collect())
+        .unwrap_or_default();
+
+    let mut batches: Vec<RecordBatch> = Vec::with_capacity(batch_blocks.len());
+
+    for block in &batch_blocks {
+        let block_len = (block.bodyLength() as usize)
+            .checked_add(block.metaDataLength() as usize)
+            .ok_or_else(|| Status::io_error("Arrow IPC record batch block overflow"))?;
+        let data = buffer.slice_with_length(block.offset() as _, block_len);
+        let batch = decoder
+            .read_record_batch(block, &data)
+            .map_err(|e| Status::io_error(e.to_string()))?
+            .ok_or_else(|| Status::io_error("unexpected empty record batch"))?;
+
+        batches.push(batch);
+    }
+    Ok(batches)
+}
+
+/// Per-row-group `__doc_id__` ranges, checked to be ordered and non-overlapping.
+fn parquet_row_group_doc_id_ranges(
+    path: &Path,
+    metadata: &ArrowReaderMetadata,
+) -> ZResult<Vec<(u64, u64)>> {
+    let parquet_md = metadata.metadata();
+    let num_row_groups = parquet_md.num_row_groups();
+
+    // Find the leaf-column index for __doc_id__ so we can query row-group statistics.
+    let doc_id_leaf_idx = metadata
+        .parquet_schema()
+        .columns()
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| (c.path().string() == "__doc_id__").then_some(i))
+        .ok_or_else(|| {
+            Status::io_error("Parquet forward store missing __doc_id__ column".to_string())
+        })?;
+
+    let mut row_group_doc_id_ranges: Vec<(u64, u64)> = Vec::with_capacity(num_row_groups);
+    let mut prev_max_doc_id: Option<u64> = None;
+
+    for rg_idx in 0..num_row_groups {
+        let stats = parquet_md
+            .row_group(rg_idx)
+            .column(doc_id_leaf_idx)
+            .statistics();
+        let range = match doc_id_range_from_stats(stats) {
+            Some(r) => r,
+            None => read_row_group_doc_id_range(path, metadata, rg_idx)?,
+        };
+
+        if let Some(prev_max) = prev_max_doc_id.filter(|&prev_max| prev_max >= range.0) {
+            return Err(Status::io_error(format!(
+                "forward store row groups must be ordered and non-overlapping (prev_max={}, this_min={})",
+                prev_max, range.0
+            )));
+        }
+        prev_max_doc_id = Some(range.1);
+        row_group_doc_id_ranges.push(range);
+    }
+    Ok(row_group_doc_id_ranges)
+}
+
+/// Exact, non-negative min/max from row-group statistics, if present.
+fn doc_id_range_from_stats(
+    stats: Option<&parquet::file::statistics::Statistics>,
+) -> Option<(u64, u64)> {
+    use parquet::file::statistics::Statistics;
+
+    let (min, max) = match stats? {
+        Statistics::Int64(s) if s.min_is_exact() && s.max_is_exact() => {
+            (*s.min_opt()?, *s.max_opt()?)
+        }
+        Statistics::Int32(s) if s.min_is_exact() && s.max_is_exact() => {
+            (i64::from(*s.min_opt()?), i64::from(*s.max_opt()?))
+        }
+        _ => return None,
+    };
+    (min >= 0 && max >= 0).then_some((min as u64, max as u64))
+}
+
+// Fallback when statistics are missing; rare for files written by ArrowWriter.
+fn read_row_group_doc_id_range(
+    path: &Path,
+    metadata: &ArrowReaderMetadata,
+    rg_idx: usize,
+) -> ZResult<(u64, u64)> {
+    let file = File::open(path).map_err(|e| Status::io_error(e.to_string()))?;
+    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata.clone())
+        .with_batch_size(4096)
+        .with_row_groups(vec![rg_idx])
+        .with_projection(ProjectionMask::columns(
+            metadata.parquet_schema(),
+            ["__doc_id__"],
+        ));
+
+    let reader = builder
+        .build()
+        .map_err(|e| Status::io_error(e.to_string()))?;
+    let mut bounds = DocIdBounds::default();
+    for batch in reader {
+        let batch = batch.map_err(|e| Status::io_error(e.to_string()))?;
+        let id_col = non_null_doc_id_column(&batch)?;
+        extend_doc_id_bounds(&mut bounds, id_col, rg_idx)?;
+    }
+
+    match (bounds.min, bounds.max) {
+        (Some(a), Some(b)) => Ok((a, b)),
+        _ => Ok((0, 0)),
+    }
+}
+
+/// Running bounds of a row group's doc ids, read in row order.
+#[derive(Default)]
+struct DocIdBounds {
+    min: Option<u64>,
+    max: Option<u64>,
+    prev: Option<u64>,
+}
+
+fn extend_doc_id_bounds(
+    bounds: &mut DocIdBounds,
+    id_col: &UInt64Array,
+    rg_idx: usize,
+) -> ZResult<()> {
+    for row in 0..id_col.len() {
+        let v = id_col.value(row);
+        if let Some(p) = bounds.prev {
+            if v <= p {
+                return Err(Status::io_error(format!(
+                    "forward store __doc_id__ column must be strictly increasing (row_group={}, row={})",
+                    rg_idx, row
+                )));
+            }
+        } else {
+            bounds.min = Some(v);
+        }
+        bounds.prev = Some(v);
+        bounds.max = Some(v);
+    }
+    Ok(())
 }
 
 pub(super) fn find_range_index(ranges: &[(u64, u64)], doc_id: u64) -> Option<usize> {

@@ -3,7 +3,7 @@ use crate::segment::WritingSegment;
 use finch_core::algorithm::flat::{FlatBuilder, MemoryStorage};
 use finch_types::{
     CollectionSchema, CompareOp, DataType, Doc, FieldSchema, FlatIndexParams, IndexParams,
-    InvertIndexParams,
+    InvertIndexParams, Value,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -325,11 +325,13 @@ fn test_brute_force_by_keys_threshold_uses_doc_count_not_doc_id_span() {
     let res = persisted.search_vectors(
         "v",
         &[0.0, 1.0], // dim mismatch vs index dim=1
-        3,
-        None,
-        false,
-        Arc::new(roaring::RoaringTreemap::new()),
-        Some(&filter),
+        AnnSearch {
+            topk: 3,
+            index_params: IndexQueryParams::default(),
+            force_linear: false,
+            delete_bitmap: Arc::new(roaring::RoaringTreemap::new()),
+            filter_expr: Some(&filter),
+        },
         MetricType::L2,
     );
     assert!(

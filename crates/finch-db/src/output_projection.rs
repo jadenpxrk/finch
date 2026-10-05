@@ -30,7 +30,7 @@ impl<'a> OutputFieldProjection<'a> {
 
         match self.output_fields {
             None => {}
-            Some(fields) if fields.is_empty() => {
+            Some([]) => {
                 doc.fields.retain(|_, value| value.is_vector());
             }
             Some(_) => {

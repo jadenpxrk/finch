@@ -1,5 +1,6 @@
-//! Python collection stats classes (reference-ish parity)
+//! Python collection stats classes
 
+use crate::PyResult;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::collections::HashMap;
@@ -14,7 +15,6 @@ pub struct PyCollectionStats {
 impl PyCollectionStats {
     #[new]
     fn new() -> Self {
-        // reference parity: CollectionStats is constructible from Python.
         PyCollectionStats {
             inner: finch_types::CollectionStats {
                 doc_count: 0,

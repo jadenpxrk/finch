@@ -12,14 +12,14 @@ fn current_question_packs_current_state_before_stale_raw_evidence() {
     );
 
     let compiled = build_query_state_context(
-        &[],
-        &[current_owner],
-        &[],
-        &[],
-        &[
-            hit_at("span_old_owner", 0.9, "Project owner used to be Eli.", 10),
-            hit_at("span_new_owner", 0.8, "Project owner is Dana.", 20),
-        ],
+        &ContextInput {
+            claims: &[current_owner],
+            hits: &[
+                hit_at("span_old_owner", 0.9, "Project owner used to be Eli.", 10),
+                hit_at("span_new_owner", 0.8, "Project owner is Dana.", 20),
+            ],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 200,
             include_provenance: false,
@@ -54,19 +54,19 @@ fn historical_raw_owner_evidence_is_preserved_chronologically_with_state() {
     );
 
     let compiled = build_query_state_context(
-        &[],
-        &[current_owner],
-        &[],
-        &[],
-        &[
-            hit_at("span_new_owner", 0.9, "Project owner changed to Dana.", 20),
-            hit_at(
-                "span_old_owner",
-                0.8,
-                "Project owner was Eli before launch.",
-                10,
-            ),
-        ],
+        &ContextInput {
+            claims: &[current_owner],
+            hits: &[
+                hit_at("span_new_owner", 0.9, "Project owner changed to Dana.", 20),
+                hit_at(
+                    "span_old_owner",
+                    0.8,
+                    "Project owner was Eli before launch.",
+                    10,
+                ),
+            ],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 200,
             include_provenance: false,
@@ -101,11 +101,11 @@ fn current_deletion_question_packs_tombstone_before_stale_raw_evidence() {
     deleted.status = MemoryStatus::Tombstoned;
 
     let compiled = build_query_state_context(
-        &[],
-        &[deleted],
-        &[],
-        &[],
-        &[hit_at("span_stale_owner", 0.9, "Project owner is Eli.", 10)],
+        &ContextInput {
+            claims: &[deleted],
+            hits: &[hit_at("span_stale_owner", 0.9, "Project owner is Eli.", 10)],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 200,
             include_provenance: true,
@@ -146,11 +146,10 @@ fn retracted_state_renders_as_deleted_current_state() {
     retracted.status = MemoryStatus::Retracted;
 
     let compiled = build_query_state_context(
-        &[],
-        &[retracted],
-        &[],
-        &[],
-        &[],
+        &ContextInput {
+            claims: &[retracted],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 100,
             include_provenance: false,
@@ -178,14 +177,14 @@ fn list_question_preserves_membership_evidence_with_set_state() {
     membership.claim_kind = ClaimKind::Relationship;
 
     let compiled = build_query_state_context(
-        &[],
-        &[membership],
-        &[],
-        &[],
-        &[
-            hit_at("span_member_dana", 0.8, "Dana joined the project.", 20),
-            hit_at("span_member_eli", 0.9, "Eli joined the project.", 10),
-        ],
+        &ContextInput {
+            claims: &[membership],
+            hits: &[
+                hit_at("span_member_dana", 0.8, "Dana joined the project.", 20),
+                hit_at("span_member_eli", 0.9, "Eli joined the project.", 10),
+            ],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 200,
             include_provenance: false,
@@ -238,14 +237,14 @@ fn set_state_groups_active_members_and_preserves_raw_support() {
     eli.source_span_ids = vec!["span_eli".to_string()];
 
     let compiled = build_query_state_context(
-        &[],
-        &[dana, eli],
-        &[],
-        &[],
-        &[
-            hit_at("span_eli", 0.8, "Eli joined the project.", 20),
-            hit_at("span_dana", 0.9, "Dana joined the project.", 10),
-        ],
+        &ContextInput {
+            claims: &[dana, eli],
+            hits: &[
+                hit_at("span_eli", 0.8, "Eli joined the project.", 20),
+                hit_at("span_dana", 0.9, "Dana joined the project.", 10),
+            ],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 240,
             include_provenance: true,
@@ -284,14 +283,14 @@ fn set_state_excludes_tombstoned_member_but_keeps_historical_raw_evidence() {
     eli_removed.status = MemoryStatus::Tombstoned;
 
     let compiled = build_query_state_context(
-        &[],
-        &[dana, eli_removed],
-        &[],
-        &[],
-        &[
-            hit_at("span_eli_old", 0.9, "Eli joined the project earlier.", 10),
-            hit_at("span_dana", 0.8, "Dana joined the project.", 20),
-        ],
+        &ContextInput {
+            claims: &[dana, eli_removed],
+            hits: &[
+                hit_at("span_eli_old", 0.9, "Eli joined the project earlier.", 10),
+                hit_at("span_dana", 0.8, "Dana joined the project.", 20),
+            ],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 240,
             include_provenance: false,
@@ -325,14 +324,14 @@ fn set_state_canonicalizes_subject_predicate_for_grouping_and_ids() {
     second.claim_kind = ClaimKind::Relationship;
 
     let compiled = build_query_state_context(
-        &[],
-        &[first, second],
-        &[],
-        &[],
-        &[
-            hit_at("span_member_eli", 0.9, "Eli joined the project.", 20),
-            hit_at("span_member_dana", 0.8, "Dana joined the project.", 10),
-        ],
+        &ContextInput {
+            claims: &[first, second],
+            hits: &[
+                hit_at("span_member_eli", 0.9, "Eli joined the project.", 20),
+                hit_at("span_member_dana", 0.8, "Dana joined the project.", 10),
+            ],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 220,
             include_provenance: false,
@@ -387,20 +386,20 @@ fn set_state_keeps_distinct_subject_or_predicate_sets_separate() {
     third.claim_kind = ClaimKind::Relationship;
 
     let compiled = build_query_state_context(
-        &[],
-        &[first, second, third],
-        &[],
-        &[],
-        &[
-            hit_at("span_member_dana", 0.8, "Dana joined the project.", 10),
-            hit_at(
-                "span_member_eli",
-                0.7,
-                "Eli was added to the member list.",
-                20,
-            ),
-            hit_at("span_member_rae", 0.9, "Rae joined project beta.", 30),
-        ],
+        &ContextInput {
+            claims: &[first, second, third],
+            hits: &[
+                hit_at("span_member_dana", 0.8, "Dana joined the project.", 10),
+                hit_at(
+                    "span_member_eli",
+                    0.7,
+                    "Eli was added to the member list.",
+                    20,
+                ),
+                hit_at("span_member_rae", 0.9, "Rae joined project beta.", 30),
+            ],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 280,
             include_provenance: false,
@@ -445,11 +444,10 @@ fn set_state_does_not_merge_relationship_and_event_claims() {
     event.claim_kind = ClaimKind::Event;
 
     let compiled = build_query_state_context(
-        &[],
-        &[relationship, event],
-        &[],
-        &[],
-        &[],
+        &ContextInput {
+            claims: &[relationship, event],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 200,
             include_provenance: false,
@@ -521,16 +519,16 @@ fn query_state_context_uses_fixed_critical_state_order() {
     tombstone.status = MemoryStatus::Tombstoned;
 
     let compiled = build_query_state_context(
-        &[],
-        &[current, set, unsupported, derived, tombstone],
-        &[],
-        &[],
-        &[hit_at(
-            "span_raw",
-            0.9,
-            "Raw project evidence remains available.",
-            50,
-        )],
+        &ContextInput {
+            claims: &[current, set, unsupported, derived, tombstone],
+            hits: &[hit_at(
+                "span_raw",
+                0.9,
+                "Raw project evidence remains available.",
+                50,
+            )],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 300,
             include_provenance: false,
@@ -586,16 +584,16 @@ fn unsupported_state_refusal_text_precedes_stale_raw_evidence() {
     unsupported.polarity = ClaimPolarity::Uncertain;
 
     let compiled = build_query_state_context(
-        &[],
-        &[unsupported],
-        &[],
-        &[],
-        &[hit_at(
-            "span_old_billing_contact",
-            0.9,
-            "Before the vendor changed, Eli handled billing.",
-            10,
-        )],
+        &ContextInput {
+            claims: &[unsupported],
+            hits: &[hit_at(
+                "span_old_billing_contact",
+                0.9,
+                "Before the vendor changed, Eli handled billing.",
+                10,
+            )],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 200,
             include_provenance: false,
@@ -626,7 +624,6 @@ fn inactive_claim_context_hides_stale_value() {
         predicate: Some("deleted_code".to_string()),
         object_value: Some("SECRET-123".to_string()),
         subject_entity_id: None,
-        subject_entity_type: None,
         slot_id: None,
         slot_facet: None,
         claim_kind: ClaimKind::Fact,
@@ -642,11 +639,11 @@ fn inactive_claim_context_hides_stale_value() {
         valid_to_ms: None,
         correction_ids: Vec::new(),
     };
-    let compiled = build_typed_context(
-        &[],
-        &[claim],
-        &[],
-        &[],
+    let compiled = build_state_context(
+        &ContextInput {
+            claims: &[claim],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 100,
             include_provenance: true,
@@ -671,7 +668,6 @@ fn derived_claim_context_is_labeled() {
         predicate: Some("status".to_string()),
         object_value: Some("green".to_string()),
         subject_entity_id: None,
-        subject_entity_type: None,
         slot_id: None,
         slot_facet: None,
         claim_kind: ClaimKind::Fact,
@@ -687,11 +683,11 @@ fn derived_claim_context_is_labeled() {
         valid_to_ms: None,
         correction_ids: Vec::new(),
     };
-    let compiled = build_typed_context(
-        &[],
-        &[claim],
-        &[],
-        &[],
+    let compiled = build_state_context(
+        &ContextInput {
+            claims: &[claim],
+            ..Default::default()
+        },
         ContextOptions {
             token_budget: 100,
             include_provenance: true,

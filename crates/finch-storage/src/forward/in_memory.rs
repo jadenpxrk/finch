@@ -12,16 +12,7 @@ impl InMemoryForwardStore {
         F: FnMut(u64, &RecordBatch, usize) -> ZResult<()>,
     {
         for batch in &self.batches {
-            let col = batch.column_by_name("__doc_id__").ok_or_else(|| {
-                Status::io_error("forward store missing __doc_id__ column".to_string())
-            })?;
-            let id_col = col.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| {
-                Status::io_error("forward store __doc_id__ column has wrong type".to_string())
-            })?;
-            for row in 0..id_col.len() {
-                let doc_id = id_col.value(row);
-                f(doc_id, batch, row)?;
-            }
+            scan_batch_rows(batch, &mut f)?;
         }
         Ok(())
     }
@@ -30,42 +21,9 @@ impl InMemoryForwardStore {
     where
         F: FnMut(u64, Option<&[u8]>) -> ZResult<()>,
     {
-        if !self.has_column(col_name) {
-            return Err(Status::invalid_argument(format!(
-                "forward store missing column '{}'",
-                col_name
-            )));
-        }
-
+        require_column(self.has_column(col_name), col_name)?;
         for batch in &self.batches {
-            let id_col = batch
-                .column_by_name("__doc_id__")
-                .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
-                .ok_or_else(|| {
-                    Status::io_error("forward store missing __doc_id__ column".to_string())
-                })?;
-
-            let col = batch.column_by_name(col_name).ok_or_else(|| {
-                Status::io_error(format!("forward store missing column '{}'", col_name))
-            })?;
-            let bin = col
-                .as_any()
-                .downcast_ref::<LargeBinaryArray>()
-                .ok_or_else(|| {
-                    Status::io_error(format!(
-                        "forward store column '{}' has wrong type",
-                        col_name
-                    ))
-                })?;
-
-            for row in 0..id_col.len() {
-                let doc_id = id_col.value(row);
-                if bin.is_null(row) {
-                    f(doc_id, None)?;
-                } else {
-                    f(doc_id, Some(bin.value(row)))?;
-                }
-            }
+            scan_large_binary_batch_rows(batch, col_name, &mut f)?;
         }
         Ok(())
     }
@@ -94,42 +52,15 @@ impl InMemoryForwardStore {
 
     pub(super) fn compute_dense_distance_by_doc_ids(
         &self,
-        field: &str,
-        query: &[f32],
-        metric: MetricType,
+        query: &DenseDistanceQuery,
         ids: &[u64],
     ) -> ZResult<Vec<Option<f32>>> {
-        let col_name = format!("__vec__{}", field);
-
-        let q_sq_norm = if matches!(metric, MetricType::Cosine | MetricType::MipsL2) {
-            Some(query.iter().map(|x| x * x).sum::<f32>())
-        } else {
-            None
-        };
-        let q_norm = if matches!(metric, MetricType::Cosine) {
-            Some(q_sq_norm.unwrap_or(0.0).sqrt())
-        } else {
-            None
-        };
-
         Ok(ids
             .iter()
             .map(|&id| {
                 let (batch_idx, row) =
                     locate_in_batches(&self.batches, &self.batch_doc_id_ranges, id)?;
-                let batch = &self.batches[batch_idx];
-                let col = batch.column_by_name(&col_name)?;
-                let bin = col.as_any().downcast_ref::<LargeBinaryArray>()?;
-                if bin.is_null(row) {
-                    return None;
-                }
-                let bytes = bin.value(row);
-                if bytes.len() != query.len() * 4 {
-                    return None;
-                }
-                Some(compute_distance_bytes(
-                    bytes, query, metric, q_norm, q_sq_norm,
-                ))
+                query.distance_at(&self.batches[batch_idx], row)
             })
             .collect())
     }

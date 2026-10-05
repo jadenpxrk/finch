@@ -211,8 +211,6 @@ fn validate_thread_pool_init_order(config: &GlobalConfigData) -> ZResult<()> {
     Ok(())
 }
 
-// ── Rotating file writer ─────────────────────────────────────────────────────
-
 struct RotatingFileState {
     dir: PathBuf,
     basename: String,
@@ -375,7 +373,7 @@ impl Write for RotatingFileWriterGuard {
         let mut st = self
             .state
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "log writer poisoned"))?;
+            .map_err(|_| io::Error::other("log writer poisoned"))?;
         let n = st.file.write(buf)?;
         st.approx_written = st.approx_written.saturating_add(n as u64);
         let _ = st.maybe_rotate();
@@ -386,7 +384,7 @@ impl Write for RotatingFileWriterGuard {
         let mut st = self
             .state
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "log writer poisoned"))?;
+            .map_err(|_| io::Error::other("log writer poisoned"))?;
         st.file.flush()?;
         let _ = st.maybe_rotate();
         Ok(())
@@ -404,8 +402,10 @@ mod tests {
 
         // once initialized, subsequent init calls are a no-op and
         // should not fail validation even if provided an invalid config.
-        let mut invalid = GlobalConfigData::default();
-        invalid.query_thread_count = 0;
+        let invalid = GlobalConfigData {
+            query_thread_count: 0,
+            ..GlobalConfigData::default()
+        };
         initialize_global_config(invalid).expect("second init should be a no-op");
     }
 }
