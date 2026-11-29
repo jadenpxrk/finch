@@ -257,28 +257,6 @@ BM25 ranks the spans that hold the query words. Finch fuses the two rankings by 
 and keeps hits from many sources rather than one. It adds the spans next to each hit, so a
 cut sentence reads whole.
 
-A search can also take `sub_queries`, each with its own embedding and text. Use one sub-query
-for each event of a question about two or more events. Finch searches each query the same way.
-The fused hits of all queries then take the `k` places in turn, so each event gets evidence. The
-`search` object of an answer context request takes the same `sub_queries` list. The Python
-`search` and `pack_context` calls take `sub_queries` as a list of `query` and `query_embedding`
-pairs. The Node calls take `subQueries` with `query` and `queryEmbedding`.
-
-Finch does not write the sub-queries. The caller sends the question to its own model, embeds
-each query in the reply, and gives the list to the search. The search always runs the question
-itself, so a question about one fact needs no sub-queries. This is an example prompt:
-
-```text
-A question can need several separate facts, for example two events and their dates.
-Write one short search query for each event, person, or fact that the question needs.
-Use the words of the question. Give at most 3 queries.
-If one search for the question finds all the facts, give no queries.
-Reply with JSON only: {"queries": ["...", "..."]}
-```
-
-Use the structured output mode of the model API to get valid JSON. If the reply is not valid,
-search without sub-queries.
-
 Keyword search ranks the spans that hold a query word, up to its scan limit, in storage order.
 A scan limit below the number of such spans leaves the later spans out of the ranking. Set the
 scan limit above the number of spans in the scope when the store is large.
