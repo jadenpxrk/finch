@@ -5,10 +5,15 @@ mod binding;
 mod outcomes;
 mod propagation;
 use activation::*;
+pub(crate) use binding::RuleBindingChanges;
 use binding::*;
 #[cfg(test)]
 use outcomes::rule_governs_target_slot;
 use propagation::*;
+
+/// Stored rules that fire at their start, by start and id. Each reads its trigger's claims only
+/// when its start is reached.
+pub(crate) type RuleStarts = BTreeMap<i64, BTreeMap<MemoryId, RuleRecord>>;
 
 pub(super) struct DependencyChainResolution {
     pub applications: Vec<ResolvedRuleApplication>,
@@ -18,7 +23,9 @@ pub(super) struct DependencyChainResolution {
 }
 
 impl MemoryStore {
-    pub(crate) fn append_rule(&self, record: &RuleRecord) -> ZResult<()> {
+    /// Binds a rule to its slots and writes it. Returns the rule as stored.
+    pub fn add_rule(&self, input: RuleInput) -> ZResult<RuleRecord> {
+        let record = rule_record_from_input(input)?;
         self.with_state_mutation(&record.scope, false, || {
             self.validate_evidence_references(
                 &record.scope,
@@ -26,20 +33,30 @@ impl MemoryStore {
                 &record.source_episode_ids,
             )?;
             let record = self.sequence_and_bind_rule(record.clone())?;
+            let rules_before = self.rules_by_id(&record.scope)?;
             let rule_docs = vec![rule_doc(&record).map_err(json_error)?];
             insert_many(&self.rules, rule_docs)?;
-            self.propagate_new_rule(&record)
+            // A stored on-change derivation on the new rule's target can adopt its trigger, as in
+            // a batch.
+            let record = if rules_before.values().any(|rule| {
+                rule.target_slot_id.is_some()
+                    && rule.target_slot_id == record.target_slot_id
+                    && matches!(rule.action, RuleAction::DeriveValue)
+                    && matches!(rule.activation, RuleActivation::OnChange)
+            }) {
+                let (rules, _) = self.rebind_rules_for_scope(&record.scope, None)?;
+                let binding_changes = RuleBindingChanges::between(&rules_before, &rules);
+                self.apply_rule_binding_changes(&record.scope, &binding_changes)?;
+                rules
+                    .into_iter()
+                    .find(|rule| rule.id == record.id)
+                    .unwrap_or(record)
+            } else {
+                record
+            };
+            self.propagate_new_rule(&record)?;
+            Ok(record)
         })
-    }
-
-    /// Binds a rule to its slots and writes it.
-    pub fn add_rule(&self, input: RuleInput) -> ZResult<RuleRecord> {
-        let record = {
-            let _state_guard = self.lock_state_read(&input.scope)?;
-            self.build_rule_record(input)?
-        };
-        self.append_rule(&record)?;
-        Ok(record)
     }
 
     pub(crate) fn build_rule_record(&self, input: RuleInput) -> ZResult<RuleRecord> {

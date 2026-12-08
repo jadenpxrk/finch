@@ -8,32 +8,28 @@ impl MemoryStore {
         valid_at_ms: Option<i64>,
     ) -> ZResult<()> {
         self.with_state_mutation(scope, false, || {
-            self.rebuild_state_projection(scope, valid_at_ms)
+            self.rebuild_state_projection(scope, valid_at_ms, system_time_ms())
         })
     }
 
     /// The write-time projector run over every slot of `scope` that has current evidence or a
-    /// rule endpoint. State and traces of any other slot are retired.
+    /// rule endpoint. State and traces of any other slot are retired. The rebuild writes and
+    /// retires records at `transaction_time_ms`.
     pub(crate) fn rebuild_state_projection(
         &self,
         scope: &MemoryScope,
         valid_at_ms: Option<i64>,
+        transaction_time_ms: i64,
     ) -> ZResult<()> {
-        let transaction_time_ms = system_time_ms();
-        let (claims, applications) = self.rebuild_current_claims(scope, valid_at_ms)?;
-        let slot_ids = self.rebuild_frontier_slot_ids(scope, &claims, valid_at_ms)?;
-        // The read filter also returns narrower scopes' records, which this rebuild must not retire.
-        let active_states = self
-            .scan_state_records_as_given(
-                scope,
-                StateRecordScan {
-                    limit: usize::MAX,
-                    temporal: BiTemporalQuery::default(),
-                },
-            )?
-            .into_iter()
-            .filter(|record| record.scope == *scope)
+        let (claims, applications, merged) = self.rebuild_current_claims(scope, valid_at_ms)?;
+        let derived = applications
+            .iter()
+            .map(|application| &application.claim)
             .collect::<Vec<_>>();
+        self.write_derived_claims(scope, &derived, &mut BTreeMap::new())?;
+        let slot_ids = self.rebuild_frontier_slot_ids(scope, &claims, valid_at_ms)?;
+        let active_states = self.scan_unsuperseded_state_records(scope)?;
+        // The read filter also returns narrower scopes' records, which this rebuild must not retire.
         let active_traces = self
             .scan_dependency_traces(scope, usize::MAX, None)?
             .into_iter()
@@ -41,7 +37,17 @@ impl MemoryStore {
             .collect::<Vec<_>>();
         let write_key =
             rebuild_write_key(scope, valid_at_ms, &claims, &active_states, &active_traces);
-        self.retire_outside_frontier(&slot_ids, active_states, active_traces, transaction_time_ms)?;
+        let write = ProjectionWrite {
+            time_ms: transaction_time_ms,
+            key: &write_key,
+        };
+        self.retire_outside_frontier(&slot_ids, active_states, active_traces, valid_at_ms, write)?;
+        // A slot that took the claims of another slot takes their history too.
+        if valid_at_ms.is_none() {
+            for &boundary in &merged.boundaries {
+                self.project_merged_slots_at(scope, &merged.slot_ids, boundary, write)?;
+            }
+        }
         self.project_state_slots(
             scope,
             StateProjectionFrontier {
@@ -49,32 +55,86 @@ impl MemoryStore {
                 claims: Some(claims),
                 applications: &applications,
                 valid_at_ms,
-                write: ProjectionWrite {
-                    time_ms: transaction_time_ms,
-                    key: &write_key,
-                },
+                write,
             },
         )?;
         Ok(())
     }
 
-    /// The scope's current claims re-canonicalised, plus the claims its rules derive from them.
+    /// Projects the merged slots at `boundary` from the claims re-canonicalised there.
+    fn project_merged_slots_at(
+        &self,
+        scope: &MemoryScope,
+        slot_ids: &BTreeSet<MemoryId>,
+        boundary: i64,
+        write: ProjectionWrite<'_>,
+    ) -> ZResult<()> {
+        let (mut claims, mut applications, _) =
+            self.rebuild_current_claims(scope, Some(boundary))?;
+        let on_slots = |claim: &ClaimRecord| {
+            claim
+                .slot_id
+                .as_ref()
+                .is_some_and(|id| slot_ids.contains(id))
+        };
+        claims.retain(on_slots);
+        applications.retain(|application| on_slots(&application.claim));
+        let derived = applications
+            .iter()
+            .map(|application| &application.claim)
+            .collect::<Vec<_>>();
+        self.write_derived_claims(scope, &derived, &mut BTreeMap::new())?;
+        self.project_state_slots(
+            scope,
+            StateProjectionFrontier {
+                slot_ids,
+                claims: Some(claims),
+                applications: &applications,
+                valid_at_ms: Some(boundary),
+                write,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// The scope's current claims re-canonicalised, plus the claims its rules derive from them,
+    /// and the slots that took all the claims of another slot.
     fn rebuild_current_claims(
         &self,
         scope: &MemoryScope,
         valid_at_ms: Option<i64>,
-    ) -> ZResult<(Vec<ClaimRecord>, Vec<ResolvedRuleApplication>)> {
-        let mut claims = self.scan_current_claims(scope, usize::MAX, valid_at_ms)?;
-        claims.retain(|claim| claim.scope == *scope);
+    ) -> ZResult<(Vec<ClaimRecord>, Vec<ResolvedRuleApplication>, MergedSlots)> {
+        let versions = self.scan_claims(scope, usize::MAX, None)?;
         let registry = self.canonical_registry_for_names_at(
             scope,
-            claims.iter().filter_map(|claim| claim.subject.as_deref()),
+            versions.iter().filter_map(|claim| claim.subject.as_deref()),
             valid_at_ms,
         )?;
-        let mut claims = claims
-            .into_iter()
-            .map(|claim| canonicalize_claim(claim, &registry))
+        // Corrections and newest-wins run on the re-canonicalised slots, so claims that an alias
+        // merges compete.
+        let canonical = versions
+            .iter()
+            .map(|claim| canonicalize_claim(claim.clone(), &registry))
             .collect::<Vec<_>>();
+        let mut corrections = self.scan_claim_corrections_for_claims(
+            scope,
+            &[versions.as_slice(), canonical.as_slice()].concat(),
+            valid_at_ms,
+        )?;
+        let moves = versions
+            .iter()
+            .zip(&canonical)
+            .filter(|(version, _)| version.scope == *scope)
+            .filter_map(|(version, claim)| {
+                let place = (claim.slot_id.clone()?, claim.subject_entity_id.clone());
+                Some((version.slot_id.clone()?, place))
+            });
+        let moves = whole_slot_moves(moves);
+        follow_slot_moves(&mut corrections, &moves);
+        let merged = merged_slots(&moves, &canonical, &corrections);
+        let mut claims = corrected_versions_at(canonical, &corrections, valid_at_ms);
+        claims.retain(|claim| claim.scope == *scope);
+        let mut claims = resolve_current_claims(claims, usize::MAX);
         let applications =
             self.resolve_rules_for_changed_claims(&claims, &BTreeSet::new(), MAX_RULE_HOPS)?;
         claims.extend(
@@ -83,7 +143,7 @@ impl MemoryStore {
                 .map(|application| application.claim.clone()),
         );
         dedupe_claims_by_id(&mut claims);
-        Ok((claims, applications))
+        Ok((claims, applications, merged))
     }
 
     /// Every slot with current evidence or a rule endpoint.
@@ -105,38 +165,61 @@ impl MemoryStore {
             .collect())
     }
 
-    /// Supersedes the active states and traces of every slot outside the rebuild frontier.
-    fn retire_outside_frontier(
+    /// Supersedes the states and traces of every slot outside the rebuild frontier. A rebuild at
+    /// `valid_at_ms` keeps what ended by then, and it ends there what holds across it.
+    pub(crate) fn retire_outside_frontier(
         &self,
         slot_ids: &BTreeSet<MemoryId>,
         active_states: Vec<StateRecord>,
         active_traces: Vec<DependencyTraceRecord>,
-        transaction_time_ms: i64,
+        valid_at_ms: Option<i64>,
+        write: ProjectionWrite<'_>,
     ) -> ZResult<()> {
         let in_frontier =
             |slot_id: &Option<MemoryId>| slot_id.as_ref().is_some_and(|id| slot_ids.contains(id));
-        let retired_states = active_states
+        let kept = |valid_to_ms: Option<i64>| {
+            valid_to_ms
+                .zip(valid_at_ms)
+                .is_some_and(|(to, at)| to <= at)
+        };
+        let ended_at = |start: i64| valid_at_ms.filter(|&at| start < at);
+        let mut state_docs = Vec::new();
+        for mut record in active_states {
+            if in_frontier(&record.slot_id) || kept(record.valid_to_ms) {
+                continue;
+            }
+            if let Some(at) = ended_at(state_record_start_ms(&record)) {
+                state_docs.push(state_record_doc(&historical_revision(&record, at, write)));
+            }
+            record.status = MemoryStatus::Superseded;
+            record.projected_at_ms = write.time_ms;
+            record.superseded_at_ms = Some(write.time_ms);
+            state_docs.push(state_record_doc(&record));
+        }
+        let state_docs = state_docs
             .into_iter()
-            .filter(|record| !in_frontier(&record.slot_id))
-            .map(|mut record| {
-                record.status = MemoryStatus::Superseded;
-                record.projected_at_ms = transaction_time_ms;
-                record.superseded_at_ms = Some(transaction_time_ms);
-                state_record_doc(&record).map_err(json_error)
-            })
-            .collect::<ZResult<Vec<_>>>()?;
-        upsert_many(&self.state_records, retired_states)?;
-        let retired_traces = active_traces
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(json_error)?;
+        upsert_many(&self.state_records, state_docs)?;
+        let mut trace_docs = Vec::new();
+        for mut record in active_traces {
+            if in_frontier(&record.target_slot_id) || kept(record.valid_to_ms) {
+                continue;
+            }
+            if let Some(at) = ended_at(record.valid_from_ms.unwrap_or(record.observed_at_ms)) {
+                let revision = historical_trace_revision(&record, at, write);
+                trace_docs.push(dependency_trace_doc(&revision));
+            }
+            record.status = MemoryStatus::Superseded;
+            record.projected_at_ms = write.time_ms;
+            record.superseded_at_ms = Some(write.time_ms);
+            trace_docs.push(dependency_trace_doc(&record));
+        }
+        let trace_docs = trace_docs
             .into_iter()
-            .filter(|record| !in_frontier(&record.target_slot_id))
-            .map(|mut record| {
-                record.status = MemoryStatus::Superseded;
-                record.projected_at_ms = transaction_time_ms;
-                record.superseded_at_ms = Some(transaction_time_ms);
-                dependency_trace_doc(&record).map_err(json_error)
-            })
-            .collect::<ZResult<Vec<_>>>()?;
-        upsert_many(&self.dependency_traces, retired_traces)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(json_error)?;
+        upsert_many(&self.dependency_traces, trace_docs)
     }
 
     /// The one state projector: projects the current claims of `frontier.slot_ids` into durable
@@ -157,15 +240,41 @@ impl MemoryStore {
         if slot_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let versions = {
-            let versions =
-                self.scan_claim_versions_for_slot_ids(scope, slot_ids, usize::MAX, valid_at_ms)?;
+        let (versions, ended_set_members) = {
+            let all_versions =
+                self.scan_claim_versions_for_slot_ids(scope, slot_ids, usize::MAX, None)?;
+            let ended = all_versions
+                .iter()
+                .filter(|claim| {
+                    claim.claim_kind.is_set_valued()
+                        && claim
+                            .valid_to_ms
+                            .zip(valid_at_ms)
+                            .is_some_and(|(to, at)| to <= at)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
             let corrections =
-                self.scan_claim_corrections_for_claims(scope, &versions, valid_at_ms)?;
-            let mut versions = apply_corrections_to_claims(versions, &corrections, valid_at_ms);
+                self.scan_claim_corrections_for_claims(scope, &all_versions, valid_at_ms)?;
+            // A member, or the value that replaced it, left its set at its end unless a correction
+            // removed it before then. The other versions decide which members a slot forget names.
+            let mut ended = ended
+                .into_iter()
+                .flat_map(|claim| {
+                    let before_end = claim.valid_to_ms.map(|to| to.saturating_sub(1));
+                    let context = all_versions
+                        .iter()
+                        .filter(|other| other.id != claim.id)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    apply_corrections_to_claims(vec![claim], &context, &corrections, before_end)
+                })
+                .collect::<Vec<_>>();
+            let mut versions = corrected_versions_at(all_versions, &corrections, valid_at_ms);
             // The read filter also returns narrower scopes' claims; this write projects only its own.
             versions.retain(|claim| claim.scope == *scope);
-            versions
+            ended.retain(|claim| claim.scope == *scope);
+            (versions, ended)
         };
         let mut claims = match claims {
             Some(claims) => claims,
@@ -173,8 +282,32 @@ impl MemoryStore {
         };
         claims.retain(|claim| claim.scope == *scope);
         let rules = self.rules_touching_slots(scope, slot_ids, valid_at_ms)?;
-        let rule_ids_by_claim = rule_ids_by_claim(applications);
-        let mut records = versioned_state_records(scope, &claims, &rule_ids_by_claim, write);
+        let mut rule_ids_by_claim = rule_ids_by_claim(applications);
+        // An active derived claim that no application of this projection derives keeps the rules
+        // of its traces.
+        let underived_ids = claims
+            .iter()
+            .filter(|claim| {
+                claim_state_record_kind(claim) == StateRecordKind::Derived
+                    && !rule_ids_by_claim.contains_key(&claim.id)
+            })
+            .map(|claim| claim.id.clone())
+            .collect::<BTreeSet<_>>();
+        for trace in
+            self.current_dependency_traces(scope, TraceLink::DerivedClaim, &underived_ids)?
+        {
+            let rule_ids = rule_ids_by_claim.entry(trace.derived_claim_id).or_default();
+            if !rule_ids.contains(&trace.rule_id) {
+                rule_ids.push(trace.rule_id);
+            }
+        }
+        let mut records = versioned_state_records(
+            scope,
+            &claims,
+            &ended_set_members,
+            &rule_ids_by_claim,
+            write,
+        );
         records.extend(
             same_instant_predecessors(&versions, &claims)
                 .map(|claim| state_record_from_claim(claim, &rule_ids_by_claim, write.time_ms))
@@ -191,25 +324,33 @@ impl MemoryStore {
         self.write_slot_identities(scope, slot_ids, &mut slots, write)?;
 
         let active_records = self.current_state_records_for_slot_ids(scope, slot_ids)?;
-        records.extend(self.project_future_set_snapshots(
+        let future = self.project_future_set_snapshots(
             scope,
             slot_ids,
             &active_records,
             &rule_ids_by_claim,
-            valid_at_ms,
+            (valid_at_ms, &records),
             write,
-        )?);
+        )?;
+        records.extend(future.snapshots);
         let records_at_valid_time = active_records
             .iter()
             .filter(|record| state_record_valid_at(record, valid_at_ms))
             .cloned()
             .collect::<Vec<_>>();
         if applications.is_empty()
+            && future.emptied.is_empty()
             && state_record_sets_semantically_equal(&records, &records_at_valid_time)
         {
             return Ok(records_at_valid_time);
         }
-        self.write_state_versions(&mut records, active_records, write, valid_at_ms)?;
+        self.write_state_versions(
+            &mut records,
+            active_records,
+            write,
+            valid_at_ms,
+            &future.emptied,
+        )?;
         self.write_dependency_traces(scope, slot_ids, &claims, applications, valid_at_ms, write)?;
         Ok(records)
     }
@@ -263,9 +404,15 @@ impl MemoryStore {
         active_records: Vec<StateRecord>,
         write: ProjectionWrite<'_>,
         valid_at_ms: Option<i64>,
+        emptied_sets: &BTreeMap<MemoryId, i64>,
     ) -> ZResult<()> {
-        let (historical_revisions, superseded_records) =
-            reconcile_state_record_intervals(records, active_records, write, valid_at_ms);
+        let (historical_revisions, superseded_records) = reconcile_state_record_intervals(
+            records,
+            active_records,
+            write,
+            valid_at_ms,
+            emptied_sets,
+        );
         let state_docs = records
             .iter()
             .chain(historical_revisions.iter())
@@ -287,7 +434,8 @@ impl MemoryStore {
         write: ProjectionWrite<'_>,
     ) -> ZResult<()> {
         let mut traces = versioned_dependency_traces(scope, slot_ids, applications, write);
-        let active_traces = self.current_dependency_traces_for_slot_ids(scope, slot_ids)?;
+        let active_traces =
+            self.current_dependency_traces(scope, TraceLink::TargetSlot, slot_ids)?;
         let active_claim_ids = claims
             .iter()
             .map(|claim| claim.id.clone())
@@ -350,14 +498,18 @@ fn rule_ids_by_claim(
     rule_ids
 }
 
-/// State records of `claims` as new versions of this write, sorted by id.
+/// State records of `claims` as new versions of this write, sorted by id. A set starts no
+/// earlier than the end of a member in `ended_set_members` that left it.
 fn versioned_state_records(
     scope: &MemoryScope,
     claims: &[ClaimRecord],
+    ended_set_members: &[ClaimRecord],
     rule_ids_by_claim: &BTreeMap<MemoryId, Vec<MemoryId>>,
     write: ProjectionWrite<'_>,
 ) -> Vec<StateRecord> {
-    let mut records = state_records_from_claims(scope, claims, rule_ids_by_claim, write.time_ms)
+    let mut records = state_records_from_claims(scope, claims, rule_ids_by_claim, write.time_ms);
+    start_set_states_after_member_ends(&mut records, ended_set_members);
+    let mut records = records
         .into_iter()
         .map(|record| versioned_state_record(record, write))
         .collect::<Vec<_>>();
@@ -365,7 +517,8 @@ fn versioned_state_records(
     records
 }
 
-/// `record` as a new version of this write.
+/// `record` as a new version of this write. One write can project the same state at two valid
+/// times, so the start of the version is part of its id.
 fn versioned_state_record(mut record: StateRecord, write: ProjectionWrite<'_>) -> StateRecord {
     record.projected_at_ms = write.time_ms;
     record.recorded_at_ms = write.time_ms;
@@ -378,6 +531,10 @@ fn versioned_state_record(mut record: StateRecord, write: ProjectionWrite<'_>) -
             record.object_value.as_deref().unwrap_or_default(),
             &record.members.join("\u{0}"),
             &record.claim_ids.join("\u{0}"),
+            &record
+                .valid_from_ms
+                .map(|from| from.to_string())
+                .unwrap_or_default(),
         ],
     );
     record
@@ -416,4 +573,43 @@ fn versioned_dependency_traces(
             record
         })
         .collect()
+}
+
+/// The slots that took all the claims of another slot, and the times their claims and
+/// corrections change them.
+struct MergedSlots {
+    slot_ids: BTreeSet<MemoryId>,
+    boundaries: BTreeSet<i64>,
+}
+
+fn merged_slots(
+    moves: &BTreeMap<MemoryId, SlotPlace>,
+    canonical: &[ClaimRecord],
+    corrections: &[CorrectionRecord],
+) -> MergedSlots {
+    let slot_ids = moves
+        .values()
+        .map(|(slot_id, _)| slot_id.clone())
+        .collect::<BTreeSet<_>>();
+    let on_slots =
+        |slot_id: &Option<MemoryId>| slot_id.as_ref().is_some_and(|id| slot_ids.contains(id));
+    let claims = canonical
+        .iter()
+        .filter(|claim| on_slots(&claim.slot_id))
+        .collect::<Vec<_>>();
+    let boundaries = claims
+        .iter()
+        .map(|claim| claim.valid_from_ms.unwrap_or(claim.observed_at_ms))
+        .chain(claims.iter().filter_map(|claim| claim.valid_to_ms))
+        .chain(
+            corrections
+                .iter()
+                .filter(|correction| on_slots(&correction.target_slot_id))
+                .map(|correction| correction.effective_at_ms),
+        )
+        .collect();
+    MergedSlots {
+        slot_ids,
+        boundaries,
+    }
 }

@@ -142,9 +142,10 @@ A claim write binds the claim to a slot. Finch normalizes the subject and the pr
 keys, and an alias table maps a subject such as "my brother" to the entity it names. When a
 subject gets an entity later, Finch moves the claims of that name into the entity's slots and binds
 the rules again, so the old and new claims stay in one slot. A name that two entities share stays
-unlinked. Then Finch stores the claim and runs the rules that the slot triggers. It stores the
-claims those rules derive and projects new state records for every slot the write touched. The
-write returns after the projection, so the next read sees the new state.
+unlinked. A claim that names its subject entity when it is written keeps that entity. Then Finch
+stores the claim and runs the rules that the slot triggers. It stores the claims those rules
+derive and projects new state records for every slot the write touched. The write returns after
+the projection, so the next read sees the new state.
 
 A state record has two timelines. Valid time says when the fact held in the world. Transaction
 time says when Finch recorded and superseded the record. Say the user moved to Denver in March and
@@ -157,11 +158,14 @@ the future.
 A newer claim on the same slot supersedes the older one. Both stay stored, and the older one
 keeps its valid interval. State records have six kinds: current, set, tombstone, unsupported,
 derived, and rule. A set record holds every member of a set-valued slot, such as the user's
-allergies. A tombstone says the slot held nothing from a given time. An unsupported record says
-the old value no longer has evidence behind it.
+allergies. A set version starts when a member joins or leaves the set. A correction that removes
+one member, replaces it, or marks it stale, keeps the other members in the set from the time of
+the correction.
+A tombstone says the slot held nothing from a given time. An unsupported record says the old
+value no longer has evidence behind it.
 
-Version ids hash the batch that wrote them, not the clock. Replaying the same writes yields the
-same ids and the same state.
+Version ids hash the batch that wrote them and the valid time where each version starts, not the
+clock. Replaying the same writes yields the same ids and the same state.
 
 ## 5. Rules
 
@@ -182,6 +186,18 @@ fires on change, or on every projection when the caller asks for that. Derived c
 trigger further rules up to a fixed number of hops, and each hop writes a dependency trace. A
 read follows the traces back to the claim that started the chain.
 
+A rule has a valid time. It fires at its start on the value that its trigger holds then. It also
+fires at each change of its trigger while the rule is in force. Thus a rule derives from an old
+trigger value for the time that value held, also when a newer claim replaces it. A rule without
+a start fires at each change of its trigger. A claim written before its rule and a claim written
+after its rule give the same derived values. This is also true for a derived claim.
+
+A rule becomes ambiguous when two entities share the name of an endpoint, or when the name of an
+endpoint matches two slots. An ambiguous rule derives nothing, so Finch retires the claims that
+it derived and the claims that other rules derived from them. When the rule binds to one slot again, it fires again. Finch binds a rule against all
+claims of its scope, whatever their valid times. Thus the order of the writes does not change
+the binding.
+
 ## 6. Corrections and forgetting
 
 ```mermaid
@@ -196,32 +212,72 @@ flowchart TD
 ```
 
 Finch never edits a stored claim in place. A correction is its own record. It names its target
-by claim ids or by slot. It carries the time it takes effect and who asked for it. A retract
+by claim ids or by slot. It carries the time it takes effect and who asked for it. At one time,
+a correction from a message takes effect before a correction that no message carries, such as a
+correction of the user. A retract
 ends the claim's validity at that time. A replace also writes a new claim with the new value. A
 restore brings a retracted claim back. Any rule that depends on the affected slot fires again,
 so a derived value falls with its source.
+
+When a newer value of the slot holds at the time of a correction, the corrected claim keeps its
+own start, so it does not replace the newer value. Finch uses every version of the slot for this
+decision, so the result is the same at each read time. When a write adds a value that starts
+before a stored correction of its slot, Finch also projects the slot at the time of the
+correction, and the rules of the slot fire again then. Thus the correction also ends that value
+and the values that rules derive from it.
 
 A forget hides its target claims, as a tombstone does, so the slot shows that the value is gone.
 Every search also replaces a forgotten value with `[forgotten]` in the span text that it returns,
 so a reader does not see the value in the raw text that stated it. A value of fewer than 3
 characters can also be a common word, so a search replaces it only in the spans that the
-forgotten claim cites. A forget hides the values of the claims that it names by id. A forget
-without claim ids hides the values that its selector names, or every value of its slot when the
-selector names none. The history of a slot leaves out these values, and a set-valued slot keeps
-its other members. The data stays stored, so a mistaken forget can be undone.
+forgotten claim cites. A search also uses the forgets of each broader scope, because a forget
+hides its value in the text of each scope inside its scope.
+
+The chunker can cut a span inside a value. At such a cut, a search also replaces the piece of a
+forgotten value that touches the edge of the span. That piece starts or ends at a word boundary
+and holds at least 3 letters or digits. The start of a span is a cut when the span does not
+start its source. The end of a span is a cut when another span of its source ends after it. A
+whole value that overlaps such a piece is replaced whole.
+
+A forget hides the values of the claims that it names by id. This includes a claim that starts
+after the forget. The forget ends that claim at its start, and the rules of its slot fire again
+then. An earlier value of the slot holds until that start. A forget without claim ids hides
+the values that its selector names, or every value of its slot when the selector names none. The
+history of a slot leaves out these values, and a set-valued slot keeps its other members. The
+data stays stored, so a mistaken forget can be undone.
 
 `MemoryStore::purge_forgotten(&scope, before_ms)` deletes what the forgets of the scope hide, for
 each forget that took effect before `before_ms`. It deletes the forgotten claims and the records
 that Finch derived from them: derived claims, state records, dependency traces, edges, and
 profiles. Entities, aliases, and slots lose the ids of the deleted claims, and Finch deletes the
 ones that have no evidence left. Purge also replaces the forgotten values in the text of every
-episode and span in the scope of the forget, and clears the vectors of the spans it changes.
+episode and span in the scope of the forget, and clears the vectors of the spans it changes. At
+the edges of a span, it uses the rule of search for a cut value.
 Text in other scopes stays, so a purge of a space does not change one user's text for the
 forget of another user. The report names the changed spans, so the caller can embed them
-again. The correction record stays, but it holds no selector, new value, reason, or metadata
-that names a forgotten value. In each single-valued slot, a marker
-claim with no value keeps the tombstone, so an older value does not become current. A purge
-that finds nothing left to delete changes nothing.
+again. The correction record stays. Each forget that names a deleted claim holds no new value.
+No forget or restore holds a reason or metadata that names a value that the purge deletes in its
+scope. A forget id or a restore id that names such a value changes to a new id. Records with the
+same time take effect in id order, so the new id keeps the place of the record in that order.
+The new id does not name a deleted value. The purge deletes the state records that cite the old
+id, and projects them again.
+These rules also apply to a forget that takes effect after `before_ms`. A forget also holds no
+selector or new value that names such a value. When the forget names only deleted claims, it
+also holds no selector. A restore loses the ids of the deleted claims and a selector that names
+a deleted value. A restore that chooses its claims by id also loses its selector when it loses
+all of its ids. When the restore then chooses no claim, the purge deletes it.
+
+In each single-valued slot facet, a marker claim with no value keeps the tombstone, so an older
+value does not become current. A claim that a rule derived from a deleted claim also gets a
+marker. A marker holds from the start to the end of the claim that it replaces, so a
+correction with a validity window reaches the marker only when it reached that claim. A forget that a restore or a
+newer value undid writes no marker. A forget that takes effect after `before_ms` also writes no
+marker. A purge that finds nothing left to delete changes nothing.
+
+When a forget does not reach its own markers, the purge writes a second forget that holds them.
+Its id is the id of the forget with `_markers` at the end. Only a purge writes such an id, so
+`add_correction` and the batch write refuse a correction id that ends in `_markers`. A store can
+hold a correction of a caller with such an id. Then the purge adds `_markers` again.
 
 Two calls delete stored data. `MemoryStore::erase_scope(&scope)` deletes every row of the scope
 and of each scope inside it, in every table. Rows of broader scopes and of other scopes stay.
@@ -260,6 +316,12 @@ cut sentence reads whole.
 Keyword search ranks the spans that hold a query word, up to its scan limit, in storage order.
 A scan limit below the number of such spans leaves the later spans out of the ranking. Set the
 scan limit above the number of spans in the scope when the store is large.
+
+Each search reads its rows in pages of increasing size, and the page size has a limit. A page of
+vector search holds at most 1024 rows. A page of keyword search holds at most
+max(1024, 2 × max(scan_limit, 8 × k)) rows. Spans that a correction hides count in the rows of
+the two searches. Expired spans count in the rows of keyword search. When these spans fill the
+largest page, a search can return fewer than k hits.
 
 `date_day_words` writes the date after each day word of a hit, as in `by Thursday [2025-07-17]`.
 The day words are the English weekday names, `today`, `tonight`, `tomorrow`, and `EOD`. The date
@@ -342,6 +404,10 @@ not have. It fills `lexical_terms` of each span that has rows in the table `memo
 then deletes that table. Other spans get no keyword terms. It also fills `evidence_ids` of each
 claim and `lexical_terms` of each state record, with the values that a write gives them.
 
+Migration 2 adds the column `subject_entity_source` to `memory_claims`. A claim gets `explicit`
+there when its writer names the subject entity. Claims of an older store get NULL, so a name that
+becomes shared unlinks them.
+
 Tenant isolation is off by default. Set `tenant_isolation` in `PostgresStore` to turn it on.
 Then each table gets Postgres row-level security with a policy that shows only the rows of one
 tenant. Each transaction sets that tenant from the `tenant_id` of its scope. An operation without
@@ -360,7 +426,8 @@ tenant setting shows no rows. The Postgres role must not be a superuser and must
 - A state mutation batch checks its evidence and provenance after it takes state locks and before it
   writes rows.
 - A claim, a correction, and a rule never change after Finch stores them. A new record
-  supersedes an old one. Only a purge or an erase deletes one.
+  supersedes an old one. Only a purge or an erase deletes one. The status of a derived claim
+  follows the binding of its rule.
 - A purge, `erase_scope`, and `erase_episodes` delete rows with SQL `DELETE`. After the
   transaction commits, no read returns the deleted records. Postgres keeps the old row data in
   its files until `VACUUM` reuses that space.

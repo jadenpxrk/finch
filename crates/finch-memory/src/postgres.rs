@@ -59,7 +59,7 @@ impl PostgresStore {
 
 /// Migration `i` changes a store of schema version `i` to version `i + 1`. The current version is
 /// the number of migrations.
-const MIGRATIONS: &[Migration] = &[migrate_to_1];
+const MIGRATIONS: &[Migration] = &[migrate_to_1, migrate_to_2];
 const SCHEMA_VERSION: usize = MIGRATIONS.len();
 
 impl MemoryStore {
@@ -220,6 +220,12 @@ fn migrate_to_1(session: &Arc<PgSession>, embedding_dim: usize) -> ZResult<()> {
     })
 }
 
+/// Version 1 has no column `subject_entity_source` in `memory_claims`. Each old claim gets NULL,
+/// so the store treats its subject entity as one that the name gave.
+fn migrate_to_2(session: &Arc<PgSession>, embedding_dim: usize) -> ZResult<()> {
+    add_missing_tables_and_columns(session, embedding_dim).map(drop)
+}
+
 /// Creates each collection table and column of the current schema that the store lacks, with
 /// the indexes that `MemoryStore::create` builds. Returns the tables by name.
 fn add_missing_tables_and_columns(
@@ -252,7 +258,21 @@ fn add_missing_tables_and_columns(
         if present.is_empty() {
             table.create(vector_index)?;
         } else {
-            table.add_columns(&present, vector_index)?;
+            let indexed = session.with_client(|client| {
+                client.query(
+                    "SELECT a.attname::text FROM pg_index i \
+                     JOIN pg_class t ON t.oid = i.indrelid \
+                     JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = i.indkey[0] \
+                     WHERE t.relnamespace = current_schema()::regnamespace \
+                       AND t.relname = $1 AND i.indnatts = 1",
+                    &[&name],
+                )
+            })?;
+            let indexed = indexed
+                .iter()
+                .map(|row| row.get::<_, String>(0))
+                .collect::<BTreeSet<_>>();
+            table.add_columns(&present, &indexed, vector_index)?;
         }
         tables.insert(name, table);
     }
@@ -741,20 +761,32 @@ impl PgTable {
             .with_client(|client| client.batch_execute(&ddl))
     }
 
-    /// Adds each column that `present` does not name, with its index.
-    fn add_columns(&self, present: &BTreeSet<String>, vector_index: bool) -> ZResult<()> {
+    /// Adds each column that `present` does not name, with its index. Also indexes each present
+    /// column that has no index of its own in `indexed`. A vector index has no column key, so
+    /// `ensure_span_hnsw_index` adds it.
+    fn add_columns(
+        &self,
+        present: &BTreeSet<String>,
+        indexed: &BTreeSet<String>,
+        vector_index: bool,
+    ) -> ZResult<()> {
         let ddl = self
             .columns
             .iter()
-            .filter(|column| !present.contains(&column.name))
             .map(|column| {
-                format!(
-                    "ALTER TABLE {} ADD COLUMN {} {};{}",
-                    quote(&self.name),
-                    quote(&column.name),
-                    column_type(column),
+                if !present.contains(&column.name) {
+                    format!(
+                        "ALTER TABLE {} ADD COLUMN {} {};{}",
+                        quote(&self.name),
+                        quote(&column.name),
+                        column_type(column),
+                        self.column_index_ddl(column, vector_index)
+                    )
+                } else if column.kind != ColumnKind::Vector && !indexed.contains(&column.name) {
                     self.column_index_ddl(column, vector_index)
-                )
+                } else {
+                    String::new()
+                }
             })
             .collect::<String>();
         self.session
@@ -1772,6 +1804,83 @@ mod tests {
 
         MemoryStore::open(&old).unwrap();
         assert_eq!(version(&mut admin), (number, written_by));
+    }
+
+    #[test]
+    fn open_adds_the_subject_entity_source_column_to_a_version_1_store() {
+        let url = crate::test_postgres_url();
+        let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+        let location = PostgresStore::new(&url, "t_migrate_v1");
+        let scope = MemoryScope::new("s");
+        drop_store(&location).unwrap();
+        seed(&MemoryStore::create(&location, 3, false).unwrap(), &scope);
+        let mut admin = Client::connect(&url, NoTls).unwrap();
+        admin
+            .batch_execute(
+                "UPDATE t_migrate_v1.finch_meta SET schema_version = 1; \
+                 ALTER TABLE t_migrate_v1.memory_claims DROP COLUMN subject_entity_source;",
+            )
+            .unwrap();
+
+        let store = MemoryStore::open(&location).unwrap();
+        let claims = store.scan_claims(&scope, usize::MAX, None).unwrap();
+        let version = admin
+            .query_one("SELECT schema_version FROM t_migrate_v1.finch_meta", &[])
+            .unwrap()
+            .get::<_, i32>(0);
+        let sources = admin
+            .query(
+                "SELECT subject_entity_source FROM t_migrate_v1.memory_claims",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, Option<String>>(0))
+            .collect::<Vec<_>>();
+        assert_eq!(version as usize, SCHEMA_VERSION);
+        assert_eq!(sources, vec![None]);
+        assert_eq!(claims.len(), 1);
+    }
+
+    #[test]
+    fn open_indexes_the_existing_columns_of_a_version_1_store_once() {
+        let url = crate::test_postgres_url();
+        let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+        let location = PostgresStore::new(&url, "t_migrate_v1_indexes");
+        drop_store(&location).unwrap();
+        drop(MemoryStore::create(&location, 3, false).unwrap());
+        let mut admin = Client::connect(&url, NoTls).unwrap();
+        let mut index_counts = |downgrade: &str| {
+            admin.batch_execute(downgrade).unwrap();
+            [
+                ("memory_spans", "source_id"),
+                ("memory_rules", "trigger_slot_id"),
+            ]
+            .iter()
+            .map(|(table, column)| {
+                admin
+                    .query_one(
+                        "SELECT count(*) FROM pg_indexes WHERE schemaname = $1 \
+                             AND tablename = $2 AND indexdef LIKE '%(' || $3 || ')'",
+                        &[&"t_migrate_v1_indexes", table, column],
+                    )
+                    .unwrap()
+                    .get::<_, i64>(0)
+            })
+            .collect::<Vec<_>>()
+        };
+        let to_version_1 = "UPDATE t_migrate_v1_indexes.finch_meta SET schema_version = 1;";
+        let dropped = index_counts(&format!(
+            "{to_version_1} \
+             DROP INDEX t_migrate_v1_indexes.memory_spans_source_id_idx; \
+             DROP INDEX t_migrate_v1_indexes.memory_rules_trigger_slot_id_idx;"
+        ));
+        assert_eq!(dropped, [0, 0]);
+
+        drop(MemoryStore::open(&location).unwrap());
+        assert_eq!(index_counts(to_version_1), [1, 1]);
+        drop(MemoryStore::open(&location).unwrap());
+        assert_eq!(index_counts(""), [1, 1]);
     }
 
     #[test]

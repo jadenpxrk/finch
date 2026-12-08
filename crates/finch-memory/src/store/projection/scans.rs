@@ -45,6 +45,29 @@ impl MemoryStore {
         Ok(records)
     }
 
+    /// Every version of `scope`'s own state that is not superseded, whether or not it has ended.
+    pub(super) fn scan_unsuperseded_state_records(
+        &self,
+        scope: &MemoryScope,
+    ) -> ZResult<Vec<StateRecord>> {
+        let _state_guard = self.lock_state_read(scope)?;
+        let query = VectorQuery::new("", Vec::new(), usize::MAX)
+            .with_filter(scope_filter(scope))
+            .with_output_fields(output_fields(STATE_RECORD_OUTPUT_FIELDS));
+        Ok(self
+            .state_records
+            .scan_filter_only(query)?
+            .into_iter()
+            .map(|doc| state_record_from_doc(&doc))
+            .collect::<ZResult<Vec<_>>>()?
+            .into_iter()
+            .filter(|record| {
+                record.scope == *scope
+                    && transaction_visible_at(record.recorded_at_ms, record.superseded_at_ms, None)
+            })
+            .collect())
+    }
+
     /// The state records visible at `temporal` that share one of `terms`, and the terms they were
     /// read for. A term in more than `COMMON_STATE_TERM_ROWS` stored records is left out: it
     /// reads too many rows and tells too few slots apart.
@@ -276,28 +299,30 @@ impl MemoryStore {
         Ok(records)
     }
 
-    pub(crate) fn current_dependency_traces_for_slot_ids(
+    /// The active traces of `scope` whose `link` is one of `ids`.
+    pub(crate) fn current_dependency_traces(
         &self,
         scope: &MemoryScope,
-        slot_ids: &BTreeSet<MemoryId>,
+        link: TraceLink,
+        ids: &BTreeSet<MemoryId>,
     ) -> ZResult<Vec<DependencyTraceRecord>> {
-        if slot_ids.is_empty() {
+        if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let values = slot_ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let values = ids.iter().map(String::as_str).collect::<Vec<_>>();
         let docs = scan_in_chunks(
             &self.dependency_traces,
             &values,
             usize::MAX,
             DEPENDENCY_TRACE_OUTPUT_FIELDS,
-            |chunk| scoped_field_in(scope, "target_slot_id", chunk),
+            |chunk| scoped_field_in(scope, link.field(), chunk),
         )?;
         let by_id = docs
             .iter()
             .map(|doc| dependency_trace_from_doc(doc))
             .collect::<ZResult<Vec<_>>>()?
             .into_iter()
-            .filter(|record| current_trace_on_slots(record, scope, slot_ids))
+            .filter(|record| current_trace_linked_to(record, scope, link, ids))
             .map(|record| (record.id.clone(), record))
             .collect::<BTreeMap<_, _>>();
         let mut records = by_id.into_values().collect::<Vec<_>>();
@@ -506,16 +531,37 @@ fn current_state_on_slots(
         && transaction_visible_at(record.recorded_at_ms, record.superseded_at_ms, None)
 }
 
-fn current_trace_on_slots(
+/// The link of a dependency trace that a scan matches.
+#[derive(Clone, Copy)]
+pub(crate) enum TraceLink {
+    TargetSlot,
+    DerivedClaim,
+}
+
+impl TraceLink {
+    fn field(self) -> &'static str {
+        match self {
+            Self::TargetSlot => "target_slot_id",
+            Self::DerivedClaim => "derived_claim_id",
+        }
+    }
+
+    fn id(self, record: &DependencyTraceRecord) -> Option<&MemoryId> {
+        match self {
+            Self::TargetSlot => record.target_slot_id.as_ref(),
+            Self::DerivedClaim => Some(&record.derived_claim_id),
+        }
+    }
+}
+
+fn current_trace_linked_to(
     record: &DependencyTraceRecord,
     scope: &MemoryScope,
-    slot_ids: &BTreeSet<MemoryId>,
+    link: TraceLink,
+    ids: &BTreeSet<MemoryId>,
 ) -> bool {
     record.scope == *scope
-        && record
-            .target_slot_id
-            .as_ref()
-            .is_some_and(|slot_id| slot_ids.contains(slot_id))
+        && link.id(record).is_some_and(|id| ids.contains(id))
         && transaction_visible_at(record.recorded_at_ms, record.superseded_at_ms, None)
 }
 

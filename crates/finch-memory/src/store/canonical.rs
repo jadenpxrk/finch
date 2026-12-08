@@ -651,6 +651,13 @@ pub(crate) fn canonicalize_rule(mut rule: RuleRecord, registry: &CanonicalRegist
     } else {
         RuleBindingStatus::Pending
     };
+    // An ambiguous endpoint names no slot, as the binder leaves it, and a shared name no entity.
+    if matches!(rule.trigger_binding_status, RuleBindingStatus::Ambiguous) {
+        rule.trigger_slot_id = None;
+    }
+    if registry.subject_is_ambiguous(rule.trigger_subject.as_deref()) {
+        rule.trigger_subject_entity_id = None;
+    }
     let aliased_target_slot_id = registry.slot_id(
         rule.target_subject_entity_id.as_deref(),
         &rule.target_subject_key,
@@ -682,6 +689,12 @@ pub(crate) fn canonicalize_rule(mut rule: RuleRecord, registry: &CanonicalRegist
     } else {
         RuleBindingStatus::Pending
     };
+    if matches!(rule.target_binding_status, RuleBindingStatus::Ambiguous) {
+        rule.target_slot_id = None;
+    }
+    if registry.subject_is_ambiguous(rule.target_subject.as_deref()) {
+        rule.target_subject_entity_id = None;
+    }
     rule
 }
 

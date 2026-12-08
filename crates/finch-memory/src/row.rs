@@ -505,9 +505,15 @@ pub(crate) fn correction_doc(record: &CorrectionRecord) -> Result<Doc, serde_jso
         .set("metadata_json", opt_string(&record.metadata_json)))
 }
 
+/// The value of `subject_entity_source` when the writer of a claim named its subject entity.
+const EXPLICIT_SUBJECT_ENTITY: &str = "explicit";
+
+/// The row of a claim. `explicit_subject_entity` says that the writer of the claim named its
+/// subject entity, so the link stays when the name of the entity becomes shared.
 pub(crate) fn claim_doc(
     record: &ClaimRecord,
     embedding: Option<&[f32]>,
+    explicit_subject_entity: bool,
 ) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
         Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
@@ -533,6 +539,13 @@ pub(crate) fn claim_doc(
         .set("predicate", opt_string(&record.predicate))
         .set("object_value", opt_string(&record.object_value))
         .set("subject_entity_id", opt_string(&record.subject_entity_id))
+        .set(
+            "subject_entity_source",
+            match explicit_subject_entity {
+                true => Value::String(EXPLICIT_SUBJECT_ENTITY.to_string()),
+                false => Value::Null,
+            },
+        )
         .set("slot_id", opt_string(&record.slot_id))
         .set("slot_facet", opt_string(&record.slot_facet))
         .set("claim_kind", Value::String(enum_name(record.claim_kind)?))
@@ -561,6 +574,14 @@ pub(crate) fn claim_doc(
         .set("valid_to_ms", opt_i64(record.valid_to_ms))
         .set("correction_ids_json", json_string(&record.correction_ids)?)
         .set("embedding", embedding))
+}
+
+/// Whether the writer of the claim row named its subject entity.
+pub(crate) fn has_explicit_subject_entity(doc: &Doc) -> bool {
+    doc.fields
+        .get("subject_entity_source")
+        .and_then(Value::as_str)
+        == Some(EXPLICIT_SUBJECT_ENTITY)
 }
 
 pub(crate) fn claim_from_doc(doc: &Doc) -> ZResult<ClaimRecord> {

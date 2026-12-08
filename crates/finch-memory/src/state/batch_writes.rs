@@ -211,55 +211,54 @@ impl MemoryStore {
         mut claim_embeddings: BTreeMap<MemoryId, Vec<f32>>,
     ) -> ZResult<StateMutationResult> {
         let scope = &batch.scope;
-        let entities =
+        // The entity and rule writes both rebind the rules; the batch acts on the changes once.
+        let rules_before = self.rules_by_id(scope)?;
+        let (entities, moves) =
             self.write_batch_entities(scope, batch.entities, batch.transaction_time_ms)?;
         let mut claims = batch.claims;
+        let explicit_subject_entities = claims
+            .iter()
+            .filter(|claim| claim.subject_entity_id.is_some())
+            .map(|claim| claim.id.clone())
+            .collect::<BTreeSet<_>>();
         let mut alias_inputs = batch.slot_aliases;
         alias_inputs.extend(self.admit_bound_claim_slots(scope, &mut claims)?);
-        let claims = self.insert_batch_claims(scope, claims, &mut claim_embeddings)?;
+        let claims = self.insert_batch_claims(
+            scope,
+            claims,
+            &mut claim_embeddings,
+            &explicit_subject_entities,
+        )?;
         let slot_aliases =
             self.write_batch_slot_aliases(alias_inputs, &claims, batch.transaction_time_ms)?;
-        let claims = self.recanonicalize_batch_claims(scope, claims, &claim_embeddings)?;
-        let (rules, reconciliation_rules) = self.write_batch_rules(scope, batch.rules)?;
+        let claims = self.recanonicalize_batch_claims(
+            scope,
+            claims,
+            &claim_embeddings,
+            &explicit_subject_entities,
+        )?;
+        let (rules, reconciliation_rules, binding_changes) =
+            self.write_batch_rules(scope, batch.rules, &rules_before)?;
         let corrections = self.write_batch_corrections(scope, batch.corrections)?;
-
-        let boundaries =
-            self.plan_batch_boundaries(scope, &claims, &corrections, &reconciliation_rules)?;
-        let inputs = BoundaryInputs {
-            scope,
-            max_rule_hops: batch.max_rule_hops,
-            claims: &claims,
-            corrections: &corrections,
-            rules: &reconciliation_rules,
-            plan: &boundaries,
-        };
-        let propagation = self.propagate_batch_boundaries(&inputs, &mut claim_embeddings)?;
-        let mut derived_claims = propagation
-            .rule_applications
-            .iter()
-            .map(|application| application.claim.clone())
-            .collect::<Vec<_>>();
-        dedupe_claims_by_id(&mut derived_claims);
-        let affected_slot_ids = batch_affected_slot_ids(&inputs, &propagation, &derived_claims);
-        let written = BatchRecords {
-            claims: &claims,
-            rules: &rules,
-            corrections: &corrections,
-            entities: &entities,
-            slot_aliases: &slot_aliases,
-        };
-        let write_key =
-            self.batch_write_key(scope, &batch.propagation_seed, &written, &affected_slot_ids)?;
-        let write = ProjectionWrite {
-            time_ms: batch.transaction_time_ms,
-            key: &write_key,
-        };
-        let state_records = self.project_batch_boundaries(
-            scope,
-            &affected_slot_ids,
-            &boundaries.valid_boundaries,
-            &propagation,
-            write,
+        let retired_claims = self.retire_unbound_derivations(scope, &binding_changes)?;
+        let projected = self.propagate_and_project_batch(
+            BatchWrite {
+                scope,
+                transaction_time_ms: batch.transaction_time_ms,
+                propagation_seed: &batch.propagation_seed,
+                max_rule_hops: batch.max_rule_hops,
+                records: BatchRecords {
+                    claims: &claims,
+                    rules: &rules,
+                    corrections: &corrections,
+                    entities: &entities,
+                    slot_aliases: &slot_aliases,
+                },
+                reconciliation_rules: &reconciliation_rules,
+                retired_claims: &retired_claims,
+                moves: &moves,
+            },
+            &mut claim_embeddings,
         )?;
 
         Ok(StateMutationResult {
@@ -268,20 +267,190 @@ impl MemoryStore {
             rules,
             slot_aliases,
             corrections,
+            derived_claims: projected.derived_claims,
+            rule_applications: projected.rule_applications,
+            state_records: projected.state_records,
+        })
+    }
+
+    /// Rebinds the rules after an entity write outside a batch and projects what the write
+    /// changed, as a batch of the entity alone does.
+    pub(crate) fn project_entity_write(
+        &self,
+        entity: &EntityRecord,
+        moves: &EntityMoves,
+        rules_before: &BTreeMap<MemoryId, RuleRecord>,
+        transaction_time_ms: i64,
+    ) -> ZResult<()> {
+        let scope = &entity.scope;
+        let (_, reconciliation_rules, binding_changes) =
+            self.write_batch_rules(scope, Vec::new(), rules_before)?;
+        let retired_claims = self.retire_unbound_derivations(scope, &binding_changes)?;
+        self.propagate_and_project_batch(
+            BatchWrite {
+                scope,
+                transaction_time_ms,
+                propagation_seed: "",
+                max_rule_hops: MAX_RULE_HOPS,
+                records: BatchRecords {
+                    claims: &[],
+                    rules: &[],
+                    corrections: &[],
+                    entities: std::slice::from_ref(entity),
+                    slot_aliases: &[],
+                },
+                reconciliation_rules: &reconciliation_rules,
+                retired_claims: &retired_claims,
+                moves,
+            },
+            &mut BTreeMap::new(),
+        )?;
+        Ok(())
+    }
+
+    /// Fires the rules at every boundary of the write and projects the slots it changed at each.
+    /// Claims that the write moved leave their old slots at every valid time, so those slots
+    /// lose every version and take the history that remains in them again.
+    fn propagate_and_project_batch(
+        &self,
+        write: BatchWrite<'_>,
+        claim_embeddings: &mut BTreeMap<MemoryId, Vec<f32>>,
+    ) -> ZResult<ProjectedBatch> {
+        let scope = write.scope;
+        let records = &write.records;
+        let vacated_slot_ids = &write.moves.vacated_slot_ids;
+        let vacated_states = self.current_state_records_for_slot_ids(scope, vacated_slot_ids)?;
+        let vacated_traces =
+            self.current_dependency_traces(scope, TraceLink::TargetSlot, vacated_slot_ids)?;
+        let mut rescanned_claims = write.moves.claims.clone();
+        rescanned_claims.extend(self.vacated_trace_triggers(scope, &vacated_traces)?);
+        let mut boundaries = self.plan_batch_boundaries(
+            scope,
+            records.claims,
+            records.corrections,
+            write.reconciliation_rules,
+            &RestatedClaims {
+                retired: write.retired_claims,
+                rescanned: &rescanned_claims,
+                corrections: &write.moves.corrections,
+            },
+        )?;
+        // A moved claim's slot changes wherever its old slot changed.
+        boundaries.valid_boundaries.extend(
+            vacated_states
+                .iter()
+                .map(|state| state.valid_from_ms.unwrap_or(state.observed_at_ms)),
+        );
+        boundaries.valid_boundaries.sort_unstable();
+        boundaries.valid_boundaries.dedup();
+        let inputs = BoundaryInputs {
+            scope,
+            max_rule_hops: write.max_rule_hops,
+            claims: records.claims,
+            corrections: records.corrections,
+            rules: write.reconciliation_rules,
+            plan: &boundaries,
+        };
+        let propagation = self.propagate_batch_boundaries(&inputs, claim_embeddings)?;
+        let mut derived_claims = propagation
+            .rule_applications
+            .iter()
+            .map(|application| application.claim.clone())
+            .collect::<Vec<_>>();
+        dedupe_claims_by_id(&mut derived_claims);
+        let mut affected_slot_ids = batch_affected_slot_ids(&inputs, &propagation, &derived_claims);
+        affected_slot_ids.extend(vacated_slot_ids.iter().cloned());
+        affected_slot_ids.extend(
+            write
+                .moves
+                .claims
+                .iter()
+                .filter_map(|claim| claim.slot_id.clone()),
+        );
+        let write_key =
+            self.batch_write_key(scope, write.propagation_seed, records, &affected_slot_ids)?;
+        let projection_write = ProjectionWrite {
+            time_ms: write.transaction_time_ms,
+            key: &write_key,
+        };
+        // An empty frontier retires every version.
+        self.retire_outside_frontier(
+            &BTreeSet::new(),
+            vacated_states,
+            vacated_traces,
+            None,
+            projection_write,
+        )?;
+        // The propagation can add boundaries to the plan's.
+        let valid_boundaries = propagation
+            .boundary_application_ranges
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        let state_records = self.project_batch_boundaries(
+            scope,
+            &affected_slot_ids,
+            &valid_boundaries,
+            &propagation,
+            projection_write,
+        )?;
+        Ok(ProjectedBatch {
             derived_claims,
             rule_applications: propagation.rule_applications,
             state_records,
         })
     }
 
+    /// The claims the rules of `traces` fire on to write the traces again, on the slots where the
+    /// derived claims are now: each stored trigger, and the corrected current claims of the rule's
+    /// trigger slot at the trace's start. A trigger that a correction replaced is not stored.
+    fn vacated_trace_triggers(
+        &self,
+        scope: &MemoryScope,
+        traces: &[DependencyTraceRecord],
+    ) -> ZResult<Vec<ClaimRecord>> {
+        if traces.is_empty() {
+            return Ok(Vec::new());
+        }
+        let trigger_ids = traces
+            .iter()
+            .map(|trace| trace.trigger_claim_id.clone())
+            .collect::<BTreeSet<_>>();
+        let mut triggers =
+            self.claims_by_ids(scope, &trigger_ids.into_iter().collect::<Vec<_>>())?;
+        let rules = self.rules_by_id(scope)?;
+        let trigger_slot_starts = traces
+            .iter()
+            .filter_map(|trace| {
+                let slot_id = rules.get(&trace.rule_id)?.trigger_slot_id.clone()?;
+                Some((trace.valid_from_ms.unwrap_or(trace.observed_at_ms), slot_id))
+            })
+            .collect::<BTreeSet<_>>();
+        for (at_ms, slot_id) in trigger_slot_starts {
+            triggers.extend(
+                self.scan_current_claims_for_slot_ids(
+                    scope,
+                    &BTreeSet::from([slot_id]),
+                    usize::MAX,
+                    Some(at_ms),
+                )?
+                .into_iter()
+                .filter(|claim| claim.scope == *scope),
+            );
+        }
+        dedupe_claims_by_id(&mut triggers);
+        Ok(triggers)
+    }
+
     /// Resolves each incoming entity to the one existing entity its names identify, merges it
     /// with that entity's history (and with earlier entities of the batch), and writes it.
+    /// Returns the entities and the claims their names moved to other slots.
     fn write_batch_entities(
         &self,
         scope: &MemoryScope,
         inputs: Vec<EntityInput>,
         transaction_time_ms: i64,
-    ) -> ZResult<Vec<EntityRecord>> {
+    ) -> ZResult<(Vec<EntityRecord>, EntityMoves)> {
         let mut incoming_entities = Vec::with_capacity(inputs.len());
         for mut input in inputs {
             input.id = self.resolved_entity_id(scope, &input)?.or(input.id);
@@ -310,8 +479,8 @@ impl MemoryStore {
             .map(|entity| entity_doc(entity, None).map_err(json_error))
             .collect::<ZResult<Vec<_>>>()?;
         upsert_many(&self.entities, entity_docs)?;
-        self.upsert_entity_aliases(&entities, transaction_time_ms)?;
-        Ok(entities)
+        let moves = self.upsert_entity_aliases(&entities, transaction_time_ms)?;
+        Ok((entities, moves))
     }
 
     /// The existing entity id every name of `input` resolves to, when they agree on exactly one.
@@ -349,11 +518,13 @@ impl MemoryStore {
     }
 
     /// Stamps each claim's source order, canonicalises it, and inserts it with its embedding.
+    /// `explicit_subject_entities` names the claims whose writer named the subject entity.
     fn insert_batch_claims(
         &self,
         scope: &MemoryScope,
         incoming_claims: Vec<ClaimRecord>,
         claim_embeddings: &mut BTreeMap<MemoryId, Vec<f32>>,
+        explicit_subject_entities: &BTreeSet<MemoryId>,
     ) -> ZResult<Vec<ClaimRecord>> {
         let mut claims = Vec::with_capacity(incoming_claims.len());
         for mut claim in incoming_claims {
@@ -362,7 +533,8 @@ impl MemoryStore {
             claims.push(self.canonicalize_claim_at_valid_time(scope, claim)?);
         }
         self.extend_claim_embeddings_from_sources(scope, &claims, claim_embeddings)?;
-        let claim_docs = claim_docs_with_embeddings(&claims, claim_embeddings)?;
+        let claim_docs =
+            claim_docs_with_embeddings(&claims, claim_embeddings, explicit_subject_entities)?;
         insert_many(&self.claims, claim_docs)?;
         Ok(claims)
     }
@@ -396,6 +568,7 @@ impl MemoryStore {
         scope: &MemoryScope,
         claims: Vec<ClaimRecord>,
         claim_embeddings: &BTreeMap<MemoryId, Vec<f32>>,
+        explicit_subject_entities: &BTreeSet<MemoryId>,
     ) -> ZResult<Vec<ClaimRecord>> {
         let claims = claims
             .into_iter()
@@ -403,19 +576,21 @@ impl MemoryStore {
             .collect::<ZResult<Vec<_>>>()?;
         upsert_many(
             &self.claims,
-            claim_docs_with_embeddings(&claims, claim_embeddings)?,
+            claim_docs_with_embeddings(&claims, claim_embeddings, explicit_subject_entities)?,
         )?;
         Ok(claims)
     }
 
     /// Inserts the batch's rules and rebinds every rule of the scope. Returns the batch's rules
-    /// as rebound and the rules whose projection must be reconciled: the batch's own and every
-    /// rule whose binding the rebind changed.
+    /// as rebound, the rules whose projection must be reconciled, and the binding changes. The
+    /// reconciled rules are the batch's own and every rule whose binding differs from
+    /// `rules_before`, the rules at the start of the batch.
     fn write_batch_rules(
         &self,
         scope: &MemoryScope,
         inputs: Vec<RuleInput>,
-    ) -> ZResult<(Vec<RuleRecord>, Vec<RuleRecord>)> {
+        rules_before: &BTreeMap<MemoryId, RuleRecord>,
+    ) -> ZResult<(Vec<RuleRecord>, Vec<RuleRecord>, RuleBindingChanges)> {
         let mut rules = inputs
             .into_iter()
             .map(|input| self.build_rule_record(input))
@@ -425,12 +600,8 @@ impl MemoryStore {
             .map(|rule| rule_doc(rule).map_err(json_error))
             .collect::<ZResult<Vec<_>>>()?;
         insert_many(&self.rules, rule_docs)?;
-        let rules_before_rebind = self
-            .scan_rules(scope, usize::MAX, None)?
-            .into_iter()
-            .map(|rule| (rule.id.clone(), rule))
-            .collect::<BTreeMap<_, _>>();
-        let rebound_rule_records = self.rebind_rules_for_scope(scope, None)?;
+        let (rebound_rule_records, _) = self.rebind_rules_for_scope(scope, None)?;
+        let changes = RuleBindingChanges::between(rules_before, &rebound_rule_records);
         let incoming_rule_ids = rules
             .iter()
             .map(|rule| rule.id.as_str())
@@ -439,7 +610,7 @@ impl MemoryStore {
             .iter()
             .filter(|rule| {
                 incoming_rule_ids.contains(rule.id.as_str())
-                    || rebind_changed_binding(&rules_before_rebind, rule)
+                    || rebind_changed_binding(rules_before, rule)
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -452,7 +623,7 @@ impl MemoryStore {
                 *rule = rebound.clone();
             }
         }
-        Ok((rules, reconciliation_rules))
+        Ok((rules, reconciliation_rules, changes))
     }
 
     fn write_batch_corrections(
@@ -557,7 +728,7 @@ fn rule_binding_changed(before: &RuleRecord, after: &RuleRecord) -> bool {
         || before.target_binding_status != after.target_binding_status
 }
 
-fn doc_matches_scope(doc: &Doc, scope: &MemoryScope) -> bool {
+pub(super) fn doc_matches_scope(doc: &Doc, scope: &MemoryScope) -> bool {
     let string_field = |name: &str| doc.fields.get(name).and_then(Value::as_str);
     string_field("space_id") == Some(scope.space_id.as_str())
         && string_field("tenant_id") == scope.tenant_id.as_deref()
@@ -635,7 +806,7 @@ fn validate_batch_scope(batch: &StateMutationBatch) -> ZResult<()> {
             "state mutation corrections require source evidence ids",
         ));
     }
-    Ok(())
+    batch.corrections.iter().try_for_each(check_correction_id)
 }
 
 fn rebind_changed_binding(
@@ -647,15 +818,20 @@ fn rebind_changed_binding(
         .is_some_and(|before| rule_binding_changed(before, rule))
 }
 
+/// The rows of `claims`. `explicit_subject_entities` names the claims whose writer named the
+/// subject entity.
 pub(super) fn claim_docs_with_embeddings<C: Borrow<ClaimRecord>>(
     claims: &[C],
     claim_embeddings: &BTreeMap<MemoryId, Vec<f32>>,
+    explicit_subject_entities: &BTreeSet<MemoryId>,
 ) -> ZResult<Vec<Doc>> {
     claims
         .iter()
         .map(|claim| {
             let claim = claim.borrow();
-            claim_doc(claim, claim_embeddings.get(&claim.id).map(Vec::as_slice)).map_err(json_error)
+            let embedding = claim_embeddings.get(&claim.id).map(Vec::as_slice);
+            let explicit = explicit_subject_entities.contains(&claim.id);
+            claim_doc(claim, embedding, explicit).map_err(json_error)
         })
         .collect()
 }

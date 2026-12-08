@@ -1,26 +1,83 @@
+use super::erasure::named_slot_targets;
 use super::*;
 
 pub(crate) fn dedupe_claims_by_id(claims: &mut Vec<ClaimRecord>) {
     retain_first_by_id(claims, |claim| &claim.id);
 }
 
+/// `claims` with the corrections in effect at `at_ms`, plus the claims that replace them.
+/// `context` holds the other versions of their slots: they take no corrections in the result,
+/// but they decide whether a newer value replaced a claim, so the result does not depend on
+/// which versions a read time selects.
 pub(super) fn apply_corrections_to_claims(
-    mut claims: Vec<ClaimRecord>,
+    claims: Vec<ClaimRecord>,
+    context: &[ClaimRecord],
     corrections: &[CorrectionRecord],
     at_ms: Option<i64>,
 ) -> Vec<ClaimRecord> {
+    let mut output_ids = claims
+        .iter()
+        .map(|claim| claim.id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut claims = claims;
+    claims.extend(context.iter().cloned());
     let mut effects = BTreeMap::<MemoryId, ClaimCorrectionEffect<'_>>::new();
     for correction in ordered_claim_corrections(corrections, at_ms) {
-        let replacements = record_correction_effects(correction, &claims, &mut effects);
-        claims.extend(replacements);
+        for (target_id, replacement) in record_correction_effects(correction, &claims, &mut effects)
+        {
+            if output_ids.contains(&target_id) {
+                output_ids.insert(replacement.id.clone());
+            }
+            claims.push(replacement);
+        }
     }
     claims
         .into_iter()
+        .filter(|claim| output_ids.contains(&claim.id))
         .map(|claim| {
             let effect = effects.get(&claim.id);
             apply_correction_effect(claim, effect)
         })
         .collect()
+}
+
+/// The `versions` valid at `at_ms`, with `corrections` applied. Every version decides whether
+/// a newer value replaced a corrected claim, whatever the read time.
+pub(super) fn corrected_versions_at(
+    versions: Vec<ClaimRecord>,
+    corrections: &[CorrectionRecord],
+    at_ms: Option<i64>,
+) -> Vec<ClaimRecord> {
+    let (claims, context): (Vec<_>, Vec<_>) = versions
+        .into_iter()
+        .partition(|claim| interval_holds_at(claim.valid_from_ms, claim.valid_to_ms, at_ms));
+    apply_corrections_to_claims(claims, &context, corrections, at_ms)
+}
+
+/// Each claim id with the id of every active correction that set the claim's effective time: a
+/// correction that a newer value of the slot made moot is not one of them.
+pub(super) fn lifecycle_corrections(
+    claims: &[ClaimRecord],
+    corrections: &[CorrectionRecord],
+) -> BTreeSet<(MemoryId, MemoryId)> {
+    let mut claims = claims.to_vec();
+    let mut effects = BTreeMap::<MemoryId, ClaimCorrectionEffect<'_>>::new();
+    let mut pairs = BTreeSet::new();
+    for correction in ordered_claim_corrections(corrections, None) {
+        let replacements = record_correction_effects(correction, &claims, &mut effects);
+        claims.extend(replacements.into_iter().map(|(_, replacement)| replacement));
+        pairs.extend(
+            effects
+                .iter()
+                .filter(|(_, effect)| {
+                    effect
+                        .lifecycle_source
+                        .is_some_and(|source| std::ptr::eq(source, correction))
+                })
+                .map(|(id, _)| (id.clone(), correction.id.clone())),
+        );
+    }
+    pairs
 }
 
 /// Active claim corrections in effect at `at_ms`, in the order they took effect.
@@ -34,16 +91,56 @@ fn ordered_claim_corrections(
         .filter(|correction| correction.target_type == "claim")
         .filter(|correction| at_ms.is_none_or(|at| correction.effective_at_ms <= at))
         .collect::<Vec<_>>();
-    ordered.sort_by(|a, b| {
-        a.effective_at_ms
-            .cmp(&b.effective_at_ms)
-            .then_with(|| match (a.source_sequence_no, b.source_sequence_no) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                _ => std::cmp::Ordering::Equal,
-            })
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    ordered.sort_by(|a, b| claim_correction_order(a, b));
     ordered
+}
+
+/// The order in which claim corrections take effect; a later one decides the claim's status.
+pub(super) fn claim_correction_order(
+    a: &CorrectionRecord,
+    b: &CorrectionRecord,
+) -> std::cmp::Ordering {
+    a.effective_at_ms
+        .cmp(&b.effective_at_ms)
+        .then_with(|| {
+            sequence_order(a.source_sequence_no).cmp(&sequence_order(b.source_sequence_no))
+        })
+        .then_with(|| order_id(a).cmp(&order_id(b)))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// The place of a source sequence number in a total order at one time. A record that no message
+/// carries, such as a correction of the user, comes after the records of messages.
+pub(super) fn sequence_order(sequence: Option<i64>) -> (bool, Option<i64>) {
+    (sequence.is_none(), sequence)
+}
+
+/// The end of the id of the forget that a purge writes to hold the markers of a forget.
+pub(super) const MARKER_FORGET_SUFFIX: &str = "_markers";
+
+/// Refuses a correction id with the marker forget suffix, so only a purge writes such an id.
+pub(crate) fn check_correction_id(correction: &CorrectionRecord) -> ZResult<()> {
+    if correction.id.ends_with(MARKER_FORGET_SUFFIX) {
+        return Err(Status::invalid_argument(format!(
+            "correction id {} ends in {MARKER_FORGET_SUFFIX}, which only a purge writes",
+            correction.id
+        )));
+    }
+    Ok(())
+}
+
+/// The id of a correction for its order, and the number of marker suffixes that a forget id
+/// loses. A forget of markers then takes effect right after the forget that it comes from.
+pub(super) fn order_id(correction: &CorrectionRecord) -> (&str, usize) {
+    let mut id = correction.id.as_str();
+    let mut suffixes = 0;
+    if correction.operation == CorrectionOperation::Forget {
+        while let Some(base) = id.strip_suffix(MARKER_FORGET_SUFFIX) {
+            id = base;
+            suffixes += 1;
+        }
+    }
+    (id, suffixes)
 }
 
 /// What the applied corrections do to one claim.
@@ -56,12 +153,12 @@ struct ClaimCorrectionEffect<'c> {
 }
 
 /// Records what `correction` does to each claim it targets. Returns the replacement claims a
-/// replace correction introduces.
+/// replace correction introduces, each with the id of the claim it replaces.
 fn record_correction_effects<'c>(
     correction: &'c CorrectionRecord,
     claims: &[ClaimRecord],
     effects: &mut BTreeMap<MemoryId, ClaimCorrectionEffect<'c>>,
-) -> Vec<ClaimRecord> {
+) -> Vec<(MemoryId, ClaimRecord)> {
     let status = match correction.operation {
         CorrectionOperation::Restore => MemoryStatus::Active,
         CorrectionOperation::Replace
@@ -73,21 +170,79 @@ fn record_correction_effects<'c>(
             return Vec::new();
         }
     };
-    let mut replacements = Vec::new();
-    for claim in claims
+    let mut targets = claims
         .iter()
         .filter(|claim| correction_targets_claim(correction, claim))
-    {
+        .collect::<Vec<_>>();
+    // A forget hides set members one by one, so a set keeps the members that it does not hide.
+    if correction.operation == CorrectionOperation::Forget {
+        let hidden = if correction.target_ids.is_empty() {
+            named_slot_targets(correction, targets.clone())
+        } else {
+            targets
+                .iter()
+                .copied()
+                .filter(|claim| correction.target_ids.contains(&claim.id))
+                .collect()
+        };
+        targets.retain(|claim| {
+            !claim.claim_kind.is_set_valued() || hidden.iter().any(|h| h.id == claim.id)
+        });
+    }
+    // Every target is judged against the effects before this correction, so target order is moot.
+    let targets = targets
+        .into_iter()
+        .map(|claim| {
+            // The correction takes effect at the claim's start when the claim starts later.
+            let start = claim.valid_from_ms.unwrap_or(claim.observed_at_ms);
+            let at_ms = start.max(correction.effective_at_ms);
+            let replaced = replaced_before(claim, at_ms, claims, effects);
+            (claim, replaced)
+        })
+        .collect::<Vec<_>>();
+    let mut replacements = Vec::new();
+    for (claim, replaced) in targets {
         let effect = effects.entry(claim.id.clone()).or_default();
         effect.status = Some(status);
         effect.correction_ids.push(correction.id.clone());
-        if matches!(correction.operation, CorrectionOperation::Replace) {
-            replacements.extend(replacement_claim_from_correction(correction, claim));
-        } else {
+        let replace = matches!(correction.operation, CorrectionOperation::Replace);
+        if replace {
+            replacements.extend(
+                replacement_claim_from_correction(correction, claim)
+                    .map(|replacement| (claim.id.clone(), replacement)),
+            );
+        }
+        // A replaced set member leaves its set at the replace, as a retracted one does.
+        if !replaced && (!replace || claim.claim_kind.is_set_valued()) {
             effect.lifecycle_source = Some(correction);
         }
     }
     replacements
+}
+
+/// Whether a newer claim of the same lifecycle key is in force at `at_ms`: started, not ended,
+/// and not retracted, replaced, marked stale, or deleted by an earlier correction. A correction
+/// then leaves the claim at its own time, so the claim cannot rank above the value that replaced it.
+fn replaced_before(
+    claim: &ClaimRecord,
+    at_ms: i64,
+    claims: &[ClaimRecord],
+    effects: &BTreeMap<MemoryId, ClaimCorrectionEffect<'_>>,
+) -> bool {
+    let key = claim_projection_key(claim);
+    let claim = apply_correction_effect(claim.clone(), effects.get(&claim.id));
+    claims
+        .iter()
+        .filter(|other| {
+            other.id != claim.id && other.scope == claim.scope && claim_projection_key(other) == key
+        })
+        .map(|other| apply_correction_effect(other.clone(), effects.get(&other.id)))
+        .any(|other| {
+            let other_from = other.valid_from_ms.unwrap_or(other.observed_at_ms);
+            interval_holds_at(Some(other_from), other.valid_to_ms, Some(at_ms))
+                && matches!(other.status, MemoryStatus::Active)
+                && claim_is_newer(&other, &claim)
+        })
 }
 
 fn apply_correction_effect(
@@ -101,7 +256,9 @@ fn apply_correction_effect(
         claim.status = status;
     }
     if let Some(correction) = effect.lifecycle_source {
-        claim.valid_from_ms = Some(correction.effective_at_ms);
+        // A correction of a claim that starts later takes effect at the claim's start.
+        let start = claim.valid_from_ms.unwrap_or(claim.observed_at_ms);
+        claim.valid_from_ms = Some(start.max(correction.effective_at_ms));
         claim.observed_at_ms = claim.observed_at_ms.max(correction.effective_at_ms);
         if !correction.source_span_ids.is_empty() {
             claim.source_span_ids = correction.source_span_ids.clone();
@@ -171,9 +328,11 @@ pub(super) fn materialize_rule_application(
     force_unsupported: bool,
     known_ids: &BTreeSet<String>,
 ) -> ZResult<Option<ClaimRecord>> {
-    let (observed_at_ms, valid_to_ms) = if force_unsupported {
+    let trigger_from_ms = trigger.valid_from_ms.unwrap_or(trigger.observed_at_ms);
+    let (valid_from_ms, valid_to_ms) = if force_unsupported {
+        // A mark takes effect no earlier than its rule, as a derivation does.
         (
-            trigger.valid_from_ms.unwrap_or(trigger.observed_at_ms),
+            trigger_from_ms.max(rule.valid_from_ms.unwrap_or(i64::MIN)),
             None,
         )
     } else {
@@ -239,8 +398,14 @@ pub(super) fn materialize_rule_application(
         asserted_by: crate::DERIVED_STATE_ASSERTED_BY.to_string(),
         extractor_version: None,
         confidence: rule.confidence.or(trigger.confidence),
-        observed_at_ms,
-        valid_from_ms: Some(observed_at_ms),
+        // The root trigger's start orders the claims that a rule start puts at one valid time; a
+        // derived trigger's start can be a rule start, so it passes on its own order instead.
+        observed_at_ms: if crate::is_direct_state_claim(trigger) {
+            trigger_from_ms
+        } else {
+            trigger.observed_at_ms
+        },
+        valid_from_ms: Some(valid_from_ms),
         valid_to_ms,
         correction_ids: Vec::new(),
     }))
@@ -503,8 +668,12 @@ pub(super) fn correction_applies_to_claim_time(
 ) -> bool {
     let claim_from = claim.valid_from_ms.unwrap_or(claim.observed_at_ms);
     if correction.applies_valid_from_ms.is_none() && correction.applies_valid_to_ms.is_none() {
-        return claim_from <= correction.effective_at_ms
-            && !replaces_named_target(correction, claim, claim_from);
+        // A forget erases the claims it names by id, also the ones that start after it.
+        let forgets_by_id = matches!(correction.operation, CorrectionOperation::Forget)
+            && correction.target_ids.contains(&claim.id);
+        return forgets_by_id
+            || (claim_from <= correction.effective_at_ms
+                && !replaces_named_target(correction, claim, claim_from));
     }
     correction
         .applies_valid_from_ms
@@ -529,18 +698,18 @@ fn replaces_named_target(
             | CorrectionOperation::MarkStale
     );
     let names_targets = !correction.target_ids.is_empty() || correction.target_selector.is_some();
+    // A selector names a value. The text of a replacement can still mention the old value.
     let named = correction.target_ids.contains(&claim.id)
         || correction
             .target_selector
             .as_deref()
-            .is_some_and(|selector| {
-                claim_matches_selector(claim, selector)
-                    || claim.object_value.as_deref().is_some_and(|value| {
-                        !value.trim().is_empty()
-                            && selector
-                                .to_lowercase()
-                                .contains(&value.trim().to_lowercase())
-                    })
+            .zip(claim.object_value.as_deref())
+            .is_some_and(|(selector, value)| {
+                let (selector, value) =
+                    (selector.trim().to_lowercase(), value.trim().to_lowercase());
+                !selector.is_empty()
+                    && !value.is_empty()
+                    && (value.contains(&selector) || selector.contains(&value))
             });
     ends_a_value
         && names_targets
@@ -689,12 +858,12 @@ pub(super) fn claim_is_newer(candidate: &ClaimRecord, current: &ClaimRecord) -> 
     if candidate_time != current_time {
         return candidate_time > current_time;
     }
-    if let (Some(candidate_sequence), Some(current_sequence)) =
-        (candidate.source_sequence_no, current.source_sequence_no)
-    {
-        if candidate_sequence != current_sequence {
-            return candidate_sequence > current_sequence;
-        }
+    let (candidate_sequence, current_sequence) = (
+        sequence_order(candidate.source_sequence_no),
+        sequence_order(current.source_sequence_no),
+    );
+    if candidate_sequence != current_sequence {
+        return candidate_sequence > current_sequence;
     }
     // A correction moves the value it ends to its own position; a claim it spared there is the
     // value that starts.
@@ -704,6 +873,8 @@ pub(super) fn claim_is_newer(candidate: &ClaimRecord, current: &ClaimRecord) -> 
     if candidate.observed_at_ms == current.observed_at_ms && ended(candidate) != ended(current) {
         return ended(current);
     }
+    // On a full tie the claim that holds longer wins, so an id never cuts a state short.
+    let end = |claim: &ClaimRecord| claim.valid_to_ms.unwrap_or(i64::MAX);
     candidate.observed_at_ms > current.observed_at_ms
         || (candidate.observed_at_ms == current.observed_at_ms
             && claim_lifecycle_priority(candidate) > claim_lifecycle_priority(current))
@@ -713,7 +884,7 @@ pub(super) fn claim_is_newer(candidate: &ClaimRecord, current: &ClaimRecord) -> 
         || (candidate.observed_at_ms == current.observed_at_ms
             && claim_lifecycle_priority(candidate) == claim_lifecycle_priority(current)
             && candidate.confidence.unwrap_or(0.0) == current.confidence.unwrap_or(0.0)
-            && candidate.id > current.id)
+            && (end(candidate), &candidate.id) > (end(current), &current.id))
 }
 
 pub(super) fn temporal_position_is_after(

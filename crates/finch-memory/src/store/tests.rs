@@ -214,6 +214,41 @@ fn make_claim(
     })
 }
 
+/// A user correction of one claim that takes effect at `at_ms`, with its own evidence.
+fn claim_correction(
+    scope: &MemoryScope,
+    operation: CorrectionOperation,
+    target_id: &str,
+    at_ms: i64,
+) -> CorrectionRecord {
+    let id = format!("correction_{operation:?}_{target_id}_{at_ms}");
+    let mut correction = crate::ingest::add_correction(
+        CorrectionInput {
+            id: Some(id.clone()),
+            scope: scope.clone(),
+            visibility: Visibility::Private,
+            policy_tags: Vec::new(),
+            operation,
+            target_type: "claim".to_string(),
+            target_ids: vec![target_id.to_string()],
+            target_selector: None,
+            new_value: None,
+            reason: None,
+            actor: ActorKind::User,
+            authority: CorrectionAuthority::User,
+            effective_at_ms: Some(at_ms),
+            applies_valid_from_ms: None,
+            applies_valid_to_ms: None,
+            cascade_policy: None,
+            metadata_json: None,
+        },
+        at_ms,
+    );
+    correction.source_span_ids = vec![format!("span_{id}")];
+    correction.source_episode_ids = vec![format!("ep_{id}")];
+    correction
+}
+
 /// A store that first writes the episodes and spans each record cites, because writes reject
 /// evidence ids that do not resolve in the record's scope.
 struct EvidencedStore(MemoryStore);
@@ -297,7 +332,11 @@ impl EvidencedStore {
             claim.status = MemoryStatus::Superseded;
             claim.source_span_ids.clear();
             claim.source_episode_ids.clear();
-            insert_one(&self.claims, claim_doc(&claim, None).unwrap()).unwrap();
+            insert_one(
+                &self.claims,
+                claim_doc(&claim, None, claim.subject_entity_id.is_some()).unwrap(),
+            )
+            .unwrap();
         }
     }
 
@@ -335,15 +374,6 @@ impl EvidencedStore {
             &input.source_episode_ids,
         );
         self.0.add_rule(input)
-    }
-
-    fn append_rule(&self, record: &RuleRecord) -> ZResult<()> {
-        self.seed_evidence(
-            &record.scope,
-            &record.source_span_ids,
-            &record.source_episode_ids,
-        );
-        self.0.append_rule(record)
     }
 
     fn add_correction(&self, record: &CorrectionRecord) -> ZResult<()> {
@@ -405,6 +435,7 @@ impl EvidencedStore {
 }
 
 mod claims;
+mod entity_moves;
 mod erasure;
 mod extraction_jobs;
 mod fetch_by_id;

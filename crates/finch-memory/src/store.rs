@@ -12,9 +12,9 @@ use crate::row::{
     artifact_doc, artifact_from_doc, claim_doc, claim_from_doc, correction_doc,
     correction_from_doc, dependency_trace_doc, dependency_trace_from_doc, edge_doc, edge_from_doc,
     entity_alias_doc, entity_alias_from_doc, entity_doc, entity_from_doc, episode_doc,
-    extraction_job_doc, profile_doc, profile_from_doc, rule_doc, rule_from_doc, slot_alias_doc,
-    slot_alias_from_doc, slot_doc, slot_from_doc, span_doc, span_from_doc, state_record_doc,
-    state_record_from_doc,
+    extraction_job_doc, has_explicit_subject_entity, profile_doc, profile_from_doc, rule_doc,
+    rule_from_doc, slot_alias_doc, slot_alias_from_doc, slot_doc, slot_from_doc, span_doc,
+    span_from_doc, state_record_doc, state_record_from_doc,
 };
 use crate::schema::{
     active_collection_schemas, ARTIFACTS_COLLECTION, CLAIMS_COLLECTION, CORRECTIONS_COLLECTION,
@@ -47,18 +47,22 @@ use std::sync::Arc;
 
 pub(crate) mod canonical;
 mod corrections;
+use corrections::{follow_slot_moves, whole_slot_moves, SlotPlace};
 mod erasure;
 mod extraction_jobs;
 mod graph;
+pub(crate) use graph::EntityMoves;
 mod hybrid;
 mod lifecycle;
 mod projection;
 mod records;
 mod rules;
+pub(crate) use rules::{RuleBindingChanges, RuleStarts};
 mod search;
 pub(crate) mod state_records;
 mod timeline;
 
+use erasure::CutEdges;
 pub use erasure::ErasureReport;
 pub(crate) use extraction_jobs::OPEN_JOBS_INDEX_DDL;
 pub use extraction_jobs::{
@@ -74,16 +78,17 @@ use canonical::{
     canonical_slot_id, canonicalize_claim, canonicalize_correction, canonicalize_rule,
     entity_names, CanonicalRegistry,
 };
-pub(crate) use lifecycle::dedupe_claims_by_id;
 use lifecycle::{
     active_correction_filter, apply_corrections_to_claims, claim_facet_lifecycle_key,
     claim_is_newer, claim_matches_selector, claim_slot, claim_slot_lifecycle_key,
-    correction_already_projected, correction_applies_to_claim_time, insert_scoped_correction,
-    interval_filter_clause, interval_holds_at, materialize_rule_application, newest_claim,
-    resolve_current_claims, rule_target_matches_claim, rule_trigger_interval,
-    rule_trigger_matches_claim, sort_corrections_by_effect, temporal_position_is_after,
+    corrected_versions_at, correction_already_projected, correction_applies_to_claim_time,
+    correction_targets_claim, insert_scoped_correction, interval_filter_clause, interval_holds_at,
+    materialize_rule_application, newest_claim, resolve_current_claims, rule_target_matches_claim,
+    rule_trigger_interval, rule_trigger_matches_claim, sort_corrections_by_effect,
+    temporal_position_is_after,
 };
-pub(crate) use projection::StateProjectionFrontier;
+pub(crate) use lifecycle::{check_correction_id, dedupe_claims_by_id};
+pub(crate) use projection::{StateProjectionFrontier, TraceLink};
 pub(crate) use state_records::ProjectionWrite;
 use state_records::{
     assess_state_records, claim_state_record_kind, current_state_query_overlap,
@@ -91,14 +96,18 @@ use state_records::{
     mentioned_entity_ids, merge_slot_identity_records, merge_trace_rule_ids,
     normalized_phrase_present, prepare_slot_identity_revisions, proof_span_ids_for_claims,
     reconcile_set_states_with_slot_lifecycle, same_instant_predecessors, select_state_records,
-    slot_records_from_projection, sorted_unique_ids, state_lexical_fields, state_record_from_claim,
-    state_record_priority, state_record_recorded_at, state_record_sets_semantically_equal,
-    state_record_valid_at, state_record_visible_at, state_records_from_claims,
-    state_records_semantically_equal, state_records_to_projection, state_records_to_slot_histories,
-    support_contract_for_claims, support_state_for_claim_refs, system_time_ms,
-    transaction_visible_at, versioned_projection_id, StateSelectionAssessment, StateSelectionQuery,
+    slot_records_from_projection, sorted_unique_ids, start_set_states_after_member_ends,
+    state_lexical_fields, state_record_from_claim, state_record_priority, state_record_recorded_at,
+    state_record_sets_semantically_equal, state_record_valid_at, state_record_visible_at,
+    state_records_from_claims, state_records_semantically_equal, state_records_to_projection,
+    state_records_to_slot_histories, support_contract_for_claims, support_state_for_claim_refs,
+    system_time_ms, transaction_visible_at, versioned_projection_id, StateSelectionAssessment,
+    StateSelectionQuery,
 };
-use timeline::{reconcile_dependency_trace_intervals, reconcile_state_record_intervals};
+use timeline::{
+    historical_revision, historical_trace_revision, reconcile_dependency_trace_intervals,
+    reconcile_state_record_intervals, state_record_start_ms,
+};
 
 /// Agent memory for one named store in Postgres.
 pub struct MemoryStore {
@@ -614,7 +623,7 @@ const MAX_VECTOR_QUERY_TOPK: usize = 1024;
 const MAX_CONTAINS_FILTER_VALUES: usize = 1024;
 const SPAN_VECTOR_FETCH_MULTIPLIER: usize = 8;
 const CLAIM_SLOT_VECTOR_FETCH_MULTIPLIER: usize = 8;
-const MAX_RULE_HOPS: usize = 8;
+pub(crate) const MAX_RULE_HOPS: usize = 8;
 
 fn expanded_span_vector_fetch_k(k: usize) -> usize {
     k.saturating_mul(SPAN_VECTOR_FETCH_MULTIPLIER)
@@ -1024,6 +1033,7 @@ impl MemoryStore {
 
     /// Writes a correction after a check of its evidence.
     pub fn add_correction(&self, record: &CorrectionRecord) -> ZResult<()> {
+        check_correction_id(record)?;
         self.with_state_mutation(&record.scope, false, || {
             if !record.source_span_ids.is_empty() || !record.source_episode_ids.is_empty() {
                 self.validate_evidence_references(
@@ -1047,7 +1057,11 @@ impl MemoryStore {
             let affected_slot_ids = self.correction_target_slot_ids_of(&record)?;
             if affected_slot_ids.is_empty() {
                 if record.target_selector.is_some() {
-                    self.rebuild_state_projection(&record.scope, Some(record.effective_at_ms))?;
+                    self.rebuild_state_projection(
+                        &record.scope,
+                        Some(record.effective_at_ms),
+                        system_time_ms(),
+                    )?;
                 }
                 return Ok(());
             }
@@ -1101,12 +1115,26 @@ impl MemoryStore {
             .collect::<BTreeSet<_>>();
         let applications =
             self.resolve_rules_for_changed_claims(&changed_claims, &known_ids, MAX_RULE_HOPS)?;
-        let derived_docs = applications
+        // A stored rule that starts after the correction while a changed claim holds fires at
+        // its start on the corrected trigger.
+        let mut rule_starts = RuleStarts::new();
+        changed_claims.extend(
+            applications
+                .iter()
+                .map(|application| application.claim.clone()),
+        );
+        self.queue_rule_starts_after_claims(
+            &record.scope,
+            &changed_claims,
+            Some(record.effective_at_ms),
+            &mut rule_starts,
+        )?;
+        let derived = applications
             .iter()
-            .map(|application| claim_doc(&application.claim, None).map_err(json_error))
-            .collect::<ZResult<Vec<_>>>()?;
+            .map(|application| &application.claim)
+            .collect::<Vec<_>>();
         // Surviving triggers re-derive claims already stored under the same deterministic ids.
-        upsert_many(&self.claims, derived_docs)?;
+        self.write_derived_claims(&record.scope, &derived, &mut BTreeMap::new())?;
         affected_slot_ids.extend(
             applications
                 .iter()
@@ -1125,7 +1153,40 @@ impl MemoryStore {
                 },
             },
         )?;
-        Ok(())
+        // The slots change again where a claim that the correction forgets starts.
+        let later_times =
+            self.forgotten_claim_starts_after(&record.scope, std::slice::from_ref(record))?;
+        let mut firings = BTreeMap::new();
+        for at_ms in later_times {
+            self.project_state_slots(
+                &record.scope,
+                StateProjectionFrontier {
+                    slot_ids: &affected_slot_ids,
+                    claims: None,
+                    applications: &[],
+                    valid_at_ms: Some(at_ms),
+                    write: ProjectionWrite {
+                        time_ms: transaction_time_ms,
+                        key: &record.id,
+                    },
+                },
+            )?;
+            let mut claims = self.scan_current_claims_for_slot_ids(
+                &record.scope,
+                &affected_slot_ids,
+                usize::MAX,
+                Some(at_ms),
+            )?;
+            claims.retain(|claim| claim.scope == record.scope);
+            self.queue_rule_starts_after_claims(
+                &record.scope,
+                &claims,
+                Some(at_ms),
+                &mut rule_starts,
+            )?;
+            firings.insert(Some(at_ms), claims);
+        }
+        self.store_rule_firings(&record.scope, None, firings, rule_starts, &record.id)
     }
 }
 

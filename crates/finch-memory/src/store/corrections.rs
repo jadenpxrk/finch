@@ -15,8 +15,17 @@ impl MemoryStore {
         pending_claims: &[ClaimRecord],
     ) -> ZResult<CorrectionRecord> {
         let _state_guard = self.lock_state_read(&correction.scope)?;
-        let (mut correction, pending_claims) =
+        let (mut correction, mut pending_claims) =
             self.canonicalize_correction_inputs(correction, pending_claims)?;
+        // A selector spares the replacement from its own message, which needs the message order.
+        correction.source_sequence_no = self.source_sequence_no_for_episode_ids(
+            &correction.scope,
+            &correction.source_episode_ids,
+        )?;
+        for claim in &mut pending_claims {
+            claim.source_sequence_no =
+                self.source_sequence_no_for_episode_ids(&claim.scope, &claim.source_episode_ids)?;
+        }
         if correction.target_type != "claim"
             || !correction.operation.requires_existing_claim_target()
         {
@@ -28,7 +37,7 @@ impl MemoryStore {
         let mut targets = self.named_target_claims(&correction, &pending_claims)?;
         let structured_slot_ids =
             structured_target_slot_ids(&correction, &identities, &targets.claims, &pending_claims)?;
-        self.add_selector_targets(&correction, &mut targets)?;
+        self.add_selector_targets(&correction, &pending_claims, &mut targets)?;
         let slot_id = single_candidate_slot(
             correction.target_match,
             structured_slot_ids,
@@ -103,10 +112,11 @@ impl MemoryStore {
         })
     }
 
-    /// Adds the stored claims the correction's selector matches at its effective time.
+    /// Adds the stored and pending claims the correction's selector matches at its effective time.
     fn add_selector_targets(
         &self,
         correction: &CorrectionRecord,
+        pending_claims: &[ClaimRecord],
         targets: &mut CorrectionTargetClaims,
     ) -> ZResult<()> {
         let Some(selector) = correction.target_selector.as_deref() else {
@@ -115,6 +125,7 @@ impl MemoryStore {
         let selector_claims = self
             .scan_claims(&correction.scope, usize::MAX, None)?
             .into_iter()
+            .chain(pending_claims.iter().cloned())
             .filter(|claim| claim.scope == correction.scope)
             .filter(|claim| claim_matches_selector(claim, selector))
             .filter(|claim| correction_applies_to_claim_time(correction, claim))
@@ -257,4 +268,51 @@ fn bind_correction_to_slot(
         correction.target_subject_entity_id = claim.subject_entity_id.clone();
     }
     correction.target_slot_id = Some(slot_id);
+}
+
+/// The slot and subject entity that a claim sits in.
+pub(super) type SlotPlace = (MemoryId, Option<MemoryId>);
+
+/// The place every claim of a slot went to, by the slot it left. `moves` pairs each claim's
+/// slot before with its place after. A slot that keeps a claim, or whose claims went to more
+/// than one place, is not in the result.
+pub(super) fn whole_slot_moves(
+    moves: impl IntoIterator<Item = (MemoryId, SlotPlace)>,
+) -> BTreeMap<MemoryId, SlotPlace> {
+    let mut places = BTreeMap::<MemoryId, BTreeSet<SlotPlace>>::new();
+    for (from, to) in moves {
+        places.entry(from).or_default().insert(to);
+    }
+    places
+        .into_iter()
+        .filter_map(|(from, to)| {
+            let mut to = to.into_iter();
+            match (to.next(), to.next()) {
+                (Some(to), None) if to.0 != from => Some((from, to)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Points the claim corrections of a slot whose claims all moved at the place they moved to, so
+/// they correct the same claims there.
+pub(super) fn follow_slot_moves(
+    corrections: &mut [CorrectionRecord],
+    moves: &BTreeMap<MemoryId, SlotPlace>,
+) {
+    for correction in corrections
+        .iter_mut()
+        .filter(|correction| correction.target_type == "claim")
+    {
+        let Some((slot_id, entity_id)) = correction
+            .target_slot_id
+            .as_ref()
+            .and_then(|slot_id| moves.get(slot_id))
+        else {
+            continue;
+        };
+        correction.target_slot_id = Some(slot_id.clone());
+        correction.target_subject_entity_id = entity_id.clone();
+    }
 }

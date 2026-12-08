@@ -1,5 +1,7 @@
 use super::*;
-use crate::store::lifecycle::{correction_targets_claim, materialized_rule_value};
+use crate::store::lifecycle::{
+    correction_targets_claim, materialized_rule_value, replacement_claim_from_correction,
+};
 use crate::store::state_records::{state_record_from_claim, SetMemberRemovals};
 
 #[test]
@@ -113,7 +115,7 @@ fn retracted_claim_projects_closed_tombstone_state() {
     correction.source_span_ids = vec!["span_retraction".to_string()];
     correction.source_episode_ids = vec!["episode_retraction".to_string()];
 
-    let corrected = apply_corrections_to_claims(vec![claim], &[correction], Some(20));
+    let corrected = apply_corrections_to_claims(vec![claim], &[], &[correction], Some(20));
     assert_eq!(corrected[0].status, MemoryStatus::Retracted);
     assert_eq!(
         state_record_from_claim(corrected[0].clone(), &BTreeMap::new(), 20).state_kind,
@@ -2314,4 +2316,871 @@ fn the_latest_removal_of_a_set_member_decides_in_any_claim_order() {
         let removals = SetMemberRemovals::from_claims(&claims);
         assert!(removals.removes(&slot_key, &stated_between));
     }
+}
+
+/// Kind, value, and valid interval of one state record.
+type StateSummary = (StateRecordKind, Option<String>, Option<i64>, Option<i64>);
+
+/// Writes each (time, claims, corrections) batch of one store, then returns the kind and value
+/// of every state record that holds now.
+fn current_state_after(
+    label: &str,
+    batches: impl Fn(&MemoryScope) -> Vec<(i64, Vec<ClaimRecord>, Vec<CorrectionRecord>)>,
+) -> Vec<StateSummary> {
+    let dir = temp_dir(label);
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    for (time_ms, claims, corrections) in batches(&scope) {
+        store
+            .apply_state_mutation_batch(StateMutationBatch {
+                extraction_job: None,
+                scope: scope.clone(),
+                transaction_time_ms: time_ms,
+                propagation_seed: format!("{label}_{time_ms}"),
+                max_rule_hops: 8,
+                claims,
+                entities: Vec::new(),
+                rules: Vec::new(),
+                slot_aliases: Vec::new(),
+                corrections,
+            })
+            .unwrap();
+    }
+    let current = store
+        .scan_state_records(&scope, state_scan(usize::MAX, None))
+        .unwrap()
+        .into_iter()
+        .map(|record| {
+            (
+                record.state_kind,
+                record.object_value,
+                record.valid_from_ms,
+                record.valid_to_ms,
+            )
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    current
+}
+
+fn city(
+    scope: &MemoryScope,
+    id: &str,
+    value: &str,
+    from_ms: i64,
+    to_ms: Option<i64>,
+) -> ClaimRecord {
+    let mut claim = make_claim(
+        scope,
+        id,
+        "user",
+        "lives in",
+        Some(value),
+        from_ms,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    claim.valid_to_ms = to_ms;
+    claim
+}
+
+#[test]
+fn retracting_a_replaced_claim_keeps_the_newer_value_current() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let current = current_state_after("retract_replaced_claim", |scope| {
+        vec![
+            (
+                100,
+                vec![city(scope, "claim_denver", "Denver", 10, None)],
+                vec![],
+            ),
+            (
+                200,
+                vec![city(scope, "claim_boston", "Boston", 30, None)],
+                vec![],
+            ),
+            (
+                300,
+                vec![],
+                vec![claim_correction(
+                    scope,
+                    CorrectionOperation::Retract,
+                    "claim_denver",
+                    40,
+                )],
+            ),
+        ]
+    });
+    assert_eq!(
+        current,
+        [(
+            StateRecordKind::Current,
+            Some("Boston".to_string()),
+            Some(30),
+            None
+        )]
+    );
+}
+
+#[test]
+fn restore_brings_a_value_back_after_the_newer_value_was_retracted() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    for retracted_first in [false, true] {
+        let current = current_state_after("restore_after_newer_retracted", |scope| {
+            let retract = |target: &str, at_ms: i64| {
+                claim_correction(scope, CorrectionOperation::Retract, target, at_ms)
+            };
+            let mut batches = vec![
+                (
+                    100,
+                    vec![city(scope, "claim_denver", "Denver", 10, None)],
+                    vec![],
+                ),
+                (
+                    200,
+                    vec![city(scope, "claim_boston", "Boston", 30, None)],
+                    vec![],
+                ),
+                (300, vec![], vec![retract("claim_boston", 35)]),
+                (
+                    400,
+                    vec![],
+                    vec![claim_correction(
+                        scope,
+                        CorrectionOperation::Restore,
+                        "claim_denver",
+                        40,
+                    )],
+                ),
+            ];
+            if retracted_first {
+                batches.insert(1, (150, vec![], vec![retract("claim_denver", 20)]));
+            }
+            batches
+        });
+        assert_eq!(
+            current,
+            [(
+                StateRecordKind::Current,
+                Some("Denver".to_string()),
+                Some(40),
+                None
+            )],
+            "Denver retracted before Boston: {retracted_first}"
+        );
+    }
+}
+
+#[test]
+fn retracting_a_claim_after_its_replacement_ended_does_not_depend_on_the_read_time() {
+    let scope = scope();
+    let denver = city(&scope, "claim_denver", "Denver", 10, None);
+    let boston = city(&scope, "claim_boston", "Boston", 20, Some(30));
+    let retract = claim_correction(&scope, CorrectionOperation::Retract, "claim_denver", 40);
+    let current = |claims: Vec<ClaimRecord>, at_ms: Option<i64>| {
+        resolve_current_claims(
+            apply_corrections_to_claims(claims, &[], std::slice::from_ref(&retract), at_ms),
+            10,
+        )
+        .into_iter()
+        .map(|claim| (claim.id, claim.status, claim.valid_from_ms))
+        .collect::<Vec<_>>()
+    };
+
+    let without_time = current(vec![denver.clone(), boston], None);
+    let at_correction = current(vec![denver], Some(40));
+    assert_eq!(without_time, at_correction);
+    assert_eq!(
+        at_correction,
+        [(
+            "claim_denver".to_string(),
+            MemoryStatus::Retracted,
+            Some(40)
+        )]
+    );
+}
+
+#[test]
+fn restore_brings_a_value_back_after_the_newer_value_was_replaced_and_its_replacement_retracted() {
+    let scope = scope();
+    let denver = city(&scope, "claim_denver", "Denver", 10, None);
+    let boston = city(&scope, "claim_boston", "Boston", 30, None);
+    let mut replace_boston =
+        claim_correction(&scope, CorrectionOperation::Replace, "claim_boston", 35);
+    replace_boston.new_value = Some("Chicago".to_string());
+    let chicago = replacement_claim_from_correction(&replace_boston, &boston).unwrap();
+    let corrections = [
+        replace_boston,
+        claim_correction(&scope, CorrectionOperation::Retract, &chicago.id, 38),
+        claim_correction(&scope, CorrectionOperation::Restore, "claim_denver", 40),
+    ];
+
+    let current = resolve_current_claims(
+        apply_corrections_to_claims(vec![denver, boston], &[], &corrections, None),
+        10,
+    )
+    .into_iter()
+    .map(|claim| (claim.id, claim.status, claim.valid_from_ms))
+    .collect::<Vec<_>>();
+    assert_eq!(
+        current,
+        [("claim_denver".to_string(), MemoryStatus::Active, Some(40))]
+    );
+}
+
+#[test]
+fn restore_brings_a_value_back_after_the_newer_value_was_marked_stale() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let current = current_state_after("restore_after_newer_stale", |scope| {
+        vec![
+            (
+                100,
+                vec![city(scope, "claim_denver", "Denver", 10, None)],
+                vec![],
+            ),
+            (
+                200,
+                vec![city(scope, "claim_boston", "Boston", 30, None)],
+                vec![],
+            ),
+            (
+                300,
+                vec![],
+                vec![claim_correction(
+                    scope,
+                    CorrectionOperation::MarkStale,
+                    "claim_boston",
+                    35,
+                )],
+            ),
+            (
+                400,
+                vec![],
+                vec![claim_correction(
+                    scope,
+                    CorrectionOperation::Restore,
+                    "claim_denver",
+                    40,
+                )],
+            ),
+        ]
+    });
+    assert_eq!(
+        current,
+        [(
+            StateRecordKind::Current,
+            Some("Denver".to_string()),
+            Some(40),
+            None
+        )]
+    );
+}
+
+#[test]
+fn a_selector_correction_binds_to_a_matching_claim_in_the_same_batch() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("pending_claim_selector_target");
+    let store = crate::test_store(&dir, 3).unwrap();
+    let scope = scope();
+    let pending = make_claim(
+        &scope,
+        "pending_city",
+        "user",
+        "city",
+        Some("Quixadaville"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    let correction = crate::ingest::add_correction(
+        CorrectionInput {
+            id: Some("forget_city".to_string()),
+            scope: scope.clone(),
+            visibility: Visibility::Private,
+            policy_tags: Vec::new(),
+            operation: CorrectionOperation::Forget,
+            target_type: "claim".to_string(),
+            target_ids: Vec::new(),
+            target_selector: Some("Quixadaville".to_string()),
+            new_value: None,
+            reason: None,
+            actor: ActorKind::User,
+            authority: CorrectionAuthority::User,
+            effective_at_ms: Some(20),
+            applies_valid_from_ms: None,
+            applies_valid_to_ms: None,
+            cascade_policy: None,
+            metadata_json: None,
+        },
+        20,
+    );
+    let resolved = store
+        .resolve_correction_target_with_pending_claims(&correction, &[pending])
+        .map(|correction| (correction.target_ids, correction.target_slot_id));
+    let _ = std::fs::remove_dir_all(dir);
+
+    let slot_id = canonical_slot_id(None, "user", "city");
+    assert_eq!(
+        resolved,
+        Ok((vec!["pending_city".to_string()], Some(slot_id)))
+    );
+}
+
+#[test]
+fn a_selector_retraction_spares_a_claim_of_its_batch_whose_text_only_mentions_the_value() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("selector_retraction_spares_batch_claim");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    let city = |id: &str, value: &str, at_ms: i64| {
+        make_claim(
+            &scope,
+            id,
+            "user",
+            "city",
+            Some(value),
+            at_ms,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        )
+    };
+    store
+        .append_claim(&city("c_denver", "Denver", 10), None)
+        .unwrap();
+    let mut boston = city("c_boston", "Boston", 100);
+    boston.claim_text = "user moved from Denver to Boston".to_string();
+    let mut retract = crate::ingest::add_correction(
+        CorrectionInput {
+            id: Some("r_old_city".to_string()),
+            scope: scope.clone(),
+            visibility: Visibility::Private,
+            policy_tags: Vec::new(),
+            operation: CorrectionOperation::Retract,
+            target_type: "claim".to_string(),
+            target_ids: Vec::new(),
+            target_selector: Some("Denver".to_string()),
+            new_value: None,
+            reason: None,
+            actor: ActorKind::User,
+            authority: CorrectionAuthority::User,
+            effective_at_ms: Some(100),
+            applies_valid_from_ms: None,
+            applies_valid_to_ms: None,
+            cascade_policy: None,
+            metadata_json: None,
+        },
+        100,
+    );
+    retract.source_span_ids = boston.source_span_ids.clone();
+    retract.source_episode_ids = boston.source_episode_ids.clone();
+    store
+        .apply_state_mutation_batch(StateMutationBatch {
+            extraction_job: None,
+            scope: scope.clone(),
+            transaction_time_ms: 300,
+            propagation_seed: "selector_retraction".to_string(),
+            max_rule_hops: 8,
+            claims: vec![boston],
+            entities: Vec::new(),
+            rules: Vec::new(),
+            slot_aliases: Vec::new(),
+            corrections: vec![retract],
+        })
+        .unwrap();
+    let target_ids = store
+        .scan_corrections(&scope, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|correction| correction.target_ids)
+        .collect::<Vec<_>>();
+    let states = store
+        .scan_state_records(&scope, state_scan(usize::MAX, Some(150)))
+        .unwrap()
+        .into_iter()
+        .map(|state| (state.state_kind, state.object_value))
+        .collect::<Vec<_>>();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(target_ids, [vec!["c_denver".to_string()]]);
+    assert_eq!(
+        states,
+        [(StateRecordKind::Current, Some("Boston".to_string()))]
+    );
+}
+
+#[test]
+fn a_forget_by_id_of_a_later_claim_keeps_the_earlier_value_and_ends_what_rules_derive_from_it() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    // A manual claim or forget cites no message, so it has no sequence number. A batch needs
+    // a message.
+    for (in_batch, bea_from_message, from_message, forget_at) in [
+        (false, true, true, 20),
+        (true, true, true, 20),
+        (false, true, false, 20),
+        (false, true, false, 1000),
+        (false, false, false, 20),
+        (false, false, false, 1000),
+    ] {
+        let case = format!(
+            "in batch {in_batch}, bea from message {bea_from_message}, forget from message \
+             {from_message}, at {forget_at}"
+        );
+        let dir = temp_dir("forget_later_claim_keeps_earlier_value");
+        let store = EvidencedStore::create(&dir, 3).unwrap();
+        let scope = scope();
+        // The messages come in this order: ana, bea, then the forget.
+        for (sequence_no, episode_id) in [(1, "ep_c_ana"), (2, "ep_c_bea"), (3, "ep_forget")] {
+            store
+                .ingest_episode(
+                    crate::ingest::EpisodeInput {
+                        id: Some(episode_id.to_string()),
+                        scope: scope.clone(),
+                        visibility: Visibility::Private,
+                        policy_tags: Vec::new(),
+                        source_kind: SourceKind::UserMessage,
+                        actor: ActorKind::User,
+                        sequence_no,
+                        event_time_ms: Some(10),
+                        valid_from_ms: None,
+                        valid_to_ms: None,
+                        raw_text: episode_id.to_string(),
+                        blob_ref: None,
+                        mime_type: None,
+                        causal_parent_ids: Vec::new(),
+                        metadata_json: None,
+                    },
+                    10,
+                    &crate::ChunkOptions::default(),
+                )
+                .unwrap();
+        }
+        store.add_rule(make_derived_rule_inputs()).unwrap();
+        let owner = |id: &str, value: &str, at_ms: i64| {
+            make_claim(
+                &scope,
+                id,
+                "project",
+                "owner",
+                Some(value),
+                at_ms,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
+            )
+        };
+        store
+            .append_claim(&owner("c_ana", "ana", 10), None)
+            .unwrap();
+        let mut bea = owner("c_bea", "bea", 1000);
+        if !bea_from_message {
+            bea.source_span_ids.clear();
+            bea.source_episode_ids.clear();
+        }
+        store.append_claim(&bea, None).unwrap();
+        let mut forget = claim_correction(&scope, CorrectionOperation::Forget, "c_bea", forget_at);
+        if from_message {
+            forget.source_episode_ids = vec!["ep_forget".to_string()];
+        } else {
+            forget.source_span_ids.clear();
+            forget.source_episode_ids.clear();
+        }
+        if in_batch {
+            store
+                .apply_state_mutation_batch(StateMutationBatch {
+                    extraction_job: None,
+                    scope: scope.clone(),
+                    transaction_time_ms: 300,
+                    propagation_seed: "forget_later_claim".to_string(),
+                    max_rule_hops: 8,
+                    claims: Vec::new(),
+                    entities: Vec::new(),
+                    rules: Vec::new(),
+                    slot_aliases: Vec::new(),
+                    corrections: vec![forget],
+                })
+                .unwrap();
+        } else {
+            store.add_correction(&forget).unwrap();
+        }
+        let values_at = |at_ms: i64| {
+            let mut values = store
+                .scan_state_records(&scope, state_scan(usize::MAX, Some(at_ms)))
+                .unwrap()
+                .into_iter()
+                .filter(|state| {
+                    matches!(
+                        state.state_kind,
+                        StateRecordKind::Current | StateRecordKind::Derived
+                    )
+                })
+                .map(|state| (state.predicate, state.object_value))
+                .collect::<Vec<_>>();
+            values.sort();
+            values
+        };
+        let claims_at_50 = store
+            .scan_current_claims(&scope, usize::MAX, Some(50))
+            .unwrap()
+            .into_iter()
+            .filter(|claim| claim.predicate.as_deref() == Some("owner"))
+            .map(|claim| claim.object_value)
+            .collect::<Vec<_>>();
+        let (at_50, at_2000) = (values_at(50), values_at(2000));
+        let _ = std::fs::remove_dir_all(dir);
+
+        let value =
+            |predicate: &str, value: &str| (Some(predicate.to_string()), Some(value.to_string()));
+        assert_eq!(claims_at_50, [Some("ana".to_string())], "{case}");
+        assert_eq!(
+            at_50,
+            [value("owner", "ana"), value("reviewer", "ana")],
+            "{case}"
+        );
+        assert!(
+            at_2000
+                .iter()
+                .all(|(_, value)| value.as_deref() != Some("bea")),
+            "{case}: {at_2000:?}"
+        );
+    }
+}
+
+#[test]
+fn claim_correction_order_is_a_total_order_when_only_some_corrections_have_a_sequence() {
+    let at = |id: &str, sequence: Option<i64>| {
+        let mut correction = crate::ingest::add_correction(
+            CorrectionInput {
+                id: Some(id.to_string()),
+                scope: scope(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                operation: CorrectionOperation::Retract,
+                target_type: "claim".to_string(),
+                target_ids: vec!["claim".to_string()],
+                target_selector: None,
+                new_value: None,
+                reason: None,
+                actor: ActorKind::User,
+                authority: CorrectionAuthority::User,
+                effective_at_ms: Some(20),
+                applies_valid_from_ms: None,
+                applies_valid_to_ms: None,
+                cascade_policy: None,
+                metadata_json: None,
+            },
+            20,
+        );
+        correction.source_sequence_no = sequence;
+        correction
+    };
+    let corrections = [at("z", Some(1)), at("m", None), at("a", Some(2))];
+    let order = crate::store::lifecycle::claim_correction_order;
+    // A correction that no message carries, such as one of the user, takes effect last.
+    assert!(order(&corrections[1], &corrections[2]).is_gt());
+    for a in &corrections {
+        for b in &corrections {
+            for c in &corrections {
+                if order(a, b).is_le() && order(b, c).is_le() {
+                    assert!(
+                        order(a, c).is_le(),
+                        "{} <= {} <= {} but not {} <= {}",
+                        a.id,
+                        b.id,
+                        c.id,
+                        a.id,
+                        c.id
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn retracting_a_replaced_claim_does_not_depend_on_the_read_time() {
+    // Boston replaced Denver at 30 and holds at the retract of Denver at 40; Boston ends at 50.
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("retract_replaced_read_time");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    for (time_ms, claims, corrections) in [
+        (
+            100,
+            vec![city(&scope, "claim_denver", "Denver", 10, None)],
+            vec![],
+        ),
+        (
+            200,
+            vec![city(&scope, "claim_boston", "Boston", 30, Some(50))],
+            vec![],
+        ),
+        (
+            300,
+            vec![],
+            vec![claim_correction(
+                &scope,
+                CorrectionOperation::Retract,
+                "claim_denver",
+                40,
+            )],
+        ),
+    ] {
+        store
+            .apply_state_mutation_batch(StateMutationBatch {
+                extraction_job: None,
+                scope: scope.clone(),
+                transaction_time_ms: time_ms,
+                propagation_seed: format!("retract_replaced_read_time_{time_ms}"),
+                max_rule_hops: 8,
+                claims,
+                entities: Vec::new(),
+                rules: Vec::new(),
+                slot_aliases: Vec::new(),
+                corrections,
+            })
+            .unwrap();
+    }
+    let current_at = |at_ms: i64| {
+        store
+            .scan_current_claims(&scope, 10, Some(at_ms))
+            .unwrap()
+            .into_iter()
+            .map(|claim| (claim.id, claim.status, claim.valid_from_ms))
+            .collect::<Vec<_>>()
+    };
+    let while_boston_holds = current_at(45);
+    let after_boston_ends = current_at(60);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        while_boston_holds,
+        [("claim_boston".to_string(), MemoryStatus::Active, Some(30))]
+    );
+    assert_eq!(
+        after_boston_ends,
+        [(
+            "claim_denver".to_string(),
+            MemoryStatus::Retracted,
+            Some(10)
+        )]
+    );
+}
+
+#[test]
+fn a_late_claim_falls_under_a_stored_slot_correction_that_takes_effect_after_it_starts() {
+    // Denver held over [10, 30); the slot correction at 50 finds no value then. Chicago, written
+    // later, holds from 20 on, so the correction ends it at 50.
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    for operation in [CorrectionOperation::Forget, CorrectionOperation::Retract] {
+        for appended in [false, true] {
+            let dir = temp_dir("late_claim_under_stored_correction");
+            let store = EvidencedStore::create(&dir, 3).unwrap();
+            let scope = scope();
+            let batch = |time_ms: i64, claims, corrections| StateMutationBatch {
+                extraction_job: None,
+                scope: scope.clone(),
+                transaction_time_ms: time_ms,
+                propagation_seed: format!("late_claim_{time_ms}"),
+                max_rule_hops: 8,
+                claims,
+                entities: Vec::new(),
+                rules: Vec::new(),
+                slot_aliases: Vec::new(),
+                corrections,
+            };
+            store
+                .apply_state_mutation_batch(batch(
+                    100,
+                    vec![city(&scope, "claim_denver", "Denver", 10, Some(30))],
+                    vec![],
+                ))
+                .unwrap();
+            let mut correction = claim_correction(&scope, operation, "claim_denver", 50);
+            correction.target_ids.clear();
+            correction.target_match = CorrectionTargetMatch::CanonicalSlot;
+            correction.target_subject_key = Some(canonical_slot_part("user"));
+            correction.target_predicate_key = Some(canonical_slot_part("lives in"));
+            store
+                .apply_state_mutation_batch(batch(200, vec![], vec![correction]))
+                .unwrap();
+            let chicago = city(&scope, "claim_chicago", "Chicago", 20, None);
+            if appended {
+                store.append_claim(&chicago, None).unwrap();
+            } else {
+                store
+                    .apply_state_mutation_batch(batch(300, vec![chicago], vec![]))
+                    .unwrap();
+            }
+            let states_at = |at_ms: Option<i64>| {
+                store
+                    .scan_state_records(&scope, state_scan(usize::MAX, at_ms))
+                    .unwrap()
+                    .into_iter()
+                    .map(|record| (record.state_kind, record.object_value, record.valid_from_ms))
+                    .collect::<Vec<_>>()
+            };
+            let states = [Some(25), Some(60), None].map(states_at);
+            let slot_id = store
+                .scan_slots(&scope, usize::MAX, Some(25))
+                .unwrap()
+                .into_iter()
+                .find(|slot| slot.predicate.as_deref() == Some("lives in"))
+                .unwrap()
+                .slot_key;
+            let versions_after = store
+                .slot_state_version_count(&scope, &slot_id, Some(60))
+                .unwrap();
+
+            let _ = std::fs::remove_dir_all(&dir);
+            let label = format!("{operation:?}, appended: {appended}");
+            let chicago_from_20 = (
+                StateRecordKind::Current,
+                Some("Chicago".to_string()),
+                Some(20),
+            );
+            let deleted_from_50 = (StateRecordKind::Tombstone, None, Some(50));
+            let [at_25, at_60, now] = states;
+            if matches!(operation, CorrectionOperation::Retract) {
+                assert_eq!(at_25, [chicago_from_20], "{label}");
+            }
+            assert_eq!(at_60, std::slice::from_ref(&deleted_from_50), "{label}");
+            assert_eq!(now, [deleted_from_50], "{label}");
+            assert!(versions_after > 0, "{label}");
+        }
+    }
+}
+
+#[test]
+fn claim_is_newer_is_a_strict_order_when_only_some_claims_have_a_sequence() {
+    let at = |id: &str, sequence: Option<i64>| {
+        let mut claim = make_claim(
+            &scope(),
+            id,
+            "user",
+            "city",
+            Some(id),
+            20,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        );
+        claim.source_sequence_no = sequence;
+        claim
+    };
+    let claims = [at("z", Some(1)), at("m", None), at("a", Some(2))];
+    let newer = crate::store::lifecycle::claim_is_newer;
+    for a in &claims {
+        for b in &claims {
+            for c in &claims {
+                if newer(a, b) && newer(b, c) {
+                    assert!(
+                        newer(a, c),
+                        "{} > {} > {} but not {} > {}",
+                        a.id,
+                        b.id,
+                        c.id,
+                        a.id,
+                        c.id
+                    );
+                }
+            }
+        }
+    }
+    // A claim that no message carries is newer, as a correction that no message carries is later.
+    assert!(newer(&claims[1], &claims[2]));
+}
+
+#[test]
+fn forgetting_a_claim_before_it_starts_keeps_the_newer_claim_of_its_start_current() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("forget_before_start_keeps_newer_claim");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    for (sequence_no, episode_id) in [(1, "ep_c_a"), (2, "ep_c_b"), (3, "ep_forget")] {
+        store
+            .ingest_episode(
+                crate::ingest::EpisodeInput {
+                    id: Some(episode_id.to_string()),
+                    scope: scope.clone(),
+                    visibility: Visibility::Private,
+                    policy_tags: Vec::new(),
+                    source_kind: SourceKind::UserMessage,
+                    actor: ActorKind::User,
+                    sequence_no,
+                    event_time_ms: Some(10),
+                    valid_from_ms: None,
+                    valid_to_ms: None,
+                    raw_text: episode_id.to_string(),
+                    blob_ref: None,
+                    mime_type: None,
+                    causal_parent_ids: Vec::new(),
+                    metadata_json: None,
+                },
+                10,
+                &crate::ChunkOptions::default(),
+            )
+            .unwrap();
+    }
+    // Both claims start at 100, and "B" comes in the later message, so "B" holds from 100.
+    for (id, value) in [("c_a", "A"), ("c_b", "B")] {
+        store
+            .append_claim(&city(&scope, id, value, 100, None), None)
+            .unwrap();
+    }
+    let mut forget = claim_correction(&scope, CorrectionOperation::Forget, "c_a", 20);
+    forget.source_episode_ids = vec!["ep_forget".to_string()];
+    store.add_correction(&forget).unwrap();
+    let at_150 = store
+        .scan_state_records(&scope, state_scan(usize::MAX, Some(150)))
+        .unwrap()
+        .into_iter()
+        .map(|state| (state.state_kind, state.object_value))
+        .collect::<Vec<_>>();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(at_150, [(StateRecordKind::Current, Some("B".to_string()))]);
+}
+
+#[test]
+fn forgetting_one_trigger_keeps_the_value_another_rule_derives_at_the_same_position() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("forget_trigger_keeps_sibling_derivation");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    for (id, predicate, confidence) in [
+        ("rule_owner_reviewer", "owner", 0.5),
+        ("rule_lead_reviewer", "lead", 0.9),
+    ] {
+        let mut rule = make_derived_rule_inputs();
+        rule.id = Some(id.to_string());
+        rule.trigger_predicate_key = predicate.to_string();
+        rule.trigger_predicate = Some(predicate.to_string());
+        rule.confidence = Some(confidence);
+        store.add_rule(rule).unwrap();
+    }
+    for (id, predicate, value) in [("c_owner", "owner", "ana"), ("c_lead", "lead", "bea")] {
+        let claim = make_claim(
+            &scope,
+            id,
+            "project",
+            predicate,
+            Some(value),
+            100,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        );
+        store.append_claim(&claim, None).unwrap();
+    }
+    let reviewer_at_150 = || {
+        store
+            .scan_state_records(&scope, state_scan(usize::MAX, Some(150)))
+            .unwrap()
+            .into_iter()
+            .filter(|state| state.predicate.as_deref() == Some("reviewer"))
+            .map(|state| (state.state_kind, state.object_value))
+            .collect::<Vec<_>>()
+    };
+    let before = reviewer_at_150();
+    let mut forget = claim_correction(&scope, CorrectionOperation::Forget, "c_owner", 20);
+    forget.source_span_ids.clear();
+    forget.source_episode_ids.clear();
+    store.add_correction(&forget).unwrap();
+    let after = reviewer_at_150();
+    let _ = std::fs::remove_dir_all(dir);
+
+    let bea = [(StateRecordKind::Derived, Some("bea".to_string()))];
+    assert_eq!(before, bea);
+    assert_eq!(after, bea);
 }

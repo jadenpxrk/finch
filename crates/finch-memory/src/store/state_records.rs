@@ -1333,8 +1333,12 @@ pub(super) fn project_set_states(
     }
     grouped
         .into_iter()
-        .map(|((slot_id, predicate_key, _), (first, members))| {
-            set_state_from_members(scope, slot_id, &predicate_key, first, &members)
+        .map(|((slot_id, predicate_key, kind), (first, members))| {
+            let last_removal = removals.last_member_removal(&slot_id, kind);
+            let mut state = set_state_from_members(scope, slot_id, &predicate_key, first, &members);
+            // The set changed where a member left it.
+            state.valid_from_ms = state.valid_from_ms.max(last_removal);
+            state
         })
         .collect()
 }
@@ -1344,6 +1348,9 @@ pub(super) fn project_set_states(
 pub(super) struct SetMemberRemovals {
     invalidated_slots: BTreeMap<MemoryId, i64>,
     removed_members: BTreeMap<(String, String, u8), i64>,
+    /// The latest time a member claim of each slot and kind was superseded, as a member marked
+    /// stale is. Another claim can still hold the same value, so the value is not removed.
+    superseded_members: BTreeMap<(String, u8), i64>,
 }
 
 impl SetMemberRemovals {
@@ -1351,6 +1358,7 @@ impl SetMemberRemovals {
         let mut removals = Self {
             invalidated_slots: BTreeMap::new(),
             removed_members: BTreeMap::new(),
+            superseded_members: BTreeMap::new(),
         };
         for claim in claims {
             if claim_invalidates_entire_set_slot(claim) {
@@ -1360,6 +1368,17 @@ impl SetMemberRemovals {
                     .entry(claim_slot_lifecycle_key(claim))
                     .and_modify(|at| *at = (*at).max(invalidated_at))
                     .or_insert(invalidated_at);
+            }
+            if claim.status == MemoryStatus::Superseded && claim.claim_kind.is_set_valued() {
+                let superseded_at = claim_lifecycle_time(claim);
+                removals
+                    .superseded_members
+                    .entry((
+                        claim_slot_lifecycle_key(claim),
+                        set_claim_kind_key(claim.claim_kind),
+                    ))
+                    .and_modify(|at| *at = (*at).max(superseded_at))
+                    .or_insert(superseded_at);
             }
             if let Some(member_key) = removed_set_member_key(claim) {
                 let removed_at = claim_lifecycle_time(claim);
@@ -1371,6 +1390,20 @@ impl SetMemberRemovals {
             }
         }
         removals
+    }
+
+    /// The latest time a member of the kind left the set of `slot_key`.
+    fn last_member_removal(&self, slot_key: &str, kind: u8) -> Option<i64> {
+        self.removed_members
+            .iter()
+            .filter(|((slot, _, member_kind), _)| slot == slot_key && *member_kind == kind)
+            .map(|(_, removed_at)| *removed_at)
+            .chain(
+                self.superseded_members
+                    .get(&(slot_key.to_owned(), kind))
+                    .copied(),
+            )
+            .max()
     }
 
     /// Whether a removal at or after the member claim takes it out of the set.
@@ -1463,6 +1496,38 @@ fn set_state_from_members(
             .filter_map(|claim| claim.valid_to_ms)
             .chain(first.valid_to_ms)
             .min(),
+    }
+}
+
+/// Starts each set state no earlier than the last end of a member that left it, because the
+/// set held other members before that end.
+pub(super) fn start_set_states_after_member_ends(
+    records: &mut [StateRecord],
+    ended_members: &[ClaimRecord],
+) {
+    for record in records
+        .iter_mut()
+        .filter(|record| matches!(record.state_kind, StateRecordKind::Set))
+    {
+        let predicate_key = canonical_slot_part(record.predicate.as_deref().unwrap_or_default());
+        let last_end = ended_members
+            .iter()
+            .filter(|claim| {
+                is_projectable_set_member(claim)
+                    && record.slot_id.as_deref() == Some(claim_slot_lifecycle_key(claim).as_str())
+                    && set_claim_kind_key(claim.claim_kind) == set_claim_kind_key(record.claim_kind)
+                    && canonical_slot_part(claim.predicate.as_deref().unwrap_or_default())
+                        == predicate_key
+            })
+            .filter_map(|claim| claim.valid_to_ms)
+            .max();
+        if let Some(last_end) = last_end {
+            record.valid_from_ms = Some(
+                record
+                    .valid_from_ms
+                    .map_or(last_end, |from| from.max(last_end)),
+            );
+        }
     }
 }
 

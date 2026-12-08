@@ -1585,8 +1585,23 @@ fn memory_store_resolves_selected_target_from_indexed_trigger_at_read_time() {
             .and_then(|claim| claim.object_value.as_deref()),
         Some("Ana")
     );
+    assert!(
+        claims.iter().any(|claim| {
+            claim.predicate.as_deref() == Some("reviewer")
+                && matches!(claim.polarity, ClaimPolarity::Uncertain)
+        }),
+        "add_rule marks the target unsupported at write time: {claims:?}"
+    );
+    // Without the write-time claim, read-time completion must reach the same mark through the
+    // indexed historical trigger.
+    let direct_claims = store
+        .scan_claims(&scope, usize::MAX, Some(30))
+        .unwrap()
+        .into_iter()
+        .filter(crate::state::is_direct_state_claim)
+        .collect::<Vec<_>>();
     let completion = store
-        .complete_target_dependency_chains(&rules, &claims, &[], 8)
+        .complete_target_dependency_chains(&rules, &direct_claims, &[], 8)
         .unwrap();
     assert!(
         completion.applications.iter().any(|application| {
@@ -1828,7 +1843,8 @@ fn memory_store_projects_answer_ready_state_from_core() {
         .iter()
         .any(|id| id == "span_claim_project_member_answer_ready"));
     assert!(!set_state.members.iter().any(|member| member == "Eli"));
-    assert_eq!(set_state.valid_from_ms, Some(11));
+    // The set changes at 12, where the tombstone takes "Eli" out.
+    assert_eq!(set_state.valid_from_ms, Some(12));
     assert_eq!(set_state.valid_to_ms, None);
     let persisted_states = store
         .scan_state_records(&scope, state_scan(20, Some(13)))
@@ -1901,7 +1917,11 @@ fn memory_store_projects_answer_ready_state_from_core() {
 
     let context =
         build_answer_ready_state_context(&[], &projection, &[], &hits, ContextOptions::default());
-    assert!(context.body.contains("### TombstoneState"));
+    // The approver correction follows its claim into the entity slot, which the read resolves.
+    assert!(
+        context.body.contains("### TombstoneState")
+            || context.body.contains("state_kind: tombstone")
+    );
     assert!(context.body.contains("support_state: unsupported"));
     assert!(
         context.body.contains("state_kind: derived") || context.body.contains("### DerivedState")
