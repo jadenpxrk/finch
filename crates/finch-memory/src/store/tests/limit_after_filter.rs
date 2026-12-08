@@ -371,6 +371,40 @@ fn a_term_in_more_than_fifty_state_records_does_not_rank_slots() {
 }
 
 #[test]
+fn common_value_only_filler_term_does_not_rank_unrelated_slots() {
+    // Twelve unrelated slots share a common filler word ("are") in their value while only one
+    // matches the rare query term ("earl"); only the matching slot should rank.
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_filler_value_term");
+    let store = EvidencedStore::create(&path, 3).unwrap();
+    for i in 0..12 {
+        let mut claim = owner_claim(&format!("noise_{i}"), &format!("order_{i}"), 10);
+        claim.object_value = Some("items are ready for pickup".to_string());
+        claim.claim_text = format!("order_{i}: items are ready for pickup");
+        store.append_claim(&claim, None).unwrap();
+    }
+    let mut target = owner_claim("target", "earl_haig_club", 10);
+    target.object_value = Some("Python and C++".to_string());
+    target.claim_text = "earl_haig_club supports Python and C++".to_string();
+    store.append_claim(&target, None).unwrap();
+
+    let rankings = store
+        .query_current_state_slot_rankings(
+            &scope(),
+            Vec::new(),
+            "what languages are supported at earl haig",
+            8,
+            Some(50),
+        )
+        .unwrap();
+    let target_slot_id = stored_slot_id(&store, &target.id);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(rankings.lexical, vec![target_slot_id]);
+}
+
+#[test]
 fn expired_span_postings_consume_scan_limit_and_hide_active_span() {
     // Postings of expired spans must not fill the keyword scan limit ahead of a live span.
     let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
@@ -422,6 +456,38 @@ fn keyword_search_reads_postings_past_a_page_of_expired_spans() {
             .map(|hit| hit.span.id.as_str())
             .collect::<Vec<_>>(),
         vec!["active"]
+    );
+}
+
+#[test]
+fn multi_term_keyword_search_ranks_rare_late_span_above_early_common_spans() {
+    // A late span matching both a rare and a common word must not be truncated behind early spans
+    // that hold only the common word.
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_keyword_rare_late");
+    let store = crate::test_store(&path, 3).unwrap();
+    for i in 0..250 {
+        let mut span = span_record(&format!("common_{i}"), MemoryStatus::Active, Some(10));
+        span.text = format!("generic design newsletter issue {i}");
+        span.lexical_text = span.text.clone();
+        store.append_span(&span, None).unwrap();
+    }
+    let mut late = span_record("late_target", MemoryStatus::Active, Some(10));
+    late.text = "supamail architecture and design notes".to_string();
+    late.lexical_text = late.text.clone();
+    store.append_span(&late, None).unwrap();
+
+    let hits = store
+        .keyword_search_spans(&scope(), "supamail design", 1, 50, Some(30))
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.span.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["late_target"]
     );
 }
 

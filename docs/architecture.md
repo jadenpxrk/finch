@@ -313,15 +313,14 @@ BM25 ranks the spans that hold the query words. Finch fuses the two rankings by 
 and keeps hits from many sources rather than one. It adds the spans next to each hit, so a
 cut sentence reads whole.
 
-Keyword search ranks the spans that hold a query word, up to its scan limit, in storage order.
-A scan limit below the number of such spans leaves the later spans out of the ranking. Set the
-scan limit above the number of spans in the scope when the store is large.
+Keyword search filters active spans in Postgres and ranks multi-term matches by term rarity over
+the `lexical_terms` GIN index before BM25 scores the candidate window. Single-term queries read
+matching spans in storage order.
 
 Each search reads its rows in pages of increasing size, and the page size has a limit. A page of
 vector search holds at most 1024 rows. A page of keyword search holds at most
 max(1024, 2 × max(scan_limit, 8 × k)) rows. Spans that a correction hides count in the rows of
-the two searches. Expired spans count in the rows of keyword search. When these spans fill the
-largest page, a search can return fewer than k hits.
+the two searches. When hidden spans fill the largest page, a search can return fewer than k hits.
 
 `date_day_words` writes the date after each day word of a hit, as in `by Thursday [2025-07-17]`.
 The day words are the English weekday names, `today`, `tonight`, `tomorrow`, and `EOD`. The date
@@ -386,8 +385,10 @@ opens again.
 With `vector_index`, each embedding column gets an HNSW index on its halfvec form. That index
 accepts up to 4,000 dimensions and is half the size of a full-precision index. When the index
 returns fewer rows than the limit, the search runs again without it, so a narrow filter gets
-every match. Without the index, vector searches are exact. Every table has an index on space,
-tenant, and user, so one store can hold the memory of many users.
+every match. Without the index, vector searches are exact. Every table has scope indexes on
+`(space_id, tenant_id, user_id)`, `(space_id, user_id)`, `(space_id, project_id, thread_id)`,
+and `(space_id, thread_id)`, so both multi-user and narrow project or thread filters avoid full
+scans.
 
 An HNSW index slows each span write. To load many spans, create the store without
 `vector_index`, write the spans, and then call `ensure_span_hnsw_index`. At 100,000 spans, this
@@ -407,6 +408,9 @@ claim and `lexical_terms` of each state record, with the values that a write giv
 Migration 2 adds the column `subject_entity_source` to `memory_claims`. A claim gets `explicit`
 there when its writer names the subject entity. Claims of an older store get NULL, so a name that
 becomes shared unlinks them.
+
+Migration 3 adds partial scope indexes on `(space_id, user_id)`, `(space_id, project_id, thread_id)`,
+and `(space_id, thread_id)` to every collection table.
 
 Tenant isolation is off by default. Set `tenant_isolation` in `PostgresStore` to turn it on.
 Then each table gets Postgres row-level security with a policy that shows only the rows of one

@@ -15,6 +15,16 @@ pub(crate) trait MemoryTable: Send + Sync {
     fn scan_filter_only(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>>;
     /// The first `limit` rows `scan_filter_only` returns.
     fn scan_prefix(&self, query: VectorQuery, limit: usize) -> ZResult<Vec<Arc<Doc>>>;
+    /// Up to `limit` rows matching `query`'s filter and `terms`, ranked by term rarity when
+    /// multiple terms are given. Stops early once at least `min_results` high-specificity matches
+    /// are found, and returns fewer than `min_results` rows only when no more matches exist.
+    fn search_lexical(
+        &self,
+        query: VectorQuery,
+        terms: &[String],
+        min_results: usize,
+        limit: usize,
+    ) -> ZResult<Vec<Arc<Doc>>>;
     /// Nearest rows by cosine distance in `score`, or with no query vector the first `topk`
     /// matching rows, oldest write first.
     fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>>;
@@ -47,6 +57,16 @@ impl<T: MemoryTable + ?Sized> MemoryTable for Arc<T> {
 
     fn scan_prefix(&self, query: VectorQuery, limit: usize) -> ZResult<Vec<Arc<Doc>>> {
         (**self).scan_prefix(query, limit)
+    }
+
+    fn search_lexical(
+        &self,
+        query: VectorQuery,
+        terms: &[String],
+        min_results: usize,
+        limit: usize,
+    ) -> ZResult<Vec<Arc<Doc>>> {
+        (**self).search_lexical(query, terms, min_results, limit)
     }
 
     fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
@@ -191,6 +211,19 @@ impl MemoryTable for ReadCachedTable {
     fn scan_prefix(&self, query: VectorQuery, limit: usize) -> ZResult<Vec<Arc<Doc>>> {
         self.cached("prefix", &(&query, limit), || {
             self.inner.scan_prefix(query.clone(), limit)
+        })
+    }
+
+    fn search_lexical(
+        &self,
+        query: VectorQuery,
+        terms: &[String],
+        min_results: usize,
+        limit: usize,
+    ) -> ZResult<Vec<Arc<Doc>>> {
+        self.cached("lexical", &(&query, terms, min_results, limit), || {
+            self.inner
+                .search_lexical(query.clone(), terms, min_results, limit)
         })
     }
 
