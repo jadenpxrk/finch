@@ -20,6 +20,7 @@ use postgres::{Client, Row};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 type Param = Box<dyn ToSql + Sync>;
@@ -59,7 +60,7 @@ impl PostgresStore {
 
 /// Migration `i` changes a store of schema version `i` to version `i + 1`. The current version is
 /// the number of migrations.
-const MIGRATIONS: &[Migration] = &[migrate_to_1, migrate_to_2];
+const MIGRATIONS: &[Migration] = &[migrate_to_1, migrate_to_2, migrate_to_3];
 const SCHEMA_VERSION: usize = MIGRATIONS.len();
 
 impl MemoryStore {
@@ -224,6 +225,16 @@ fn migrate_to_1(session: &Arc<PgSession>, embedding_dim: usize) -> ZResult<()> {
 /// so the store treats its subject entity as one that the name gave.
 fn migrate_to_2(session: &Arc<PgSession>, embedding_dim: usize) -> ZResult<()> {
     add_missing_tables_and_columns(session, embedding_dim).map(drop)
+}
+
+/// Version 2 indexes only `(space_id, tenant_id, user_id)`. Adding partial scope indexes for
+/// `user_id`, `project_id`, and `thread_id` keeps narrow scope filters off sequential scans.
+fn migrate_to_3(session: &Arc<PgSession>, embedding_dim: usize) -> ZResult<()> {
+    let ddl = collection_schemas(embedding_dim, span_schema(embedding_dim))
+        .keys()
+        .map(|name| scope_indexes_ddl(name))
+        .collect::<String>();
+    session.with_client(|client| client.batch_execute(&ddl))
 }
 
 /// Creates each collection table and column of the current schema that the store lacks, with
@@ -695,6 +706,15 @@ struct Column {
     indexed: bool,
 }
 
+const TERM_STATS_TTL: Duration = Duration::from_secs(60);
+const MAX_LEXICAL_SCORE_TERMS: usize = 64;
+
+struct TermStatsCache {
+    freqs: BTreeMap<String, f32>,
+    min_freq: f32,
+    loaded_at: Instant,
+}
+
 /// One collection as a table: `pk`, a `seq` that orders rows by their last write, and one column
 /// per field.
 struct PgTable {
@@ -703,6 +723,8 @@ struct PgTable {
     columns: Vec<Column>,
     // Vector fields with an HNSW index; their searches order by the indexed halfvec distance.
     hnsw_fields: Mutex<BTreeSet<String>>,
+    // Cached pg_stats document frequencies for `lexical_terms` so lexical search orders rare terms first.
+    term_stats: Mutex<Option<TermStatsCache>>,
 }
 
 impl PgTable {
@@ -737,6 +759,7 @@ impl PgTable {
             name: schema.name,
             columns,
             hnsw_fields: Mutex::new(BTreeSet::new()),
+            term_stats: Mutex::new(None),
         })
     }
 
@@ -753,10 +776,11 @@ impl PgTable {
         for column in &self.columns {
             ddl.push_str(&self.column_index_ddl(column, vector_index));
         }
-        // Scope filters test space, then tenant and user, so one index serves a store of many users.
+        // Scope filters test space, then optional tenant/user/project/thread ids.
         ddl.push_str(&format!(
             "CREATE INDEX ON {table} (space_id, tenant_id, user_id);"
         ));
+        ddl.push_str(&scope_indexes_ddl(&self.name));
         self.session
             .with_client(|client| client.batch_execute(&ddl))
     }
@@ -1178,6 +1202,109 @@ impl MemoryTable for PgTable {
         self.query(query)
     }
 
+    fn search_lexical(
+        &self,
+        query: VectorQuery,
+        terms: &[String],
+        min_results: usize,
+        limit: usize,
+    ) -> ZResult<Vec<Arc<Doc>>> {
+        if terms.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let columns = self.select_list(Some(&query))?;
+        let min_results = min_results.min(limit);
+        if terms.len() == 1 {
+            return self.run_lexical_pass(LexicalPass {
+                columns: &columns,
+                query: &query,
+                scored_terms: &[],
+                primary: terms,
+                secondary: None,
+                seen_pks: &[],
+                limit,
+            });
+        }
+        let (freqs, rare_default) = self.lexical_term_freqs();
+        if freqs.is_empty() {
+            // Without pg_stats frequencies (small or unanalyzed stores), avoid heuristic term
+            // splitting and score all matching rows up to `limit` in one GIN query.
+            let scored = terms
+                .iter()
+                .map(|term| (term.clone(), 1.0f32))
+                .collect::<Vec<_>>();
+            return self.run_lexical_pass(LexicalPass {
+                columns: &columns,
+                query: &query,
+                scored_terms: &scored,
+                primary: terms,
+                secondary: None,
+                seen_pks: &[],
+                limit,
+            });
+        }
+        // On large analyzed tables, cap the normal candidate window so Postgres returns a compact
+        // top-ranked slice instead of shipping thousands of rows for client-side re-tokenization.
+        let effective_limit = if min_results < limit {
+            limit.min(256).max(min_results)
+        } else {
+            limit
+        };
+        let plan = plan_lexical_terms(terms, &freqs, rare_default);
+        let mut results = Vec::new();
+        let mut seen_pks = Vec::new();
+        let passes: [(&[String], Option<&[String]>); 4] = [
+            (
+                if plan.secondary.is_empty() {
+                    &[]
+                } else {
+                    &plan.anchors
+                },
+                Some(&plan.secondary),
+            ),
+            (&plan.anchors, None),
+            (
+                if plan.informative.len() > plan.anchors.len() {
+                    &plan.informative
+                } else {
+                    &[]
+                },
+                None,
+            ),
+            (
+                if plan.all_sorted.len() > plan.informative.len() {
+                    &plan.all_sorted
+                } else {
+                    &[]
+                },
+                None,
+            ),
+        ];
+        for (primary, secondary) in passes {
+            if results.len() >= min_results {
+                break;
+            }
+            let remaining = effective_limit.saturating_sub(results.len());
+            if primary.is_empty() || remaining == 0 {
+                continue;
+            }
+            let batch = self.run_lexical_pass(LexicalPass {
+                columns: &columns,
+                query: &query,
+                scored_terms: &plan.scored,
+                primary,
+                secondary,
+                seen_pks: &seen_pks,
+                limit: remaining,
+            })?;
+            for doc in batch {
+                seen_pks.push(doc.pk.clone());
+                results.push(doc);
+            }
+        }
+        Ok(results)
+    }
+
     fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
         let columns = self.select_list(Some(&query))?;
         let limit = i64::try_from(query.topk).unwrap_or(i64::MAX);
@@ -1244,12 +1371,202 @@ impl MemoryTable for PgTable {
         _concurrency: Option<usize>,
     ) -> ZResult<()> {
         let column = self.column(field)?;
-        let ddl = hnsw_index_ddl(&self.name, column, Some(&params));
+        let ddl = format!(
+            "{} ANALYZE {};",
+            hnsw_index_ddl(&self.name, column, Some(&params)),
+            quote(&self.name)
+        );
         self.session
             .with_client(|client| client.batch_execute(&ddl))?;
         self.hnsw_fields.lock().insert(column.name.clone());
+        *self.term_stats.lock() = None;
         Ok(())
     }
+}
+
+/// Partial B-tree indexes covering scope filters that omit `tenant_id` or narrow by project/thread.
+fn scope_indexes_ddl(table: &str) -> String {
+    let quoted = quote(table);
+    format!(
+        "CREATE INDEX IF NOT EXISTS {} ON {quoted} (space_id, user_id) WHERE user_id IS NOT NULL; \
+         CREATE INDEX IF NOT EXISTS {} ON {quoted} (space_id, project_id, thread_id) WHERE project_id IS NOT NULL; \
+         CREATE INDEX IF NOT EXISTS {} ON {quoted} (space_id, thread_id) WHERE thread_id IS NOT NULL;",
+        quote(&format!("{table}_scope_user_idx")),
+        quote(&format!("{table}_scope_project_thread_idx")),
+        quote(&format!("{table}_scope_thread_idx")),
+    )
+}
+
+impl PgTable {
+    fn lexical_term_freqs(&self) -> (BTreeMap<String, f32>, f32) {
+        let guard = self.term_stats.lock();
+        if let Some(cache) = guard.as_ref() {
+            if cache.loaded_at.elapsed() < TERM_STATS_TTL {
+                return (cache.freqs.clone(), cache.min_freq);
+            }
+        }
+        drop(guard);
+        let loaded = self.session.with_client(|client| {
+            client.query(
+                "SELECT s.elem, s.freq \
+                 FROM pg_stats, \
+                      LATERAL unnest(most_common_elems::text::text[], most_common_elem_freqs) AS s(elem, freq) \
+                 WHERE schemaname = current_schema() \
+                   AND tablename = $1 \
+                   AND attname = 'lexical_terms' \
+                   AND s.elem IS NOT NULL \
+                   AND s.freq IS NOT NULL",
+                &[&self.name],
+            )
+        });
+        let mut freqs = BTreeMap::new();
+        let mut min_freq = 0.002f32;
+        if let Ok(rows) = loaded {
+            let mut observed_min = f32::INFINITY;
+            for row in rows {
+                let elem: String = row.get(0);
+                let freq: f32 = row.get(1);
+                if !elem.is_empty() && freq.is_finite() && freq > 0.0 {
+                    observed_min = observed_min.min(freq);
+                    freqs.insert(elem, freq.clamp(1e-5, 0.9999));
+                }
+            }
+            if observed_min.is_finite() {
+                min_freq = (observed_min * 0.5).clamp(1e-5, 0.005);
+            }
+        }
+        let mut guard = self.term_stats.lock();
+        *guard = Some(TermStatsCache {
+            freqs: freqs.clone(),
+            min_freq,
+            loaded_at: Instant::now(),
+        });
+        (freqs, min_freq)
+    }
+
+    fn run_lexical_pass(&self, pass: LexicalPass<'_>) -> ZResult<Vec<Arc<Doc>>> {
+        let mut params = Vec::new();
+        let filter = self.filter_clause(pass.query, &mut params)?;
+        params.push(Box::new(pass.primary.to_vec()));
+        let p_primary = params.len();
+        let mut cond = if pass.primary.len() == 1 && pass.scored_terms.is_empty() {
+            format!("({filter}) AND lexical_terms @> ${p_primary}::text[]")
+        } else {
+            format!("({filter}) AND lexical_terms && ${p_primary}::text[]")
+        };
+        if let Some(sec) = pass.secondary {
+            params.push(Box::new(sec.to_vec()));
+            let p_sec = params.len();
+            cond.push_str(&format!(" AND lexical_terms && ${p_sec}::text[]"));
+        }
+        if !pass.seen_pks.is_empty() {
+            params.push(Box::new(pass.seen_pks.to_vec()));
+            let p_seen = params.len();
+            cond.push_str(&format!(" AND NOT (pk = ANY(${p_seen}::text[]))"));
+        }
+        let limit = i64::try_from(pass.limit).unwrap_or(i64::MAX);
+        let tail = if pass.scored_terms.len() <= 1 {
+            format!("WHERE {cond} ORDER BY seq LIMIT {limit}")
+        } else {
+            let mut score_parts =
+                Vec::with_capacity(pass.scored_terms.len().min(MAX_LEXICAL_SCORE_TERMS));
+            for (term, weight) in pass.scored_terms.iter().take(MAX_LEXICAL_SCORE_TERMS) {
+                params.push(Box::new(term.clone()));
+                let p_term = params.len();
+                params.push(Box::new(*weight));
+                let p_weight = params.len();
+                score_parts.push(format!(
+                    "CASE WHEN ${p_term}::text = ANY(lexical_terms) THEN ${p_weight}::real ELSE 0.0::real END"
+                ));
+            }
+            let score_expr = score_parts.join(" + ");
+            format!(
+                "WHERE {cond} ORDER BY ({score_expr}) DESC, cardinality(lexical_terms) ASC, seq ASC LIMIT {limit}"
+            )
+        };
+        self.select(pass.columns, None, &tail, params)
+    }
+}
+
+struct LexicalPlan {
+    scored: Vec<(String, f32)>,
+    anchors: Vec<String>,
+    secondary: Vec<String>,
+    informative: Vec<String>,
+    all_sorted: Vec<String>,
+}
+
+fn plan_lexical_terms(
+    terms: &[String],
+    freqs: &BTreeMap<String, f32>,
+    rare_default: f32,
+) -> LexicalPlan {
+    let mut ranked = terms
+        .iter()
+        .map(|term| {
+            let freq = freqs.get(term).copied().unwrap_or(rare_default);
+            let idf = ((1.0 - freq + 0.001) / (freq + 0.001) + 1.0).ln();
+            (term.clone(), freq, idf)
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| b.0.len().cmp(&a.0.len()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let scored = ranked
+        .iter()
+        .map(|(term, _, idf)| (term.clone(), *idf))
+        .collect::<Vec<_>>();
+    let all_sorted = ranked
+        .iter()
+        .map(|(term, _, _)| term.clone())
+        .collect::<Vec<_>>();
+    let informative = ranked
+        .iter()
+        .filter(|(_, freq, _)| *freq < 0.25)
+        .map(|(term, _, _)| term.clone())
+        .collect::<Vec<_>>();
+    let pool = if informative.len() >= 2 {
+        &informative
+    } else {
+        &all_sorted
+    };
+    let rare = ranked
+        .iter()
+        .filter(|(_, freq, _)| *freq < 0.02)
+        .take(6)
+        .map(|(term, _, _)| term.clone())
+        .collect::<Vec<_>>();
+    let (anchors, secondary) = if !rare.is_empty() && rare.len() < pool.len() {
+        let rare_set = rare.iter().cloned().collect::<BTreeSet<_>>();
+        let sec = pool
+            .iter()
+            .filter(|t| !rare_set.contains(*t))
+            .cloned()
+            .collect::<Vec<_>>();
+        (rare, sec)
+    } else {
+        let split = (pool.len() / 2).clamp(1, 4);
+        (pool[..split].to_vec(), pool[split..].to_vec())
+    };
+    LexicalPlan {
+        scored,
+        anchors,
+        secondary,
+        informative,
+        all_sorted,
+    }
+}
+
+struct LexicalPass<'a> {
+    columns: &'a [&'a Column],
+    query: &'a VectorQuery,
+    scored_terms: &'a [(String, f32)],
+    primary: &'a [String],
+    secondary: Option<&'a [String]>,
+    seen_pks: &'a [String],
+    limit: usize,
 }
 
 /// An HNSW index on the halfvec form of `column`: pgvector indexes vector columns of at most
@@ -1881,6 +2198,55 @@ mod tests {
         assert_eq!(index_counts(to_version_1), [1, 1]);
         drop(MemoryStore::open(&location).unwrap());
         assert_eq!(index_counts(""), [1, 1]);
+    }
+
+    #[test]
+    fn open_adds_scope_indexes_to_a_version_2_store() {
+        let url = crate::test_postgres_url();
+        let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+        let location = PostgresStore::new(&url, "t_migrate_v2_scope_indexes");
+        drop_store(&location).unwrap();
+        drop(MemoryStore::create(&location, 3, false).unwrap());
+        let mut admin = Client::connect(&url, NoTls).unwrap();
+        admin
+            .batch_execute(
+                "UPDATE t_migrate_v2_scope_indexes.finch_meta SET schema_version = 2; \
+                 DROP INDEX t_migrate_v2_scope_indexes.memory_spans_scope_user_idx; \
+                 DROP INDEX t_migrate_v2_scope_indexes.memory_spans_scope_project_thread_idx; \
+                 DROP INDEX t_migrate_v2_scope_indexes.memory_spans_scope_thread_idx;",
+            )
+            .unwrap();
+
+        drop(MemoryStore::open(&location).unwrap());
+        let version = admin
+            .query_one(
+                "SELECT schema_version FROM t_migrate_v2_scope_indexes.finch_meta",
+                &[],
+            )
+            .unwrap()
+            .get::<_, i32>(0);
+        let indexes = admin
+            .query(
+                "SELECT indexname FROM pg_indexes \
+                 WHERE schemaname = 't_migrate_v2_scope_indexes' \
+                   AND tablename = 'memory_spans' \
+                   AND indexname LIKE 'memory_spans_scope_%' \
+                 ORDER BY indexname",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>();
+        assert_eq!(version as usize, SCHEMA_VERSION);
+        assert_eq!(
+            indexes,
+            vec![
+                "memory_spans_scope_project_thread_idx",
+                "memory_spans_scope_thread_idx",
+                "memory_spans_scope_user_idx",
+            ]
+        );
     }
 
     #[test]

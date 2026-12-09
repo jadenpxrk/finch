@@ -57,6 +57,10 @@ export FINCH_MEMORY_TEST_POSTGRES_URL=postgres://finch:finch@localhost:55432/fin
   `#[allow]`. Reason: allow attributes hide dead code and lints that point at real bugs.
 - A comment states a reason, in one line. It does not restate the code.
 - Product crates never branch on a benchmark name, question id, label, or gold answer.
+- Coding agents never choose, guess, or hardcode model IDs or pricing from training memory for
+  benchmarks, evals, extraction, or judging. Reason: model lineups and prices move faster than
+  training data; always ask the user or verify the live provider model list and use the latest
+  approved model.
 
 ## Changes
 

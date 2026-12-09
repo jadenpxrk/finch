@@ -371,6 +371,55 @@ fn a_term_in_more_than_fifty_state_records_does_not_rank_slots() {
 }
 
 #[test]
+fn searched_answer_ready_context_caps_answer_targets_so_evidence_fits() {
+    // Eight matching claims with search.k = 8 must not all become answer targets and crowd out
+    // the retrieved evidence span inside a tight token budget.
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_searched_answer_target_cap");
+    let store = EvidencedStore::create(&path, 3).unwrap();
+    for i in 0..8 {
+        let mut claim = owner_claim(&format!("slot_claim_{i}"), &format!("topic_{i}"), 10);
+        claim.object_value = Some(format!("shared details for topic_{i}"));
+        claim.claim_text = format!("topic_{i} shared details for topic_{i}");
+        store.append_claim(&claim, Some(&[1.0, 0.0, 0.0])).unwrap();
+    }
+    let mut target_span = span_record("target_evidence", MemoryStatus::Active, Some(10));
+    target_span.text = "UNIQUE-EVIDENCE-ANSWER shared details".to_string();
+    target_span.lexical_text = target_span.text.clone();
+    store
+        .append_span(&target_span, Some(&[1.0, 0.0, 0.0]))
+        .unwrap();
+
+    let ctx = store
+        .build_answer_ready_context_json(
+            &serde_json::json!({
+                "scope": scope(),
+                "query_text": "UNIQUE-EVIDENCE-ANSWER shared details",
+                "search": {"query_embedding": [1.0, 0.0, 0.0], "k": 8, "scan_limit": 100},
+                "profile_limit": 0,
+                "claim_limit": 24,
+                "artifact_limit": 0,
+                "at_ms": 50,
+                "token_budget": 900,
+                "include_provenance": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert!(
+        ctx.contains("UNIQUE-EVIDENCE-ANSWER"),
+        "expected retrieved evidence span inside budget, got: {ctx}"
+    );
+    assert!(
+        ctx.matches("### ResolvedAnswerState").count() <= 2,
+        "expected at most 2 searched answer targets, got: {ctx}"
+    );
+}
+
+#[test]
 fn expired_span_postings_consume_scan_limit_and_hide_active_span() {
     // Postings of expired spans must not fill the keyword scan limit ahead of a live span.
     let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
@@ -422,6 +471,38 @@ fn keyword_search_reads_postings_past_a_page_of_expired_spans() {
             .map(|hit| hit.span.id.as_str())
             .collect::<Vec<_>>(),
         vec!["active"]
+    );
+}
+
+#[test]
+fn multi_term_keyword_search_ranks_rare_late_span_above_early_common_spans() {
+    // A late span matching both a rare and a common word must not be truncated behind early spans
+    // that hold only the common word.
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_keyword_rare_late");
+    let store = crate::test_store(&path, 3).unwrap();
+    for i in 0..250 {
+        let mut span = span_record(&format!("common_{i}"), MemoryStatus::Active, Some(10));
+        span.text = format!("generic design newsletter issue {i}");
+        span.lexical_text = span.text.clone();
+        store.append_span(&span, None).unwrap();
+    }
+    let mut late = span_record("late_target", MemoryStatus::Active, Some(10));
+    late.text = "supamail architecture and design notes".to_string();
+    late.lexical_text = late.text.clone();
+    store.append_span(&late, None).unwrap();
+
+    let hits = store
+        .keyword_search_spans(&scope(), "supamail design", 1, 50, Some(30))
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.span.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["late_target"]
     );
 }
 

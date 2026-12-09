@@ -34,7 +34,7 @@ pub struct ContextOptions {
 impl Default for ContextOptions {
     fn default() -> Self {
         Self {
-            token_budget: 4_096,
+            token_budget: 16_384,
             include_provenance: true,
         }
     }

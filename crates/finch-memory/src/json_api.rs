@@ -4,8 +4,8 @@ use crate::{
     AnswerEmission, AnswerReadyStateRequest, AnswerSupportContract, ArtifactRecord,
     BiTemporalQuery, ChunkOptions, ContextInput, ContextOptions, CorrectionInput, EdgeInput,
     EntityInput, EpisodeInput, ExtractionFailure, ExtractionLeaseRequest, HybridSpanSearch,
-    ManualClaimInput, MemoryScope, MemoryStore, ProfileInput, SlotAliasInput, SpanSearchHit,
-    StateMutationBatch, StateReadSelection,
+    ManualClaimInput, MemoryId, MemoryScope, MemoryStore, ProfileInput, SlotAliasInput,
+    SpanSearchHit, StateMutationBatch, StateReadRole, StateReadSelection, StateReadView,
 };
 use finch_types::{Status, ZResult};
 use serde::Deserialize;
@@ -570,10 +570,7 @@ impl MemoryStore {
         };
         let hits = self.hybrid_search_spans(scope, span_search)?.fused_hits;
         let hits = self.complete_span_evidence(scope, &hits, 1, 1, search.scan_limit, at_ms)?;
-        Ok((
-            hits,
-            StateReadSelection::answer_targets(&preferred_slot_ids),
-        ))
+        Ok((hits, searched_slot_selections(&preferred_slot_ids)))
     }
 
     /// Answer-ready context for one request. With `search` set, the evidence and the answer
@@ -663,6 +660,7 @@ pub(crate) struct ContextLimitsJson {
     pub artifact_limit: usize,
     #[serde(default)]
     pub at_ms: Option<i64>,
+    #[serde(default = "default_token_budget")]
     pub token_budget: usize,
     pub include_provenance: bool,
     /// Whether the packed spans carry the date after each day word (`date_day_words`).
@@ -725,6 +723,30 @@ pub struct RetrievalBaselineJsonRequest {
     #[serde(default)]
     pub stale_or_inadmissible_span_ids: Vec<String>,
     pub k: usize,
+}
+
+fn default_token_budget() -> usize {
+    ContextOptions::default().token_budget
+}
+
+const MAX_SEARCHED_ANSWER_TARGETS: usize = 2;
+
+/// Keeps only the top searched slots as answer targets so lower-ranked tail slots stay in capped
+/// supporting coverage and cannot evict retrieved evidence spans.
+fn searched_slot_selections(slot_ids: &[MemoryId]) -> Vec<StateReadSelection> {
+    slot_ids
+        .iter()
+        .enumerate()
+        .map(|(index, slot_id)| StateReadSelection {
+            slot_id: slot_id.clone(),
+            view: StateReadView::Current,
+            role: if index < MAX_SEARCHED_ANSWER_TARGETS {
+                StateReadRole::AnswerTarget
+            } else {
+                StateReadRole::Supporting
+            },
+        })
+        .collect()
 }
 
 fn json_status(err: serde_json::Error) -> Status {

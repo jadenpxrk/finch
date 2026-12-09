@@ -443,7 +443,7 @@ impl PyMemoryStore {
         })
     }
 
-    #[pyo3(signature = (hits_json, token_budget=4096, include_provenance=true))]
+    #[pyo3(signature = (hits_json, token_budget=16384, include_provenance=true))]
     fn build_context_json(
         &self,
         py: Python<'_>,
