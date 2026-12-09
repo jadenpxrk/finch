@@ -435,12 +435,19 @@ pub(crate) struct PgSession {
     pool: Mutex<Pool>,
     /// Signals a change of `pool` that lets a waiting thread take a connection.
     released: Condvar,
-    bound: Mutex<HashMap<ThreadId, Client>>,
+    bound: Mutex<HashMap<ThreadId, BoundTx>>,
     tls: MakeRustlsConnect,
     max_connections: usize,
     pub(crate) tenant_isolation: bool,
     /// Mixed into every advisory lock key: Postgres shares advisory locks across a database.
     lock_salt: i64,
+}
+
+struct BoundTx {
+    client: Client,
+    read_only: bool,
+    exported_snapshot: Option<String>,
+    tenant: Option<String>,
 }
 
 /// The pooled connections. One lock holds both fields, so a thread that finds no connection and
@@ -557,6 +564,32 @@ impl PgSession {
         Ok(client)
     }
 
+    /// Non-blocking checkout for opportunistic parallel reads; returns `None` when the pool has
+    /// no idle connection or free slot so a parent holding a snapshot never blocks on a child.
+    fn try_checkout_open(&self) -> ZResult<Option<Client>> {
+        let maybe_client = {
+            let mut pool = self.pool.lock();
+            if let Some(client) = pool.idle.pop() {
+                Some(Ok(client))
+            } else if pool.open < self.max_connections {
+                pool.open += 1;
+                Some(Err(()))
+            } else {
+                None
+            }
+        };
+        let Some(slot) = maybe_client else {
+            return Ok(None);
+        };
+        let client = match slot {
+            Ok(client) if !client.is_closed() => client,
+            Ok(lost) => self.reopen(lost)?,
+            Err(()) => open_connection(&self.url, &self.schema, &self.tls)
+                .inspect_err(|_| self.free_slot())?,
+        };
+        Ok(Some(client))
+    }
+
     /// A new connection in the pool slot of `lost`. A failure frees the slot for another thread.
     fn reopen(&self, lost: Client) -> ZResult<Client> {
         match open_connection(&self.url, &self.schema, &self.tls) {
@@ -582,9 +615,9 @@ impl PgSession {
         // A bound connection must not reconnect: its transaction's work would be gone. The lookup
         // is its own statement so the map's lock is free while the statement runs.
         let bound = self.bound.lock().remove(&thread);
-        if let Some(mut client) = bound {
-            let result = run(&mut client);
-            self.bound.lock().insert(thread, client);
+        if let Some(mut tx) = bound {
+            let result = run(&mut tx.client);
+            self.bound.lock().insert(thread, tx);
             return result.map_err(pg_error);
         }
         let mut client = self.checkout_open()?;
@@ -614,7 +647,7 @@ impl PgSession {
         locks: &[(&[i64], Option<i64>)],
         tenant: Option<&str>,
     ) -> ZResult<()> {
-        self.begin("BEGIN", locks, tenant)
+        self.begin("BEGIN", locks, tenant, false)
     }
 
     /// Starts a read-only transaction whose reads all see one snapshot of `tenant`'s rows.
@@ -623,6 +656,7 @@ impl PgSession {
             "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
             &[],
             tenant,
+            true,
         )
     }
 
@@ -631,6 +665,7 @@ impl PgSession {
         statement: &str,
         locks: &[(&[i64], Option<i64>)],
         tenant: Option<&str>,
+        read_only: bool,
     ) -> ZResult<()> {
         if self.in_transaction() {
             return Err(Status::internal("a postgres transaction is already open"));
@@ -667,8 +702,117 @@ impl PgSession {
             }
             return Err(pg_error(error));
         }
-        self.bound.lock().insert(thread::current().id(), client);
+        self.bound.lock().insert(
+            thread::current().id(),
+            BoundTx {
+                client,
+                read_only,
+                exported_snapshot: None,
+                tenant: tenant.map(str::to_string),
+            },
+        );
         Ok(())
+    }
+
+    /// Runs `left` and `right` against the calling thread's active `REPEATABLE READ` snapshot.
+    /// When the pool has a spare connection, exports the snapshot via `pg_export_snapshot()` so a
+    /// scoped worker thread executes `right` concurrently on the exact same snapshot; otherwise
+    /// runs sequentially without blocking on the pool.
+    pub(crate) fn parallel_read_pair<A, B>(
+        &self,
+        left: impl FnOnce() -> ZResult<A>,
+        right: impl FnOnce() -> ZResult<B> + Send,
+    ) -> ZResult<(A, B)>
+    where
+        B: Send,
+    {
+        if self.max_connections < 2 {
+            return Ok((left()?, right()?));
+        }
+        let Some((snapshot_id, tenant)) = self.export_active_read_snapshot()? else {
+            return Ok((left()?, right()?));
+        };
+        let Some(mut worker_client) = self.try_checkout_open()? else {
+            return Ok((left()?, right()?));
+        };
+        let attach = |client: &mut Client| {
+            let escaped = snapshot_id.replace('\'', "''");
+            client.batch_execute(&format!(
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
+                 SET TRANSACTION SNAPSHOT '{escaped}';"
+            ))?;
+            if let Some(tenant) = tenant.as_deref() {
+                client.execute("SELECT set_config('finch.tenant_id', $1, true)", &[&tenant])?;
+            }
+            Ok::<_, postgres::Error>(())
+        };
+        if let Err(error) = attach(&mut worker_client) {
+            match worker_client.batch_execute("ROLLBACK") {
+                Ok(()) => self.checkin(worker_client),
+                Err(_) => self.discard(worker_client),
+            }
+            return Err(pg_error(error));
+        }
+        std::thread::scope(|s| {
+            let right_task = s.spawn(move || {
+                struct WorkerCleanup<'a> {
+                    session: &'a PgSession,
+                    ends_cache: bool,
+                }
+                impl Drop for WorkerCleanup<'_> {
+                    fn drop(&mut self) {
+                        if self.ends_cache {
+                            crate::table::end_read_cache();
+                        }
+                        let _ = self.session.rollback();
+                    }
+                }
+                self.bound.lock().insert(
+                    thread::current().id(),
+                    BoundTx {
+                        client: worker_client,
+                        read_only: true,
+                        exported_snapshot: Some(snapshot_id),
+                        tenant,
+                    },
+                );
+                let _cleanup = WorkerCleanup {
+                    session: self,
+                    ends_cache: crate::table::begin_read_cache(),
+                };
+                right()
+            });
+            let left_res = left();
+            let right_res = right_task
+                .join()
+                .unwrap_or_else(|_| Err(Status::internal("parallel read worker panicked")));
+            Ok((left_res?, right_res?))
+        })
+    }
+
+    fn export_active_read_snapshot(&self) -> ZResult<Option<(String, Option<String>)>> {
+        let thread = thread::current().id();
+        let Some(mut tx) = self.bound.lock().remove(&thread) else {
+            return Ok(None);
+        };
+        if !tx.read_only {
+            self.bound.lock().insert(thread, tx);
+            return Ok(None);
+        }
+        let result = match tx.exported_snapshot.clone() {
+            Some(id) => Ok((id, tx.tenant.clone())),
+            None => tx
+                .client
+                .query_one("SELECT pg_export_snapshot()", &[])
+                .map(|row| {
+                    let id: String = row.get(0);
+                    tx.exported_snapshot = Some(id.clone());
+                    (id, tx.tenant.clone())
+                })
+                .map_err(pg_error),
+        };
+        self.bound.lock().insert(thread, tx);
+        result.map(Some)
     }
 
     pub(crate) fn commit(&self) -> ZResult<()> {
@@ -713,13 +857,13 @@ impl PgSession {
     }
 
     fn end(&self, statement: &str) -> ZResult<()> {
-        let mut client = self
+        let mut tx = self
             .bound
             .lock()
             .remove(&thread::current().id())
             .ok_or_else(|| Status::internal("no postgres transaction to end"))?;
-        let ended = client.batch_execute(statement).map_err(pg_error);
-        self.checkin(client);
+        let ended = tx.client.batch_execute(statement).map_err(pg_error);
+        self.checkin(tx.client);
         ended
     }
 
@@ -1333,8 +1477,10 @@ impl MemoryTable for PgTable {
                 columns: &columns,
                 query: &query,
                 scored_terms: &[],
-                primary: terms,
-                secondary: None,
+                filter: LexicalFilter::Overlap {
+                    primary: terms,
+                    secondary: None,
+                },
                 seen_pks: &[],
                 limit,
             });
@@ -1351,87 +1497,16 @@ impl MemoryTable for PgTable {
                 columns: &columns,
                 query: &query,
                 scored_terms: &scored,
-                primary: terms,
-                secondary: None,
+                filter: LexicalFilter::Overlap {
+                    primary: terms,
+                    secondary: None,
+                },
                 seen_pks: &[],
                 limit,
             });
         }
-        // On large analyzed tables, cap the normal candidate window so Postgres returns a compact
-        // top-ranked slice instead of shipping thousands of rows for client-side re-tokenization.
-        let effective_limit = if min_results < limit {
-            limit.min(128).max(min_results)
-        } else {
-            limit
-        };
         let plan = plan_lexical_terms(terms, &freqs, rare_default);
-        let mut results = Vec::new();
-        let mut seen_pks = Vec::new();
-        // Pass 0 intersects pairs of the top rare anchors via GIN `@>`, matching ~tens of rows in
-        // milliseconds instead of scanning tens of thousands of union matches.
-        if plan.anchors.len() >= 2 {
-            let batch = self.run_lexical_anchor_pairs_pass(
-                &columns,
-                &query,
-                &plan.scored,
-                &plan.anchors,
-                effective_limit,
-            )?;
-            for doc in batch {
-                seen_pks.push(doc.pk.clone());
-                results.push(doc);
-            }
-        }
-        let passes: [(&[String], Option<&[String]>); 4] = [
-            (
-                if plan.secondary.is_empty() {
-                    &[]
-                } else {
-                    &plan.anchors
-                },
-                Some(&plan.secondary),
-            ),
-            (&plan.anchors, None),
-            (
-                if plan.informative.len() > plan.anchors.len() {
-                    &plan.informative
-                } else {
-                    &[]
-                },
-                None,
-            ),
-            (
-                if plan.all_sorted.len() > plan.informative.len() {
-                    &plan.all_sorted
-                } else {
-                    &[]
-                },
-                None,
-            ),
-        ];
-        for (primary, secondary) in passes {
-            if results.len() >= min_results {
-                break;
-            }
-            let remaining = effective_limit.saturating_sub(results.len());
-            if primary.is_empty() || remaining == 0 {
-                continue;
-            }
-            let batch = self.run_lexical_pass(LexicalPass {
-                columns: &columns,
-                query: &query,
-                scored_terms: &plan.scored,
-                primary,
-                secondary,
-                seen_pks: &seen_pks,
-                limit: remaining,
-            })?;
-            for doc in batch {
-                seen_pks.push(doc.pk.clone());
-                results.push(doc);
-            }
-        }
-        Ok(results)
+        self.search_lexical_analyzed(&columns, &query, &plan, min_results, limit)
     }
 
     fn scan_rare_terms(
@@ -1627,21 +1702,100 @@ impl PgTable {
         (freqs, min_freq)
     }
 
+    fn search_lexical_analyzed(
+        &self,
+        columns: &[&Column],
+        query: &VectorQuery,
+        plan: &LexicalPlan,
+        min_results: usize,
+        limit: usize,
+    ) -> ZResult<Vec<Arc<Doc>>> {
+        // On large analyzed tables, cap the normal candidate window so Postgres returns a compact
+        // top-ranked slice instead of shipping thousands of rows for client-side re-tokenization.
+        let effective_limit = if min_results < limit {
+            limit.min(128).max(min_results)
+        } else {
+            limit
+        };
+        let mut results = Vec::new();
+        let mut seen_pks = Vec::new();
+        let filters = [
+            (plan.anchors.len() >= 2).then_some(LexicalFilter::AnchorPairs(&plan.anchors)),
+            (!plan.secondary.is_empty()).then_some(LexicalFilter::Overlap {
+                primary: &plan.anchors,
+                secondary: Some(&plan.secondary),
+            }),
+            (!plan.anchors.is_empty()).then_some(LexicalFilter::Overlap {
+                primary: &plan.anchors,
+                secondary: None,
+            }),
+            (plan.informative.len() > plan.anchors.len()).then_some(LexicalFilter::Overlap {
+                primary: &plan.informative,
+                secondary: None,
+            }),
+            (plan.all_sorted.len() > plan.informative.len()).then_some(LexicalFilter::Overlap {
+                primary: &plan.all_sorted,
+                secondary: None,
+            }),
+        ];
+        for filter in filters.into_iter().flatten() {
+            if results.len() >= min_results {
+                break;
+            }
+            let remaining = effective_limit.saturating_sub(results.len());
+            if remaining == 0 {
+                break;
+            }
+            let batch = self.run_lexical_pass(LexicalPass {
+                columns,
+                query,
+                scored_terms: &plan.scored,
+                filter,
+                seen_pks: &seen_pks,
+                limit: remaining,
+            })?;
+            for doc in batch {
+                seen_pks.push(doc.pk.clone());
+                results.push(doc);
+            }
+        }
+        Ok(results)
+    }
+
     fn run_lexical_pass(&self, pass: LexicalPass<'_>) -> ZResult<Vec<Arc<Doc>>> {
         let mut params = Vec::new();
         let filter = self.filter_clause(pass.query, &mut params)?;
-        params.push(Box::new(pass.primary.to_vec()));
-        let p_primary = params.len();
-        let mut cond = if pass.primary.len() == 1 && pass.scored_terms.is_empty() {
-            format!("({filter}) AND lexical_terms @> ${p_primary}::text[]")
-        } else {
-            format!("({filter}) AND lexical_terms && ${p_primary}::text[]")
+        let mut cond = match pass.filter {
+            LexicalFilter::Overlap { primary, secondary } => {
+                params.push(Box::new(primary.to_vec()));
+                let p_primary = params.len();
+                let mut clause = if primary.len() == 1 && pass.scored_terms.is_empty() {
+                    format!("({filter}) AND lexical_terms @> ${p_primary}::text[]")
+                } else {
+                    format!("({filter}) AND lexical_terms && ${p_primary}::text[]")
+                };
+                if let Some(sec) = secondary {
+                    params.push(Box::new(sec.to_vec()));
+                    let p_sec = params.len();
+                    clause.push_str(&format!(" AND lexical_terms && ${p_sec}::text[]"));
+                }
+                clause
+            }
+            LexicalFilter::AnchorPairs(anchors) => {
+                let mut pair_clauses = Vec::new();
+                for i in 0..anchors.len() {
+                    for j in (i + 1)..anchors.len() {
+                        params.push(Box::new(vec![anchors[i].clone(), anchors[j].clone()]));
+                        let p_pair = params.len();
+                        pair_clauses.push(format!("lexical_terms @> ${p_pair}::text[]"));
+                    }
+                }
+                if pair_clauses.is_empty() {
+                    return Ok(Vec::new());
+                }
+                format!("({filter}) AND ({})", pair_clauses.join(" OR "))
+            }
         };
-        if let Some(sec) = pass.secondary {
-            params.push(Box::new(sec.to_vec()));
-            let p_sec = params.len();
-            cond.push_str(&format!(" AND lexical_terms && ${p_sec}::text[]"));
-        }
         if !pass.seen_pks.is_empty() {
             params.push(Box::new(pass.seen_pks.to_vec()));
             let p_seen = params.len();
@@ -1668,50 +1822,6 @@ impl PgTable {
             )
         };
         self.select(pass.columns, None, &tail, params)
-    }
-
-    fn run_lexical_anchor_pairs_pass(
-        &self,
-        columns: &[&Column],
-        query: &VectorQuery,
-        scored_terms: &[(String, f32)],
-        anchors: &[String],
-        limit: usize,
-    ) -> ZResult<Vec<Arc<Doc>>> {
-        let mut params = Vec::new();
-        let filter = self.filter_clause(query, &mut params)?;
-        let mut pair_clauses = Vec::new();
-        for i in 0..anchors.len() {
-            for j in (i + 1)..anchors.len() {
-                params.push(Box::new(vec![anchors[i].clone(), anchors[j].clone()]));
-                let p_pair = params.len();
-                pair_clauses.push(format!("lexical_terms @> ${p_pair}::text[]"));
-            }
-        }
-        if pair_clauses.is_empty() {
-            return Ok(Vec::new());
-        }
-        let cond = format!("({filter}) AND ({})", pair_clauses.join(" OR "));
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut score_parts = Vec::with_capacity(scored_terms.len().min(MAX_LEXICAL_SCORE_TERMS));
-        for (term, weight) in scored_terms.iter().take(MAX_LEXICAL_SCORE_TERMS) {
-            params.push(Box::new(term.clone()));
-            let p_term = params.len();
-            params.push(Box::new(*weight));
-            let p_weight = params.len();
-            score_parts.push(format!(
-                "CASE WHEN ${p_term}::text = ANY(lexical_terms) THEN ${p_weight}::real ELSE 0.0::real END"
-            ));
-        }
-        let tail = if score_parts.is_empty() {
-            format!("WHERE {cond} ORDER BY cardinality(lexical_terms) ASC, seq ASC LIMIT {limit}")
-        } else {
-            let score_expr = score_parts.join(" + ");
-            format!(
-                "WHERE {cond} ORDER BY ({score_expr}) DESC, cardinality(lexical_terms) ASC, seq ASC LIMIT {limit}"
-            )
-        };
-        self.select(columns, None, &tail, params)
     }
 }
 
@@ -1786,12 +1896,19 @@ fn plan_lexical_terms(
     }
 }
 
+enum LexicalFilter<'a> {
+    Overlap {
+        primary: &'a [String],
+        secondary: Option<&'a [String]>,
+    },
+    AnchorPairs(&'a [String]),
+}
+
 struct LexicalPass<'a> {
     columns: &'a [&'a Column],
     query: &'a VectorQuery,
     scored_terms: &'a [(String, f32)],
-    primary: &'a [String],
-    secondary: Option<&'a [String]>,
+    filter: LexicalFilter<'a>,
     seen_pks: &'a [String],
     limit: usize,
 }
@@ -2698,7 +2815,7 @@ mod tests {
             ..PostgresStore::new(&url, "t_failed_begin")
         };
         let session = PgSession::connect(&location).unwrap();
-        let started = session.begin("BEGIN; SELECT 1/0", &[], None);
+        let started = session.begin("BEGIN; SELECT 1/0", &[], None, false);
         // The pool holds one connection, so this statement runs on the one that failed.
         let after = session.with_client(|client| client.query_one("SELECT 1", &[]));
 
@@ -3001,5 +3118,65 @@ mod tests {
             .unwrap()
             .get(0);
         assert_eq!(target, 2000);
+    }
+
+    #[test]
+    fn parallel_read_pair_shares_one_snapshot_and_handles_single_connection_pool() {
+        let url = crate::test_postgres_url();
+        let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+        let location = PostgresStore::new(&url, "t_parallel_snapshot");
+        drop_store(&location).unwrap();
+        let store = MemoryStore::create(&location, 3, false).unwrap();
+
+        let span_a = Doc::new("sp_a")
+            .set("space_id", "s")
+            .set("status", "active");
+        store.spans.insert(vec![span_a]).unwrap();
+
+        // Start one REPEATABLE READ snapshot, run one read to freeze its snapshot, then commit a
+        // concurrent write on a separate client. Both branches of parallel_read_pair must see the
+        // pre-write snapshot (1 row, not 2).
+        store.session.begin_snapshot(None).unwrap();
+        let count_rows = || -> ZResult<i64> {
+            store.session.with_client(|client| {
+                client
+                    .query_one("SELECT count(*) FROM memory_spans", &[])
+                    .map(|row| row.get(0))
+            })
+        };
+        assert_eq!(count_rows().unwrap(), 1);
+        let mut writer = Client::connect(&url, NoTls).unwrap();
+        writer
+            .execute(
+                "INSERT INTO t_parallel_snapshot.memory_spans (pk, seq, space_id, status) \
+                 VALUES ('sp_b', nextval('t_parallel_snapshot.write_seq'), 's', 'active')",
+                &[],
+            )
+            .unwrap();
+        let (left, right) = store
+            .session
+            .parallel_read_pair(count_rows, count_rows)
+            .unwrap();
+        store.session.rollback().unwrap();
+        assert_eq!((left, right), (1, 1));
+
+        // With max_connections = 1, parallel_read_pair must fall back sequentially without blocking.
+        let mut single = PostgresStore::new(&url, "t_parallel_snapshot");
+        single.max_connections = 1;
+        let single_store = MemoryStore::open(&single).unwrap();
+        single_store.session.begin_snapshot(None).unwrap();
+        let count_single = || -> ZResult<i64> {
+            single_store.session.with_client(|client| {
+                client
+                    .query_one("SELECT count(*) FROM memory_spans", &[])
+                    .map(|row| row.get(0))
+            })
+        };
+        let (left2, right2) = single_store
+            .session
+            .parallel_read_pair(count_single, count_single)
+            .unwrap();
+        single_store.session.rollback().unwrap();
+        assert_eq!((left2, right2), (2, 2));
     }
 }

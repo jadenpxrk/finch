@@ -186,6 +186,7 @@ impl MemoryStore {
         scope: &MemoryScope,
         search: HybridSpanSearch<'_>,
     ) -> ZResult<HybridSearchDebug> {
+        let _state_guard = self.lock_state_read(scope)?;
         let HybridSpanSearch {
             query_embedding,
             query_text,
@@ -200,25 +201,18 @@ impl MemoryStore {
                 fused_hits: Vec::new(),
             });
         }
-        let (vector_hits, keyword_hits) = if !self.session.in_transaction()
-            && !query_embedding.is_empty()
-            && !query_text.trim().is_empty()
-        {
-            std::thread::scope(|s| {
-                let vec_task = s.spawn(|| self.query_spans(scope, query_embedding, k, at_ms));
-                let kw_res = self.keyword_search_spans(scope, query_text, k, scan_limit, at_ms);
-                let vec_res = vec_task
-                    .join()
-                    .unwrap_or_else(|_| Err(Status::internal("vector search thread panicked")));
-                Ok::<_, Status>((vec_res?, kw_res?))
-            })?
-        } else {
-            let _state_guard = self.lock_state_read(scope)?;
-            let vector_hits = self.query_spans(scope, query_embedding, k, at_ms)?;
-            let keyword_hits =
-                self.keyword_search_spans(scope, query_text, k, scan_limit, at_ms)?;
-            (vector_hits, keyword_hits)
-        };
+        let (keyword_hits, vector_hits) =
+            if !query_embedding.is_empty() && !query_text.trim().is_empty() {
+                self.session.parallel_read_pair(
+                    || self.keyword_search_spans(scope, query_text, k, scan_limit, at_ms),
+                    || self.query_spans(scope, query_embedding, k, at_ms),
+                )?
+            } else {
+                let vector_hits = self.query_spans(scope, query_embedding, k, at_ms)?;
+                let keyword_hits =
+                    self.keyword_search_spans(scope, query_text, k, scan_limit, at_ms)?;
+                (keyword_hits, vector_hits)
+            };
         let fused_hits = hybrid_fuse_rrf(&vector_hits, &keyword_hits, k);
         Ok(HybridSearchDebug {
             vector_hits,

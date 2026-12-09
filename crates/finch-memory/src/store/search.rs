@@ -767,6 +767,7 @@ impl MemoryStore {
         k: usize,
         at_ms: Option<i64>,
     ) -> ZResult<Vec<MemoryId>> {
+        let _state_guard = self.lock_state_read(scope)?;
         Ok(self
             .query_current_state_slot_rankings(scope, query_embedding, query_text, k, at_ms)?
             .fused)
@@ -783,32 +784,19 @@ impl MemoryStore {
         k: usize,
         at_ms: Option<i64>,
     ) -> ZResult<CurrentStateSlotRankings> {
-        let (vector, lexical) = if !self.session.in_transaction()
-            && !query_embedding.is_empty()
-            && !query_text.trim().is_empty()
-            && k > 0
-        {
-            std::thread::scope(|s| {
-                let vec_task = s.spawn(|| {
-                    let _guard = self.lock_state_read(scope)?;
-                    self.ranked_claim_vector_slot_ids(scope, query_embedding, k, at_ms)
-                });
-                let lex_res = {
-                    let _guard = self.lock_state_read(scope)?;
-                    self.ranked_current_state_lexical_slot_ids(scope, query_text, k, at_ms)
-                };
-                let vec_res = vec_task
-                    .join()
-                    .unwrap_or_else(|_| Err(Status::internal("claim vector thread panicked")));
-                Ok::<_, Status>((vec_res?, lex_res?))
-            })?
-        } else {
-            let _state_guard = self.lock_state_read(scope)?;
-            let vector = self.ranked_claim_vector_slot_ids(scope, query_embedding, k, at_ms)?;
-            let lexical =
-                self.ranked_current_state_lexical_slot_ids(scope, query_text, k, at_ms)?;
-            (vector, lexical)
-        };
+        let _state_guard = self.lock_state_read(scope)?;
+        let (lexical, vector) =
+            if !query_embedding.is_empty() && !query_text.trim().is_empty() && k > 0 {
+                self.session.parallel_read_pair(
+                    || self.ranked_current_state_lexical_slot_ids(scope, query_text, k, at_ms),
+                    || self.ranked_claim_vector_slot_ids(scope, query_embedding, k, at_ms),
+                )?
+            } else {
+                let vector = self.ranked_claim_vector_slot_ids(scope, query_embedding, k, at_ms)?;
+                let lexical =
+                    self.ranked_current_state_lexical_slot_ids(scope, query_text, k, at_ms)?;
+                (lexical, vector)
+            };
         let fused = if lexical.is_empty() {
             vector.clone()
         } else {
@@ -1067,8 +1055,8 @@ impl MemoryStore {
         self.mask_forgotten(scope, hits, at_ms)
     }
 
-    /// For cross-thread queries, appends sibling spans from small multi-message threads (at most 8
-    /// active spans per thread) so follow-up messages in an email or chat thread are not missed.
+    /// For cross-thread queries, appends sibling spans from compact multi-message threads (at most
+    /// 8 active spans per thread) so follow-up messages in a thread are not missed.
     pub(crate) fn complete_small_thread_updates(
         &self,
         scope: &MemoryScope,
@@ -1081,64 +1069,23 @@ impl MemoryStore {
         if scope.thread_id.is_some() || hits.is_empty() {
             return Ok(hits);
         }
+        let threads = collect_hit_threads(&hits, MAX_THREADS);
+        if threads.is_empty() {
+            return Ok(hits);
+        }
         let mut seen_ids = hits
             .iter()
             .map(|hit| hit.span.id.clone())
             .collect::<BTreeSet<_>>();
-        let mut threads = Vec::new();
-        let mut seen_threads = BTreeSet::new();
-        for hit in &hits {
-            let Some(thread_id) = hit.span.scope.thread_id.as_ref() else {
-                continue;
-            };
-            let key = (hit.span.scope.project_id.clone(), thread_id.clone());
-            if seen_threads.insert(key.clone()) {
-                threads.push((key, hit.score));
-                if threads.len() >= MAX_THREADS {
-                    break;
-                }
-            }
-        }
-        if threads.is_empty() {
-            return Ok(hits);
-        }
         let mut added = Vec::new();
-        for ((project_id, thread_id), anchor_score) in threads {
-            let mut thread_scope = scope.clone();
-            if thread_scope.project_id.is_none() {
-                thread_scope.project_id = project_id;
-            }
-            thread_scope.thread_id = Some(thread_id);
-            let filter = format!(
-                "{} AND status = 'active'{}",
-                scope_filter(&thread_scope),
-                interval_filter_clause(at_ms)
-            );
-            let query = VectorQuery::new("", Vec::new(), usize::MAX)
-                .with_filter(filter)
-                .with_output_fields(output_fields(SPAN_OUTPUT_FIELDS));
-            if self
-                .spans
-                .count_up_to(query.clone(), MAX_SMALL_THREAD_SPANS + 1)?
-                > MAX_SMALL_THREAD_SPANS
-            {
-                continue;
-            }
-            let docs = self.spans.scan_prefix(query, MAX_SMALL_THREAD_SPANS)?;
-            let mut siblings = docs
-                .iter()
-                .map(|doc| span_from_doc(doc))
-                .collect::<ZResult<Vec<_>>>()?
-                .into_iter()
-                .filter(|span| span.scope.matches_filter(scope) && span_active_at(span, at_ms))
-                .collect::<Vec<_>>();
-            siblings.sort_by(|a, b| {
-                b.valid_from_ms
-                    .cmp(&a.valid_from_ms)
-                    .then_with(|| a.span_index.cmp(&b.span_index))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            for span in siblings {
+        for (project_id, thread_id, anchor_score) in threads {
+            for span in self.fetch_compact_thread_siblings(
+                scope,
+                project_id,
+                thread_id,
+                MAX_SMALL_THREAD_SPANS,
+                at_ms,
+            )? {
                 if seen_ids.insert(span.id.clone()) {
                     added.push(SpanSearchHit {
                         span,
@@ -1152,9 +1099,49 @@ impl MemoryStore {
         }
         let corrections = self.scan_span_corrections_for_hits(scope, &added, at_ms)?;
         let filtered = apply_corrections_to_span_hits_at(&added, &corrections, at_ms);
-        let visible = self.mask_forgotten(scope, filtered, at_ms)?;
-        hits.extend(visible);
+        hits.extend(self.mask_forgotten(scope, filtered, at_ms)?);
         Ok(hits)
+    }
+
+    fn fetch_compact_thread_siblings(
+        &self,
+        scope: &MemoryScope,
+        project_id: Option<String>,
+        thread_id: String,
+        max_spans: usize,
+        at_ms: Option<i64>,
+    ) -> ZResult<Vec<SpanRecord>> {
+        let mut thread_scope = scope.clone();
+        if thread_scope.project_id.is_none() {
+            thread_scope.project_id = project_id;
+        }
+        thread_scope.thread_id = Some(thread_id);
+        let filter = format!(
+            "{} AND status = 'active'{}",
+            scope_filter(&thread_scope),
+            interval_filter_clause(at_ms)
+        );
+        let query = VectorQuery::new("", Vec::new(), usize::MAX)
+            .with_filter(filter)
+            .with_output_fields(output_fields(SPAN_OUTPUT_FIELDS));
+        if self.spans.count_up_to(query.clone(), max_spans + 1)? > max_spans {
+            return Ok(Vec::new());
+        }
+        let docs = self.spans.scan_prefix(query, max_spans)?;
+        let mut siblings = docs
+            .iter()
+            .map(|doc| span_from_doc(doc))
+            .collect::<ZResult<Vec<_>>>()?
+            .into_iter()
+            .filter(|span| span.scope.matches_filter(scope) && span_active_at(span, at_ms))
+            .collect::<Vec<_>>();
+        siblings.sort_by(|a, b| {
+            b.valid_from_ms
+                .cmp(&a.valid_from_ms)
+                .then_with(|| a.span_index.cmp(&b.span_index))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(siblings)
     }
 
     /// Returns up to `limit` corrections.
@@ -1740,6 +1727,27 @@ fn fuse_ranked_slot_ids(vector: &[MemoryId], lexical: &[MemoryId], k: usize) -> 
         .map(|(slot_id, _)| slot_id)
         .take(k)
         .collect()
+}
+
+fn collect_hit_threads(
+    hits: &[SpanSearchHit],
+    max_threads: usize,
+) -> Vec<(Option<String>, String, f32)> {
+    let mut threads = Vec::new();
+    let mut seen_threads = BTreeSet::new();
+    for hit in hits {
+        let Some(thread_id) = hit.span.scope.thread_id.as_ref() else {
+            continue;
+        };
+        let key = (hit.span.scope.project_id.clone(), thread_id.clone());
+        if seen_threads.insert(key.clone()) {
+            threads.push((key.0, key.1, hit.score));
+            if threads.len() >= max_threads {
+                break;
+            }
+        }
+    }
+    threads
 }
 
 #[cfg(test)]

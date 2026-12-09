@@ -111,9 +111,13 @@ impl<T: MemoryTable + ?Sized> MemoryTable for Arc<T> {
     }
 }
 
+type RareTermsEntry = (Vec<String>, Vec<Arc<Doc>>);
+
 thread_local! {
     // Rows of state-table reads made while this thread holds the outermost read of a store.
     static READ_CACHE: std::cell::RefCell<Option<HashMap<String, Vec<Arc<Doc>>>>> =
+        const { std::cell::RefCell::new(None) };
+    static RARE_TERMS_CACHE: std::cell::RefCell<Option<HashMap<String, RareTermsEntry>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -124,6 +128,7 @@ pub(crate) fn begin_read_cache() -> bool {
         let starts = cache.is_none();
         if starts {
             *cache = Some(HashMap::new());
+            RARE_TERMS_CACHE.with(|rare| *rare.borrow_mut() = Some(HashMap::new()));
         }
         starts
     })
@@ -131,6 +136,7 @@ pub(crate) fn begin_read_cache() -> bool {
 
 pub(crate) fn end_read_cache() {
     READ_CACHE.with(|cache| cache.borrow_mut().take());
+    RARE_TERMS_CACHE.with(|rare| rare.borrow_mut().take());
 }
 
 /// A state table whose repeated identical reads during one store read come from memory. State
@@ -179,6 +185,11 @@ impl ReadCachedTable {
     fn clear() {
         READ_CACHE.with(|cache| {
             if let Some(cache) = cache.borrow_mut().as_mut() {
+                cache.clear();
+            }
+        });
+        RARE_TERMS_CACHE.with(|rare| {
+            if let Some(cache) = rare.borrow_mut().as_mut() {
                 cache.clear();
             }
         });
@@ -261,7 +272,27 @@ impl MemoryTable for ReadCachedTable {
         terms: &[String],
         max_rows_per_term: usize,
     ) -> ZResult<(Vec<String>, Vec<Arc<Doc>>)> {
-        self.inner.scan_rare_terms(query, terms, max_rows_per_term)
+        let key = match serde_json::to_string(&(&query, terms, max_rows_per_term)) {
+            Ok(request) => format!("{}/rare_terms/{request}", self.key),
+            Err(_) => return self.inner.scan_rare_terms(query, terms, max_rows_per_term),
+        };
+        if let Some(entry) = RARE_TERMS_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .as_ref()
+                .and_then(|entries| entries.get(&key).cloned())
+        }) {
+            return Ok(entry);
+        }
+        let entry = self
+            .inner
+            .scan_rare_terms(query, terms, max_rows_per_term)?;
+        RARE_TERMS_CACHE.with(|cache| {
+            if let Some(cache) = cache.borrow_mut().as_mut() {
+                cache.insert(key, entry.clone());
+            }
+        });
+        Ok(entry)
     }
 
     fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
