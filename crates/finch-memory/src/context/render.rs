@@ -455,6 +455,8 @@ pub(super) fn civil_date_utc(ms: i64) -> String {
 
 /// Lists every value of the supported current and set targets in one block, so that a read
 /// with several targets shows one answer with several values, not several competing answers.
+/// When supported targets carry distinct timestamps, orders them newest-first and prints each
+/// slot's UTC date so older sibling slots cannot look newer than an updated value.
 pub(super) fn render_answer_values(slots: &[ResolvedAnswerSlot]) -> Option<String> {
     if slots
         .iter()
@@ -462,15 +464,36 @@ pub(super) fn render_answer_values(slots: &[ResolvedAnswerSlot]) -> Option<Strin
     {
         return None;
     }
-    let lines = slots
+    let mut supported = slots
         .iter()
-        .filter(|slot| matches!(slot.support_state, crate::AnswerSupportState::Supported))
-        .flat_map(|slot| {
+        .enumerate()
+        .filter(|(_, slot)| matches!(slot.support_state, crate::AnswerSupportState::Supported))
+        .collect::<Vec<_>>();
+    let distinct_times = supported
+        .iter()
+        .filter_map(|(_, slot)| slot.valid_from_ms)
+        .collect::<std::collections::BTreeSet<_>>();
+    let show_dates = distinct_times.len() > 1;
+    if show_dates {
+        supported.sort_by(|(idx_a, a), (idx_b, b)| {
+            b.valid_from_ms.cmp(&a.valid_from_ms).then(idx_a.cmp(idx_b))
+        });
+    }
+    let lines = supported
+        .into_iter()
+        .flat_map(|(_, slot)| {
             let rendered_slot = render_slot(slot.subject.as_deref(), slot.predicate.as_deref());
+            let date_suffix = if show_dates {
+                slot.valid_from_ms
+                    .map(|ms| format!(" (valid_from: {})", civil_date_utc(ms)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             slot.current_value
                 .iter()
                 .chain(&slot.members)
-                .map(move |value| format!("- {rendered_slot}: {value}\n"))
+                .map(move |value| format!("- {rendered_slot}: {value}{date_suffix}\n"))
         })
         .collect::<Vec<_>>();
     (lines.len() > 1).then(|| format!("### AnswerValues\n{}", lines.concat()))
@@ -691,8 +714,8 @@ pub(super) fn render_set_state(state: &SetStateRecord, include_provenance: bool)
             "### SetState {}\nslot: {slot}\nmembers: {}\nvalid_from_ms: {}\nvalid_to_ms: {}\nclaim_ids: {}\nsource_span_ids: {}\nsource_episode_ids: {}\n",
             state.id,
             state.members.join(", "),
-            display_i64(state.valid_from_ms),
-            display_i64(state.valid_to_ms),
+            display_time(state.valid_from_ms),
+            display_time(state.valid_to_ms),
             state.claim_ids.join(", "),
             state.source_span_ids.join(", "),
             state.source_episode_ids.join(", "),
@@ -718,9 +741,9 @@ pub(super) fn render_slot_history(history: &SlotHistoryRecord, include_provenanc
         rendered.push_str(&format!(
             "- state_kind: {}; value: {value}; members: {members}; observed_at_ms: {}; valid_from_ms: {}; valid_to_ms: {}",
             version.state_kind.as_str(),
-            version.observed_at_ms,
-            display_i64(version.valid_from_ms),
-            display_i64(version.valid_to_ms),
+            display_time(Some(version.observed_at_ms)),
+            display_time(version.valid_from_ms),
+            display_time(version.valid_to_ms),
         ));
         if include_provenance {
             rendered.push_str(&format!(

@@ -1158,3 +1158,74 @@ fn preference_claims_of_one_slot_render_as_one_set_state() {
         .collect::<Vec<_>>();
     assert_eq!(kinds, ["state_set"]);
 }
+
+#[test]
+fn answer_values_orders_newest_first_and_shows_dates_when_timestamps_differ() {
+    let target = |slot_id: &str, predicate: &str, value: &str, valid_from_ms: i64| {
+        crate::ResolvedAnswerSlot {
+            slot_id: slot_id.to_string(),
+            read_view: crate::StateReadView::Current,
+            support_state: crate::AnswerSupportState::Supported,
+            state_kind: Some(crate::StateRecordKind::Current),
+            subject: Some("trip".to_string()),
+            predicate: Some(predicate.to_string()),
+            current_value: Some(value.to_string()),
+            members: Vec::new(),
+            facets: Vec::new(),
+            source_claim_ids: Vec::new(),
+            source_span_ids: Vec::new(),
+            dependency_rule_ids: Vec::new(),
+            dependency_trigger_slot_ids: Vec::new(),
+            valid_from_ms: Some(valid_from_ms),
+            valid_to_ms: None,
+        }
+    };
+    let older_ms = 1_760_000_000_000;
+    let newer_ms = 1_760_172_800_000;
+    let targets = [
+        target("slot_old", "assigned_departure", "09:00", older_ms),
+        target("slot_new", "departure_time", "11:30", newer_ms),
+    ];
+
+    let rendered = render_answer_values(&targets).expect("two targets render AnswerValues");
+    assert_eq!(
+        rendered,
+        "### AnswerValues\n\
+         - trip / departure_time: 11:30 (valid_from: 2025-10-11 08:53Z)\n\
+         - trip / assigned_departure: 09:00 (valid_from: 2025-10-09 08:53Z)\n"
+    );
+}
+
+#[test]
+fn slot_history_renders_human_readable_utc_dates() {
+    let history = crate::SlotHistoryRecord {
+        id: "hist_1".to_string(),
+        slot_id: "slot_1".to_string(),
+        subject_entity_id: None,
+        subject: Some("trip".to_string()),
+        predicate: Some("departure".to_string()),
+        versions: vec![crate::SlotHistoryVersion {
+            state_id: "sr_1".to_string(),
+            state_kind: crate::StateRecordKind::Current,
+            object_value: Some("09:00".to_string()),
+            members: Vec::new(),
+            observed_at_ms: 1_760_000_000_000,
+            valid_from_ms: Some(1_760_000_000_000),
+            valid_to_ms: Some(1_760_172_800_000),
+            claim_ids: Vec::new(),
+            correction_ids: Vec::new(),
+            rule_ids: Vec::new(),
+            source_span_ids: Vec::new(),
+            source_episode_ids: Vec::new(),
+        }],
+    };
+    let rendered = crate::context::render::render_slot_history(&history, false);
+    assert!(
+        rendered.contains("observed_at_ms: 2025-10-09 08:53Z (1760000000000)"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("valid_to_ms: 2025-10-11 08:53Z (1760172800000)"),
+        "{rendered}"
+    );
+}
