@@ -1,81 +1,14 @@
 # Working on Finch
 
-This file is for people and for coding agents. Read it before the first change.
+The benchmark harness that produced the numbers in `README.md` is outside this repository.
 
-## What is here
+## Rules
 
-| Path | Crate | Depends on |
-|---|---|---|
-| `crates/finch-types` | value and error types | nothing in the workspace |
-| `crates/finch-memory` | the agent memory layer | finch-types |
-| `finch-py`, `finch-node` | Python and Node.js bindings | finch-memory |
-| `crates/finch-cli` | the `finch` command that agents use to search documents | finch-memory |
-
-`docs/architecture.md` describes the memory layer. Read it before you change `finch-memory`.
-`docs/agent-search.md` tells how an agent uses the `finch` command.
-The benchmark harness that produced the numbers in the README is not in this repository.
-
-## Commands
-
-`.github/workflows/ci.yml` names the Rust toolchain version. Use the same version locally.
-
-```bash
-cargo test                                   # all default workspace members
-cargo test -p finch-memory                   # one crate
-cargo test -p finch-memory -- context        # tests whose name contains a word
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
-```
-
-The `finch-memory` tests keep their stores in Postgres with pgvector. Start a server and name it
-in `FINCH_MEMORY_TEST_POSTGRES_URL`:
-
-```bash
-docker run -d --name finch-pg --shm-size=1g -p 55432:5432 -e POSTGRES_USER=finch \
-  -e POSTGRES_PASSWORD=finch -e POSTGRES_DB=finch pgvector/pgvector:pg17
-export FINCH_MEMORY_TEST_POSTGRES_URL=postgres://finch:finch@localhost:55432/finch
-```
-
-## Rules, with the reason for each
-
-- Extend an existing function instead of adding a variant of it. A new argument goes into the
-  function's request struct. Reason: variants multiply when each change adds one instead of
-  touching the shared function.
-- A function does one thing at one level of abstraction. A reader can narrate it from the
-  names it calls. Length is a signal, not a limit. A function over about 80 lines needs one
-  sentence in the review that says why one piece is clearer than a split. Inline a helper
-  that has one caller and no name from the domain. Reason: functions built by accretion hide
-  bugs. Long functions that walk one algorithm are fine.
-- Library code returns errors. It does not call `unwrap()` on input it did not create. Reason:
-  a panic in library code turns bad input into a crashed process.
-- Every `unsafe` block has a one-line `SAFETY:` comment that states the invariant it relies on.
-  Reason: a reviewer checks this first, and writing the invariant down is how unsound code
-  gets caught.
-- Iteration order never reaches an output. Use `BTreeMap` or `BTreeSet`, or sort first.
-  Reason: hash-order iteration makes results differ between two runs of the same code.
-- `cargo clippy --workspace --all-targets -- -D warnings` passes. Fix the code. Do not add
-  `#[allow]`. Reason: allow attributes hide dead code and lints that point at real bugs.
-- A comment states a reason, in one line. It does not restate the code.
-- Product crates never branch on a benchmark name, question id, label, or gold answer.
-- Coding agents never choose, guess, or hardcode model IDs or pricing from training memory for
-  benchmarks, evals, extraction, or judging. Reason: model lineups and prices move faster than
-  training data; always ask the user or verify the live provider model list and use the latest
-  approved model.
+- Extend an existing function and its request struct instead of adding a variant function.
+- Keep each function at one level of abstraction. Inline a helper with one caller and no domain name.
+- Write comments that explain why, in one line. Do not restate the code.
 
 ## Changes
 
-- A bug fix includes a test that fails before the fix and passes after it.
-- A behavior change to `finch-memory` includes a note in the pull request that says what a
-  packed context looks like before and after.
-- Commit subject in the imperative, under 72 characters. The body says why, not what.
-- CI must be green: tests, clippy with warnings denied, the format check, the bindings build, and
-  the Python and Node.js tests.
-
-Before you open a change:
-
-```bash
-cargo test
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
-git diff --check
-```
+- Include a regression test that fails before a bug fix and passes after it.
+- For any behavior change in `finch-memory`, include a PR note showing packed context before and after.

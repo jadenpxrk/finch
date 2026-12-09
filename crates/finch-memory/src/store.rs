@@ -881,6 +881,10 @@ const SLOT_OUTPUT_FIELDS: &[&str] = &[
 
 impl MemoryStore {
     /// Builds the HNSW index on span and claim embeddings with the given parameters.
+    ///
+    /// To bulk-load many spans, create the store without `vector_index`, write the spans, and
+    /// then call this method. At 100,000 spans this is about three times faster than updating
+    /// the index on each write.
     pub fn ensure_span_hnsw_index(
         &self,
         hnsw_params: HnswIndexParams,

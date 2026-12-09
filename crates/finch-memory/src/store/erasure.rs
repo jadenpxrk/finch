@@ -75,6 +75,9 @@ impl ErasedIds {
 impl MemoryStore {
     /// Deletes every row of `scope` and of each scope inside it, in every table, as one write.
     /// Rows of broader and sibling scopes stay unchanged.
+    ///
+    /// Deletes rows with SQL `DELETE`. Postgres keeps the old row data in its files until
+    /// `VACUUM` reuses that space.
     pub fn erase_scope(&self, scope: &MemoryScope) -> ZResult<ErasureReport> {
         self.with_state_mutation(scope, true, || {
             let filter = scope_filter(scope);
@@ -93,6 +96,9 @@ impl MemoryStore {
     /// corrections that cite them, and every record derived from those. Then projects the state
     /// of each affected scope again. The spans of an episode go also when the store holds only
     /// its spans.
+    ///
+    /// Deletes rows with SQL `DELETE`. Postgres keeps the old row data in its files until
+    /// `VACUUM` reuses that space.
     pub fn erase_episodes(
         &self,
         scope: &MemoryScope,
@@ -147,6 +153,9 @@ impl MemoryStore {
     /// forgotten values in the text of every span and episode of the scope of the forget. Every
     /// forget that names a deleted claim, a later one too, loses the text of its value. A second
     /// purge finds nothing more to delete.
+    ///
+    /// Deletes rows with SQL `DELETE`. Postgres keeps the old row data in its files until
+    /// `VACUUM` reuses that space.
     pub fn purge_forgotten(&self, scope: &MemoryScope, before_ms: i64) -> ZResult<PurgeReport> {
         self.with_state_mutation(scope, true, || {
             // Every target is read before the first delete, so each forget sees all of its claims.
