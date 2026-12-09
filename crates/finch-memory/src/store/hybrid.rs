@@ -201,8 +201,18 @@ impl MemoryStore {
                 fused_hits: Vec::new(),
             });
         }
-        let vector_hits = self.query_spans(scope, query_embedding, k, at_ms)?;
-        let keyword_hits = self.keyword_search_spans(scope, query_text, k, scan_limit, at_ms)?;
+        let (keyword_hits, vector_hits) =
+            if !query_embedding.is_empty() && !query_text.trim().is_empty() {
+                self.session.parallel_read_pair(
+                    || self.keyword_search_spans(scope, query_text, k, scan_limit, at_ms),
+                    || self.query_spans(scope, query_embedding, k, at_ms),
+                )?
+            } else {
+                let vector_hits = self.query_spans(scope, query_embedding, k, at_ms)?;
+                let keyword_hits =
+                    self.keyword_search_spans(scope, query_text, k, scan_limit, at_ms)?;
+                (keyword_hits, vector_hits)
+            };
         let fused_hits = hybrid_fuse_rrf(&vector_hits, &keyword_hits, k);
         Ok(HybridSearchDebug {
             vector_hits,

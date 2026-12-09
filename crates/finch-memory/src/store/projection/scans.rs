@@ -77,30 +77,24 @@ impl MemoryStore {
         terms: &BTreeSet<String>,
         temporal: BiTemporalQuery,
     ) -> ZResult<(BTreeSet<String>, Vec<StateRecord>)> {
+        if terms.is_empty() {
+            return Ok((BTreeSet::new(), Vec::new()));
+        }
         let temporal = at_read_time(temporal);
-        let mut rare = BTreeSet::new();
+        let term_list = terms.iter().cloned().collect::<Vec<_>>();
+        let query = VectorQuery::new("", Vec::new(), usize::MAX)
+            .with_filter(scope_filter(scope))
+            .with_output_fields(output_fields(STATE_RECORD_OUTPUT_FIELDS));
+        let (rare_vec, docs) =
+            self.state_records
+                .scan_rare_terms(query, &term_list, COMMON_STATE_TERM_ROWS)?;
+        let rare = rare_vec.into_iter().collect::<BTreeSet<_>>();
         let mut seen = BTreeSet::new();
         let mut records = Vec::new();
-        for term in terms {
-            let query = VectorQuery::new("", Vec::new(), usize::MAX)
-                .with_filter(format!(
-                    "{} AND lexical_terms contain_any ({})",
-                    scope_filter(scope),
-                    sql_string_list(std::iter::once(term.as_str()))
-                ))
-                .with_output_fields(output_fields(STATE_RECORD_OUTPUT_FIELDS));
-            let docs = self
-                .state_records
-                .scan_prefix(query, COMMON_STATE_TERM_ROWS + 1)?;
-            if docs.len() > COMMON_STATE_TERM_ROWS {
-                continue;
-            }
-            rare.insert(term.clone());
-            for doc in docs.iter().filter(|doc| seen.insert(doc.pk.clone())) {
-                let record = state_record_from_doc(doc)?;
-                if state_record_visible_at(&record, scope, temporal) {
-                    records.push(record);
-                }
+        for doc in docs.iter().filter(|doc| seen.insert(doc.pk.clone())) {
+            let record = state_record_from_doc(doc)?;
+            if state_record_visible_at(&record, scope, temporal) {
+                records.push(record);
             }
         }
         Ok((rare, records))

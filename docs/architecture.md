@@ -416,6 +416,10 @@ and `(space_id, thread_id)` to every collection table.
 Migration 4 adds the HNSW index on `memory_claims.embedding` when `memory_spans.embedding` already
 has an HNSW index.
 
+Migration 5 raises the Postgres statistics target on `memory_spans.lexical_terms` (2000) and
+`memory_state_records.lexical_terms` (500) and runs `ANALYZE` so rare-term lexical planning has
+accurate document frequencies for medium-frequency words.
+
 Tenant isolation is off by default. Set `tenant_isolation` in `PostgresStore` to turn it on.
 Then each table gets Postgres row-level security with a policy that shows only the rows of one
 tenant. Each transaction sets that tenant from the `tenant_id` of its scope. An operation without

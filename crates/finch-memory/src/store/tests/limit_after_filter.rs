@@ -907,3 +907,93 @@ fn span_scan_returns_at_most_its_limit() {
     assert_eq!(all.len(), 2);
     assert_eq!(limited.len(), 1);
 }
+
+#[test]
+fn complete_small_thread_updates_pulls_compact_siblings_masks_retracted_and_skips_large() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("compact_thread_completion");
+    let store = crate::test_store(&path, 3).unwrap();
+
+    let mut base_scope = MemoryScope::new("thread_space");
+    base_scope.user_id = Some("u1".to_string());
+
+    let make_thread_span = |id: &str, thread: &str, text: &str, valid_from_ms: i64| {
+        let mut s = span_record(id, MemoryStatus::Active, Some(valid_from_ms));
+        let mut sc = base_scope.clone();
+        sc.project_id = Some("mail".to_string());
+        sc.thread_id = Some(thread.to_string());
+        s.scope = sc;
+        s.source_id = format!("ep_{id}");
+        s.text = text.to_string();
+        s.lexical_text = text.to_string();
+        s
+    };
+
+    // Compact thread (3 spans): anchor + live follow-up + retracted sibling.
+    let anchor_small = make_thread_span("s_anchor", "small_t", "original schedule 09:00", 10);
+    let followup_small = make_thread_span("s_follow", "small_t", "updated schedule 11:30", 20);
+    let retracted_small = make_thread_span("s_retract", "small_t", "secret draft 12:00", 30);
+
+    // Large thread (9 spans): exceeds the 8-span compact-thread threshold and must be skipped.
+    let mut all_records = vec![
+        (anchor_small.clone(), vec![1.0, 0.0, 0.0]),
+        (followup_small, vec![0.0, 1.0, 0.0]),
+        (retracted_small, vec![0.0, 0.0, 1.0]),
+    ];
+    let mut anchor_large = None;
+    for i in 0..9 {
+        let sp = make_thread_span(
+            &format!("l_{i}"),
+            "large_t",
+            &format!("repo file chunk {i}"),
+            100 + i as i64,
+        );
+        if i == 0 {
+            anchor_large = Some(sp.clone());
+        }
+        all_records.push((sp, vec![0.0, 1.0, 0.0]));
+    }
+    store.append_vector_spans(&all_records).unwrap();
+
+    let mut retract = correction(
+        "corr_hide_sibling",
+        CorrectionOperation::Retract,
+        "span",
+        vec!["s_retract".to_string()],
+        None,
+        40,
+    );
+    retract.scope = anchor_small.scope.clone();
+    store.add_correction(&retract).unwrap();
+
+    let completed = store
+        .complete_small_thread_updates(
+            &base_scope,
+            vec![
+                SpanSearchHit {
+                    span: anchor_small,
+                    score: 1.0,
+                },
+                SpanSearchHit {
+                    span: anchor_large.unwrap(),
+                    score: 0.8,
+                },
+            ],
+            Some(50),
+        )
+        .unwrap();
+
+    let ids = completed
+        .iter()
+        .map(|h| h.span.id.as_str())
+        .collect::<Vec<_>>();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert!(ids.contains(&"s_anchor"), "{ids:?}");
+    assert!(ids.contains(&"s_follow"), "{ids:?}");
+    assert!(!ids.contains(&"s_retract"), "{ids:?}");
+    assert!(ids.contains(&"l_0"), "{ids:?}");
+    assert!(!ids.contains(&"l_1"), "{ids:?}");
+}

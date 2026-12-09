@@ -554,22 +554,30 @@ impl MemoryStore {
         search: AnswerContextSearchJson,
         at_ms: Option<i64>,
     ) -> ZResult<(Vec<SpanSearchHit>, Vec<StateReadSelection>)> {
-        let preferred_slot_ids = self.query_current_state_slot_ids(
-            scope,
-            search.query_embedding.clone(),
-            query_text,
-            search.k,
-            at_ms,
+        let AnswerContextSearchJson {
+            query_embedding,
+            k,
+            scan_limit,
+        } = search;
+        let slot_emb = query_embedding.clone();
+        let (fused_hits, preferred_slot_ids) = self.session.parallel_read_pair(
+            || {
+                self.hybrid_search_spans(
+                    scope,
+                    HybridSpanSearch {
+                        query_embedding,
+                        query_text,
+                        k,
+                        scan_limit,
+                        at_ms,
+                    },
+                )
+                .map(|debug| debug.fused_hits)
+            },
+            || self.query_current_state_slot_ids(scope, slot_emb, query_text, k, at_ms),
         )?;
-        let span_search = HybridSpanSearch {
-            query_embedding: search.query_embedding,
-            query_text,
-            k: search.k,
-            scan_limit: search.scan_limit,
-            at_ms,
-        };
-        let hits = self.hybrid_search_spans(scope, span_search)?.fused_hits;
-        let hits = self.complete_span_evidence(scope, &hits, 1, 1, search.scan_limit, at_ms)?;
+        let hits = self.complete_span_evidence(scope, &fused_hits, 2, 2, scan_limit, at_ms)?;
+        let hits = self.complete_small_thread_updates(scope, hits, at_ms)?;
         Ok((hits, searched_slot_selections(&preferred_slot_ids)))
     }
 
