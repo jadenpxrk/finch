@@ -173,8 +173,11 @@ impl MemoryStore {
         let mut candidate_slot_ids = preferred_slot_ids.clone();
         candidate_slot_ids.extend(evidence_slot_ids.iter().cloned());
         candidate_slot_ids.extend(query_slot_ids);
-        let eligible_states =
-            eligible_trace_states(&scope_states, &candidate_slot_ids, mentioned_entity_ids);
+        let eligible_states = eligible_trace_states(
+            &scope_states,
+            &candidate_slot_ids,
+            mentioned_entity_ids.clone(),
+        );
         let eligible_state_ids = eligible_states
             .iter()
             .map(|state| state.id.clone())
@@ -182,7 +185,7 @@ impl MemoryStore {
         let query = StateSelectionQuery {
             query_text: request.query_text,
             evidence_hits: request.evidence_hits,
-            entities: &entities,
+            mentioned_entity_ids: &mentioned_entity_ids,
             preferred_slot_ids,
             evidence_slot_ids: &evidence_slot_ids,
         };

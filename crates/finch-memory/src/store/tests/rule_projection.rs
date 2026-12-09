@@ -2996,3 +2996,93 @@ fn dependency_completion_keeps_invalidation_when_derivation_has_no_value() {
             && matches!(outcome.status, RuleResolutionStatus::AppliedUnsupported)
     }));
 }
+
+#[test]
+fn targeted_state_read_resolves_aliased_entity_and_populates_referenced_entities() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("targeted_state_read_aliased_entity");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+
+    for i in 0..6 {
+        store
+            .add_entity(
+                EntityInput {
+                    id: Some(format!("entity_aaa_{i}")),
+                    scope: scope.clone(),
+                    visibility: Visibility::Private,
+                    policy_tags: Vec::new(),
+                    entity_type: "project".to_string(),
+                    canonical_name: format!("Distractor {i}"),
+                    aliases: Vec::new(),
+                    source_claim_ids: Vec::new(),
+                    merge_parent_ids: Vec::new(),
+                    split_from_id: None,
+                    confidence: Some(1.0),
+                },
+                None,
+            )
+            .unwrap();
+    }
+    let claim = make_claim(
+        &scope,
+        "claim_zephyr_lead",
+        "Zephyr Launch",
+        "release lead",
+        Some("Nadia"),
+        20,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    store.append_claim(&claim, None).unwrap();
+    store
+        .add_entity(
+            EntityInput {
+                id: Some("entity_zzz_target".to_string()),
+                scope: scope.clone(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                entity_type: "project".to_string(),
+                canonical_name: "Zephyr Launch".to_string(),
+                aliases: vec!["Codename Falcon".to_string()],
+                source_claim_ids: vec!["claim_zephyr_lead".to_string()],
+                merge_parent_ids: Vec::new(),
+                split_from_id: None,
+                confidence: Some(1.0),
+            },
+            None,
+        )
+        .unwrap();
+
+    let projection = store
+        .project_answer_ready_state(
+            &scope,
+            &AnswerReadyStateRequest {
+                projection_seed: "targeted_test",
+                query_text: "Who is the Codename Falcon release lead?",
+                evidence_hits: &[],
+                selections: &[],
+                target_selections: None,
+                claim_limit: 8,
+                entity_limit: 2,
+                temporal: BiTemporalQuery {
+                    valid_at_ms: Some(25),
+                    transaction_at_ms: None,
+                },
+            },
+        )
+        .unwrap();
+
+    assert!(projection
+        .claims
+        .iter()
+        .any(|c| c.id == "claim_zephyr_lead" && c.object_value.as_deref() == Some("Nadia")));
+    assert_eq!(
+        projection
+            .entities
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["entity_zzz_target"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

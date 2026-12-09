@@ -359,47 +359,28 @@ impl MemoryStore {
         let query = VectorQuery::new("", Vec::new(), usize::MAX)
             .with_filter(scope_filter(scope))
             .with_output_fields(output_fields(SLOT_OUTPUT_FIELDS));
-        let mut stored_by_scope = BTreeMap::<MemoryScope, Vec<CanonicalSlotRecord>>::new();
-        for record in self
-            .slots
-            .scan_filter_only(query)?
-            .into_iter()
-            .map(|doc| slot_from_doc(&doc))
-            .collect::<ZResult<Vec<_>>>()?
-            .into_iter()
-            .filter(|record| record.scope.matches_filter(scope))
-            .filter(|record| {
-                interval_holds_at(
-                    record.valid_from_ms,
-                    record.valid_to_ms,
-                    temporal.valid_at_ms,
-                )
-            })
-            .filter(|record| {
-                temporal
-                    .transaction_at_ms
-                    .is_none_or(|at| record.recorded_at_ms <= at)
-            })
-        {
-            stored_by_scope
-                .entry(record.scope.clone())
-                .or_default()
-                .push(record);
+        let docs = self.slots.scan_filter_only(query)?;
+        merge_visible_slot_docs(docs, scope, temporal, limit)
+    }
+
+    pub(in crate::store) fn scan_slots_bitemporal_where_in(
+        &self,
+        scope: &MemoryScope,
+        field: &str,
+        values: &[&str],
+        temporal: BiTemporalQuery,
+    ) -> ZResult<Vec<CanonicalSlotRecord>> {
+        if values.is_empty() {
+            return Ok(Vec::new());
         }
-        // Versions merge within a scope; two scopes on one slot key stay two identities.
-        let mut records = Vec::new();
-        for stored_records in stored_by_scope.into_values() {
-            let mut identities = Vec::new();
-            merge_slot_identity_records(&mut identities, stored_records);
-            records.extend(identities);
-        }
-        records.sort_by(|a, b| {
-            a.slot_key
-                .cmp(&b.slot_key)
-                .then_with(|| a.scope.cmp(&b.scope))
-        });
-        records.truncate(limit);
-        Ok(records)
+        let docs = scan_in_chunks(
+            &self.slots,
+            values,
+            usize::MAX,
+            SLOT_OUTPUT_FIELDS,
+            |chunk| scoped_field_in(scope, field, chunk),
+        )?;
+        merge_visible_slot_docs(docs, scope, temporal, usize::MAX)
     }
 
     pub(in crate::store) fn current_slots_for_slot_keys(
@@ -477,6 +458,53 @@ impl MemoryStore {
             &slot_aliases,
         ))
     }
+}
+
+fn merge_visible_slot_docs(
+    docs: Vec<Arc<Doc>>,
+    scope: &MemoryScope,
+    temporal: BiTemporalQuery,
+    limit: usize,
+) -> ZResult<Vec<CanonicalSlotRecord>> {
+    let mut stored_by_scope = BTreeMap::<MemoryScope, Vec<CanonicalSlotRecord>>::new();
+    for record in docs
+        .into_iter()
+        .map(|doc| slot_from_doc(&doc))
+        .collect::<ZResult<Vec<_>>>()?
+        .into_iter()
+        .filter(|record| record.scope.matches_filter(scope))
+        .filter(|record| {
+            interval_holds_at(
+                record.valid_from_ms,
+                record.valid_to_ms,
+                temporal.valid_at_ms,
+            )
+        })
+        .filter(|record| {
+            temporal
+                .transaction_at_ms
+                .is_none_or(|at| record.recorded_at_ms <= at)
+        })
+    {
+        stored_by_scope
+            .entry(record.scope.clone())
+            .or_default()
+            .push(record);
+    }
+    // Versions merge within a scope; two scopes on one slot key stay two identities.
+    let mut records = Vec::new();
+    for stored_records in stored_by_scope.into_values() {
+        let mut identities = Vec::new();
+        merge_slot_identity_records(&mut identities, stored_records);
+        records.extend(identities);
+    }
+    records.sort_by(|a, b| {
+        a.slot_key
+            .cmp(&b.slot_key)
+            .then_with(|| a.scope.cmp(&b.scope))
+    });
+    records.truncate(limit);
+    Ok(records)
 }
 
 fn sort_by_state_priority(records: &mut [StateRecord]) {

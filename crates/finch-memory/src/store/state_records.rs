@@ -676,7 +676,7 @@ pub(super) fn state_record_visible_at(
 pub(super) struct StateSelectionQuery<'a> {
     pub query_text: &'a str,
     pub evidence_hits: &'a [SpanSearchHit],
-    pub entities: &'a [EntityRecord],
+    pub mentioned_entity_ids: &'a BTreeSet<MemoryId>,
     pub preferred_slot_ids: &'a BTreeSet<MemoryId>,
     pub evidence_slot_ids: &'a BTreeSet<MemoryId>,
 }
@@ -755,7 +755,7 @@ struct StateSelectionContext<'a> {
     evidence_slot_ids: &'a BTreeSet<MemoryId>,
     evidence_span_ids: BTreeSet<&'a str>,
     normalized_query: String,
-    mentioned_entity_ids: BTreeSet<MemoryId>,
+    mentioned_entity_ids: &'a BTreeSet<MemoryId>,
     /// Subjects of the states the evidence spans prove.
     evidence_subjects: BTreeSet<String>,
 }
@@ -774,7 +774,7 @@ impl<'a> StateSelectionContext<'a> {
             .collect();
         Self {
             normalized_query: canonical_slot_part(query.query_text),
-            mentioned_entity_ids: mentioned_entity_ids(query.query_text, query.entities),
+            mentioned_entity_ids: query.mentioned_entity_ids,
             preferred_slot_ids: query.preferred_slot_ids,
             evidence_slot_ids: query.evidence_slot_ids,
             evidence_span_ids,
@@ -833,14 +833,57 @@ fn phrase_named(normalized_query: &str, surface: Option<&str>) -> bool {
     surface.is_some_and(|surface| normalized_phrase_present(normalized_query, surface))
 }
 
+/// Maximum token count for exact contiguous phrase enumeration against indexed alias/slot keys.
+const MAX_EXACT_QUERY_NGRAM_TOKENS: usize = 40;
+
+/// Every contiguous whitespace-separated phrase in an ASCII `normalized_query`, or `None` when
+/// non-ASCII substring matching or a very long query requires the full-scan fallback.
+pub(super) fn normalized_query_ngrams(normalized_query: &str) -> Option<Vec<String>> {
+    if !normalized_query.is_ascii() {
+        return None;
+    }
+    let tokens = normalized_query
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>();
+    if tokens.is_empty() {
+        return Some(Vec::new());
+    }
+    if tokens.len() > MAX_EXACT_QUERY_NGRAM_TOKENS {
+        return None;
+    }
+    let mut phrases = BTreeSet::new();
+    for start in 0..tokens.len() {
+        for end in start..tokens.len() {
+            phrases.insert(tokens[start..=end].join(" "));
+        }
+    }
+    Some(phrases.into_iter().collect())
+}
+
 pub(super) fn normalized_phrase_present(normalized_query: &str, phrase: &str) -> bool {
     let phrase = canonical_slot_part(phrase);
     if phrase.is_empty() {
         return false;
     }
-    let query = format!(" {normalized_query} ");
-    query.contains(&format!(" {phrase} "))
-        || (!phrase.is_ascii() && normalized_query.contains(&phrase))
+    if !phrase.is_ascii() && normalized_query.contains(&phrase) {
+        return true;
+    }
+    let query_bytes = normalized_query.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = normalized_query[offset..].find(&phrase) {
+        let start = offset + pos;
+        let end = start + phrase.len();
+        let left_ok = start == 0 || query_bytes[start - 1] == b' ';
+        let right_ok = end == query_bytes.len() || query_bytes[end] == b' ';
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+        while !normalized_query.is_char_boundary(offset) {
+            offset += 1;
+        }
+    }
+    false
 }
 
 /// How well a record's fields match the query: 4 for each field the whole query contains as a
@@ -1606,4 +1649,43 @@ pub(super) fn proof_span_ids_for_claims(claims: &[ClaimRecord]) -> Vec<MemoryId>
     ids.sort();
     ids.dedup();
     ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_query_ngrams_enumerates_ascii_phrases_and_falls_back_for_unicode_or_long() {
+        let phrases =
+            normalized_query_ngrams(&canonical_slot_part("Project Alpha owner?")).unwrap();
+        assert_eq!(
+            phrases,
+            vec![
+                "alpha",
+                "alpha owner",
+                "owner",
+                "project",
+                "project alpha",
+                "project alpha owner",
+            ]
+        );
+        assert_eq!(normalized_query_ngrams(""), Some(Vec::new()));
+        assert_eq!(normalized_query_ngrams("契約 担当"), None);
+        let long = (0..=MAX_EXACT_QUERY_NGRAM_TOKENS)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(normalized_query_ngrams(&long), None);
+    }
+
+    #[test]
+    fn normalized_phrase_present_enforces_ascii_boundaries_and_allows_unicode_substrings() {
+        let q = canonical_slot_part("who is project alpha owner today");
+        assert!(normalized_phrase_present(&q, "Project Alpha"));
+        assert!(normalized_phrase_present(&q, "owner"));
+        assert!(!normalized_phrase_present(&q, "own"));
+        assert!(!normalized_phrase_present(&q, "alp"));
+        assert!(normalized_phrase_present("契約の担当は誰", "契約"));
+    }
 }

@@ -3,7 +3,10 @@
 
 use crate::filter::{parse_filter, FilterExpr};
 use crate::row::{span_from_doc, state_record_from_doc};
-use crate::schema::{span_schema, CLAIMS_COLLECTION, SPANS_COLLECTION, STATE_RECORDS_COLLECTION};
+use crate::schema::{
+    span_schema, CLAIMS_COLLECTION, ENTITY_ALIASES_COLLECTION, SLOTS_COLLECTION, SPANS_COLLECTION,
+    STATE_RECORDS_COLLECTION,
+};
 use crate::store::state_records::state_lexical_terms;
 use crate::store::{
     collection_schemas, span_term_counts, take_schema, MemoryStore, OPEN_JOBS_INDEX_DDL,
@@ -66,6 +69,7 @@ const MIGRATIONS: &[Migration] = &[
     migrate_to_3,
     migrate_to_4,
     migrate_to_5,
+    migrate_to_6,
 ];
 const SCHEMA_VERSION: usize = MIGRATIONS.len();
 const HNSW_BUILD_WORK_MEM_BYTES: i64 = 512 * 1024 * 1024;
@@ -291,6 +295,25 @@ fn migrate_to_5(session: &Arc<PgSession>, _embedding_dim: usize) -> ZResult<()> 
         quote(STATE_RECORDS_COLLECTION),
         quote(SPANS_COLLECTION),
         quote(STATE_RECORDS_COLLECTION),
+    );
+    session.with_client(|client| client.batch_execute(&ddl))
+}
+
+/// Version 5 leaves `memory_entity_aliases.alias_key`, `memory_slots.slot_key`, and
+/// `memory_slots.predicate_key` unindexed. Indexing them lets targeted state-read planning and
+/// write-time canonical lookups stay off full-table scans.
+fn migrate_to_6(session: &Arc<PgSession>, _embedding_dim: usize) -> ZResult<()> {
+    let ddl = format!(
+        "CREATE INDEX IF NOT EXISTS {alias_idx} ON {entity_aliases} (\"alias_key\"); \
+         CREATE INDEX IF NOT EXISTS {slot_key_idx} ON {slots} (\"slot_key\"); \
+         CREATE INDEX IF NOT EXISTS {predicate_key_idx} ON {slots} (\"predicate_key\"); \
+         ANALYZE {entity_aliases}; \
+         ANALYZE {slots};",
+        alias_idx = quote(&format!("{ENTITY_ALIASES_COLLECTION}_alias_key_idx")),
+        entity_aliases = quote(ENTITY_ALIASES_COLLECTION),
+        slot_key_idx = quote(&format!("{SLOTS_COLLECTION}_slot_key_idx")),
+        predicate_key_idx = quote(&format!("{SLOTS_COLLECTION}_predicate_key_idx")),
+        slots = quote(SLOTS_COLLECTION),
     );
     session.with_client(|client| client.batch_execute(&ddl))
 }
@@ -3202,5 +3225,48 @@ mod tests {
             .unwrap();
         single_store.session.rollback().unwrap();
         assert_eq!((left2, right2), (2, 2));
+    }
+
+    #[test]
+    fn open_indexes_entity_aliases_and_slots_on_version_5_store() {
+        let url = crate::test_postgres_url();
+        let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+        let location = PostgresStore::new(&url, "t_migrate_v5_slot_indexes");
+        drop_store(&location).unwrap();
+        let _store = MemoryStore::create(&location, 3, false).unwrap();
+        let mut client = Client::connect(&url, NoTls).unwrap();
+        client
+            .batch_execute(
+                "DROP INDEX t_migrate_v5_slot_indexes.memory_entity_aliases_alias_key_idx; \
+                 DROP INDEX t_migrate_v5_slot_indexes.memory_slots_slot_key_idx; \
+                 DROP INDEX t_migrate_v5_slot_indexes.memory_slots_predicate_key_idx; \
+                 UPDATE t_migrate_v5_slot_indexes.finch_meta SET schema_version = 5;",
+            )
+            .unwrap();
+        let _reopened = MemoryStore::open(&location).unwrap();
+        let indexes: BTreeSet<String> = client
+            .query(
+                "SELECT indexname FROM pg_indexes \
+                 WHERE schemaname = 't_migrate_v5_slot_indexes' \
+                   AND indexname IN (\
+                     'memory_entity_aliases_alias_key_idx', \
+                     'memory_slots_slot_key_idx', \
+                     'memory_slots_predicate_key_idx'\
+                   )",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect();
+        assert_eq!(indexes.len(), 3);
+        let version: i32 = client
+            .query_one(
+                "SELECT schema_version FROM t_migrate_v5_slot_indexes.finch_meta",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(version as usize, SCHEMA_VERSION);
     }
 }
