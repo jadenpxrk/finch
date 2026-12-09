@@ -42,14 +42,40 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.93.1
         with:
           components: clippy, rustfmt
 
-      - name: Format
+      - name: Format check
         run: cargo fmt --all -- --check
+
+      - name: Diff whitespace check
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}"
+          else
+            git diff --check
+          fi
+
+      - name: PR commit subject check
+        if: github.event_name == 'pull_request'
+        run: |
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          while IFS= read -r subject; do
+            if [ -z "$subject" ]; then
+              echo "Commit subject must not be empty."
+              exit 1
+            fi
+            if [ "${#subject}" -ge 72 ]; then
+              echo "Commit subject must be under 72 characters (${#subject}): $subject"
+              exit 1
+            fi
+          done < <(git log --no-merges --format=%s "$BASE..$HEAD")
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2

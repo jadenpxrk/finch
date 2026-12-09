@@ -1727,4 +1727,46 @@ mod tests {
         assert!(!scope.matches_filter(&other_user));
         assert!(!scope.matches_filter(&MemoryScope::new("other")));
     }
+
+    #[test]
+    fn scope_filter_enforces_all_dimensions_and_rejects_broader_records() {
+        let full = MemoryScope {
+            space_id: "space".to_string(),
+            tenant_id: Some("t1".to_string()),
+            user_id: Some("u1".to_string()),
+            agent_id: Some("a1".to_string()),
+            project_id: Some("p1".to_string()),
+            thread_id: Some("th1".to_string()),
+        };
+        assert!(full.matches_filter(&full));
+
+        // A narrower filter never admits a broader record that omits that dimension.
+        let broader = MemoryScope::new("space");
+        assert!(!broader.matches_filter(&full));
+
+        for mismatch in [
+            MemoryScope {
+                tenant_id: Some("t2".to_string()),
+                ..full.clone()
+            },
+            MemoryScope {
+                user_id: Some("u2".to_string()),
+                ..full.clone()
+            },
+            MemoryScope {
+                agent_id: Some("a2".to_string()),
+                ..full.clone()
+            },
+            MemoryScope {
+                project_id: Some("p2".to_string()),
+                ..full.clone()
+            },
+            MemoryScope {
+                thread_id: Some("th2".to_string()),
+                ..full.clone()
+            },
+        ] {
+            assert!(!full.matches_filter(&mismatch));
+        }
+    }
 }

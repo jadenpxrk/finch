@@ -240,67 +240,15 @@ impl MemoryStore {
         if slot_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let (versions, ended_set_members) = {
-            let all_versions =
-                self.scan_claim_versions_for_slot_ids(scope, slot_ids, usize::MAX, None)?;
-            let ended = all_versions
-                .iter()
-                .filter(|claim| {
-                    claim.claim_kind.is_set_valued()
-                        && claim
-                            .valid_to_ms
-                            .zip(valid_at_ms)
-                            .is_some_and(|(to, at)| to <= at)
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            let corrections =
-                self.scan_claim_corrections_for_claims(scope, &all_versions, valid_at_ms)?;
-            // A member, or the value that replaced it, left its set at its end unless a correction
-            // removed it before then. The other versions decide which members a slot forget names.
-            let mut ended = ended
-                .into_iter()
-                .flat_map(|claim| {
-                    let before_end = claim.valid_to_ms.map(|to| to.saturating_sub(1));
-                    let context = all_versions
-                        .iter()
-                        .filter(|other| other.id != claim.id)
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    apply_corrections_to_claims(vec![claim], &context, &corrections, before_end)
-                })
-                .collect::<Vec<_>>();
-            let mut versions = corrected_versions_at(all_versions, &corrections, valid_at_ms);
-            // The read filter also returns narrower scopes' claims; this write projects only its own.
-            versions.retain(|claim| claim.scope == *scope);
-            ended.retain(|claim| claim.scope == *scope);
-            (versions, ended)
-        };
+        let (versions, ended_set_members) =
+            self.corrected_slot_versions_and_ended_members(scope, slot_ids, valid_at_ms)?;
         let mut claims = match claims {
             Some(claims) => claims,
             None => resolve_current_claims(versions.clone(), usize::MAX),
         };
         claims.retain(|claim| claim.scope == *scope);
         let rules = self.rules_touching_slots(scope, slot_ids, valid_at_ms)?;
-        let mut rule_ids_by_claim = rule_ids_by_claim(applications);
-        // An active derived claim that no application of this projection derives keeps the rules
-        // of its traces.
-        let underived_ids = claims
-            .iter()
-            .filter(|claim| {
-                claim_state_record_kind(claim) == StateRecordKind::Derived
-                    && !rule_ids_by_claim.contains_key(&claim.id)
-            })
-            .map(|claim| claim.id.clone())
-            .collect::<BTreeSet<_>>();
-        for trace in
-            self.current_dependency_traces(scope, TraceLink::DerivedClaim, &underived_ids)?
-        {
-            let rule_ids = rule_ids_by_claim.entry(trace.derived_claim_id).or_default();
-            if !rule_ids.contains(&trace.rule_id) {
-                rule_ids.push(trace.rule_id);
-            }
-        }
+        let rule_ids_by_claim = self.rule_ids_for_projected_claims(scope, &claims, applications)?;
         let mut records = versioned_state_records(
             scope,
             &claims,
@@ -353,6 +301,76 @@ impl MemoryStore {
         )?;
         self.write_dependency_traces(scope, slot_ids, &claims, applications, valid_at_ms, write)?;
         Ok(records)
+    }
+
+    fn corrected_slot_versions_and_ended_members(
+        &self,
+        scope: &MemoryScope,
+        slot_ids: &BTreeSet<MemoryId>,
+        valid_at_ms: Option<i64>,
+    ) -> ZResult<(Vec<ClaimRecord>, Vec<ClaimRecord>)> {
+        let all_versions =
+            self.scan_claim_versions_for_slot_ids(scope, slot_ids, usize::MAX, None)?;
+        let ended = all_versions
+            .iter()
+            .filter(|claim| {
+                claim.claim_kind.is_set_valued()
+                    && claim
+                        .valid_to_ms
+                        .zip(valid_at_ms)
+                        .is_some_and(|(to, at)| to <= at)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let corrections =
+            self.scan_claim_corrections_for_claims(scope, &all_versions, valid_at_ms)?;
+        // A member, or the value that replaced it, left its set at its end unless a correction
+        // removed it before then. The other versions decide which members a slot forget names.
+        let mut ended = ended
+            .into_iter()
+            .flat_map(|claim| {
+                let before_end = claim.valid_to_ms.map(|to| to.saturating_sub(1));
+                let context = all_versions
+                    .iter()
+                    .filter(|other| other.id != claim.id)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                apply_corrections_to_claims(vec![claim], &context, &corrections, before_end)
+            })
+            .collect::<Vec<_>>();
+        let mut versions = corrected_versions_at(all_versions, &corrections, valid_at_ms);
+        // The read filter also returns narrower scopes' claims; this write projects only its own.
+        versions.retain(|claim| claim.scope == *scope);
+        ended.retain(|claim| claim.scope == *scope);
+        Ok((versions, ended))
+    }
+
+    fn rule_ids_for_projected_claims(
+        &self,
+        scope: &MemoryScope,
+        claims: &[ClaimRecord],
+        applications: &[ResolvedRuleApplication],
+    ) -> ZResult<BTreeMap<MemoryId, Vec<MemoryId>>> {
+        let mut rule_ids_by_claim = rule_ids_by_claim(applications);
+        // An active derived claim that no application of this projection derives keeps the rules
+        // of its traces.
+        let underived_ids = claims
+            .iter()
+            .filter(|claim| {
+                claim_state_record_kind(claim) == StateRecordKind::Derived
+                    && !rule_ids_by_claim.contains_key(&claim.id)
+            })
+            .map(|claim| claim.id.clone())
+            .collect::<BTreeSet<_>>();
+        for trace in
+            self.current_dependency_traces(scope, TraceLink::DerivedClaim, &underived_ids)?
+        {
+            let rule_ids = rule_ids_by_claim.entry(trace.derived_claim_id).or_default();
+            if !rule_ids.contains(&trace.rule_id) {
+                rule_ids.push(trace.rule_id);
+            }
+        }
+        Ok(rule_ids_by_claim)
     }
 
     /// Rules whose trigger or target is one of `slot_ids`.

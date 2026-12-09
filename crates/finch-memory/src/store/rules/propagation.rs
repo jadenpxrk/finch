@@ -257,35 +257,14 @@ impl MemoryStore {
                 .entry(application.claim.id.clone())
                 .or_insert_with(|| application.claim.clone());
         }
-        let replaces = |application: &ResolvedRuleApplication, trace: &DependencyTraceRecord| {
-            let (Some(derived), Some(old_trigger), Some(new_trigger)) = (
-                claims.get(&trace.derived_claim_id),
-                claims.get(&trace.trigger_claim_id),
-                claims.get(&application.trigger_claim_id),
-            ) else {
-                return false;
-            };
-            let one_value_of_one_slot = |claim: &ClaimRecord| {
-                claim.slot_id == new_trigger.slot_id
-                    && claim.slot_facet == new_trigger.slot_facet
-                    && !claim.claim_kind.is_set_valued()
-            };
-            trace.rule_id == application.rule_id
-                && derived.scope == *scope
-                && matches!(derived.status, MemoryStatus::Active)
-                && !crate::is_direct_state_claim(derived)
-                && derived.slot_id == application.claim.slot_id
-                && derived.valid_from_ms == application.claim.valid_from_ms
-                && one_value_of_one_slot(old_trigger)
-                && one_value_of_one_slot(new_trigger)
-                && claim_is_newer(new_trigger, old_trigger)
-        };
         let replacements = rivals
             .iter()
             .flat_map(|trace| {
                 applications
                     .iter()
-                    .filter(|application| replaces(application, trace))
+                    .filter(|application| {
+                        application_replaces_derived_trace(scope, &claims, application, trace)
+                    })
                     .map(|application| (trace.derived_claim_id.clone(), &application.claim))
             })
             .collect::<Vec<_>>();
@@ -303,7 +282,15 @@ impl MemoryStore {
         let mut retired = self.retire_derived_claims(scope, &BTreeSet::new(), &replaced_ids)?;
         // A retired claim is still a version of its slot. It orders before the claims that
         // replaced it, so it does not win their valid time.
-        let ordered_before = replacing_observed_at.saturating_sub(1);
+        self.order_retired_claims_before(&mut retired, replacing_observed_at.saturating_sub(1))?;
+        Ok(retired)
+    }
+
+    fn order_retired_claims_before(
+        &self,
+        retired: &mut [ClaimRecord],
+        ordered_before: i64,
+    ) -> ZResult<()> {
         let docs = self.claims.fetch(
             retired
                 .iter()
@@ -312,7 +299,7 @@ impl MemoryStore {
                 .collect(),
         )?;
         let mut reordered_docs = Vec::new();
-        for claim in &mut retired {
+        for claim in retired {
             if let Some(doc) = docs.get(&claim.id) {
                 claim.observed_at_ms = ordered_before;
                 reordered_docs.push(
@@ -322,8 +309,7 @@ impl MemoryStore {
                 );
             }
         }
-        upsert_many(&self.claims, reordered_docs)?;
-        Ok(retired)
+        upsert_many(&self.claims, reordered_docs)
     }
 
     /// Retires what rule binding changes leave without a trigger: the claims of each rule that
@@ -967,6 +953,35 @@ fn exact_rule_for_slot(
     ));
     concrete_rule.target_binding_status = RuleBindingStatus::Bound;
     canonicalize_rule(concrete_rule, registry)
+}
+
+fn application_replaces_derived_trace(
+    scope: &MemoryScope,
+    claims: &BTreeMap<MemoryId, ClaimRecord>,
+    application: &ResolvedRuleApplication,
+    trace: &DependencyTraceRecord,
+) -> bool {
+    let (Some(derived), Some(old_trigger), Some(new_trigger)) = (
+        claims.get(&trace.derived_claim_id),
+        claims.get(&trace.trigger_claim_id),
+        claims.get(&application.trigger_claim_id),
+    ) else {
+        return false;
+    };
+    let one_value_of_one_slot = |claim: &ClaimRecord| {
+        claim.slot_id == new_trigger.slot_id
+            && claim.slot_facet == new_trigger.slot_facet
+            && !claim.claim_kind.is_set_valued()
+    };
+    trace.rule_id == application.rule_id
+        && derived.scope == *scope
+        && matches!(derived.status, MemoryStatus::Active)
+        && !crate::is_direct_state_claim(derived)
+        && derived.slot_id == application.claim.slot_id
+        && derived.valid_from_ms == application.claim.valid_from_ms
+        && one_value_of_one_slot(old_trigger)
+        && one_value_of_one_slot(new_trigger)
+        && claim_is_newer(new_trigger, old_trigger)
 }
 
 #[cfg(test)]

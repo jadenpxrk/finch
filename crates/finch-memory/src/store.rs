@@ -1142,6 +1142,10 @@ impl MemoryStore {
                 .iter()
                 .filter_map(|application| application.claim.slot_id.clone()),
         );
+        let write = ProjectionWrite {
+            time_ms: transaction_time_ms,
+            key: &record.id,
+        };
         self.project_state_slots(
             &record.scope,
             StateProjectionFrontier {
@@ -1149,10 +1153,7 @@ impl MemoryStore {
                 claims: None,
                 applications: &applications,
                 valid_at_ms: Some(record.effective_at_ms),
-                write: ProjectionWrite {
-                    time_ms: transaction_time_ms,
-                    key: &record.id,
-                },
+                write,
             },
         )?;
         // The slots change again where a claim that the correction forgets starts.
@@ -1167,10 +1168,7 @@ impl MemoryStore {
                     claims: None,
                     applications: &[],
                     valid_at_ms: Some(at_ms),
-                    write: ProjectionWrite {
-                        time_ms: transaction_time_ms,
-                        key: &record.id,
-                    },
+                    write,
                 },
             )?;
             let mut claims = self.scan_current_claims_for_slot_ids(

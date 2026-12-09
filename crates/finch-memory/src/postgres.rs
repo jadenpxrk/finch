@@ -1360,6 +1360,10 @@ impl PgTable {
         Ok(sql)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "flat match over all FilterExpr variants keeps SQL translation in one place"
+    )]
     fn filter_sql(
         &self,
         expr: &FilterExpr,

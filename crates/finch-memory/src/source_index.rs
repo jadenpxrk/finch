@@ -346,9 +346,10 @@ impl SourceLexicalIndex {
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(error) => return Err(Status::from(error)),
             }
-            let offset = u64::from_le_bytes(header[0..8].try_into().unwrap()); // 8-byte range of a fixed-size header
-            let count = u32::from_le_bytes(header[8..12].try_into().unwrap()); // 4-byte range of a fixed-size header
-            let term_len = u32::from_le_bytes(header[12..16].try_into().unwrap()); // 4-byte range of a fixed-size header
+            let [o0, o1, o2, o3, o4, o5, o6, o7, c0, c1, c2, c3, l0, l1, l2, l3] = header;
+            let offset = u64::from_le_bytes([o0, o1, o2, o3, o4, o5, o6, o7]);
+            let count = u32::from_le_bytes([c0, c1, c2, c3]);
+            let term_len = u32::from_le_bytes([l0, l1, l2, l3]);
             let mut term = vec![0u8; term_len as usize];
             terms_reader.read_exact(&mut term).map_err(Status::from)?;
             let term = String::from_utf8(term)
@@ -485,12 +486,13 @@ impl SourceLexicalIndex {
                 .map_err(Status::from)?;
             file.read_exact(&mut bytes).map_err(Status::from)?;
         }
-        Ok(bytes
-            .chunks_exact(POSTING_RECORD_BYTES)
-            .map(|record| {
+        let (records, _) = bytes.as_chunks::<POSTING_RECORD_BYTES>();
+        Ok(records
+            .iter()
+            .map(|&[o0, o1, o2, o3, t0, t1]| {
                 (
-                    u32::from_le_bytes(record[0..4].try_into().unwrap()), // chunks_exact yields full records
-                    u16::from_le_bytes(record[4..6].try_into().unwrap()), // chunks_exact yields full records
+                    u32::from_le_bytes([o0, o1, o2, o3]),
+                    u16::from_le_bytes([t0, t1]),
                 )
             })
             .collect())

@@ -63,8 +63,10 @@ const EMBED_BATCH: usize = 64;
 const STORE_BATCH_DOCUMENTS: usize = 256;
 const TITLE_CHARS: usize = 120;
 
-static DATE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|\D)((?:19|20)\d{2}-\d{2}-\d{2})(?:\D|$)").unwrap()); // a fixed valid pattern
+static DATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\D)((?:19|20)\d{2}-\d{2}-\d{2})(?:\D|$)")
+        .expect("fixed date pattern is valid")
+});
 
 // The header names that `Document` reads for its id, title, and date.
 const ID_FIELDS: &[&str] = &["id", "document_id"];
@@ -78,8 +80,9 @@ const DATE_FIELDS: &[&str] = &[
     "updated",
 ];
 
-static HEADER_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([A-Za-z][A-Za-z_-]{0,30}):\s?(.*)$").unwrap()); // a fixed valid pattern
+static HEADER_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([A-Za-z][A-Za-z_-]{0,30}):\s?(.*)$").expect("fixed header pattern is valid")
+});
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();

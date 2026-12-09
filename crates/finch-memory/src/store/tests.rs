@@ -1,3 +1,8 @@
+#![allow(
+    clippy::too_many_lines,
+    reason = "store integration tests construct multi-step scenarios inline"
+)]
+
 use super::*;
 use crate::context::{
     build_answer_ready_state_context, build_query_state_context, ContextInput, ContextOptions,

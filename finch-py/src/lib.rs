@@ -1,5 +1,7 @@
-// Binding signatures mirror the Python keyword-argument lists, which are the wire contract.
-#![allow(clippy::too_many_arguments)]
+#![allow(
+    clippy::too_many_arguments,
+    reason = "binding signatures mirror the Python keyword-argument wire contract"
+)]
 
 use mimalloc::MiMalloc;
 

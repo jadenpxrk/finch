@@ -824,6 +824,10 @@ fn unique_terms(terms: Vec<String>) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "JSON API round-trip tests build multi-step fixtures inline"
+)]
 mod tests {
     use super::*;
     use crate::{
