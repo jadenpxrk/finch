@@ -443,10 +443,16 @@ pub(crate) struct PgSession {
     lock_salt: i64,
 }
 
+enum SnapshotExport {
+    Unchecked,
+    Unavailable,
+    Exported(String),
+}
+
 struct BoundTx {
     client: Client,
     read_only: bool,
-    exported_snapshot: Option<String>,
+    exported_snapshot: SnapshotExport,
     tenant: Option<String>,
 }
 
@@ -707,7 +713,7 @@ impl PgSession {
             BoundTx {
                 client,
                 read_only,
-                exported_snapshot: None,
+                exported_snapshot: SnapshotExport::Unchecked,
                 tenant: tenant.map(str::to_string),
             },
         );
@@ -746,7 +752,13 @@ impl PgSession {
             }
             Ok::<_, postgres::Error>(())
         };
-        if let Err(error) = attach(&mut worker_client) {
+        let mut attached = attach(&mut worker_client);
+        // A stale idle connection never started a transaction, so retry once on a fresh one.
+        if attached.as_ref().is_err_and(connection_lost) {
+            worker_client = self.reopen(worker_client)?;
+            attached = attach(&mut worker_client);
+        }
+        if let Err(error) = attached {
             match worker_client.batch_execute("ROLLBACK") {
                 Ok(()) => self.checkin(worker_client),
                 Err(_) => self.discard(worker_client),
@@ -772,7 +784,7 @@ impl PgSession {
                     BoundTx {
                         client: worker_client,
                         read_only: true,
-                        exported_snapshot: Some(snapshot_id),
+                        exported_snapshot: SnapshotExport::Exported(snapshot_id),
                         tenant,
                     },
                 );
@@ -799,20 +811,32 @@ impl PgSession {
             self.bound.lock().insert(thread, tx);
             return Ok(None);
         }
-        let result = match tx.exported_snapshot.clone() {
-            Some(id) => Ok((id, tx.tenant.clone())),
-            None => tx
+        let result = match &tx.exported_snapshot {
+            SnapshotExport::Exported(id) => Ok(Some((id.clone(), tx.tenant.clone()))),
+            SnapshotExport::Unavailable => Ok(None),
+            SnapshotExport::Unchecked => tx
                 .client
-                .query_one("SELECT pg_export_snapshot()", &[])
+                .query_one(
+                    "SELECT CASE WHEN pg_is_in_recovery() THEN NULL ELSE pg_export_snapshot() END",
+                    &[],
+                )
                 .map(|row| {
-                    let id: String = row.get(0);
-                    tx.exported_snapshot = Some(id.clone());
-                    (id, tx.tenant.clone())
+                    let id: Option<String> = row.get(0);
+                    match id {
+                        Some(id) => {
+                            tx.exported_snapshot = SnapshotExport::Exported(id.clone());
+                            Some((id, tx.tenant.clone()))
+                        }
+                        None => {
+                            tx.exported_snapshot = SnapshotExport::Unavailable;
+                            None
+                        }
+                    }
                 })
                 .map_err(pg_error),
         };
         self.bound.lock().insert(thread, tx);
-        result.map(Some)
+        result
     }
 
     pub(crate) fn commit(&self) -> ZResult<()> {
