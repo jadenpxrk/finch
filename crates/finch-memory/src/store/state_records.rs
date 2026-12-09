@@ -843,64 +843,32 @@ pub(super) fn normalized_phrase_present(normalized_query: &str, phrase: &str) ->
         || (!phrase.is_ascii() && normalized_query.contains(&phrase))
 }
 
-/// Inverse-document-frequency overlap between a query and a state record's lexical fields.
-/// Phrase matches add 4.0, subject/predicate terms weigh 2x value/text terms, and each matched
-/// term counts once per record. A multi-term query that hits only one common value-only term
-/// (`df >= 8`) scores 0.0 so filler words do not crowd out relevant slots.
+/// How well a record's fields match the query: 4 for each field the whole query contains as a
+/// phrase, and 1 for each field term among `query_terms`.
 pub(super) fn current_state_query_overlap(
     query_text: &str,
     query_terms: &BTreeSet<String>,
-    term_doc_freq: &BTreeMap<String, usize>,
     fields: &[&str],
-) -> f32 {
+) -> usize {
     if query_terms.is_empty() {
-        return 0.0;
+        return 0;
     }
-    let normalized_query = canonical_slot_part(query_text);
-    let mut phrase_score = 0.0f32;
-    let mut identity_terms = BTreeSet::new();
-    let mut value_terms = BTreeSet::new();
-    for (index, field) in fields.iter().enumerate() {
+    let mut score = 0usize;
+    for field in fields {
         if field.trim().is_empty() {
             continue;
         }
-        if normalized_phrase_present(&normalized_query, field) {
-            phrase_score += 4.0;
+        if normalized_phrase_present(&canonical_slot_part(query_text), field) {
+            score = score.saturating_add(4);
         }
         for term in lexical_terms(field)
             .into_iter()
             .filter(|term| usable_query_term(term))
         {
             if query_terms.contains(term.as_str()) {
-                if index < 2 {
-                    identity_terms.insert(term);
-                } else if !identity_terms.contains(&term) {
-                    value_terms.insert(term);
-                }
+                score = score.saturating_add(1);
             }
         }
-    }
-    if phrase_score == 0.0
-        && identity_terms.is_empty()
-        && value_terms.len() == 1
-        && query_terms.len() >= 2
-        && value_terms
-            .iter()
-            .next()
-            .is_some_and(|term| term_doc_freq.get(term).copied().unwrap_or(1) >= 8)
-    {
-        return 0.0;
-    }
-    let idf = |term: &str| -> f32 {
-        let df = term_doc_freq.get(term).copied().unwrap_or(1).max(1) as f32;
-        1.0 / df.ln_1p()
-    };
-    let mut score = phrase_score;
-    for term in &identity_terms {
-        score += 2.0 * idf(term);
-    }
-    for term in &value_terms {
-        score += idf(term);
     }
     score
 }

@@ -864,28 +864,16 @@ impl MemoryStore {
             &lexical_query_terms(query_text),
             temporal,
         )?;
-        let mut term_doc_freq = BTreeMap::<String, usize>::new();
-        for record in &records {
-            for term in state_records::state_lexical_terms(record) {
-                if terms.contains(&term) {
-                    *term_doc_freq.entry(term).or_insert(0) += 1;
-                }
-            }
-        }
         let mut scored = records
             .into_iter()
             .filter_map(|record| {
                 let slot_id = record.slot_id.clone()?;
-                let score = current_state_query_overlap(
-                    query_text,
-                    &terms,
-                    &term_doc_freq,
-                    &state_lexical_fields(&record),
-                );
-                (score > 0.0).then_some((score, slot_id, record.id))
+                let score =
+                    current_state_query_overlap(query_text, &terms, &state_lexical_fields(&record));
+                (score > 0).then_some((score, slot_id, record.id))
             })
             .collect::<Vec<_>>();
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
         let mut seen = BTreeSet::new();
         Ok(scored
             .into_iter()

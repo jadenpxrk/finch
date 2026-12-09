@@ -1225,7 +1225,32 @@ impl MemoryTable for PgTable {
                 limit,
             });
         }
-        let plan = self.plan_lexical_terms(terms);
+        let (freqs, rare_default) = self.lexical_term_freqs();
+        if freqs.is_empty() {
+            // Without pg_stats frequencies (small or unanalyzed stores), avoid heuristic term
+            // splitting and score all matching rows up to `limit` in one GIN query.
+            let scored = terms
+                .iter()
+                .map(|term| (term.clone(), 1.0f32))
+                .collect::<Vec<_>>();
+            return self.run_lexical_pass(LexicalPass {
+                columns: &columns,
+                query: &query,
+                scored_terms: &scored,
+                primary: terms,
+                secondary: None,
+                seen_pks: &[],
+                limit,
+            });
+        }
+        // On large analyzed tables, cap the normal candidate window so Postgres returns a compact
+        // top-ranked slice instead of shipping thousands of rows for client-side re-tokenization.
+        let effective_limit = if min_results < limit {
+            limit.min(256).max(min_results)
+        } else {
+            limit
+        };
+        let plan = plan_lexical_terms(terms, &freqs, rare_default);
         let mut results = Vec::new();
         let mut seen_pks = Vec::new();
         let passes: [(&[String], Option<&[String]>); 4] = [
@@ -1259,7 +1284,7 @@ impl MemoryTable for PgTable {
             if results.len() >= min_results {
                 break;
             }
-            let remaining = limit.saturating_sub(results.len());
+            let remaining = effective_limit.saturating_sub(results.len());
             if primary.is_empty() || remaining == 0 {
                 continue;
             }
@@ -1419,66 +1444,6 @@ impl PgTable {
         (freqs, min_freq)
     }
 
-    fn plan_lexical_terms(&self, terms: &[String]) -> LexicalPlan {
-        let (freqs, rare_default) = self.lexical_term_freqs();
-        let mut ranked = terms
-            .iter()
-            .map(|term| {
-                let freq = freqs.get(term).copied().unwrap_or(rare_default);
-                let idf = ((1.0 - freq + 0.001) / (freq + 0.001) + 1.0).ln();
-                (term.clone(), freq, idf)
-            })
-            .collect::<Vec<_>>();
-        ranked.sort_by(|a, b| {
-            a.1.total_cmp(&b.1)
-                .then_with(|| b.0.len().cmp(&a.0.len()))
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        let scored = ranked
-            .iter()
-            .map(|(term, _, idf)| (term.clone(), *idf))
-            .collect::<Vec<_>>();
-        let all_sorted = ranked
-            .iter()
-            .map(|(term, _, _)| term.clone())
-            .collect::<Vec<_>>();
-        let informative = ranked
-            .iter()
-            .filter(|(_, freq, _)| *freq < 0.25)
-            .map(|(term, _, _)| term.clone())
-            .collect::<Vec<_>>();
-        let pool = if informative.len() >= 2 {
-            &informative
-        } else {
-            &all_sorted
-        };
-        let rare = ranked
-            .iter()
-            .filter(|(_, freq, _)| *freq < 0.02)
-            .take(6)
-            .map(|(term, _, _)| term.clone())
-            .collect::<Vec<_>>();
-        let (anchors, secondary) = if !rare.is_empty() && rare.len() < pool.len() {
-            let rare_set = rare.iter().cloned().collect::<BTreeSet<_>>();
-            let sec = pool
-                .iter()
-                .filter(|t| !rare_set.contains(*t))
-                .cloned()
-                .collect::<Vec<_>>();
-            (rare, sec)
-        } else {
-            let split = (pool.len() / 2).clamp(1, 4);
-            (pool[..split].to_vec(), pool[split..].to_vec())
-        };
-        LexicalPlan {
-            scored,
-            anchors,
-            secondary,
-            informative,
-            all_sorted,
-        }
-    }
-
     fn run_lexical_pass(&self, pass: LexicalPass<'_>) -> ZResult<Vec<Arc<Doc>>> {
         let mut params = Vec::new();
         let filter = self.filter_clause(pass.query, &mut params)?;
@@ -1529,6 +1494,69 @@ struct LexicalPlan {
     secondary: Vec<String>,
     informative: Vec<String>,
     all_sorted: Vec<String>,
+}
+
+fn plan_lexical_terms(
+    terms: &[String],
+    freqs: &BTreeMap<String, f32>,
+    rare_default: f32,
+) -> LexicalPlan {
+    let mut ranked = terms
+        .iter()
+        .map(|term| {
+            let freq = freqs.get(term).copied().unwrap_or(rare_default);
+            let idf = ((1.0 - freq + 0.001) / (freq + 0.001) + 1.0).ln();
+            (term.clone(), freq, idf)
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| b.0.len().cmp(&a.0.len()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let scored = ranked
+        .iter()
+        .map(|(term, _, idf)| (term.clone(), *idf))
+        .collect::<Vec<_>>();
+    let all_sorted = ranked
+        .iter()
+        .map(|(term, _, _)| term.clone())
+        .collect::<Vec<_>>();
+    let informative = ranked
+        .iter()
+        .filter(|(_, freq, _)| *freq < 0.25)
+        .map(|(term, _, _)| term.clone())
+        .collect::<Vec<_>>();
+    let pool = if informative.len() >= 2 {
+        &informative
+    } else {
+        &all_sorted
+    };
+    let rare = ranked
+        .iter()
+        .filter(|(_, freq, _)| *freq < 0.02)
+        .take(6)
+        .map(|(term, _, _)| term.clone())
+        .collect::<Vec<_>>();
+    let (anchors, secondary) = if !rare.is_empty() && rare.len() < pool.len() {
+        let rare_set = rare.iter().cloned().collect::<BTreeSet<_>>();
+        let sec = pool
+            .iter()
+            .filter(|t| !rare_set.contains(*t))
+            .cloned()
+            .collect::<Vec<_>>();
+        (rare, sec)
+    } else {
+        let split = (pool.len() / 2).clamp(1, 4);
+        (pool[..split].to_vec(), pool[split..].to_vec())
+    };
+    LexicalPlan {
+        scored,
+        anchors,
+        secondary,
+        informative,
+        all_sorted,
+    }
 }
 
 struct LexicalPass<'a> {

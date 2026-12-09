@@ -96,12 +96,8 @@ impl MemoryStore {
             .max(k.saturating_mul(8))
             .saturating_mul(2)
             .max(MAX_VECTOR_QUERY_TOPK);
-        let initial_window = k
-            .saturating_mul(12)
-            .clamp(128, 256)
-            .max(k.saturating_mul(2))
-            .min(max_rows);
-        let initial_min = k.saturating_mul(2).clamp(16, 64).min(initial_window);
+        let initial_window = scan_limit.max(k.saturating_mul(8)).min(max_rows);
+        let initial_min = k.saturating_mul(4).clamp(32, 96).min(initial_window);
         let mut window = initial_window;
         loop {
             let min_results = if window == initial_window {

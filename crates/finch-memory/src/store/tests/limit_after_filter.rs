@@ -371,37 +371,52 @@ fn a_term_in_more_than_fifty_state_records_does_not_rank_slots() {
 }
 
 #[test]
-fn common_value_only_filler_term_does_not_rank_unrelated_slots() {
-    // Twelve unrelated slots share a common filler word ("are") in their value while only one
-    // matches the rare query term ("earl"); only the matching slot should rank.
+fn searched_answer_ready_context_caps_answer_targets_so_evidence_fits() {
+    // Eight matching claims with search.k = 8 must not all become answer targets and crowd out
+    // the retrieved evidence span inside a tight token budget.
     let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let path = temp_dir("limit_after_filter_filler_value_term");
+    let path = temp_dir("limit_after_filter_searched_answer_target_cap");
     let store = EvidencedStore::create(&path, 3).unwrap();
-    for i in 0..12 {
-        let mut claim = owner_claim(&format!("noise_{i}"), &format!("order_{i}"), 10);
-        claim.object_value = Some("items are ready for pickup".to_string());
-        claim.claim_text = format!("order_{i}: items are ready for pickup");
-        store.append_claim(&claim, None).unwrap();
+    for i in 0..8 {
+        let mut claim = owner_claim(&format!("slot_claim_{i}"), &format!("topic_{i}"), 10);
+        claim.object_value = Some(format!("shared details for topic_{i}"));
+        claim.claim_text = format!("topic_{i} shared details for topic_{i}");
+        store.append_claim(&claim, Some(&[1.0, 0.0, 0.0])).unwrap();
     }
-    let mut target = owner_claim("target", "earl_haig_club", 10);
-    target.object_value = Some("Python and C++".to_string());
-    target.claim_text = "earl_haig_club supports Python and C++".to_string();
-    store.append_claim(&target, None).unwrap();
+    let mut target_span = span_record("target_evidence", MemoryStatus::Active, Some(10));
+    target_span.text = "UNIQUE-EVIDENCE-ANSWER shared details".to_string();
+    target_span.lexical_text = target_span.text.clone();
+    store
+        .append_span(&target_span, Some(&[1.0, 0.0, 0.0]))
+        .unwrap();
 
-    let rankings = store
-        .query_current_state_slot_rankings(
-            &scope(),
-            Vec::new(),
-            "what languages are supported at earl haig",
-            8,
-            Some(50),
+    let ctx = store
+        .build_answer_ready_context_json(
+            &serde_json::json!({
+                "scope": scope(),
+                "query_text": "UNIQUE-EVIDENCE-ANSWER shared details",
+                "search": {"query_embedding": [1.0, 0.0, 0.0], "k": 8, "scan_limit": 100},
+                "profile_limit": 0,
+                "claim_limit": 24,
+                "artifact_limit": 0,
+                "at_ms": 50,
+                "token_budget": 900,
+                "include_provenance": true,
+            })
+            .to_string(),
         )
         .unwrap();
-    let target_slot_id = stored_slot_id(&store, &target.id);
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);
-    assert_eq!(rankings.lexical, vec![target_slot_id]);
+    assert!(
+        ctx.contains("UNIQUE-EVIDENCE-ANSWER"),
+        "expected retrieved evidence span inside budget, got: {ctx}"
+    );
+    assert!(
+        ctx.matches("### ResolvedAnswerState").count() <= 2,
+        "expected at most 2 searched answer targets, got: {ctx}"
+    );
 }
 
 #[test]
