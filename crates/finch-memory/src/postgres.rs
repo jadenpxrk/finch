@@ -60,8 +60,9 @@ impl PostgresStore {
 
 /// Migration `i` changes a store of schema version `i` to version `i + 1`. The current version is
 /// the number of migrations.
-const MIGRATIONS: &[Migration] = &[migrate_to_1, migrate_to_2, migrate_to_3];
+const MIGRATIONS: &[Migration] = &[migrate_to_1, migrate_to_2, migrate_to_3, migrate_to_4];
 const SCHEMA_VERSION: usize = MIGRATIONS.len();
+const HNSW_BUILD_WORK_MEM_BYTES: i64 = 512 * 1024 * 1024;
 
 impl MemoryStore {
     /// Creates a store in the new schema `store.name`; fails if that schema exists.
@@ -235,6 +236,68 @@ fn migrate_to_3(session: &Arc<PgSession>, embedding_dim: usize) -> ZResult<()> {
         .map(|name| scope_indexes_ddl(name))
         .collect::<String>();
     session.with_client(|client| client.batch_execute(&ddl))
+}
+
+/// Version 3 bulk-loaded stores that called `ensure_span_hnsw_index` indexed `memory_spans`
+/// without indexing `memory_claims`, forcing sequential scans on claim vector lookup.
+fn migrate_to_4(session: &Arc<PgSession>, embedding_dim: usize) -> ZResult<()> {
+    let spans_hnsw = hnsw_index_name(SPANS_COLLECTION, "embedding");
+    let claims_hnsw = hnsw_index_name(CLAIMS_COLLECTION, "embedding");
+    let (has_spans_hnsw, has_claims_hnsw) = session.with_client(|client| {
+        let rows = client.query(
+            "SELECT indexname FROM pg_indexes \
+             WHERE schemaname = current_schema() AND indexname IN ($1, $2)",
+            &[&spans_hnsw, &claims_hnsw],
+        )?;
+        let names = rows
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<BTreeSet<_>>();
+        Ok((names.contains(&spans_hnsw), names.contains(&claims_hnsw)))
+    })?;
+    if !has_spans_hnsw || has_claims_hnsw {
+        return Ok(());
+    }
+    let claim_col = Column {
+        name: "embedding".to_string(),
+        kind: ColumnKind::Vector,
+        dimension: embedding_dim,
+        indexed: true,
+    };
+    let ddl = format!(
+        "{} ANALYZE {};",
+        hnsw_index_ddl(CLAIMS_COLLECTION, &claim_col, None),
+        quote(CLAIMS_COLLECTION)
+    );
+    execute_with_hnsw_work_mem(session, &ddl)
+}
+
+/// Temporarily raises `maintenance_work_mem` to 512MB when Postgres has a lower default so large
+/// HNSW index builds stay in memory instead of spilling to disk.
+fn execute_with_hnsw_work_mem(session: &Arc<PgSession>, ddl: &str) -> ZResult<()> {
+    session.with_client(|client| {
+        let prev = client
+            .query_opt(
+                "SELECT current_setting('maintenance_work_mem'), \
+                        pg_size_bytes(current_setting('maintenance_work_mem'))",
+                &[],
+            )?
+            .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)));
+        let raised = match &prev {
+            Some((_, bytes)) if *bytes < HNSW_BUILD_WORK_MEM_BYTES => client
+                .batch_execute("SET maintenance_work_mem = '512MB'")
+                .is_ok(),
+            _ => false,
+        };
+        let result = client.batch_execute(ddl);
+        if raised {
+            if let Some((orig, _)) = &prev {
+                let escaped = orig.replace('\'', "''");
+                let _ = client.batch_execute(&format!("SET maintenance_work_mem = '{escaped}'"));
+            }
+        }
+        result
+    })
 }
 
 /// Creates each collection table and column of the current schema that the store lacks, with
@@ -678,12 +741,12 @@ fn tls_connector(extra_roots: Option<&std::path::Path>) -> ZResult<MakeRustlsCon
 
 fn open_connection(url: &str, schema: &str, tls: &MakeRustlsConnect) -> ZResult<Client> {
     let mut client = Client::connect(url, tls.clone()).map_err(pg_error)?;
-    // Filtered HNSW scans keep searching until they find `LIMIT` matches, in exact order. A larger
-    // ef_search makes the planner cost the index above a full scan and skip it.
+    // Higher ef_search preserves HNSW recall at 500k+ spans, and relaxed_order keeps filtered
+    // iterative scans fast; PgTable::query re-sorts returned hits into exact distance order.
     client
         .batch_execute(&format!(
-            "SET search_path TO {}, public; SET hnsw.ef_search = 100; \
-             SET hnsw.iterative_scan = strict_order;",
+            "SET search_path TO {}, public; SET hnsw.ef_search = 400; \
+             SET hnsw.iterative_scan = relaxed_order;",
             quote(schema)
         ))
         .map_err(pg_error)?;
@@ -1334,10 +1397,12 @@ impl MemoryTable for PgTable {
             let tail =
                 format!("WHERE {field} IS NOT NULL AND ({filter}) ORDER BY distance LIMIT {limit}");
             let distance = format!("({field})::halfvec({dim}) <=> $1::vector::halfvec({dim})");
-            let hits = self.select(&columns, Some(&distance), &tail, params)?;
+            let mut hits = self.select(&columns, Some(&distance), &tail, params)?;
             // The index scan stops after hnsw.max_scan_tuples rows, so a narrow filter can leave
             // it short; the exact search below then finds every match.
             if hits.len() >= query.topk {
+                // relaxed_order can return candidates slightly out of distance order.
+                hits.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.pk.cmp(&b.pk)));
                 return Ok(hits);
             }
         }
@@ -1376,8 +1441,7 @@ impl MemoryTable for PgTable {
             hnsw_index_ddl(&self.name, column, Some(&params)),
             quote(&self.name)
         );
-        self.session
-            .with_client(|client| client.batch_execute(&ddl))?;
+        execute_with_hnsw_work_mem(&self.session, &ddl)?;
         self.hnsw_fields.lock().insert(column.name.clone());
         *self.term_stats.lock() = None;
         Ok(())
@@ -2681,5 +2745,67 @@ mod tests {
                 .unwrap()
                 .is_empty());
         }
+    }
+
+    #[test]
+    fn ensure_span_hnsw_index_also_indexes_claims() {
+        let url = crate::test_postgres_url();
+        let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+        let location = PostgresStore::new(&url, "t_claim_hnsw");
+        drop_store(&location).unwrap();
+        let store = MemoryStore::create(&location, 3, false).unwrap();
+        store
+            .ensure_span_hnsw_index(
+                HnswIndexParams::new(finch_types::MetricType::Cosine),
+                Some(2),
+            )
+            .unwrap();
+        let mut client = Client::connect(&url, NoTls).unwrap();
+        let indexes: BTreeSet<String> = client
+            .query(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = 't_claim_hnsw'",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect();
+        assert!(indexes.contains("memory_spans_embedding_hnsw"));
+        assert!(indexes.contains("memory_claims_embedding_hnsw"));
+    }
+
+    #[test]
+    fn open_adds_claim_hnsw_index_to_a_version_3_store_with_span_hnsw() {
+        let url = crate::test_postgres_url();
+        let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+        let location = PostgresStore::new(&url, "t_migrate_v3_claim_hnsw");
+        drop_store(&location).unwrap();
+        let _store = MemoryStore::create(&location, 3, true).unwrap();
+        let mut client = Client::connect(&url, NoTls).unwrap();
+        client
+            .batch_execute(
+                "DROP INDEX t_migrate_v3_claim_hnsw.memory_claims_embedding_hnsw; \
+                 UPDATE t_migrate_v3_claim_hnsw.finch_meta SET schema_version = 3;",
+            )
+            .unwrap();
+        let _reopened = MemoryStore::open(&location).unwrap();
+        let has_claims_hnsw = client
+            .query_opt(
+                "SELECT 1 FROM pg_indexes \
+                 WHERE schemaname = 't_migrate_v3_claim_hnsw' \
+                   AND indexname = 'memory_claims_embedding_hnsw'",
+                &[],
+            )
+            .unwrap()
+            .is_some();
+        assert!(has_claims_hnsw);
+        let version: i32 = client
+            .query_one(
+                "SELECT schema_version FROM t_migrate_v3_claim_hnsw.finch_meta",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(version as usize, SCHEMA_VERSION);
     }
 }

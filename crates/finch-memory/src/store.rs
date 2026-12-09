@@ -880,13 +880,15 @@ const SLOT_OUTPUT_FIELDS: &[&str] = &[
 ];
 
 impl MemoryStore {
-    /// Builds the HNSW index on span embeddings with the given parameters.
+    /// Builds the HNSW index on span and claim embeddings with the given parameters.
     pub fn ensure_span_hnsw_index(
         &self,
         hnsw_params: HnswIndexParams,
         concurrency: Option<usize>,
     ) -> ZResult<()> {
         self.spans
+            .create_hnsw_index("embedding", hnsw_params.clone(), concurrency)?;
+        self.claims
             .create_hnsw_index("embedding", hnsw_params, concurrency)
     }
 

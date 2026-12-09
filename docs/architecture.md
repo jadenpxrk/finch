@@ -391,8 +391,9 @@ and `(space_id, thread_id)`, so both multi-user and narrow project or thread fil
 scans.
 
 An HNSW index slows each span write. To load many spans, create the store without
-`vector_index`, write the spans, and then call `ensure_span_hnsw_index`. At 100,000 spans, this
-is about three times faster than a store that updates its index on each write.
+`vector_index`, write the spans, and then call `ensure_span_hnsw_index`, which builds HNSW indexes
+on both `memory_spans` and `memory_claims`. At 100,000 spans, this is about three times faster than
+a store that updates its index on each write.
 
 The table `finch_meta` holds the schema version of the store. `create` writes the current
 version. `open` reads it under an advisory lock on the store, so two processes cannot upgrade
@@ -411,6 +412,9 @@ becomes shared unlinks them.
 
 Migration 3 adds partial scope indexes on `(space_id, user_id)`, `(space_id, project_id, thread_id)`,
 and `(space_id, thread_id)` to every collection table.
+
+Migration 4 adds the HNSW index on `memory_claims.embedding` when `memory_spans.embedding` already
+has an HNSW index.
 
 Tenant isolation is off by default. Set `tenant_isolation` in `PostgresStore` to turn it on.
 Then each table gets Postgres row-level security with a policy that shows only the rows of one
