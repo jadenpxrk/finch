@@ -15,6 +15,8 @@ pub(crate) trait MemoryTable: Send + Sync {
     fn scan_filter_only(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>>;
     /// The first `limit` rows `scan_filter_only` returns.
     fn scan_prefix(&self, query: VectorQuery, limit: usize) -> ZResult<Vec<Arc<Doc>>>;
+    /// Counts matching rows up to `limit` without ordering or fetching payload columns.
+    fn count_up_to(&self, query: VectorQuery, limit: usize) -> ZResult<usize>;
     /// Up to `limit` rows matching `query`'s filter and `terms`, ranked by term rarity when
     /// multiple terms are given. Stops early once at least `min_results` high-specificity matches
     /// are found, and returns fewer than `min_results` rows only when no more matches exist.
@@ -25,6 +27,15 @@ pub(crate) trait MemoryTable: Send + Sync {
         min_results: usize,
         limit: usize,
     ) -> ZResult<Vec<Arc<Doc>>>;
+    /// Returns the terms from `terms` that appear in at most `max_rows_per_term` rows matching
+    /// `query`'s filter, along with every matching row that contains at least one of those rare
+    /// terms.
+    fn scan_rare_terms(
+        &self,
+        query: VectorQuery,
+        terms: &[String],
+        max_rows_per_term: usize,
+    ) -> ZResult<(Vec<String>, Vec<Arc<Doc>>)>;
     /// Nearest rows by cosine distance in `score`, or with no query vector the first `topk`
     /// matching rows, oldest write first.
     fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>>;
@@ -59,6 +70,10 @@ impl<T: MemoryTable + ?Sized> MemoryTable for Arc<T> {
         (**self).scan_prefix(query, limit)
     }
 
+    fn count_up_to(&self, query: VectorQuery, limit: usize) -> ZResult<usize> {
+        (**self).count_up_to(query, limit)
+    }
+
     fn search_lexical(
         &self,
         query: VectorQuery,
@@ -67,6 +82,15 @@ impl<T: MemoryTable + ?Sized> MemoryTable for Arc<T> {
         limit: usize,
     ) -> ZResult<Vec<Arc<Doc>>> {
         (**self).search_lexical(query, terms, min_results, limit)
+    }
+
+    fn scan_rare_terms(
+        &self,
+        query: VectorQuery,
+        terms: &[String],
+        max_rows_per_term: usize,
+    ) -> ZResult<(Vec<String>, Vec<Arc<Doc>>)> {
+        (**self).scan_rare_terms(query, terms, max_rows_per_term)
     }
 
     fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
@@ -214,6 +238,10 @@ impl MemoryTable for ReadCachedTable {
         })
     }
 
+    fn count_up_to(&self, query: VectorQuery, limit: usize) -> ZResult<usize> {
+        self.inner.count_up_to(query, limit)
+    }
+
     fn search_lexical(
         &self,
         query: VectorQuery,
@@ -225,6 +253,15 @@ impl MemoryTable for ReadCachedTable {
             self.inner
                 .search_lexical(query.clone(), terms, min_results, limit)
         })
+    }
+
+    fn scan_rare_terms(
+        &self,
+        query: VectorQuery,
+        terms: &[String],
+        max_rows_per_term: usize,
+    ) -> ZResult<(Vec<String>, Vec<Arc<Doc>>)> {
+        self.inner.scan_rare_terms(query, terms, max_rows_per_term)
     }
 
     fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {

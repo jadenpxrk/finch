@@ -178,6 +178,31 @@ pub(crate) fn hybrid_fuse_rrf(
             .unwrap_or(Ordering::Equal)
             .then_with(|| a.span.id.cmp(&b.span.id))
     });
+    if k >= 4 {
+        // Keep one long multi-chunk document from filling all top-k slots and crowding out
+        // secondary documents in cross-source or multi-hop queries; backfill if fewer than k
+        // diverse spans exist.
+        const MAX_PER_SOURCE: usize = 2;
+        let mut per_source = HashMap::<String, usize>::new();
+        let mut selected = Vec::with_capacity(k);
+        let mut overflow = Vec::new();
+        for hit in hits {
+            let count = per_source.entry(hit.span.source_id.clone()).or_insert(0);
+            if *count < MAX_PER_SOURCE {
+                *count += 1;
+                selected.push(hit);
+                if selected.len() == k {
+                    break;
+                }
+            } else {
+                overflow.push(hit);
+            }
+        }
+        if selected.len() < k {
+            selected.extend(overflow.into_iter().take(k - selected.len()));
+        }
+        return selected;
+    }
     hits.truncate(k);
     hits
 }
@@ -494,6 +519,46 @@ mod tests {
         ];
         let hits = hybrid_fuse_rrf(&vector_hits, &keyword_hits, 3);
         assert_eq!(hits[0].span.id, "overlap");
+    }
+
+    #[test]
+    fn hybrid_fuse_rrf_caps_single_source_so_second_document_fits() {
+        let make_span = |id: &str, source_id: &str, idx: i64| {
+            let mut s = span(id, MemoryStatus::Active, None);
+            s.source_id = source_id.to_string();
+            s.span_index = idx;
+            s
+        };
+        let vector_hits = vec![
+            SpanSearchHit {
+                span: make_span("a0", "doc_a", 0),
+                score: 0.1,
+            },
+            SpanSearchHit {
+                span: make_span("a1", "doc_a", 1),
+                score: 0.2,
+            },
+            SpanSearchHit {
+                span: make_span("a2", "doc_a", 2),
+                score: 0.3,
+            },
+            SpanSearchHit {
+                span: make_span("a3", "doc_a", 3),
+                score: 0.4,
+            },
+            SpanSearchHit {
+                span: make_span("b0", "doc_b", 0),
+                score: 0.5,
+            },
+        ];
+        let fused = hybrid_fuse_rrf(&vector_hits, &vector_hits, 4);
+        assert_eq!(fused.len(), 4);
+        assert!(fused.iter().any(|h| h.span.source_id == "doc_b"));
+        assert_eq!(
+            fused.iter().filter(|h| h.span.source_id == "doc_a").count(),
+            3
+        );
+        assert_eq!(fused[2].span.source_id, "doc_b");
     }
 
     #[test]

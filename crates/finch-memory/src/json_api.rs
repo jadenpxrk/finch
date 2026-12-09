@@ -554,22 +554,58 @@ impl MemoryStore {
         search: AnswerContextSearchJson,
         at_ms: Option<i64>,
     ) -> ZResult<(Vec<SpanSearchHit>, Vec<StateReadSelection>)> {
-        let preferred_slot_ids = self.query_current_state_slot_ids(
-            scope,
-            search.query_embedding.clone(),
-            query_text,
-            search.k,
-            at_ms,
-        )?;
-        let span_search = HybridSpanSearch {
-            query_embedding: search.query_embedding,
-            query_text,
-            k: search.k,
-            scan_limit: search.scan_limit,
-            at_ms,
+        let AnswerContextSearchJson {
+            query_embedding,
+            k,
+            scan_limit,
+        } = search;
+        let (preferred_slot_ids, fused_hits) = if !self.session.in_transaction() {
+            std::thread::scope(|s| {
+                let slot_emb = query_embedding.clone();
+                let slots_task = s.spawn(|| {
+                    self.query_current_state_slot_ids(scope, slot_emb, query_text, k, at_ms)
+                });
+                let span_res = self
+                    .hybrid_search_spans(
+                        scope,
+                        HybridSpanSearch {
+                            query_embedding,
+                            query_text,
+                            k,
+                            scan_limit,
+                            at_ms,
+                        },
+                    )
+                    .map(|debug| debug.fused_hits);
+                let slots_res = slots_task
+                    .join()
+                    .unwrap_or_else(|_| Err(Status::internal("state slot search thread panicked")));
+                Ok::<_, Status>((slots_res?, span_res?))
+            })?
+        } else {
+            let preferred_slot_ids = self.query_current_state_slot_ids(
+                scope,
+                query_embedding.clone(),
+                query_text,
+                k,
+                at_ms,
+            )?;
+            let fused_hits = self
+                .hybrid_search_spans(
+                    scope,
+                    HybridSpanSearch {
+                        query_embedding,
+                        query_text,
+                        k,
+                        scan_limit,
+                        at_ms,
+                    },
+                )?
+                .fused_hits;
+            (preferred_slot_ids, fused_hits)
         };
-        let hits = self.hybrid_search_spans(scope, span_search)?.fused_hits;
-        let hits = self.complete_span_evidence(scope, &hits, 1, 1, search.scan_limit, at_ms)?;
+        let hits = self.complete_span_evidence(scope, &fused_hits, 2, 2, scan_limit, at_ms)?;
+        let hits = self.complete_small_thread_updates(scope, hits, at_ms)?;
         Ok((hits, searched_slot_selections(&preferred_slot_ids)))
     }
 
@@ -580,15 +616,17 @@ impl MemoryStore {
         let request =
             serde_json::from_str::<AnswerContextJsonRequest>(request_json).map_err(json_status)?;
         let scope = &request.scope;
-        let _state_guard = self.lock_state_read(scope)?;
         let limits = &request.limits;
         let query_text = request.query_text.as_str();
+        // Run read-only index searches before opening the single-connection read snapshot so
+        // span vector, span lexical, claim vector, and state lexical execute concurrently.
         let (hits, selections) = match request.search {
             Some(search) => {
                 self.searched_answer_evidence(scope, query_text, search, limits.at_ms)?
             }
             None => (request.hits, request.selections),
         };
+        let _state_guard = self.lock_state_read(scope)?;
         let state_projection = self.project_answer_ready_state(
             scope,
             &AnswerReadyStateRequest {

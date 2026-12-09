@@ -60,7 +60,13 @@ impl PostgresStore {
 
 /// Migration `i` changes a store of schema version `i` to version `i + 1`. The current version is
 /// the number of migrations.
-const MIGRATIONS: &[Migration] = &[migrate_to_1, migrate_to_2, migrate_to_3, migrate_to_4];
+const MIGRATIONS: &[Migration] = &[
+    migrate_to_1,
+    migrate_to_2,
+    migrate_to_3,
+    migrate_to_4,
+    migrate_to_5,
+];
 const SCHEMA_VERSION: usize = MIGRATIONS.len();
 const HNSW_BUILD_WORK_MEM_BYTES: i64 = 512 * 1024 * 1024;
 
@@ -270,6 +276,23 @@ fn migrate_to_4(session: &Arc<PgSession>, embedding_dim: usize) -> ZResult<()> {
         quote(CLAIMS_COLLECTION)
     );
     execute_with_hnsw_work_mem(session, &ddl)
+}
+
+/// Version 4 keeps Postgres's default statistics target (100, ~1,000 most_common_elems) on
+/// `lexical_terms`. Raising the target gives `plan_lexical_terms` accurate IDF for medium-frequency
+/// words so GIN searches do not treat common domain words as rare anchors.
+fn migrate_to_5(session: &Arc<PgSession>, _embedding_dim: usize) -> ZResult<()> {
+    let ddl = format!(
+        "ALTER TABLE {} ALTER COLUMN lexical_terms SET STATISTICS 2000; \
+         ALTER TABLE {} ALTER COLUMN lexical_terms SET STATISTICS 500; \
+         ANALYZE {}; \
+         ANALYZE {};",
+        quote(SPANS_COLLECTION),
+        quote(STATE_RECORDS_COLLECTION),
+        quote(SPANS_COLLECTION),
+        quote(STATE_RECORDS_COLLECTION),
+    );
+    session.with_client(|client| client.batch_execute(&ddl))
 }
 
 /// Temporarily raises `maintenance_work_mem` to 512MB when Postgres has a lower default so large
@@ -891,8 +914,17 @@ impl PgTable {
             self.hnsw_fields.lock().insert(column.name.clone());
             hnsw_index_ddl(&self.name, column, None)
         } else if column.kind == ColumnKind::TextArray {
+            let stats = match (self.name.as_str(), column.name.as_str()) {
+                (SPANS_COLLECTION, "lexical_terms") => {
+                    format!(" ALTER TABLE {table} ALTER COLUMN lexical_terms SET STATISTICS 2000;")
+                }
+                (STATE_RECORDS_COLLECTION, "lexical_terms") => {
+                    format!(" ALTER TABLE {table} ALTER COLUMN lexical_terms SET STATISTICS 500;")
+                }
+                _ => String::new(),
+            };
             format!(
-                "CREATE INDEX ON {table} USING gin ({});",
+                "CREATE INDEX ON {table} USING gin ({});{stats}",
                 quote(&column.name)
             )
         } else if column.name != "space_id" {
@@ -1265,6 +1297,25 @@ impl MemoryTable for PgTable {
         self.query(query)
     }
 
+    fn count_up_to(&self, query: VectorQuery, limit: usize) -> ZResult<usize> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        self.session.check_tenant_bound(&self.name)?;
+        let mut params = Vec::new();
+        let filter = self.filter_clause(&query, &mut params)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql = format!(
+            "SELECT count(*) FROM (SELECT 1 FROM {} WHERE {filter} LIMIT {limit}) sub",
+            quote(&self.name)
+        );
+        let count: i64 = self.session.with_client(|client| {
+            let refs = params.iter().map(|p| p.as_ref()).collect::<Vec<_>>();
+            client.query_one(&sql, &refs).map(|row| row.get(0))
+        })?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
     fn search_lexical(
         &self,
         query: VectorQuery,
@@ -1309,13 +1360,28 @@ impl MemoryTable for PgTable {
         // On large analyzed tables, cap the normal candidate window so Postgres returns a compact
         // top-ranked slice instead of shipping thousands of rows for client-side re-tokenization.
         let effective_limit = if min_results < limit {
-            limit.min(256).max(min_results)
+            limit.min(128).max(min_results)
         } else {
             limit
         };
         let plan = plan_lexical_terms(terms, &freqs, rare_default);
         let mut results = Vec::new();
         let mut seen_pks = Vec::new();
+        // Pass 0 intersects pairs of the top rare anchors via GIN `@>`, matching ~tens of rows in
+        // milliseconds instead of scanning tens of thousands of union matches.
+        if plan.anchors.len() >= 2 {
+            let batch = self.run_lexical_anchor_pairs_pass(
+                &columns,
+                &query,
+                &plan.scored,
+                &plan.anchors,
+                effective_limit,
+            )?;
+            for doc in batch {
+                seen_pks.push(doc.pk.clone());
+                results.push(doc);
+            }
+        }
         let passes: [(&[String], Option<&[String]>); 4] = [
             (
                 if plan.secondary.is_empty() {
@@ -1366,6 +1432,59 @@ impl MemoryTable for PgTable {
             }
         }
         Ok(results)
+    }
+
+    fn scan_rare_terms(
+        &self,
+        query: VectorQuery,
+        terms: &[String],
+        max_rows_per_term: usize,
+    ) -> ZResult<(Vec<String>, Vec<Arc<Doc>>)> {
+        if terms.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        self.session.check_tenant_bound(&self.name)?;
+        let columns = self.select_list(Some(&query))?;
+        let mut count_params = Vec::new();
+        let filter = self.filter_clause(&query, &mut count_params)?;
+        count_params.push(Box::new(terms.to_vec()));
+        let p_terms = count_params.len();
+        let probe_limit = i64::try_from(max_rows_per_term.saturating_add(1)).unwrap_or(i64::MAX);
+        let count_sql = format!(
+            "SELECT t.term \
+             FROM unnest(${p_terms}::text[]) WITH ORDINALITY AS t(term, ord) \
+             CROSS JOIN LATERAL ( \
+                 SELECT count(*) AS cnt FROM ( \
+                     SELECT 1 FROM {} \
+                     WHERE ({filter}) AND lexical_terms @> ARRAY[t.term] \
+                     LIMIT {probe_limit} \
+                 ) sub \
+             ) c \
+             WHERE c.cnt <= {} \
+             ORDER BY t.ord",
+            quote(&self.name),
+            i64::try_from(max_rows_per_term).unwrap_or(i64::MAX),
+        );
+        let rare = self
+            .session
+            .with_client(|client| {
+                let refs = count_params.iter().map(|p| p.as_ref()).collect::<Vec<_>>();
+                client.query(&count_sql, &refs)
+            })?
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>();
+        if rare.is_empty() {
+            return Ok((rare, Vec::new()));
+        }
+        let mut fetch_params = Vec::new();
+        let fetch_filter = self.filter_clause(&query, &mut fetch_params)?;
+        fetch_params.push(Box::new(rare.clone()));
+        let p_rare = fetch_params.len();
+        let tail =
+            format!("WHERE ({fetch_filter}) AND lexical_terms && ${p_rare}::text[] ORDER BY seq");
+        let docs = self.select(&columns, None, &tail, fetch_params)?;
+        Ok((rare, docs))
     }
 
     fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
@@ -1550,6 +1669,50 @@ impl PgTable {
         };
         self.select(pass.columns, None, &tail, params)
     }
+
+    fn run_lexical_anchor_pairs_pass(
+        &self,
+        columns: &[&Column],
+        query: &VectorQuery,
+        scored_terms: &[(String, f32)],
+        anchors: &[String],
+        limit: usize,
+    ) -> ZResult<Vec<Arc<Doc>>> {
+        let mut params = Vec::new();
+        let filter = self.filter_clause(query, &mut params)?;
+        let mut pair_clauses = Vec::new();
+        for i in 0..anchors.len() {
+            for j in (i + 1)..anchors.len() {
+                params.push(Box::new(vec![anchors[i].clone(), anchors[j].clone()]));
+                let p_pair = params.len();
+                pair_clauses.push(format!("lexical_terms @> ${p_pair}::text[]"));
+            }
+        }
+        if pair_clauses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cond = format!("({filter}) AND ({})", pair_clauses.join(" OR "));
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut score_parts = Vec::with_capacity(scored_terms.len().min(MAX_LEXICAL_SCORE_TERMS));
+        for (term, weight) in scored_terms.iter().take(MAX_LEXICAL_SCORE_TERMS) {
+            params.push(Box::new(term.clone()));
+            let p_term = params.len();
+            params.push(Box::new(*weight));
+            let p_weight = params.len();
+            score_parts.push(format!(
+                "CASE WHEN ${p_term}::text = ANY(lexical_terms) THEN ${p_weight}::real ELSE 0.0::real END"
+            ));
+        }
+        let tail = if score_parts.is_empty() {
+            format!("WHERE {cond} ORDER BY cardinality(lexical_terms) ASC, seq ASC LIMIT {limit}")
+        } else {
+            let score_expr = score_parts.join(" + ");
+            format!(
+                "WHERE {cond} ORDER BY ({score_expr}) DESC, cardinality(lexical_terms) ASC, seq ASC LIMIT {limit}"
+            )
+        };
+        self.select(columns, None, &tail, params)
+    }
 }
 
 struct LexicalPlan {
@@ -1599,7 +1762,7 @@ fn plan_lexical_terms(
     let rare = ranked
         .iter()
         .filter(|(_, freq, _)| *freq < 0.02)
-        .take(6)
+        .take(3)
         .map(|(term, _, _)| term.clone())
         .collect::<Vec<_>>();
     let (anchors, secondary) = if !rare.is_empty() && rare.len() < pool.len() {
@@ -2807,5 +2970,36 @@ mod tests {
             .unwrap()
             .get(0);
         assert_eq!(version as usize, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn open_raises_lexical_terms_statistics_target_on_version_4_store() {
+        let url = crate::test_postgres_url();
+        let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+        let location = PostgresStore::new(&url, "t_migrate_v4_stats");
+        drop_store(&location).unwrap();
+        let _store = MemoryStore::create(&location, 3, false).unwrap();
+        let mut client = Client::connect(&url, NoTls).unwrap();
+        client
+            .batch_execute(
+                "ALTER TABLE t_migrate_v4_stats.memory_spans ALTER COLUMN lexical_terms SET STATISTICS -1; \
+                 UPDATE t_migrate_v4_stats.finch_meta SET schema_version = 4;",
+            )
+            .unwrap();
+        let _reopened = MemoryStore::open(&location).unwrap();
+        let target: i16 = client
+            .query_one(
+                "SELECT a.attstattarget \
+                 FROM pg_attribute a \
+                 JOIN pg_class c ON c.oid = a.attrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = 't_migrate_v4_stats' \
+                   AND c.relname = 'memory_spans' \
+                   AND a.attname = 'lexical_terms'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(target, 2000);
     }
 }
