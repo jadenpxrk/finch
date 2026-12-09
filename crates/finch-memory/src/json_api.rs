@@ -660,6 +660,7 @@ pub(crate) struct ContextLimitsJson {
     pub artifact_limit: usize,
     #[serde(default)]
     pub at_ms: Option<i64>,
+    #[serde(default = "default_token_budget")]
     pub token_budget: usize,
     pub include_provenance: bool,
     /// Whether the packed spans carry the date after each day word (`date_day_words`).
@@ -722,6 +723,10 @@ pub struct RetrievalBaselineJsonRequest {
     #[serde(default)]
     pub stale_or_inadmissible_span_ids: Vec<String>,
     pub k: usize,
+}
+
+fn default_token_budget() -> usize {
+    ContextOptions::default().token_budget
 }
 
 const MAX_SEARCHED_ANSWER_TARGETS: usize = 2;
