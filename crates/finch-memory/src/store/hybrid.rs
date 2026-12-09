@@ -11,41 +11,24 @@ impl MemoryStore {
         at_ms: Option<i64>,
     ) -> ZResult<Vec<SpanSearchHit>> {
         let _state_guard = self.lock_state_read(scope)?;
-        let mut hits = self.keyword_search_spans_with_corrections(
+        if query_text.trim().is_empty() || k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut hits = self.keyword_candidates_from_terms(
             scope,
             query_text,
-            k.saturating_mul(8).max(k),
-            scan_limit,
+            scan_limit.max(k.saturating_mul(8)),
             at_ms,
-            &[],
         )?;
-        let corrections = self.scan_span_corrections_for_hits(scope, &hits, at_ms)?;
-        hits = apply_corrections_to_span_hits_at(&hits, &corrections, at_ms);
         hits.truncate(k);
         self.mask_forgotten(scope, hits, at_ms)
     }
 
-    pub(crate) fn keyword_search_spans_with_corrections(
-        &self,
-        scope: &MemoryScope,
-        query_text: &str,
-        k: usize,
-        scan_limit: usize,
-        at_ms: Option<i64>,
-        corrections: &[CorrectionRecord],
-    ) -> ZResult<Vec<SpanSearchHit>> {
-        if query_text.trim().is_empty() || k == 0 {
-            return Ok(Vec::new());
-        }
-        let hits = self.keyword_candidates_from_terms(scope, query_text, k, scan_limit, at_ms)?;
-        Ok(apply_corrections_to_span_hits_at(&hits, corrections, at_ms))
-    }
-
+    /// Every span the scan reaches that holds a query term, best BM25 score first.
     fn keyword_candidates_from_terms(
         &self,
         scope: &MemoryScope,
         query_text: &str,
-        k: usize,
         scan_limit: usize,
         at_ms: Option<i64>,
     ) -> ZResult<Vec<SpanSearchHit>> {
@@ -56,13 +39,7 @@ impl MemoryStore {
         let mut by_id = BTreeMap::new();
         let mut postings = Vec::new();
         for terms in query_terms.chunks(MAX_CONTAINS_FILTER_VALUES) {
-            postings.extend(self.live_term_postings(
-                scope,
-                terms,
-                scan_limit.max(k),
-                at_ms,
-                &mut by_id,
-            )?);
+            postings.extend(self.live_term_postings(scope, terms, scan_limit, at_ms, &mut by_id)?);
         }
         if postings.is_empty() {
             return Ok(Vec::new());
@@ -83,13 +60,14 @@ impl MemoryStore {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.span.id.cmp(&b.span.id))
         });
-        hits.truncate(k);
         Ok(hits)
     }
 
-    /// The shortest storage-order prefix of `terms`' postings that holds `limit` postings of live
-    /// spans. A span's postings follow its storage order, by term. Spans are read in doubling
-    /// pages, so a common term does not load every span; the live ones go into `live`.
+    /// The shortest storage-order prefix of `terms`' postings that holds the postings of `limit`
+    /// live spans. A live span is active at `at_ms` and no span correction hides it. A span's postings
+    /// follow its storage order, by term. Spans are read in doubling pages, so a common term does
+    /// not load every span; the live ones go into `live`. The pages stop at the larger of
+    /// `MAX_VECTOR_QUERY_TOPK` rows and the first page, so the prefix can hold fewer live postings.
     fn live_term_postings(
         &self,
         scope: &MemoryScope,
@@ -104,6 +82,8 @@ impl MemoryStore {
             sql_string_list(terms.iter().map(String::as_str))
         );
         let mut rows = limit.saturating_mul(2).max(64);
+        // Expired and corrected spans can fill any number of pages, so the read stops at a cap.
+        let max_rows = rows.max(MAX_VECTOR_QUERY_TOPK);
         loop {
             let query = VectorQuery::new("", Vec::new(), usize::MAX)
                 .with_filter(filter.clone())
@@ -115,6 +95,18 @@ impl MemoryStore {
                 .map(|doc| span_from_doc(doc))
                 .collect::<ZResult<Vec<_>>>()?;
             let exhausted = spans.len() < rows;
+            let active = spans
+                .iter()
+                .filter(|span| span.scope.matches_filter(scope) && span_active_at(span, at_ms))
+                .map(|span| SpanSearchHit {
+                    span: span.clone(),
+                    score: 0.0,
+                })
+                .collect::<Vec<_>>();
+            let corrections = self.scan_span_corrections_for_hits(scope, &active, at_ms)?;
+            for hit in apply_corrections_to_span_hits_at(&active, &corrections, at_ms) {
+                live.insert(hit.span.id.clone(), hit.span);
+            }
             let mut postings = Vec::new();
             for span in spans {
                 let (counts, doc_len) = span_term_counts(&span);
@@ -129,19 +121,18 @@ impl MemoryStore {
                             doc_len: doc_len as f32,
                         }),
                 );
-                if span.scope.matches_filter(scope) && span_active_at(&span, at_ms) {
-                    live.insert(span.id.clone(), span);
-                }
             }
             let prefix = live_posting_prefix(postings, live, limit);
             let live_count = prefix
                 .iter()
                 .filter(|posting| live.contains_key(&posting.span_id))
-                .count();
-            if live_count >= limit || exhausted {
+                .map(|posting| &posting.span_id)
+                .collect::<BTreeSet<_>>()
+                .len();
+            if live_count >= limit || exhausted || rows >= max_rows {
                 return Ok(prefix);
             }
-            rows = rows.saturating_mul(2);
+            rows = rows.saturating_mul(2).min(max_rows);
         }
     }
 
@@ -269,22 +260,25 @@ impl MemoryStore {
     }
 }
 
-/// The shortest prefix of `postings` that holds `limit` postings of `live` spans.
+/// The shortest prefix of `postings` that holds all postings of `limit` live spans.
 // Postings carry no status or validity; dead ones inside the prefix still feed BM25 as before.
 fn live_posting_prefix(
     postings: Vec<TermPosting>,
     live: &BTreeMap<String, SpanRecord>,
     limit: usize,
 ) -> Vec<TermPosting> {
-    let mut remaining = limit;
+    let mut counted = BTreeSet::new();
     postings
         .into_iter()
         .take_while(|posting| {
-            if remaining == 0 {
+            if counted.contains(&posting.span_id) {
+                return true;
+            }
+            if counted.len() == limit {
                 return false;
             }
             if live.contains_key(&posting.span_id) {
-                remaining -= 1;
+                counted.insert(posting.span_id.clone());
             }
             true
         })

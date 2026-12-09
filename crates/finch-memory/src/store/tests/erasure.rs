@@ -167,6 +167,101 @@ fn forget(scope: &MemoryScope, id: &str, selector: &str, at_ms: i64) -> Correcti
     )
 }
 
+/// A correction of `operation` that names the claim `target` by id.
+fn by_id(
+    scope: &MemoryScope,
+    id: &str,
+    operation: CorrectionOperation,
+    target: &str,
+    at_ms: i64,
+) -> CorrectionRecord {
+    crate::ingest::add_correction(
+        CorrectionInput {
+            id: Some(id.to_string()),
+            scope: scope.clone(),
+            visibility: Visibility::Private,
+            policy_tags: Vec::new(),
+            operation,
+            target_type: "claim".to_string(),
+            target_ids: vec![target.to_string()],
+            target_selector: None,
+            new_value: None,
+            reason: None,
+            actor: ActorKind::User,
+            authority: CorrectionAuthority::User,
+            effective_at_ms: Some(at_ms),
+            applies_valid_from_ms: None,
+            applies_valid_to_ms: None,
+            cascade_policy: None,
+            metadata_json: None,
+        },
+        at_ms,
+    )
+}
+
+#[test]
+fn a_forget_by_id_hides_and_ends_a_claim_that_starts_after_it() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    for in_batch in [false, true] {
+        let path = temp_dir("forget_future_claim_by_id");
+        let store = crate::test_store(&path, 3).unwrap();
+        let scope = user_scope("user_future_claim");
+        let said = ingest(
+            &store,
+            &scope,
+            "ep_move",
+            "Next year I move to Quixadaville.",
+            10,
+        );
+        let mut moved = cited_claim(
+            &scope,
+            "c_move",
+            ("user", "city", "Quixadaville"),
+            10,
+            &said,
+        );
+        moved.valid_from_ms = Some(1000);
+        store.append_claim(&moved, None).unwrap();
+        let mut forget = by_id(&scope, "f_move", CorrectionOperation::Forget, "c_move", 20);
+        if in_batch {
+            let asked = ingest(&store, &scope, "ep_forget", "Forget where I move.", 20);
+            forget.source_span_ids = asked.spans.iter().map(|span| span.id.clone()).collect();
+            forget.source_episode_ids = vec![asked.episode.id];
+            let mut write = batch(&scope, 20);
+            write.corrections = vec![forget];
+            store.apply_state_mutation_batch(write).unwrap();
+        } else {
+            store.add_correction(&forget).unwrap();
+        }
+        let texts = store
+            .keyword_search_spans(&scope, "Quixadaville", 10, 1000, None)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.span.text)
+            .collect::<Vec<_>>();
+        let states = store
+            .scan_state_records(&scope, state_scan(usize::MAX, Some(2000)))
+            .unwrap()
+            .into_iter()
+            .map(|state| (state.state_kind, state.object_value))
+            .collect::<Vec<_>>();
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+
+        assert!(
+            texts.iter().all(|text| !text.contains("Quixadaville")),
+            "in batch {in_batch}: {texts:?}"
+        );
+        assert!(
+            states
+                .iter()
+                .all(|(_, value)| value.as_deref() != Some("Quixadaville")),
+            "in batch {in_batch}: {states:?}"
+        );
+    }
+    drop(guard);
+}
+
 /// Rows per table of the store's schema that `condition` matches, with `$1` bound to `value`.
 fn raw_rows(path: &Path, condition: &str, value: &str) -> BTreeMap<String, i64> {
     let mut client =
@@ -686,7 +781,8 @@ fn purge_deletes_the_forgotten_value_and_keeps_the_correction() {
         phone_after.is_empty(),
         "the forgotten phone remains: {phone_after:?}"
     );
-    // Each forget keeps its id and targets only the forget id of its slot.
+    // Each forget keeps its id and targets only the forget ids of its slots. The city forget
+    // also holds the marker of the region that the rule derived from the city.
     let mut kept = corrections
         .iter()
         .map(|correction| {
@@ -704,7 +800,7 @@ fn purge_deletes_the_forgotten_value_and_keeps_the_correction() {
     kept.sort();
     assert_eq!(
         kept,
-        vec![("forget_city", 1, true), ("forget_phone", 1, true)]
+        vec![("forget_city", 2, true), ("forget_phone", 1, true)]
     );
     assert!(corrections
         .iter()
@@ -1001,8 +1097,25 @@ fn forget_bound_to_a_slot_with_several_values_masks_only_the_named_value() {
 fn masking_replaces_whole_words_in_any_case() {
     let values = BTreeSet::from(["keto".to_string(), "marlo's kitchen".to_string()]);
     assert_eq!(
-        crate::store::erasure::mask_values("Keto, not ketones, at MARLO'S KITCHEN.", &values),
+        crate::store::erasure::mask_values(
+            "Keto, not ketones, at MARLO'S KITCHEN.",
+            &values,
+            CutEdges::NONE
+        ),
         "[forgotten], not ketones, at [forgotten]."
+    );
+}
+
+#[test]
+fn masking_matches_a_value_whose_lowercase_form_differs_in_length_or_final_letter() {
+    let values = BTreeSet::from(["İzmir".to_lowercase(), "ΟΔΥΣΣΕΑΣ".to_lowercase()]);
+    assert_eq!(
+        crate::store::erasure::mask_values("I moved to İzmir.", &values, CutEdges::NONE),
+        "I moved to [forgotten]."
+    );
+    assert_eq!(
+        crate::store::erasure::mask_values("My cat is ΟΔΥΣΣΕΑΣ.", &values, CutEdges::NONE),
+        "My cat is [forgotten]."
     );
 }
 
@@ -1509,7 +1622,11 @@ fn forget_bound_to_a_slot_hides_only_the_member_its_selector_names_in_the_histor
             (11, &["Marlo's Kitchen", "Marrow House"])
         ])
     );
-    assert_eq!(after, versions(&[(11, &["Marrow House"])]));
+    // The set changes at 20, where the forget takes the hidden member out.
+    assert_eq!(
+        after,
+        versions(&[(11, &["Marrow House"]), (20, &["Marrow House"])])
+    );
 }
 
 #[test]
@@ -1543,7 +1660,9 @@ fn forgetting_a_value_in_one_slot_keeps_that_value_in_the_history_of_another_set
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);
 
-    assert_eq!(visited, [(Some(12), vec!["Dunmere".to_string()])]);
+    // The set changes at 22, where the forget takes "Ostrel" out.
+    let dunmere = vec!["Dunmere".to_string()];
+    assert_eq!(visited, [(Some(12), dunmere.clone()), (Some(22), dunmere)]);
 }
 
 #[test]
@@ -1648,4 +1767,2589 @@ fn erase_episodes_deletes_the_spans_of_a_document_stored_without_its_episode() {
 
     assert!(long.len() > 1, "the first version must have several chunks");
     assert_eq!(texts, ["alpha bravo", "kilo lima"]);
+}
+
+#[test]
+fn purge_keeps_a_claim_that_a_restore_brought_back_after_its_forget() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_keeps_restored");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_restore");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let home = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_home", home, 10, &said), None)
+        .unwrap();
+    for (id, operation, at_ms) in [
+        ("forget_home", CorrectionOperation::Forget, 20),
+        ("restore_home", CorrectionOperation::Restore, 30),
+    ] {
+        store
+            .add_correction(&by_id(&scope, id, operation, "claim_home", at_ms))
+            .unwrap();
+    }
+    let report = store.purge_forgotten(&scope, i64::MAX).unwrap();
+    let current = store
+        .scan_current_claims(&scope, usize::MAX, None)
+        .unwrap()
+        .into_iter()
+        .filter(|claim| claim.status == MemoryStatus::Active)
+        .filter_map(|claim| claim.object_value)
+        .collect::<Vec<_>>();
+    let texts = searched_texts(&store, &scope, &["live"]);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(report, crate::store::erasure::PurgeReport::default());
+    assert_eq!(current, vec!["Quixadaville".to_string()]);
+    assert_eq!(texts, vec!["I live in Quixadaville.".to_string()]);
+}
+
+#[test]
+fn forget_of_one_tenant_does_not_mask_the_span_of_another_tenant_in_a_space_read() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("forget_mask_tenant");
+    let store = EvidencedStore::create(&path, 3).unwrap();
+    let claim = make_claim(
+        &tenant("tenant_a"),
+        "claim_a_city",
+        "user",
+        "lives in",
+        Some("Denver"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    store.append_claim(&claim, None).unwrap();
+    let forget = by_id(
+        &tenant("tenant_a"),
+        "forget_a_city",
+        CorrectionOperation::Forget,
+        &claim.id,
+        20,
+    );
+    store.add_correction(&forget).unwrap();
+    let mut span = span_record("span_b", MemoryStatus::Active, Some(10));
+    span.scope = tenant("tenant_b");
+    span.text = "I visited Denver in May".to_string();
+    span.lexical_text = span.text.to_lowercase();
+    store
+        .append_vector_spans(&[(span, vec![1.0, 0.0, 0.0])])
+        .unwrap();
+    let texts = |read: &MemoryScope| {
+        store
+            .query_spans(read, vec![1.0, 0.0, 0.0], 10, Some(30))
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.span.text)
+            .collect::<Vec<_>>()
+    };
+    let tenant_read = texts(&tenant("tenant_b"));
+    let space_read = texts(&scope());
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let unmasked = vec!["I visited Denver in May".to_string()];
+    assert_eq!(tenant_read, unmasked);
+    assert_eq!(space_read, unmasked);
+}
+
+#[test]
+fn forget_of_a_space_masks_the_value_in_a_tenant_read() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("forget_space_tenant_read");
+    let store = EvidencedStore::create(&path, 3).unwrap();
+    let claim = make_claim(
+        &scope(),
+        "claim_space_city",
+        "user",
+        "lives in",
+        Some("Denver"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    store.append_claim(&claim, None).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope(),
+            "forget_space_city",
+            CorrectionOperation::Forget,
+            &claim.id,
+            20,
+        ))
+        .unwrap();
+    spans_with_text(
+        &store,
+        &[
+            (&scope(), "span_space", "doc_space", "Denver is cold."),
+            (&tenant("tenant_a"), "span_a", "doc_a", "I visited Denver."),
+        ],
+    );
+    let space_read = read_texts(&store, &scope());
+    let tenant_read = read_texts(&store, &tenant("tenant_a"));
+    let index_dir = temp_dir("forget_space_tenant_read_index");
+    let mut builder = crate::source_index::SourceLexicalIndexBuilder::new();
+    builder
+        .add_source(crate::source_index::IndexedSource {
+            source_id: "doc_space",
+            title: "Weather",
+            directory: "docs",
+            body: "Denver is cold.",
+            date_ms: None,
+            span_ids: vec!["span_space".to_string()],
+        })
+        .unwrap();
+    builder.write(&index_dir).unwrap();
+    let index = crate::source_index::SourceLexicalIndex::open(&index_dir).unwrap();
+    // A caller can hand a tenant read a hit of the space, such as a hit of an earlier space read.
+    let space_hit = store
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30))
+        .unwrap()
+        .into_iter()
+        .find(|hit| hit.span.id == "span_space")
+        .unwrap();
+    let mut space_hit_in_tenant_read = store
+        .hydrate_selected_sources(
+            &tenant("tenant_a"),
+            &[SourceSpanSelection {
+                source_id: "doc_space".to_string(),
+                max_spans: 10,
+            }],
+            &[SpanSearchHit {
+                span: SpanRecord {
+                    text: "Denver is cold.".to_string(),
+                    ..space_hit.span
+                },
+                score: 1.0,
+            }],
+            &index,
+            Some(30),
+        )
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(index_dir).unwrap();
+    drop(guard);
+
+    assert_eq!(space_read["span_a"], "I visited [forgotten].");
+    assert_eq!(
+        tenant_read,
+        BTreeMap::from([("span_a".to_string(), "I visited [forgotten].".to_string())])
+    );
+    assert_eq!(
+        space_hit_in_tenant_read.remove(0).span.text,
+        "[forgotten] is cold."
+    );
+}
+
+fn tenant(id: &str) -> MemoryScope {
+    MemoryScope {
+        tenant_id: Some(id.to_string()),
+        ..scope()
+    }
+}
+
+/// Spans of `scope` with `(id, source id, text)`, each embedded at the same vector.
+fn spans_with_text(store: &EvidencedStore, spans: &[(&MemoryScope, &str, &str, &str)]) {
+    let records = spans
+        .iter()
+        .map(|(scope, id, source_id, text)| {
+            let mut span = span_record(id, MemoryStatus::Active, Some(10));
+            span.scope = (*scope).clone();
+            span.source_id = source_id.to_string();
+            span.text = text.to_string();
+            span.lexical_text = text.to_lowercase();
+            (span, vec![1.0, 0.0, 0.0])
+        })
+        .collect::<Vec<_>>();
+    store.append_vector_spans(&records).unwrap();
+}
+
+/// The text of each span that a vector read of `read` returns, by span id.
+fn read_texts(store: &EvidencedStore, read: &MemoryScope) -> BTreeMap<String, String> {
+    store
+        .query_spans(read, vec![1.0, 0.0, 0.0], 10, Some(30))
+        .unwrap()
+        .into_iter()
+        .map(|hit| (hit.span.id, hit.span.text))
+        .collect()
+}
+
+#[test]
+fn forget_of_a_short_value_masks_only_the_spans_of_its_own_tenant_that_share_a_source_id() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("forget_short_value_tenant");
+    let store = EvidencedStore::create(&path, 3).unwrap();
+    let mut claim = make_claim(
+        &tenant("tenant_a"),
+        "claim_a_city",
+        "user",
+        "city",
+        Some("NY"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    claim.source_episode_ids = vec!["shared_doc".to_string()];
+    store.append_claim(&claim, None).unwrap();
+    let forget = by_id(
+        &tenant("tenant_a"),
+        "forget_a_city",
+        CorrectionOperation::Forget,
+        &claim.id,
+        20,
+    );
+    store.add_correction(&forget).unwrap();
+    spans_with_text(
+        &store,
+        &[
+            (
+                &tenant("tenant_a"),
+                "span_a",
+                "shared_doc",
+                "I moved to NY.",
+            ),
+            (&tenant("tenant_b"), "span_b", "shared_doc", "I visited NY."),
+        ],
+    );
+    let space_read = read_texts(&store, &scope());
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(
+        space_read,
+        BTreeMap::from([
+            ("span_a".to_string(), "I moved to [forgotten].".to_string()),
+            ("span_b".to_string(), "I visited NY.".to_string()),
+        ])
+    );
+}
+
+#[test]
+fn purge_strips_the_value_from_a_restored_forget_when_a_later_forget_purges_the_claim() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_strips_restored_forget");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_reforget");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    let claim = cited_claim(&scope, "claim_city", city, 10, &said);
+    store.append_claim(&claim, None).unwrap();
+    let mut first = by_id(
+        &scope,
+        "forget_1",
+        CorrectionOperation::Forget,
+        &claim.id,
+        20,
+    );
+    first.reason = Some("remove Quixadaville".to_string());
+    store.add_correction(&first).unwrap();
+    for (id, operation, at_ms) in [
+        ("restore_1", CorrectionOperation::Restore, 30),
+        ("forget_2", CorrectionOperation::Forget, 40),
+    ] {
+        let mut correction = by_id(&scope, id, operation, &claim.id, at_ms);
+        if operation == CorrectionOperation::Forget {
+            correction.reason = Some("remove Quixadaville".to_string());
+        }
+        store.add_correction(&correction).unwrap();
+    }
+    store.purge_forgotten(&scope, 50).unwrap();
+    let rows = rows_with_text(&path, "Quixadaville");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(rows, BTreeMap::new());
+}
+
+#[test]
+fn masking_matches_a_value_that_ends_in_a_final_sigma_before_an_apostrophe_or_a_dot() {
+    let values = BTreeSet::from(["ΟΔΥΣΣΕΑΣ".to_lowercase()]);
+    assert_eq!(
+        crate::store::erasure::mask_values("ΟΔΥΣΣΕΑΣ's cat sleeps.", &values, CutEdges::NONE),
+        "[forgotten]'s cat sleeps."
+    );
+    assert_eq!(
+        crate::store::erasure::mask_values("Open ΟΔΥΣΣΕΑΣ.txt now.", &values, CutEdges::NONE),
+        "Open [forgotten].txt now."
+    );
+}
+
+/// The kind and value of each current state record of `scope`.
+fn current_states(
+    store: &MemoryStore,
+    scope: &MemoryScope,
+) -> Vec<(StateRecordKind, Option<String>)> {
+    store
+        .scan_state_records(scope, state_scan(usize::MAX, None))
+        .unwrap()
+        .into_iter()
+        .map(|state| (state.state_kind, state.object_value))
+        .collect()
+}
+
+fn slot_of(store: &MemoryStore, scope: &MemoryScope, claim_id: &str) -> MemoryId {
+    store.claims_by_ids(scope, &[claim_id.to_string()]).unwrap()[0]
+        .slot_id
+        .clone()
+        .unwrap()
+}
+
+/// A forget of `target` at `at_ms` whose reason names the forgotten value.
+fn forget_naming(
+    scope: &MemoryScope,
+    id: &str,
+    target: &str,
+    reason: &str,
+    at_ms: i64,
+) -> CorrectionRecord {
+    let mut correction = by_id(scope, id, CorrectionOperation::Forget, target, at_ms);
+    correction.reason = Some(reason.to_string());
+    correction
+}
+
+#[test]
+fn purge_keeps_a_newer_value_current_when_a_later_forget_names_a_replaced_claim() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_keeps_newer_value");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_newer");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_1",
+            CorrectionOperation::Forget,
+            "claim_city",
+            20,
+        ))
+        .unwrap();
+    let moved = ingest(&store, &scope, "ep_moved", "I moved to Paris.", 25);
+    let paris = ("user", "city", "Paris");
+    store
+        .append_claim(&cited_claim(&scope, "claim_paris", paris, 25, &moved), None)
+        .unwrap();
+    store
+        .add_correction(&forget_naming(
+            &scope,
+            "forget_2",
+            "claim_city",
+            "remove Quixadaville",
+            40,
+        ))
+        .unwrap();
+    let before = current_states(&store, &scope);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = current_states(&store, &scope);
+    let rows = rows_with_text(&path, "Quixadaville");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let paris = vec![(StateRecordKind::Current, Some("Paris".to_string()))];
+    assert_eq!(before, paris);
+    assert_eq!(after, paris);
+    assert_eq!(rows, BTreeMap::new());
+}
+
+#[test]
+fn purge_keeps_the_tombstone_when_a_slot_restore_falls_between_two_forgets() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_slot_restore_between_forgets");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_slot_restore");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_1",
+            CorrectionOperation::Forget,
+            "claim_city",
+            20,
+        ))
+        .unwrap();
+    let mut restore = by_id(
+        &scope,
+        "restore_1",
+        CorrectionOperation::Restore,
+        "claim_city",
+        30,
+    );
+    restore.target_match = CorrectionTargetMatch::CanonicalSlot;
+    restore.target_slot_id = Some(slot_of(&store, &scope, "claim_city"));
+    store.add_correction(&restore).unwrap();
+    store
+        .add_correction(&forget_naming(
+            &scope,
+            "forget_2",
+            "claim_city",
+            "remove Quixadaville",
+            40,
+        ))
+        .unwrap();
+    let before = current_states(&store, &scope);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = current_states(&store, &scope);
+    let rows = rows_with_text(&path, "Quixadaville");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let tombstone = vec![(StateRecordKind::Tombstone, None)];
+    assert_eq!(before, tombstone);
+    assert_eq!(after, tombstone);
+    assert_eq!(rows, BTreeMap::new());
+}
+
+#[test]
+fn second_purge_changes_nothing_after_two_slot_forgets_at_one_time() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_two_slot_forgets");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_two_slot_forgets");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    let slot_id = slot_of(&store, &scope, "claim_city");
+    for id in ["forget_a", "forget_b"] {
+        let mut correction = by_id(&scope, id, CorrectionOperation::Forget, "claim_city", 20);
+        correction.target_match = CorrectionTargetMatch::CanonicalSlot;
+        correction.target_slot_id = Some(slot_id.clone());
+        store.add_correction(&correction).unwrap();
+    }
+    store.purge_forgotten(&scope, 50).unwrap();
+    let second = store.purge_forgotten(&scope, 50).unwrap();
+    let after = current_states(&store, &scope);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(second, crate::store::erasure::PurgeReport::default());
+    assert_eq!(after, vec![(StateRecordKind::Tombstone, None)]);
+}
+
+#[test]
+fn purge_strips_the_value_from_a_later_forget_of_a_claim_it_deletes() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_strips_later_forget");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_later_forget");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_1",
+            CorrectionOperation::Forget,
+            "claim_city",
+            20,
+        ))
+        .unwrap();
+    store
+        .add_correction(&forget_naming(
+            &scope,
+            "forget_2",
+            "claim_city",
+            "remove Quixadaville",
+            60,
+        ))
+        .unwrap();
+    store.purge_forgotten(&scope, 50).unwrap();
+    store.purge_forgotten(&scope, 100).unwrap();
+    let after = current_states(&store, &scope);
+    let rows = rows_with_text(&path, "Quixadaville");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(after, vec![(StateRecordKind::Tombstone, None)]);
+    assert_eq!(rows, BTreeMap::new());
+}
+
+#[test]
+fn purge_strips_the_value_from_a_restored_forget_of_a_derived_claim_it_deletes() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_strips_derived_forget");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_derived_forget");
+    let rule_evidence = ingest(&store, &scope, "ep_rule", "Regions follow the city.", 5);
+    let mut write = batch(&scope, 5);
+    write.rules = vec![city_rule(&scope, "rule_region", &rule_evidence)];
+    store.apply_state_mutation_batch(write).unwrap();
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    let derived = store
+        .scan_claims(&scope, usize::MAX, None)
+        .unwrap()
+        .into_iter()
+        .find(|claim| claim.predicate.as_deref() == Some("region"))
+        .expect("the rule derives a region claim")
+        .id;
+    store
+        .add_correction(&forget_naming(
+            &scope,
+            "forget_region",
+            &derived,
+            "remove Quixadaville region",
+            20,
+        ))
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "restore_region",
+            CorrectionOperation::Restore,
+            &derived,
+            30,
+        ))
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_city",
+            CorrectionOperation::Forget,
+            "claim_city",
+            40,
+        ))
+        .unwrap();
+    store.purge_forgotten(&scope, 50).unwrap();
+    let rows = rows_with_text(&path, "Quixadaville");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(rows, BTreeMap::new());
+}
+
+#[test]
+fn purge_keeps_the_other_targets_of_a_later_forget_until_that_forget_is_purged() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_later_forget_other_targets");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_later_forget_others");
+    let lived = ingest(&store, &scope, "ep_lived", "I lived in Lima.", 5);
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    store
+        .append_claim(
+            &cited_claim(&scope, "claim_lima", ("user", "city", "Lima"), 5, &lived),
+            None,
+        )
+        .unwrap();
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_1",
+            CorrectionOperation::Forget,
+            "claim_city",
+            20,
+        ))
+        .unwrap();
+    let mut later = forget_naming(&scope, "forget_2", "claim_city", "remove Quixadaville", 60);
+    later.target_ids.push("claim_lima".to_string());
+    later.target_selector = Some("Quixadaville".to_string());
+    store.add_correction(&later).unwrap();
+    store.purge_forgotten(&scope, 50).unwrap();
+    let first = (
+        rows_with_text(&path, "Quixadaville"),
+        rows_with_text(&path, "Lima").contains_key("memory_claims"),
+        current_states(&store, &scope),
+    );
+    store.purge_forgotten(&scope, 100).unwrap();
+    let second = (
+        rows_with_text(&path, "Lima"),
+        current_states(&store, &scope),
+    );
+    let third = store.purge_forgotten(&scope, 100).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let tombstone = vec![(StateRecordKind::Tombstone, None)];
+    assert_eq!(first, (BTreeMap::new(), true, tombstone.clone()));
+    assert_eq!(second, (BTreeMap::new(), tombstone));
+    assert_eq!(third, crate::store::erasure::PurgeReport::default());
+}
+
+/// Writes "Lima" at 5 and "Quixadaville" at 10 to the city slot, each cited by its own episode.
+fn lima_then_quixadaville(store: &MemoryStore, scope: &MemoryScope) -> MemoryId {
+    let lived = ingest(store, scope, "ep_lived", "I lived in Lima.", 5);
+    let said = ingest(store, scope, "ep_said", "I live in Quixadaville.", 10);
+    let lima = ("user", "city", "Lima");
+    store
+        .append_claim(&cited_claim(scope, "claim_lima", lima, 5, &lived), None)
+        .unwrap();
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            scope,
+            "forget_1",
+            CorrectionOperation::Forget,
+            "claim_city",
+            20,
+        ))
+        .unwrap();
+    slot_of(store, scope, "claim_city")
+}
+
+#[test]
+fn purge_keeps_a_later_slot_forget_masking_the_values_it_still_hides() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_later_slot_forget_masks");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_later_slot_forget");
+    let slot_id = lima_then_quixadaville(&store, &scope);
+    let mut later = forget(&scope, "forget_2", "where I live", 60);
+    later.target_match = CorrectionTargetMatch::CanonicalSlot;
+    later.target_slot_id = Some(slot_id);
+    later.target_ids = Vec::new();
+    store.add_correction(&later).unwrap();
+    let before = searched_texts(&store, &scope, &["lived"]);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = searched_texts(&store, &scope, &["lived"]);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let masked = vec!["I lived in [forgotten].".to_string()];
+    assert_eq!(before, masked);
+    assert_eq!(after, masked);
+}
+
+#[test]
+fn purge_writes_no_marker_for_a_forget_that_takes_effect_later() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_no_future_marker");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_no_future_marker");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_1",
+            CorrectionOperation::Forget,
+            "claim_city",
+            20,
+        ))
+        .unwrap();
+    store
+        .add_correction(&forget_naming(
+            &scope,
+            "forget_2",
+            "claim_city",
+            "remove Quixadaville",
+            60,
+        ))
+        .unwrap();
+    store.purge_forgotten(&scope, 50).unwrap();
+    let moved = ingest(&store, &scope, "ep_moved", "I moved to Paris.", 55);
+    let paris = ("user", "city", "Paris");
+    store
+        .append_claim(&cited_claim(&scope, "claim_paris", paris, 55, &moved), None)
+        .unwrap();
+    let after = current_states(&store, &scope);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(
+        after,
+        vec![(StateRecordKind::Current, Some("Paris".to_string()))]
+    );
+}
+
+#[test]
+fn a_second_purge_of_one_forget_keeps_the_marker_of_the_first() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_keeps_first_marker");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_first_marker");
+    let lived = ingest(&store, &scope, "ep_lived", "I lived in Lima.", 5);
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let lima = ("user", "city", "Lima");
+    store
+        .append_claim(&cited_claim(&scope, "claim_lima", lima, 5, &lived), None)
+        .unwrap();
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    let mut first = by_id(
+        &scope,
+        "forget_lima",
+        CorrectionOperation::Forget,
+        "claim_city",
+        20,
+    );
+    first.target_ids.push("claim_lima".to_string());
+    store.add_correction(&first).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "restore_lima",
+            CorrectionOperation::Restore,
+            "claim_lima",
+            30,
+        ))
+        .unwrap();
+    store.purge_forgotten(&scope, 50).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_2",
+            CorrectionOperation::Forget,
+            "claim_lima",
+            60,
+        ))
+        .unwrap();
+    store.purge_forgotten(&scope, 100).unwrap();
+    // The marker of the first purge stays a tombstone, so no valueless claim is current at 40.
+    let at_40 = store
+        .scan_current_claims(&scope, usize::MAX, Some(40))
+        .unwrap()
+        .into_iter()
+        .map(|claim| (claim.status, claim.object_value))
+        .collect::<Vec<_>>();
+    let third = store.purge_forgotten(&scope, 100).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(at_40, vec![(MemoryStatus::Tombstoned, None)]);
+    assert_eq!(third, crate::store::erasure::PurgeReport::default());
+}
+
+#[test]
+fn purge_clears_the_new_value_of_a_later_forget_that_keeps_other_targets() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_clears_new_value");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_new_value");
+    lima_then_quixadaville(&store, &scope);
+    let mut later = by_id(
+        &scope,
+        "forget_2",
+        CorrectionOperation::Forget,
+        "claim_city",
+        60,
+    );
+    later.target_ids.push("claim_lima".to_string());
+    later.new_value = Some("Quixadaville".to_string());
+    store.add_correction(&later).unwrap();
+    store.purge_forgotten(&scope, 50).unwrap();
+    let rows = rows_with_text(&path, "Quixadaville");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(rows, BTreeMap::new());
+}
+
+#[test]
+fn purge_keeps_the_tombstone_of_a_selector_forget_that_keeps_a_restored_claim() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_selector_forget_marker");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_selector_marker");
+    let old = ingest(&store, &scope, "ep_old", "My city was Oldtown.", 5);
+    store
+        .append_claim(
+            &cited_claim(&scope, "claim_old", ("user", "city", "Oldtown"), 5, &old),
+            None,
+        )
+        .unwrap();
+    // The selector names no stored claim yet, so the forget keeps no claim ids.
+    let mut by_selector = forget(&scope, "forget_secret", "secret", 40);
+    by_selector.target_slot_id = Some(slot_of(&store, &scope, "claim_old"));
+    store.add_correction(&by_selector).unwrap();
+    let said = ingest(&store, &scope, "ep_said", "secret_a and secret_b", 10);
+    store
+        .append_claim(
+            &cited_claim(&scope, "claim_a", ("user", "city", "secret_a"), 10, &said),
+            None,
+        )
+        .unwrap();
+    store
+        .append_claim(
+            &cited_claim(&scope, "claim_b", ("user", "note", "secret_b"), 15, &said),
+            None,
+        )
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "restore_b",
+            CorrectionOperation::Restore,
+            "claim_b",
+            45,
+        ))
+        .unwrap();
+    let city = |store: &MemoryStore| {
+        store
+            .scan_state_records(&scope, state_scan(usize::MAX, None))
+            .unwrap()
+            .into_iter()
+            .filter(|state| state.predicate.as_deref() == Some("city"))
+            .map(|state| (state.state_kind, state.object_value))
+            .collect::<Vec<_>>()
+    };
+    // The claims came after the forget, so a rebuild projects the forget onto them.
+    store.refresh_state_projection(&scope, None).unwrap();
+    let before = city(&store);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = city(&store);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let tombstone = vec![(StateRecordKind::Tombstone, None)];
+    assert_eq!(before, tombstone);
+    assert_eq!(after, tombstone);
+}
+
+#[test]
+fn a_second_purge_of_a_selector_forget_keeps_the_markers_of_the_first() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_selector_forget_twice");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_selector_twice");
+    let old = ingest(&store, &scope, "ep_old", "Oldtown and Olddog.", 5);
+    for (id, predicate, value) in [
+        ("claim_old", "city", "Oldtown"),
+        ("claim_dog", "pet", "Olddog"),
+    ] {
+        store
+            .append_claim(
+                &cited_claim(&scope, id, ("user", predicate, value), 5, &old),
+                None,
+            )
+            .unwrap();
+    }
+    // The selector names no stored claim yet, so the forget keeps no claim ids.
+    let mut by_selector = forget(&scope, "forget_secret", "secret", 40);
+    by_selector.target_slot_id = Some(slot_of(&store, &scope, "claim_old"));
+    store.add_correction(&by_selector).unwrap();
+    let said = ingest(&store, &scope, "ep_said", "secret_a and secret_b", 10);
+    for (id, predicate, value, at_ms) in [
+        ("claim_a", "city", "secret_a", 10),
+        ("claim_b", "note", "secret_b", 15),
+    ] {
+        store
+            .append_claim(
+                &cited_claim(&scope, id, ("user", predicate, value), at_ms, &said),
+                None,
+            )
+            .unwrap();
+    }
+    store
+        .add_correction(&by_id(
+            &scope,
+            "restore_b",
+            CorrectionOperation::Restore,
+            "claim_b",
+            45,
+        ))
+        .unwrap();
+    store.purge_forgotten(&scope, 50).unwrap();
+    let later = ingest(&store, &scope, "ep_later", "secret_c", 12);
+    store
+        .append_claim(
+            &cited_claim(&scope, "claim_c", ("user", "pet", "secret_c"), 12, &later),
+            None,
+        )
+        .unwrap();
+    store.purge_forgotten(&scope, 100).unwrap();
+    // The claims came after the forget, so a rebuild projects the forget onto them.
+    store.refresh_state_projection(&scope, None).unwrap();
+    let mut states = store
+        .scan_state_records(&scope, state_scan(usize::MAX, None))
+        .unwrap()
+        .into_iter()
+        .filter(|state| matches!(state.predicate.as_deref(), Some("city" | "pet")))
+        .map(|state| (state.predicate, state.state_kind, state.object_value))
+        .collect::<Vec<_>>();
+    states.sort_by(|a, b| a.0.cmp(&b.0));
+    let third = store.purge_forgotten(&scope, 100).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let tombstone = |predicate: &str| {
+        (
+            Some(predicate.to_string()),
+            StateRecordKind::Tombstone,
+            None,
+        )
+    };
+    assert_eq!(states, vec![tombstone("city"), tombstone("pet")]);
+    assert_eq!(third, crate::store::erasure::PurgeReport::default());
+}
+
+#[test]
+fn purge_keeps_the_tombstone_of_a_selector_forget_whose_window_ends_before_it() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_selector_forget_window");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_selector_window");
+    let old = ingest(&store, &scope, "ep_old", "My city was Oldtown.", 5);
+    store
+        .append_claim(
+            &cited_claim(&scope, "claim_old", ("user", "city", "Oldtown"), 5, &old),
+            None,
+        )
+        .unwrap();
+    let mut by_selector = forget(&scope, "forget_secret", "secret", 40);
+    by_selector.target_slot_id = Some(slot_of(&store, &scope, "claim_old"));
+    by_selector.applies_valid_to_ms = Some(30);
+    store.add_correction(&by_selector).unwrap();
+    let said = ingest(&store, &scope, "ep_said", "secret_a and secret_b", 10);
+    for (id, predicate, value, at_ms) in [
+        ("claim_a", "city", "secret_a", 10),
+        ("claim_b", "note", "secret_b", 15),
+    ] {
+        store
+            .append_claim(
+                &cited_claim(&scope, id, ("user", predicate, value), at_ms, &said),
+                None,
+            )
+            .unwrap();
+    }
+    store
+        .add_correction(&by_id(
+            &scope,
+            "restore_b",
+            CorrectionOperation::Restore,
+            "claim_b",
+            45,
+        ))
+        .unwrap();
+    let city = |store: &MemoryStore| {
+        store
+            .scan_state_records(&scope, state_scan(usize::MAX, None))
+            .unwrap()
+            .into_iter()
+            .filter(|state| state.predicate.as_deref() == Some("city"))
+            .map(|state| (state.state_kind, state.object_value))
+            .collect::<Vec<_>>()
+    };
+    // The claims came after the forget, so a rebuild projects the forget onto them.
+    store.refresh_state_projection(&scope, None).unwrap();
+    let before = city(&store);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = city(&store);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let tombstone = vec![(StateRecordKind::Tombstone, None)];
+    assert_eq!(before, tombstone);
+    assert_eq!(after, tombstone);
+}
+
+#[test]
+fn purge_keeps_the_tombstone_of_a_forget_whose_window_ends_before_it() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_forget_window");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_forget_window");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    let mut windowed = by_id(
+        &scope,
+        "forget_1",
+        CorrectionOperation::Forget,
+        "claim_city",
+        20,
+    );
+    windowed.applies_valid_to_ms = Some(15);
+    store.add_correction(&windowed).unwrap();
+    let before = current_states(&store, &scope);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = current_states(&store, &scope);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let tombstone = vec![(StateRecordKind::Tombstone, None)];
+    assert_eq!(before, tombstone);
+    assert_eq!(after, tombstone);
+}
+
+#[test]
+fn purge_keeps_the_tombstone_of_a_forget_with_ids_whose_window_ends_before_it() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_forget_ids_window");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_forget_ids_window");
+    let lived = ingest(&store, &scope, "ep_lived", "I lived in Lima.", 5);
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let lima = ("user", "city", "Lima");
+    store
+        .append_claim(&cited_claim(&scope, "claim_lima", lima, 5, &lived), None)
+        .unwrap();
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    let mut windowed = by_id(
+        &scope,
+        "forget_1",
+        CorrectionOperation::Forget,
+        "claim_city",
+        20,
+    );
+    windowed.target_ids.push("claim_lima".to_string());
+    windowed.applies_valid_to_ms = Some(15);
+    store.add_correction(&windowed).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "restore_lima",
+            CorrectionOperation::Restore,
+            "claim_lima",
+            30,
+        ))
+        .unwrap();
+    store.purge_forgotten(&scope, 50).unwrap();
+    // The forget holds from 20 and the restore from 30, so no claim is current at 25.
+    let at_25 = store
+        .scan_current_claims(&scope, usize::MAX, Some(25))
+        .unwrap()
+        .into_iter()
+        .map(|claim| (claim.status, claim.object_value))
+        .collect::<Vec<_>>();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert!(
+        at_25
+            .iter()
+            .all(|(status, _)| *status != MemoryStatus::Active),
+        "{at_25:?}"
+    );
+}
+
+#[test]
+fn purge_orders_the_marker_forget_right_after_its_forget() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_marker_forget_order");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_marker_forget_order");
+    let lived = ingest(&store, &scope, "ep_lived", "I lived in Lima.", 5);
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let lima = ("user", "city", "Lima");
+    store
+        .append_claim(&cited_claim(&scope, "claim_lima", lima, 5, &lived), None)
+        .unwrap();
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_z", city, 10, &said), None)
+        .unwrap();
+    let mut slot_restore = by_id(
+        &scope,
+        "restore_1",
+        CorrectionOperation::Restore,
+        "claim_lima",
+        20,
+    );
+    slot_restore.target_match = CorrectionTargetMatch::CanonicalSlot;
+    slot_restore.target_slot_id = Some(slot_of(&store, &scope, "claim_lima"));
+    store.add_correction(&slot_restore).unwrap();
+    let mut windowed = by_id(
+        &scope,
+        "z_forget",
+        CorrectionOperation::Forget,
+        "claim_lima",
+        20,
+    );
+    windowed.target_ids.push("claim_z".to_string());
+    windowed.applies_valid_to_ms = Some(15);
+    store.add_correction(&windowed).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "restore_lima",
+            CorrectionOperation::Restore,
+            "claim_lima",
+            30,
+        ))
+        .unwrap();
+    let active_at_25 = |store: &MemoryStore| {
+        store
+            .scan_current_claims(&scope, usize::MAX, Some(25))
+            .unwrap()
+            .into_iter()
+            .filter(|claim| claim.status == MemoryStatus::Active)
+            .map(|claim| claim.object_value)
+            .collect::<Vec<_>>()
+    };
+    let before = active_at_25(&store);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = active_at_25(&store);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(before, Vec::<Option<String>>::new());
+    assert_eq!(after, Vec::<Option<String>>::new());
+}
+
+#[test]
+fn a_purge_that_renames_a_forget_keeps_no_value_in_its_marker_forget() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_renamed_marker_forget");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_renamed_marker_forget");
+    let was = ingest(&store, &scope, "ep_was", "I lived in Oslo.", 5);
+    let is = ingest(&store, &scope, "ep_is", "I live in Lima.", 10);
+    store
+        .append_claim(
+            &cited_claim(&scope, "claim_earlier", ("user", "city", "Oslo"), 5, &was),
+            None,
+        )
+        .unwrap();
+    store
+        .append_claim(
+            &cited_claim(&scope, "claim_lima", ("user", "city", "Lima"), 10, &is),
+            None,
+        )
+        .unwrap();
+    let mut windowed = by_id(
+        &scope,
+        "forget_oslo",
+        CorrectionOperation::Forget,
+        "claim_lima",
+        20,
+    );
+    windowed.target_ids.push("claim_earlier".to_string());
+    windowed.applies_valid_to_ms = Some(15);
+    store.add_correction(&windowed).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "restore_1",
+            CorrectionOperation::Restore,
+            "claim_earlier",
+            30,
+        ))
+        .unwrap();
+    store.purge_forgotten(&scope, 35).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_2",
+            CorrectionOperation::Forget,
+            "claim_earlier",
+            40,
+        ))
+        .unwrap();
+    store.purge_forgotten(&scope, 50).unwrap();
+    let rows = rows_with_text(&path, "oslo");
+    let active = store
+        .scan_current_claims(&scope, usize::MAX, None)
+        .unwrap()
+        .into_iter()
+        .filter(|claim| claim.status == MemoryStatus::Active)
+        .collect::<Vec<_>>();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(rows, BTreeMap::new());
+    assert!(active.is_empty(), "{active:?}");
+}
+
+#[test]
+fn a_correction_at_the_same_time_keeps_its_order_after_the_marker_forget() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_marker_forget_same_time");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_marker_forget_same_time");
+    let old = ingest(&store, &scope, "ep_old", "My city was Oldtown.", 5);
+    store
+        .append_claim(
+            &cited_claim(&scope, "claim_old", ("user", "city", "Oldtown"), 5, &old),
+            None,
+        )
+        .unwrap();
+    let slot_id = slot_of(&store, &scope, "claim_old");
+    // The selector names no stored claim yet, so the forget keeps no claim ids.
+    let mut by_selector = forget(&scope, "c", "secret", 20);
+    by_selector.target_slot_id = Some(slot_id.clone());
+    store.add_correction(&by_selector).unwrap();
+    let said = ingest(&store, &scope, "ep_said", "secret_a and secret_b", 10);
+    for (id, predicate, value, at_ms) in [
+        ("claim_a", "city", "secret_a", 10),
+        ("claim_b", "note", "secret_b", 15),
+    ] {
+        store
+            .append_claim(
+                &cited_claim(&scope, id, ("user", predicate, value), at_ms, &said),
+                None,
+            )
+            .unwrap();
+    }
+    let mut stale = by_id(&scope, "c_2", CorrectionOperation::MarkStale, "claim_a", 20);
+    stale.target_match = CorrectionTargetMatch::CanonicalSlot;
+    stale.target_slot_id = Some(slot_id);
+    store.add_correction(&stale).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "restore_b",
+            CorrectionOperation::Restore,
+            "claim_b",
+            30,
+        ))
+        .unwrap();
+    let city_at_25 = |store: &MemoryStore| {
+        store
+            .scan_current_claims(&scope, usize::MAX, Some(25))
+            .unwrap()
+            .into_iter()
+            .filter(|claim| claim.predicate.as_deref() == Some("city"))
+            .map(|claim| claim.status)
+            .collect::<Vec<_>>()
+    };
+    let before = city_at_25(&store);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = city_at_25(&store);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(before, vec![MemoryStatus::Superseded]);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn a_caller_forget_named_like_a_marker_forget_keeps_no_value_after_a_purge() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_caller_markers_id");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_caller_markers_id");
+    let said = ingest(&store, &scope, "ep1", "I live in Oslo.", 10);
+    let city = ("user", "city", "Oslo");
+    store
+        .append_claim(&cited_claim(&scope, "claim_oslo", city, 10, &said), None)
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_oslo",
+            CorrectionOperation::Forget,
+            "claim_oslo",
+            20,
+        ))
+        .unwrap();
+    let caller = forget_naming(
+        &scope,
+        "forget_oslo_markers",
+        "claim_oslo",
+        "remove Oslo",
+        25,
+    );
+    // A store may refuse the id; either way no row keeps the value after the purge.
+    let _ = store.add_correction(&caller);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let rows = rows_with_text(&path, "oslo");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(rows, BTreeMap::new());
+}
+
+#[test]
+fn a_caller_forget_named_like_a_marker_forget_keeps_its_order() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("caller_markers_id_order");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_caller_markers_order");
+    let said = ingest(&store, &scope, "ep1", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "a_1",
+            CorrectionOperation::Restore,
+            "claim_city",
+            20,
+        ))
+        .unwrap();
+    let written = store
+        .add_correction(&by_id(
+            &scope,
+            "a_markers",
+            CorrectionOperation::Forget,
+            "claim_city",
+            20,
+        ))
+        .is_ok();
+    let statuses = store
+        .scan_current_claims(&scope, usize::MAX, None)
+        .unwrap()
+        .into_iter()
+        .map(|claim| claim.status)
+        .collect::<Vec<_>>();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    // At one time, corrections take effect in id order, so the forget comes after the restore.
+    if written {
+        assert_eq!(statuses, vec![MemoryStatus::Tombstoned]);
+    }
+}
+
+#[test]
+fn a_correction_id_with_the_marker_forget_suffix_is_refused() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("marker_suffix_refused");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_marker_suffix");
+    let said = ingest(&store, &scope, "ep1", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    let mut correction = by_id(
+        &scope,
+        "x_markers",
+        CorrectionOperation::Retract,
+        "claim_city",
+        20,
+    );
+    let single = store.add_correction(&correction).map_err(|e| e.code());
+    correction.source_span_ids = said.spans.iter().map(|span| span.id.clone()).collect();
+    correction.source_episode_ids = vec![said.episode.id.clone()];
+    let mut write = batch(&scope, 20);
+    write.corrections = vec![correction];
+    let batched = store
+        .apply_state_mutation_batch(write)
+        .map(drop)
+        .map_err(|e| e.code());
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let refused = Err(finch_types::StatusCode::InvalidArgument);
+    assert_eq!(single, refused);
+    assert_eq!(batched, refused);
+}
+
+#[test]
+fn purge_strips_a_deleted_value_from_the_reason_of_a_forget_of_another_claim() {
+    // Each forget names one purged claim, and the reason of the second names the other value.
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_strips_value_of_another_forget");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_reason");
+    let city_ep = ingest(&store, &scope, "ep_city", "I live in Quixadaville.", 10);
+    let food_ep = ingest(&store, &scope, "ep_food", "I like sushi a lot.", 11);
+    let city = cited_claim(
+        &scope,
+        "claim_city",
+        ("user", "city", "Quixadaville"),
+        10,
+        &city_ep,
+    );
+    let food = cited_claim(
+        &scope,
+        "claim_food",
+        ("user", "food", "sushi"),
+        11,
+        &food_ep,
+    );
+    store.append_claim(&city, None).unwrap();
+    store.append_claim(&food, None).unwrap();
+    let reason = "forget the food I ate in Quixadaville";
+    for correction in [
+        forget_naming(&scope, "forget_city", "claim_city", "forget my city", 20),
+        forget_naming(&scope, "forget_food", "claim_food", reason, 21),
+    ] {
+        store.add_correction(&correction).unwrap();
+    }
+    let report = store.purge_forgotten(&scope, i64::MAX).unwrap();
+    let rows = rows_with_text(&path, "Quixadaville");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(
+        report.deleted_rows.get(CLAIMS_COLLECTION),
+        Some(&2),
+        "setup: {report:?}"
+    );
+    assert_eq!(rows, BTreeMap::new());
+}
+
+#[test]
+fn purge_of_a_slot_forget_with_a_selector_keeps_the_set_members_it_does_not_hide() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_slot_selector_keeps_members");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_slot_selector");
+    let said = ingest(
+        &store,
+        &scope,
+        "ep_said",
+        "I like Marlo's Kitchen and Marrow House.",
+        10,
+    );
+    for (id, value, at_ms) in [
+        ("claim_marlo", "Marlo's Kitchen", 10),
+        ("claim_marrow", "Marrow House", 11),
+    ] {
+        let mut claim = cited_claim(
+            &scope,
+            id,
+            ("user", "liked restaurant", value),
+            at_ms,
+            &said,
+        );
+        claim.claim_kind = ClaimKind::Preference;
+        store.append_claim(&claim, None).unwrap();
+    }
+    let mut correction = forget(&scope, "forget_marlo", "Marlo's Kitchen", 20);
+    correction.reason = None;
+    correction.target_match = CorrectionTargetMatch::CanonicalSlot;
+    correction.target_slot_id = Some(slot_of(&store, &scope, "claim_marlo"));
+    store.add_correction(&correction).unwrap();
+    let liked = |store: &MemoryStore| {
+        store
+            .keyword_search_spans(&scope, "like", 10, 1000, None)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.span.text)
+            .collect::<Vec<_>>()
+    };
+    let before = liked(&store);
+    let report = store.purge_forgotten(&scope, i64::MAX).unwrap();
+    let after = liked(&store);
+    let marrow = store
+        .claims_by_ids(&scope, &["claim_marrow".to_string()])
+        .unwrap()
+        .len();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let shown = vec!["I like [forgotten] and Marrow House.".to_string()];
+    assert_eq!(
+        before, shown,
+        "setup: the forget hides only Marlo's Kitchen"
+    );
+    assert_eq!((marrow, after), (1, shown), "{report:?}");
+}
+
+#[test]
+fn forget_and_purge_mask_the_piece_of_a_value_that_a_span_end_cuts() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("forget_cut_value");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_cut");
+    // 199 words of 6 chars put the value at chars 1194..1206, and the first span ends at 1200.
+    let text = format!("{}Quixadaville is where I live.", "lorem ".repeat(199));
+    let said = ingest(&store, &scope, "ep_cut", &text, 10);
+    assert_eq!(said.spans.len(), 2, "setup: the text makes two spans");
+    assert!(said.spans[0].text.ends_with("lorem Quixad"), "setup");
+    let city = cited_claim(
+        &scope,
+        "claim_city",
+        ("user", "city", "Quixadaville"),
+        10,
+        &said,
+    );
+    store.append_claim(&city, None).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_city",
+            CorrectionOperation::Forget,
+            "claim_city",
+            20,
+        ))
+        .unwrap();
+    let searched = store
+        .keyword_search_spans(&scope, "lorem", 10, 1000, None)
+        .unwrap()
+        .into_iter()
+        .map(|hit| hit.span.text)
+        .collect::<Vec<_>>();
+    store.purge_forgotten(&scope, i64::MAX).unwrap();
+    let rows = rows_with_text(&path, "Quixad");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(searched.len(), 2, "setup: both spans are hits");
+    let shown = searched
+        .iter()
+        .filter(|text| text.contains("Quixad"))
+        .collect::<Vec<_>>();
+    assert_eq!((shown, rows), (Vec::<&String>::new(), BTreeMap::new()));
+}
+
+#[test]
+fn masking_hides_a_piece_of_a_value_only_at_a_cut_edge() {
+    use crate::store::erasure::mask_values;
+    let values = BTreeSet::from(["quixadaville".to_string(), "marrow house".to_string()]);
+    let span = CutEdges {
+        start: true,
+        end: true,
+    };
+    let whole = CutEdges::NONE;
+    assert_eq!(
+        mask_values("We met in Quixad", &values, span),
+        "We met in [forgotten]"
+    );
+    assert_eq!(
+        mask_values("aville is home", &values, span),
+        "[forgotten] is home"
+    );
+    assert_eq!(
+        mask_values("Dinner at Marrow Ho", &values, span),
+        "Dinner at [forgotten]"
+    );
+    // A piece inside the text, a short piece, and a piece at an edge that is not cut stay.
+    assert_eq!(
+        mask_values("Quixad is near", &values, span),
+        "Quixad is near"
+    );
+    assert_eq!(mask_values("We met in Qu", &values, span), "We met in Qu");
+    assert_eq!(
+        mask_values("We met in Quixad", &values, whole),
+        "We met in Quixad"
+    );
+    assert_eq!(
+        mask_values(
+            "We sat in Marrow",
+            &values,
+            CutEdges {
+                start: true,
+                end: false
+            }
+        ),
+        "We sat in Marrow"
+    );
+}
+
+#[test]
+fn purge_strips_the_value_from_a_restore_of_a_claim_it_deletes() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_strips_restore");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_strips_restore");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_1",
+            CorrectionOperation::Forget,
+            "claim_city",
+            20,
+        ))
+        .unwrap();
+    let mut restore = forget(&scope, "restore_quixadaville", "Quixadaville", 30);
+    restore.operation = CorrectionOperation::Restore;
+    restore.reason = Some("bring back Quixadaville".to_string());
+    store.add_correction(&restore).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_2",
+            CorrectionOperation::Forget,
+            "claim_city",
+            40,
+        ))
+        .unwrap();
+    let before = current_states(&store, &scope);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = current_states(&store, &scope);
+    let rows = rows_with_text(&path, "Quixadaville");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(rows, BTreeMap::new());
+    let tombstone = vec![(StateRecordKind::Tombstone, None)];
+    assert_eq!((before, after), (tombstone.clone(), tombstone));
+}
+
+#[test]
+fn purge_keeps_an_older_derived_value_out_of_the_slot_when_it_deletes_the_derived_value() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_derived_marker");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_derived_marker");
+    let rule_evidence = ingest(&store, &scope, "ep_rule", "Regions follow the city.", 1);
+    let mut write = batch(&scope, 1);
+    // The rule ends before the forget, so no new derived value marks the region unsupported.
+    let mut rule = city_rule(&scope, "rule_region", &rule_evidence);
+    rule.valid_to_ms = Some(15);
+    write.rules = vec![rule];
+    store.apply_state_mutation_batch(write).unwrap();
+    lima_then_quixadaville(&store, &scope);
+    let region = |store: &MemoryStore, at_ms: Option<i64>| {
+        store
+            .scan_state_records(&scope, state_scan(usize::MAX, at_ms))
+            .unwrap()
+            .into_iter()
+            .filter(|state| state.predicate.as_deref() == Some("region"))
+            .map(|state| (state.state_kind, state.object_value))
+            .collect::<Vec<_>>()
+    };
+    let before = region(&store, Some(12));
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = region(&store, Some(12));
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let quixadaville = (
+        StateRecordKind::Derived,
+        Some("Quixadaville region".to_string()),
+    );
+    assert_eq!(before, vec![quixadaville], "setup");
+    assert!(after.iter().all(|(_, value)| value.is_none()), "{after:?}");
+}
+
+#[test]
+fn purge_keeps_the_tombstone_of_each_facet_of_a_slot_that_one_forget_names() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_two_facets");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_two_facets");
+    let lived = ingest(&store, &scope, "ep_lived", "I lived in Lima.", 5);
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let lima = ("user", "city", "Lima");
+    store
+        .append_claim(&cited_claim(&scope, "claim_lima", lima, 5, &lived), None)
+        .unwrap();
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    let slot_id = slot_of(&store, &scope, "claim_city");
+    let said = ingest(&store, &scope, "ep_home", "My hometown is Oslo.", 12);
+    let mut hometown = cited_claim(
+        &scope,
+        "claim_oslo",
+        ("user", "hometown", "Oslo"),
+        12,
+        &said,
+    );
+    // A rule or a proposed slot merge writes such a claim: bound to the slot, in its own facet.
+    hometown.slot_id = Some(slot_id.clone());
+    hometown.slot_facet = Some(canonical_slot_id(None, "user", "hometown"));
+    upsert_many(
+        store.claims.as_ref(),
+        vec![claim_doc(&hometown, None, false).unwrap()],
+    )
+    .unwrap();
+    store
+        .rebuild_state_projection(&scope, None, system_time_ms())
+        .unwrap();
+    let mut both = by_id(
+        &scope,
+        "forget_both",
+        CorrectionOperation::Forget,
+        "claim_city",
+        25,
+    );
+    both.target_ids.push("claim_oslo".to_string());
+    store.add_correction(&both).unwrap();
+    let before = current_states(&store, &scope);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = current_states(&store, &scope);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let tombstones = vec![(StateRecordKind::Tombstone, None); 2];
+    assert_eq!((before, after), (tombstones.clone(), tombstones));
+}
+
+/// The ids of the forget corrections of `scope`.
+fn forget_ids(store: &MemoryStore, scope: &MemoryScope) -> Vec<MemoryId> {
+    store
+        .scan_corrections(scope, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .filter(|correction| correction.operation == CorrectionOperation::Forget)
+        .map(|correction| correction.id)
+        .collect()
+}
+
+#[test]
+fn purge_keeps_two_forgets_that_name_the_value_in_their_ids_at_one_time() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_two_renamed_forgets");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_two_renamed");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    for id in ["forget_quixadaville_a", "forget_quixadaville_b"] {
+        store
+            .add_correction(&by_id(
+                &scope,
+                id,
+                CorrectionOperation::Forget,
+                "claim_city",
+                20,
+            ))
+            .unwrap();
+    }
+    store.purge_forgotten(&scope, 50).unwrap();
+    let ids = forget_ids(&store, &scope);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.iter().all(|id| !id.contains("quixadaville")), "{ids:?}");
+}
+
+#[test]
+fn a_purge_that_renames_a_forget_keeps_its_order_with_a_restore_at_the_same_time() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_renamed_forget_order");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_renamed_order");
+    let slot_id = lima_then_quixadaville(&store, &scope);
+    let mut restore = by_id(
+        &scope,
+        "restore_1",
+        CorrectionOperation::Restore,
+        "claim_city",
+        30,
+    );
+    restore.target_match = CorrectionTargetMatch::CanonicalSlot;
+    restore.target_slot_id = Some(slot_id);
+    store.add_correction(&restore).unwrap();
+    // At one time, corrections take effect in id order, so this forget comes after the restore.
+    store
+        .add_correction(&by_id(
+            &scope,
+            "z_quixadaville",
+            CorrectionOperation::Forget,
+            "claim_city",
+            30,
+        ))
+        .unwrap();
+    let before = current_states(&store, &scope);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = current_states(&store, &scope);
+    let ids = forget_ids(&store, &scope);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert!(ids.iter().all(|id| !id.contains("quixadaville")), "{ids:?}");
+    let tombstone = vec![(StateRecordKind::Tombstone, None)];
+    assert_eq!((before, after), (tombstone.clone(), tombstone));
+}
+
+#[test]
+fn a_purge_that_renames_a_forget_keeps_it_after_a_retract_whose_id_names_the_value() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_renamed_forget_after_retract");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_renamed_after_retract");
+    let said = ingest(&store, &scope, "ep_said", "I live in Denver.", 10);
+    let city = ("user", "city", "Denver");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    let mut retract = by_id(
+        &scope,
+        "r_denver",
+        CorrectionOperation::Retract,
+        "claim_city",
+        100,
+    );
+    retract.target_ids.clear();
+    retract.target_match = CorrectionTargetMatch::CanonicalSlot;
+    retract.target_slot_id = Some(slot_of(&store, &scope, "claim_city"));
+    store.add_correction(&retract).unwrap();
+    // At one time, corrections take effect in id order, so this forget comes after the retract.
+    let forget = by_id(
+        &scope,
+        "s_denver",
+        CorrectionOperation::Forget,
+        "claim_city",
+        100,
+    );
+    store.add_correction(&forget).unwrap();
+    store.purge_forgotten(&scope, 1000).unwrap();
+    let ids = forget_ids(&store, &scope);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert!(
+        ids.iter()
+            .all(|id| !id.contains("denver") && id.as_str() > "r_denver"),
+        "{ids:?}"
+    );
+}
+
+#[test]
+fn a_slot_restore_whose_window_misses_a_purged_claim_misses_its_marker() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_marker_window");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_marker_window");
+    let slot_id = lima_then_quixadaville(&store, &scope);
+    let mut restore = by_id(
+        &scope,
+        "restore_late",
+        CorrectionOperation::Restore,
+        "claim_city",
+        30,
+    );
+    restore.target_ids.clear();
+    restore.target_match = CorrectionTargetMatch::CanonicalSlot;
+    restore.target_slot_id = Some(slot_id);
+    restore.applies_valid_from_ms = Some(15);
+    store.add_correction(&restore).unwrap();
+    let before = current_states(&store, &scope);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = current_states(&store, &scope);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let tombstone = vec![(StateRecordKind::Tombstone, None)];
+    assert_eq!((before, after), (tombstone.clone(), tombstone));
+}
+
+#[test]
+fn purge_does_not_take_a_stored_caller_correction_for_the_marker_forget() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_stored_caller_markers");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_stored_caller_markers");
+    let said = ingest(
+        &store,
+        &scope,
+        "ep_said",
+        "Lima, then Quito. My pet is Rex.",
+        5,
+    );
+    for (id, predicate, value, at_ms) in [
+        ("claim_lima", "city", "Lima", 5),
+        ("claim_quito", "city", "Quito", 10),
+        ("claim_pet", "pet", "Rex", 10),
+    ] {
+        store
+            .append_claim(
+                &cited_claim(&scope, id, ("user", predicate, value), at_ms, &said),
+                None,
+            )
+            .unwrap();
+    }
+    // The forget keeps the restored claim, and its window misses its own time, so the purge
+    // writes a marker forget.
+    let mut windowed = by_id(
+        &scope,
+        "forget_1",
+        CorrectionOperation::Forget,
+        "claim_quito",
+        20,
+    );
+    windowed.target_ids.push("claim_lima".to_string());
+    windowed.applies_valid_to_ms = Some(15);
+    store.add_correction(&windowed).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "restore_lima",
+            CorrectionOperation::Restore,
+            "claim_lima",
+            30,
+        ))
+        .unwrap();
+    // A store can hold such an id from before `add_correction` refused it.
+    let caller = by_id(
+        &scope,
+        "forget_1_markers",
+        CorrectionOperation::Retract,
+        "claim_pet",
+        25,
+    );
+    let caller = store.resolve_existing_correction_target(&caller).unwrap();
+    upsert_many(
+        store.corrections.as_ref(),
+        vec![correction_doc(&caller).unwrap()],
+    )
+    .unwrap();
+    store
+        .rebuild_state_projection(&scope, None, system_time_ms())
+        .unwrap();
+    let pet = |store: &MemoryStore| {
+        store
+            .scan_corrections(&scope, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|correction| correction.target_ids.contains(&"claim_pet".to_string()))
+            .map(|correction| correction.operation)
+            .collect::<Vec<_>>()
+    };
+    let before = pet(&store);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = pet(&store);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(before, vec![CorrectionOperation::Retract]);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn a_slot_forget_with_a_selector_keeps_the_other_set_members_before_a_purge() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("slot_selector_set_state");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_slot_selector_state");
+    let said = ingest(
+        &store,
+        &scope,
+        "ep_said",
+        "I like Lapsang and Darjeeling.",
+        10,
+    );
+    for (id, value, at_ms) in [
+        ("claim_lapsang", "Lapsang", 10),
+        ("claim_darj", "Darjeeling", 11),
+    ] {
+        let mut claim = cited_claim(&scope, id, ("user", "liked tea", value), at_ms, &said);
+        claim.claim_kind = ClaimKind::Preference;
+        store.append_claim(&claim, None).unwrap();
+    }
+    let mut correction = forget(&scope, "forget_lapsang", "Lapsang", 20);
+    correction.target_match = CorrectionTargetMatch::CanonicalSlot;
+    correction.target_slot_id = Some(slot_of(&store, &scope, "claim_lapsang"));
+    store.add_correction(&correction).unwrap();
+    let states = |store: &MemoryStore| {
+        store
+            .scan_state_records(&scope, state_scan(usize::MAX, None))
+            .unwrap()
+            .into_iter()
+            .filter(|state| state.claim_ids.contains(&"claim_darj".to_string()))
+            .map(|state| (state.state_kind, state.members))
+            .collect::<Vec<_>>()
+    };
+    let before = states(&store);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = states(&store);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let darjeeling = vec![(StateRecordKind::Set, vec!["Darjeeling".to_string()])];
+    assert_eq!((before, after), (darjeeling.clone(), darjeeling));
+}
+
+#[test]
+fn a_forget_with_ids_whose_window_misses_a_claim_does_not_mask_its_value() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("forget_ids_window_mask");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_ids_window_mask");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    let mut windowed = by_id(
+        &scope,
+        "forget_early",
+        CorrectionOperation::Forget,
+        "claim_city",
+        20,
+    );
+    windowed.applies_valid_to_ms = Some(5);
+    store.add_correction(&windowed).unwrap();
+    let before = searched_texts(&store, &scope, &["live"]);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = searched_texts(&store, &scope, &["live"]);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let shown = vec!["I live in Quixadaville.".to_string()];
+    assert_eq!((before, after), (shown.clone(), shown));
+}
+
+#[test]
+fn a_purge_that_renames_a_forget_keeps_no_copy_of_its_old_marker_forget() {
+    // A stored caller forget can hold the id of the marker forget, at the time of the forget or
+    // at another time.
+    for caller in [None, Some(15), Some(20)] {
+        let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+        let path = temp_dir(&format!("purge_renamed_marker_forget_copy_{caller:?}"));
+        let store = crate::test_store(&path, 3).unwrap();
+        let scope = user_scope("user_renamed_marker_copy");
+        let rule_evidence = ingest(&store, &scope, "ep_rule", "Regions follow the city.", 1);
+        let mut write = batch(&scope, 1);
+        write.rules = vec![city_rule(&scope, "rule_region", &rule_evidence)];
+        store.apply_state_mutation_batch(write).unwrap();
+        let said = ingest(
+            &store,
+            &scope,
+            "ep_said",
+            "Oslo, Lima, Quixadaville, Rex.",
+            3,
+        );
+        for (id, predicate, value, at_ms) in [
+            ("claim_oslo", "city", "Oslo", 3),
+            ("claim_lima", "city", "Lima", 5),
+            ("claim_quix", "home", "Quixadaville", 10),
+            ("claim_rex", "pet", "Rex", 10),
+        ] {
+            store
+                .append_claim(
+                    &cited_claim(&scope, id, ("user", predicate, value), at_ms, &said),
+                    None,
+                )
+                .unwrap();
+        }
+        // The forget reaches the city slot, which keeps Oslo, so the marker of the derived
+        // region goes into a marker forget whose id names Quixadaville.
+        let mut slot_forget = by_id(
+            &scope,
+            "f_quixadaville",
+            CorrectionOperation::Forget,
+            "claim_lima",
+            20,
+        );
+        slot_forget.target_match = CorrectionTargetMatch::CanonicalSlot;
+        slot_forget.target_slot_id = Some(slot_of(&store, &scope, "claim_lima"));
+        store.add_correction(&slot_forget).unwrap();
+        if let Some(caller_at) = caller {
+            // A store can hold such an id from before `add_correction` refused it.
+            let caller = by_id(
+                &scope,
+                "f_quixadaville_markers",
+                CorrectionOperation::Forget,
+                "claim_rex",
+                caller_at,
+            );
+            let caller = store.resolve_existing_correction_target(&caller).unwrap();
+            upsert_many(
+                store.corrections.as_ref(),
+                vec![correction_doc(&caller).unwrap()],
+            )
+            .unwrap();
+            store
+                .rebuild_state_projection(&scope, None, system_time_ms())
+                .unwrap();
+        }
+        store.purge_forgotten(&scope, 22).unwrap();
+        let first = forget_ids(&store, &scope);
+        store
+            .add_correction(&by_id(
+                &scope,
+                "f_quix",
+                CorrectionOperation::Forget,
+                "claim_quix",
+                30,
+            ))
+            .unwrap();
+        store.purge_forgotten(&scope, 40).unwrap();
+        let rows = rows_with_text(&path, "quixadaville");
+        let ids = forget_ids(&store, &scope);
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+        drop(guard);
+
+        assert!(
+            first.contains(&"f_quixadaville_markers".to_string())
+                && first.contains(&"f_quixadaville_markers_markers".to_string())
+                    == caller.is_some(),
+            "setup: {first:?}"
+        );
+        assert_eq!(rows, BTreeMap::new(), "caller {caller:?}: {ids:?}");
+        let marker_forgets = ids.iter().filter(|id| id.ends_with("_markers")).count();
+        assert_eq!(marker_forgets, 1, "caller {caller:?}: {ids:?}");
+    }
+}
+
+#[test]
+fn purge_renames_a_stored_caller_forget_whose_id_ends_in_the_marker_suffix() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_renames_caller_markers");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_renames_caller_markers");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    // A store can hold such an id from before `add_correction` refused it.
+    let caller = by_id(
+        &scope,
+        "forget_quixadaville_markers",
+        CorrectionOperation::Forget,
+        "claim_city",
+        20,
+    );
+    let caller = store.resolve_existing_correction_target(&caller).unwrap();
+    upsert_many(
+        store.corrections.as_ref(),
+        vec![correction_doc(&caller).unwrap()],
+    )
+    .unwrap();
+    store
+        .rebuild_state_projection(&scope, None, system_time_ms())
+        .unwrap();
+    store.purge_forgotten(&scope, 50).unwrap();
+    let rows = rows_with_text(&path, "quixadaville");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(rows, BTreeMap::new());
+}
+
+#[test]
+fn purge_deletes_a_restore_that_names_only_deleted_claims_by_id() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_deletes_dangling_restore");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_dangling_restore");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_1", city, 10, &said), None)
+        .unwrap();
+    for (id, operation, at_ms) in [
+        ("forget_1", CorrectionOperation::Forget, 20),
+        ("restore_1", CorrectionOperation::Restore, 30),
+        ("forget_2", CorrectionOperation::Forget, 40),
+    ] {
+        store
+            .add_correction(&by_id(&scope, id, operation, "claim_1", at_ms))
+            .unwrap();
+    }
+    store.purge_forgotten(&scope, 50).unwrap();
+    let restores = store
+        .scan_corrections(&scope, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .filter(|correction| correction.operation == CorrectionOperation::Restore)
+        .map(|correction| (correction.id, correction.target_ids))
+        .collect::<Vec<_>>();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(restores, Vec::new());
+}
+
+#[test]
+fn purge_does_not_widen_a_restore_by_id_to_its_selector() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_restore_ids_selector");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_restore_ids_selector");
+    let said = ingest(&store, &scope, "ep_said", "I live in Quixadaville.", 10);
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_quix", city, 10, &said), None)
+        .unwrap();
+    // The ids choose the claims of the restore, so its selector reaches nothing.
+    let mut restore = by_id(
+        &scope,
+        "restore_city",
+        CorrectionOperation::Restore,
+        "claim_quix",
+        30,
+    );
+    restore.target_selector = Some("Lima".to_string());
+    restore.reason = Some("restore Quixadaville".to_string());
+    store.add_correction(&restore).unwrap();
+    let lived = ingest(&store, &scope, "ep_lived", "I lived in Lima.", 5);
+    let lima = ("user", "city", "Lima");
+    store
+        .append_claim(&cited_claim(&scope, "claim_lima", lima, 5, &lived), None)
+        .unwrap();
+    for (id, operation, target, at_ms) in [
+        (
+            "retract_lima",
+            CorrectionOperation::Retract,
+            "claim_lima",
+            15,
+        ),
+        ("forget_quix", CorrectionOperation::Forget, "claim_quix", 40),
+    ] {
+        store
+            .add_correction(&by_id(&scope, id, operation, target, at_ms))
+            .unwrap();
+    }
+    let restores = |store: &MemoryStore| {
+        store
+            .scan_corrections(&scope, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|correction| correction.operation == CorrectionOperation::Restore)
+            .map(|correction| (correction.target_ids, correction.target_selector))
+            .collect::<Vec<_>>()
+    };
+    let before = restores(&store);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = restores(&store);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    let by_id = (vec!["claim_quix".to_string()], Some("Lima".to_string()));
+    assert_eq!(before, vec![by_id], "setup");
+    // The restore chose only the deleted claim, so the purge deletes it.
+    assert_eq!(after, Vec::new());
+}
+
+#[test]
+fn purge_strips_a_deleted_value_from_the_new_value_and_selector_of_a_later_forget() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_strips_new_value");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_strips_new_value");
+    let said = ingest(
+        &store,
+        &scope,
+        "ep_said",
+        "I live in Quixadaville. I like sushi.",
+        10,
+    );
+    let food = ("user", "food", "sushi");
+    store
+        .append_claim(&cited_claim(&scope, "claim_food", food, 11, &said), None)
+        .unwrap();
+    let mut new_value = by_id(
+        &scope,
+        "f_food",
+        CorrectionOperation::Forget,
+        "claim_food",
+        100,
+    );
+    new_value.new_value = Some("Quixadaville".to_string());
+    store.add_correction(&new_value).unwrap();
+    let mut selector = by_id(
+        &scope,
+        "f_food_2",
+        CorrectionOperation::Forget,
+        "claim_food",
+        100,
+    );
+    selector.target_selector = Some("Quixadaville".to_string());
+    store.add_correction(&selector).unwrap();
+    // Both forgets came before the city, so their text names no stored claim yet.
+    let city = ("user", "city", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "f_city",
+            CorrectionOperation::Forget,
+            "claim_city",
+            20,
+        ))
+        .unwrap();
+    store.purge_forgotten(&scope, 50).unwrap();
+    let rows = rows_with_text(&path, "Quixadaville");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(rows, BTreeMap::new());
+}
+
+#[test]
+fn masking_hides_whole_values_that_overlap_a_piece_at_a_cut_edge() {
+    use crate::store::erasure::mask_values;
+    let cut = CutEdges {
+        start: true,
+        end: true,
+    };
+    let values = BTreeSet::from(["east denver".to_string(), "denver airport".to_string()]);
+    assert_eq!(
+        mask_values("I live in east denver", &values, cut),
+        "I live in [forgotten]"
+    );
+    let values = BTreeSet::from(["home sweet home".to_string()]);
+    assert_eq!(mask_values("home sweet home", &values, cut), "[forgotten]");
+    // The head piece "bar" also starts the tail piece "bar baz".
+    let values = BTreeSet::from(["foo bar".to_string(), "bar baz qux".to_string()]);
+    assert_eq!(mask_values("bar baz", &values, cut), "[forgotten]");
+}
+
+#[test]
+fn purge_keeps_the_end_of_a_forgotten_claim_in_its_marker() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_marker_end");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_marker_end");
+    let lived = ingest(&store, &scope, "ep_lived", "I live in Lima.", 5);
+    let said = ingest(&store, &scope, "ep_said", "I stayed in Quixadaville.", 10);
+    let lima = ("user", "city", "Lima");
+    store
+        .append_claim(&cited_claim(&scope, "claim_lima", lima, 5, &lived), None)
+        .unwrap();
+    let city = ("user", "city", "Quixadaville");
+    let mut stay = cited_claim(&scope, "claim_quix", city, 10, &said);
+    stay.valid_to_ms = Some(15);
+    store.append_claim(&stay, None).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_quix",
+            CorrectionOperation::Forget,
+            "claim_quix",
+            20,
+        ))
+        .unwrap();
+    let at_25 = |store: &MemoryStore| {
+        store
+            .scan_state_records(&scope, state_scan(usize::MAX, Some(25)))
+            .unwrap()
+            .into_iter()
+            .map(|state| (state.state_kind, state.object_value))
+            .collect::<Vec<_>>()
+    };
+    let before = at_25(&store);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = at_25(&store);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(after, before);
+}
+
+#[test]
+fn a_purge_renames_a_forget_to_an_id_without_a_short_deleted_value() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_rename_short_value");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_rename_short_value");
+    let lived = ingest(&store, &scope, "ep_lived", "I lived in Lima.", 5);
+    let said = ingest(&store, &scope, "ep_said", "My city is For.", 10);
+    let lima = ("user", "city", "Lima");
+    store
+        .append_claim(&cited_claim(&scope, "claim_lima", lima, 5, &lived), None)
+        .unwrap();
+    let city = ("user", "city", "For");
+    store
+        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
+        .unwrap();
+    let mut restore = by_id(
+        &scope,
+        "restore_1",
+        CorrectionOperation::Restore,
+        "claim_city",
+        30,
+    );
+    restore.target_match = CorrectionTargetMatch::CanonicalSlot;
+    restore.target_slot_id = Some(slot_of(&store, &scope, "claim_city"));
+    store.add_correction(&restore).unwrap();
+    // At one time, corrections take effect in id order, so this forget comes after the restore.
+    store
+        .add_correction(&by_id(
+            &scope,
+            "z_for",
+            CorrectionOperation::Forget,
+            "claim_city",
+            30,
+        ))
+        .unwrap();
+    let before = current_states(&store, &scope);
+    store.purge_forgotten(&scope, 50).unwrap();
+    let after = current_states(&store, &scope);
+    let ids = forget_ids(&store, &scope);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert!(ids.iter().all(|id| !id.contains("for")), "{ids:?}");
+    let tombstone = vec![(StateRecordKind::Tombstone, None)];
+    assert_eq!((before, after), (tombstone.clone(), tombstone));
+}
+
+#[test]
+fn search_keeps_a_word_at_the_end_of_a_message_that_no_chunk_cut() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("mask_uncut_end");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_uncut_end");
+    let said = ingest(
+        &store,
+        &scope,
+        "ep_said",
+        "I work at the Theater Royal.",
+        10,
+    );
+    let place = ("user", "workplace", "Theater Royal");
+    store
+        .append_claim(&cited_claim(&scope, "claim_work", place, 10, &said), None)
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "forget_work",
+            CorrectionOperation::Forget,
+            "claim_work",
+            20,
+        ))
+        .unwrap();
+    ingest(&store, &scope, "ep_meet", "Let us meet near the", 30);
+    let texts = searched_texts(&store, &scope, &["meet"]);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(texts, vec!["Let us meet near the".to_string()]);
+}
+
+#[test]
+fn a_later_purge_renames_a_forget_that_an_earlier_purge_left_with_only_markers() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_renames_marker_only_forget");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_renames_marker_only_forget");
+    let lived = ingest(&store, &scope, "ep_lived", "I lived in Lima.", 5);
+    let home = ingest(&store, &scope, "ep_home", "My home is Quixadaville.", 10);
+    let lima = ("user", "city", "Lima");
+    store
+        .append_claim(&cited_claim(&scope, "c_lima", lima, 5, &lived), None)
+        .unwrap();
+    let quix = ("user", "home", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "c_quix", quix, 10, &home), None)
+        .unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "f_quixadaville",
+            CorrectionOperation::Forget,
+            "c_lima",
+            20,
+        ))
+        .unwrap();
+    store.purge_forgotten(&scope, 25).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "f_quix",
+            CorrectionOperation::Forget,
+            "c_quix",
+            30,
+        ))
+        .unwrap();
+    store.purge_forgotten(&scope, 40).unwrap();
+    let rows = rows_with_text(&path, "quixadaville");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(rows, BTreeMap::new());
+}
+
+#[test]
+fn a_later_purge_renames_a_caller_forget_with_the_marker_suffix_left_with_only_markers() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("purge_renames_caller_marker_only_forget");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_renames_caller_marker_only_forget");
+    let lived = ingest(&store, &scope, "ep_lived", "I lived in Lima.", 5);
+    let home = ingest(&store, &scope, "ep_home", "My home is Quixadaville.", 10);
+    let lima = ("user", "city", "Lima");
+    store
+        .append_claim(&cited_claim(&scope, "c_lima", lima, 5, &lived), None)
+        .unwrap();
+    let quix = ("user", "home", "Quixadaville");
+    store
+        .append_claim(&cited_claim(&scope, "c_quix", quix, 10, &home), None)
+        .unwrap();
+    // A store can hold such an id from before `add_correction` refused it.
+    let caller = by_id(
+        &scope,
+        "f_quixadaville_markers",
+        CorrectionOperation::Forget,
+        "c_lima",
+        20,
+    );
+    let caller = store.resolve_existing_correction_target(&caller).unwrap();
+    upsert_many(
+        store.corrections.as_ref(),
+        vec![correction_doc(&caller).unwrap()],
+    )
+    .unwrap();
+    store
+        .rebuild_state_projection(&scope, None, system_time_ms())
+        .unwrap();
+    store.purge_forgotten(&scope, 25).unwrap();
+    store
+        .add_correction(&by_id(
+            &scope,
+            "f_quix",
+            CorrectionOperation::Forget,
+            "c_quix",
+            30,
+        ))
+        .unwrap();
+    store.purge_forgotten(&scope, 40).unwrap();
+    let rows = rows_with_text(&path, "quixadaville");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert_eq!(rows, BTreeMap::new());
 }

@@ -7,58 +7,120 @@ impl MemoryStore {
         claims: &[ClaimRecord],
         corrections: &[CorrectionRecord],
         rules: &[RuleRecord],
+        restated: &RestatedClaims<'_>,
     ) -> ZResult<BoundaryPlan> {
-        let rule_trigger_slot_ids = rules
-            .iter()
-            .filter_map(|rule| rule.trigger_slot_id.clone())
-            .collect::<BTreeSet<_>>();
-        let mut rule_activation_claims =
-            self.scan_current_claims_for_slot_ids(scope, &rule_trigger_slot_ids, usize::MAX, None)?;
-        rule_activation_claims.retain(|claim| claim.scope == *scope);
-        let rule_start_trigger_claims = self.rule_start_trigger_claims(scope, rules)?;
+        let mut rule_trigger_claims = self.rule_trigger_claims_by_boundary(rules)?;
+        // A stored claim that the batch retired changes its slot, and the rules it triggers, at
+        // its start.
+        for claim in restated.retired {
+            rule_trigger_claims
+                .entry(claim_start_ms(claim))
+                .or_default()
+                .push(claim.clone());
+        }
         let mut valid_boundaries = batch_valid_boundaries(claims, corrections, rules);
-        valid_boundaries.extend(rule_activation_claims.iter().map(claim_start_ms));
+        let ending = restated
+            .rescanned
+            .iter()
+            .filter(|claim| claim.valid_to_ms.is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut rescan_boundaries = restated
+            .rescanned
+            .iter()
+            .map(claim_start_ms)
+            .chain(ending.iter().filter_map(|claim| claim.valid_to_ms))
+            .chain(
+                restated
+                    .corrections
+                    .iter()
+                    .map(|correction| correction.effective_at_ms),
+            )
+            .collect::<BTreeSet<_>>();
+        valid_boundaries.extend(rescan_boundaries.iter().copied());
+        let mut rescanned_slot_ids = self.correction_target_slot_ids(scope, corrections)?;
+        rescanned_slot_ids.extend(self.correction_target_slot_ids(scope, restated.corrections)?);
+        rescanned_slot_ids.extend(
+            restated
+                .rescanned
+                .iter()
+                .filter_map(|claim| claim.slot_id.clone()),
+        );
+        // A stored correction after the batch's earliest boundary can end what the batch writes.
+        let later_corrections = match valid_boundaries.iter().min() {
+            Some(&earliest) => {
+                let slot_ids = claims
+                    .iter()
+                    .filter_map(|claim| claim.slot_id.clone())
+                    .chain(rescanned_slot_ids.iter().cloned())
+                    .collect();
+                self.claim_corrections_after(scope, &slot_ids, earliest)?
+            }
+            None => Vec::new(),
+        };
+        valid_boundaries.extend(later_corrections.iter().map(|c| c.effective_at_ms));
+        rescanned_slot_ids.extend(self.correction_target_slot_ids(scope, &later_corrections)?);
+        let all_corrections = [corrections, restated.corrections].concat();
+        rescan_boundaries.extend(self.forgotten_claim_starts_after(scope, &all_corrections)?);
+        valid_boundaries.extend(rescan_boundaries.iter().copied());
+        valid_boundaries.extend(rule_trigger_claims.keys().copied());
+        // A moved claim or correction can reach a later-starting rule on its new slot.
+        let start_claims = [claims, restated.retired, restated.rescanned].concat();
+        let rule_starts = self.rule_starts_after_batch(scope, &start_claims, &all_corrections)?;
+        valid_boundaries.extend(rule_starts.keys().copied());
         valid_boundaries.sort_unstable();
         valid_boundaries.dedup();
-        let correction_target_slot_ids = self.correction_target_slot_ids(scope, corrections)?;
         Ok(BoundaryPlan {
             valid_boundaries,
-            rule_activation_claims,
-            rule_start_trigger_claims,
-            correction_target_slot_ids,
+            rule_trigger_claims,
+            rule_starts,
+            later_corrections,
+            rescan_boundaries,
+            rescanned_slot_ids,
+            ending,
         })
     }
 
-    /// For each reconciled rule start, the claims current on the triggers of the rules that
-    /// start then.
-    pub(super) fn rule_start_trigger_claims(
+    /// The trigger claims the batch fires the reconciled rules on, by boundary.
+    fn rule_trigger_claims_by_boundary(
         &self,
-        scope: &MemoryScope,
         rules: &[RuleRecord],
     ) -> ZResult<BTreeMap<i64, Vec<ClaimRecord>>> {
-        let mut trigger_slots_by_rule_from = BTreeMap::<i64, BTreeSet<MemoryId>>::new();
+        let mut by_boundary = BTreeMap::<i64, Vec<ClaimRecord>>::new();
         for rule in rules {
-            if let (Some(from), Some(slot_id)) = (rule.valid_from_ms, rule.trigger_slot_id.clone())
-            {
-                trigger_slots_by_rule_from
-                    .entry(from)
-                    .or_default()
-                    .insert(slot_id);
+            for (at_ms, trigger_claims) in self.rule_trigger_firings(rule)? {
+                if let Some(at_ms) = at_ms {
+                    by_boundary.entry(at_ms).or_default().extend(trigger_claims);
+                }
             }
         }
-        trigger_slots_by_rule_from
-            .iter()
-            .map(|(from, slot_ids)| {
-                let mut claims = self.scan_current_claims_for_slot_ids(
-                    scope,
-                    slot_ids,
-                    usize::MAX,
-                    Some(*from),
-                )?;
-                claims.retain(|claim| claim.scope == *scope);
-                Ok((*from, claims))
-            })
-            .collect()
+        Ok(by_boundary)
+    }
+
+    /// The stored rules that start after a batch claim on their trigger, or after a batch
+    /// correction while a claim it corrects holds.
+    fn rule_starts_after_batch(
+        &self,
+        scope: &MemoryScope,
+        claims: &[ClaimRecord],
+        corrections: &[CorrectionRecord],
+    ) -> ZResult<RuleStarts> {
+        let mut rule_starts = RuleStarts::new();
+        self.queue_rule_starts_after_claims(scope, claims, None, &mut rule_starts)?;
+        for correction in corrections {
+            let one = std::slice::from_ref(correction);
+            let slot_ids = self.correction_target_slot_ids(scope, one)?;
+            // A forget also changes its slots where a claim it forgets starts.
+            let forgotten_starts = self.forgotten_claim_starts_after(scope, one)?;
+            for at_ms in std::iter::once(correction.effective_at_ms).chain(forgotten_starts) {
+                let at_ms = Some(at_ms);
+                let mut corrected =
+                    self.scan_current_claims_for_slot_ids(scope, &slot_ids, usize::MAX, at_ms)?;
+                corrected.retain(|claim| claim.scope == *scope);
+                self.queue_rule_starts_after_claims(scope, &corrected, at_ms, &mut rule_starts)?;
+            }
+        }
+        Ok(rule_starts)
     }
 
     /// Slots the corrections target directly or through the claims they target.
@@ -81,7 +143,8 @@ impl MemoryStore {
     }
 
     /// Evaluates the rules at every boundary in valid-time order, writing each boundary's
-    /// derived claims before the next boundary evaluates.
+    /// derived claims before the next boundary evaluates. A stored rule that starts after a
+    /// derived claim adds its start as a boundary.
     pub(super) fn propagate_batch_boundaries(
         &self,
         inputs: &BoundaryInputs<'_>,
@@ -95,17 +158,36 @@ impl MemoryStore {
             .collect::<BTreeSet<_>>();
         let mut rule_applications = Vec::new();
         let mut boundary_application_ranges = BTreeMap::new();
-        for &boundary in &inputs.plan.valid_boundaries {
-            let boundary_claims = self.claims_changed_at_boundary(inputs, boundary)?;
+        let mut boundaries = inputs
+            .plan
+            .valid_boundaries
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let mut rule_starts = inputs.plan.rule_starts.clone();
+        while let Some(boundary) = boundaries.pop_first() {
+            let mut boundary_claims = self.claims_changed_at_boundary(inputs, boundary)?;
+            boundary_claims.extend(self.rule_start_trigger_claims(&mut rule_starts, boundary)?);
+            dedupe_claims_by_id(&mut boundary_claims);
             let applications =
                 self.rule_applications_at_boundary(inputs, boundary, &boundary_claims, &known_ids)?;
             changed_claims.extend(boundary_claims);
+            changed_claims
+                .extend(self.retire_derivations_of_replaced_triggers(inputs.scope, &applications)?);
             let derived = applications
                 .iter()
                 .map(|application| &application.claim)
                 .collect::<Vec<_>>();
             self.write_derived_claims(inputs.scope, &derived, claim_embeddings)?;
-            known_ids.extend(derived.into_iter().map(|claim| claim.id.clone()));
+            known_ids.extend(derived.iter().map(|claim| claim.id.clone()));
+            let derived = derived.into_iter().cloned().collect::<Vec<_>>();
+            self.queue_rule_starts_after_claims(
+                inputs.scope,
+                &derived,
+                Some(boundary),
+                &mut rule_starts,
+            )?;
+            boundaries.extend(rule_starts.keys().copied());
             let start = rule_applications.len();
             rule_applications.extend(applications);
             boundary_application_ranges.insert(boundary, (start, rule_applications.len()));
@@ -118,9 +200,9 @@ impl MemoryStore {
         })
     }
 
-    /// Claims whose state changes at `boundary`: batch claims starting or ending there, trigger
-    /// claims starting there under an active reconciled rule, triggers current at a rule start,
-    /// and the current claims of correction targets when a correction takes effect there.
+    /// Claims whose state changes at `boundary`: batch claims starting or ending there, the
+    /// trigger claims a rule fires on there, and the current claims of the rescanned slots when a
+    /// batch or later stored correction takes effect there, or at a rescan boundary.
     fn claims_changed_at_boundary(
         &self,
         inputs: &BoundaryInputs<'_>,
@@ -140,23 +222,48 @@ impl MemoryStore {
                 .filter(|claim| claim.valid_to_ms == Some(boundary))
                 .map(|claim| expired_at(claim.clone(), boundary)),
         );
-        let activated_triggers = plan.rule_activation_claims.iter().filter(|claim| {
-            claim_start_ms(claim) == boundary
-                && trigger_rule_active_at(inputs.rules, claim, boundary)
-        });
-        changed.extend(activated_triggers.cloned());
-        if let Some(current_triggers) = plan.rule_start_trigger_claims.get(&boundary) {
-            changed.extend(current_triggers.iter().cloned());
+        if let Some(trigger_claims) = plan.rule_trigger_claims.get(&boundary) {
+            changed.extend(trigger_claims.iter().cloned());
         }
-        if inputs
-            .corrections
+        // A rescanned claim that a correction ended earlier does not end again.
+        let ending_ids = plan
+            .ending
             .iter()
-            .any(|correction| correction.effective_at_ms == boundary)
+            .filter(|claim| claim.valid_to_ms == Some(boundary))
+            .map(|claim| claim.id.clone())
+            .collect::<BTreeSet<_>>();
+        if !ending_ids.is_empty() {
+            let slot_ids = plan
+                .ending
+                .iter()
+                .filter(|claim| ending_ids.contains(&claim.id))
+                .filter_map(|claim| claim.slot_id.clone())
+                .collect();
+            changed.extend(
+                self.scan_current_claims_for_slot_ids(
+                    inputs.scope,
+                    &slot_ids,
+                    usize::MAX,
+                    Some(boundary.saturating_sub(1)),
+                )?
+                .into_iter()
+                .filter(|claim| {
+                    ending_ids.contains(&claim.id) && matches!(claim.status, MemoryStatus::Active)
+                })
+                .map(|claim| expired_at(claim, boundary)),
+            );
+        }
+        if plan.rescan_boundaries.contains(&boundary)
+            || inputs
+                .corrections
+                .iter()
+                .chain(&plan.later_corrections)
+                .any(|correction| correction.effective_at_ms == boundary)
         {
             changed.extend(
                 self.scan_current_claims_for_slot_ids(
                     inputs.scope,
-                    &plan.correction_target_slot_ids,
+                    &plan.rescanned_slot_ids,
                     usize::MAX,
                     Some(boundary),
                 )?
@@ -214,14 +321,30 @@ impl MemoryStore {
         Ok(applications)
     }
 
-    fn write_derived_claims(
+    pub(crate) fn write_derived_claims(
         &self,
         scope: &MemoryScope,
         derived: &[&ClaimRecord],
         claim_embeddings: &mut BTreeMap<MemoryId, Vec<f32>>,
     ) -> ZResult<()> {
+        // A stored derived claim keeps the embedding that its first write gave it.
+        let unembedded = derived
+            .iter()
+            .filter(|claim| !claim_embeddings.contains_key(&claim.id))
+            .map(|claim| claim.id.clone())
+            .collect::<Vec<_>>();
+        if !unembedded.is_empty() {
+            for (id, doc) in self.claims.fetch(unembedded)? {
+                if let Some(embedding) = doc
+                    .get_vec_f32("embedding")
+                    .filter(|embedding| doc_matches_scope(&doc, scope) && !embedding.is_empty())
+                {
+                    claim_embeddings.insert(id, embedding.to_vec());
+                }
+            }
+        }
         self.extend_claim_embeddings_from_sources(scope, derived, claim_embeddings)?;
-        let derived_docs = claim_docs_with_embeddings(derived, claim_embeddings)?;
+        let derived_docs = claim_docs_with_embeddings(derived, claim_embeddings, &BTreeSet::new())?;
         upsert_many(&self.claims, derived_docs)
     }
 
@@ -318,15 +441,6 @@ fn expired_at(mut claim: ClaimRecord, boundary: i64) -> ClaimRecord {
     claim
 }
 
-/// Whether a rule triggered by the claim's slot is in force at `boundary`.
-fn trigger_rule_active_at(rules: &[RuleRecord], claim: &ClaimRecord, boundary: i64) -> bool {
-    rules.iter().any(|rule| {
-        rule.trigger_slot_id.as_ref() == claim.slot_id.as_ref()
-            && rule.valid_from_ms.is_none_or(|from| from <= boundary)
-            && rule.valid_to_ms.is_none_or(|to| boundary < to)
-    })
-}
-
 /// Starts and ends of the batch's claims, correction times, and reconciled rule windows.
 fn batch_valid_boundaries(
     claims: &[ClaimRecord],
@@ -348,7 +462,7 @@ fn batch_valid_boundaries(
 }
 
 /// Every slot the batch touches: those of its changed and derived claims, its reconciled
-/// rules' endpoints, and its corrections' targets.
+/// rules' endpoints, and its rescanned slots.
 pub(super) fn batch_affected_slot_ids(
     inputs: &BoundaryInputs<'_>,
     propagation: &BatchPropagation,
@@ -360,7 +474,7 @@ pub(super) fn batch_affected_slot_ids(
         .chain(derived_claims)
         .filter_map(|claim| claim.slot_id.clone())
         .chain(rule_endpoint_slot_ids(inputs.rules))
-        .chain(inputs.plan.correction_target_slot_ids.iter().cloned())
+        .chain(inputs.plan.rescanned_slot_ids.iter().cloned())
         .collect()
 }
 

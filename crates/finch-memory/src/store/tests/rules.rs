@@ -580,6 +580,113 @@ fn standing_derive_rule_in_a_later_batch_applies_to_existing_trigger() {
 }
 
 #[test]
+fn add_rule_that_starts_before_its_trigger_derives_like_the_batch_write() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let scope = scope();
+    let owner = make_claim(
+        &scope,
+        "claim_owner",
+        "project",
+        "owner",
+        Some("dana"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    let mut rule = make_derived_rule_inputs();
+    rule.activation = RuleActivation::ContinuousProjection;
+    rule.valid_from_ms = Some(0);
+    let current_reviewers = |store: &MemoryStore| {
+        store
+            .scan_current_claims(&scope, usize::MAX, Some(30))
+            .unwrap()
+            .into_iter()
+            .filter(|claim| claim.predicate.as_deref() == Some("reviewer"))
+            .map(|claim| (claim.id, claim.object_value))
+            .collect::<Vec<_>>()
+    };
+
+    let dir = temp_dir("rule_before_trigger_batch");
+    let batch_store = EvidencedStore::create(&dir, 3).unwrap();
+    batch_store.append_claim(&owner, None).unwrap();
+    batch_store
+        .apply_state_mutation_batch(StateMutationBatch {
+            extraction_job: None,
+            scope: scope.clone(),
+            transaction_time_ms: 20,
+            propagation_seed: "rule-later".to_string(),
+            max_rule_hops: 8,
+            claims: Vec::new(),
+            entities: Vec::new(),
+            rules: vec![rule.clone()],
+            slot_aliases: Vec::new(),
+            corrections: Vec::new(),
+        })
+        .unwrap();
+    let dir = temp_dir("rule_before_trigger_single");
+    let single_store = EvidencedStore::create(&dir, 3).unwrap();
+    single_store.append_claim(&owner, None).unwrap();
+    single_store.add_rule(rule).unwrap();
+
+    let via_batch = current_reviewers(&batch_store);
+    assert!(
+        via_batch
+            .iter()
+            .any(|(_, value)| value.as_deref() == Some("dana")),
+        "{via_batch:?}"
+    );
+    assert_eq!(current_reviewers(&single_store), via_batch);
+}
+
+#[test]
+fn a_second_rule_on_a_trigger_that_already_fired_a_rule_is_written() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("second_rule_on_fired_trigger");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    store
+        .append_claim(
+            &make_claim(
+                &scope,
+                "claim_owner",
+                "project",
+                "owner",
+                Some("dana"),
+                10,
+                (ClaimKind::Fact, ClaimPolarity::Affirmative),
+            ),
+            None,
+        )
+        .unwrap();
+    let mut reviewer_rule = make_derived_rule_inputs();
+    reviewer_rule.valid_from_ms = Some(20);
+    store.add_rule(reviewer_rule).unwrap();
+    let mut approver_rule = make_derived_rule_inputs();
+    approver_rule.id = Some("rule_owner_approver".to_string());
+    approver_rule.target_predicate_key = "approver".to_string();
+    approver_rule.target_predicate = Some("approver".to_string());
+    approver_rule.valid_from_ms = Some(20);
+    // Both rules fire on the same trigger, so the first rule's derivation is written again.
+    store.add_rule(approver_rule).unwrap();
+
+    let mut derived = store
+        .scan_current_claims(&scope, usize::MAX, Some(30))
+        .unwrap()
+        .into_iter()
+        .filter(|claim| !crate::state::is_direct_state_claim(claim))
+        .map(|claim| (claim.predicate, claim.object_value))
+        .collect::<Vec<_>>();
+    derived.sort();
+    let dana = Some("dana".to_string());
+    assert_eq!(
+        derived,
+        vec![
+            (Some("approver".to_string()), dana.clone()),
+            (Some("reviewer".to_string()), dana),
+        ]
+    );
+}
+
+#[test]
 fn on_change_derive_does_not_copy_a_pre_rule_trigger_without_a_later_change() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("on_change_no_pre_rule_copy");
@@ -746,7 +853,8 @@ fn on_change_rule_finds_prior_value_after_slot_id_rebinding() {
     let mut rule = store.build_rule_record(input).unwrap();
     rule.trigger_slot_id = Some("slot_after_registry_rebinding".to_string());
     rule.trigger_binding_status = RuleBindingStatus::Bound;
-    store.append_rule(&rule).unwrap();
+    // The row keeps the trigger slot that differs from the prior claim's slot; a write binds again.
+    insert_many(&store.rules, vec![rule_doc(&rule).unwrap()]).unwrap();
 
     let mut changed = make_claim(
         &scope,
@@ -1942,4 +2050,1506 @@ fn a_name_shared_by_two_entities_leaves_its_claims_unlinked() {
         .scan_slot_aliases(&scope, usize::MAX, None)
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn a_name_shared_by_two_entities_added_one_by_one_leaves_its_claims_unlinked() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("shared_name_entities_one_by_one");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    let fact = (ClaimKind::Fact, ClaimPolarity::Affirmative);
+    let nurse = make_claim(
+        &scope,
+        "claim_sarah_nurse",
+        "sarah",
+        "job",
+        Some("nurse"),
+        10,
+        fact,
+    );
+    store.append_claim(&nurse, None).unwrap();
+    let person = |id: &str| EntityInput {
+        id: Some(id.to_string()),
+        scope: scope.clone(),
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        entity_type: "person".to_string(),
+        canonical_name: "sarah".to_string(),
+        aliases: Vec::new(),
+        source_claim_ids: vec![nurse.id.clone()],
+        merge_parent_ids: Vec::new(),
+        split_from_id: None,
+        confidence: Some(1.0),
+    };
+    store.add_entity(person("entity_sarah_a"), None).unwrap();
+    store.add_entity(person("entity_sarah_b"), None).unwrap();
+    let doctor = make_claim(
+        &scope,
+        "claim_sarah_doctor",
+        "sarah",
+        "job",
+        Some("doctor"),
+        20,
+        fact,
+    );
+    store.append_claim(&doctor, None).unwrap();
+
+    let claims = store
+        .claims_by_ids(&scope, &[nurse.id.clone(), doctor.id.clone()])
+        .unwrap();
+    let stored = |id: &str| claims.iter().find(|claim| claim.id == id).unwrap();
+    assert_eq!(stored(&nurse.id).subject_entity_id, None);
+    assert_eq!(stored(&nurse.id).slot_id, stored(&doctor.id).slot_id);
+    let current_jobs = store
+        .scan_state_records(&scope, state_scan(usize::MAX, Some(30)))
+        .unwrap()
+        .into_iter()
+        .filter(|state| {
+            state.predicate.as_deref() == Some("job")
+                && matches!(state.state_kind, StateRecordKind::Current)
+        })
+        .map(|state| state.object_value)
+        .collect::<Vec<_>>();
+    assert_eq!(current_jobs, vec![Some("doctor".to_string())]);
+}
+
+#[test]
+fn a_claim_linked_to_its_entity_by_the_caller_keeps_the_link_when_the_name_is_shared() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("explicit_entity_link_on_shared_name");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    let fact = (ClaimKind::Fact, ClaimPolarity::Affirmative);
+    let person = |id: &str| EntityInput {
+        id: Some(id.to_string()),
+        scope: scope.clone(),
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        entity_type: "person".to_string(),
+        canonical_name: "sarah".to_string(),
+        aliases: Vec::new(),
+        source_claim_ids: Vec::new(),
+        merge_parent_ids: Vec::new(),
+        split_from_id: None,
+        confidence: Some(1.0),
+    };
+    store.add_entity(person("entity_sarah_a"), None).unwrap();
+    // The name names one entity here, so the claim links to it by name alone.
+    let age = make_claim(
+        &scope,
+        "claim_sarah_age",
+        "sarah",
+        "age",
+        Some("30"),
+        10,
+        fact,
+    );
+    store.append_claim(&age, None).unwrap();
+    store.add_entity(person("entity_sarah_b"), None).unwrap();
+    let mut job = make_claim(
+        &scope,
+        "claim_sarah_job",
+        "sarah",
+        "job",
+        Some("nurse"),
+        20,
+        fact,
+    );
+    job.subject_entity_id = Some("entity_sarah_a".to_string());
+    store.append_claim(&job, None).unwrap();
+    let links = || {
+        store
+            .claims_by_ids(&scope, &[age.id.clone(), job.id.clone()])
+            .unwrap()
+            .into_iter()
+            .map(|claim| (claim.id, claim.subject_entity_id))
+            .collect::<Vec<_>>()
+    };
+    let written = links();
+    store.add_entity(person("entity_sarah_a"), None).unwrap();
+    let after_add = links();
+    store
+        .apply_state_mutation_batch(StateMutationBatch {
+            extraction_job: None,
+            scope: scope.clone(),
+            transaction_time_ms: 30,
+            propagation_seed: "explicit-link".to_string(),
+            max_rule_hops: 8,
+            claims: Vec::new(),
+            entities: vec![EntityInput {
+                source_claim_ids: vec![job.id.clone()],
+                ..person("entity_sarah_b")
+            }],
+            rules: Vec::new(),
+            slot_aliases: Vec::new(),
+            corrections: Vec::new(),
+        })
+        .unwrap();
+    let after_batch = links();
+
+    let want = vec![
+        ("claim_sarah_age".to_string(), None),
+        (
+            "claim_sarah_job".to_string(),
+            Some("entity_sarah_a".to_string()),
+        ),
+    ];
+    assert_eq!(written, want);
+    assert_eq!(after_add, want);
+    assert_eq!(after_batch, want);
+}
+
+#[test]
+fn a_manual_claim_linked_by_its_name_unlinks_when_a_second_entity_takes_the_name() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("manual_claim_unlinks_on_shared_name");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    let person = |id: &str| EntityInput {
+        id: Some(id.to_string()),
+        scope: scope.clone(),
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        entity_type: "person".to_string(),
+        canonical_name: "sarah".to_string(),
+        aliases: Vec::new(),
+        source_claim_ids: Vec::new(),
+        merge_parent_ids: Vec::new(),
+        split_from_id: None,
+        confidence: Some(1.0),
+    };
+    store.add_entity(person("entity_sarah_a"), None).unwrap();
+    let job = make_claim(
+        &scope,
+        "claim_sarah_job",
+        "sarah",
+        "job",
+        Some("nurse"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    store.seed_evidence(&scope, &job.source_span_ids, &job.source_episode_ids);
+    let written = store
+        .add_manual_claim(
+            ManualClaimInput {
+                id: Some(job.id.clone()),
+                scope: scope.clone(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                claim_text: job.claim_text.clone(),
+                subject: job.subject.clone(),
+                predicate: job.predicate.clone(),
+                object_value: job.object_value.clone(),
+                claim_kind: job.claim_kind,
+                polarity: job.polarity,
+                source_span_ids: job.source_span_ids.clone(),
+                source_episode_ids: job.source_episode_ids.clone(),
+                asserted_by: "user".to_string(),
+                confidence: None,
+                observed_at_ms: 10,
+                valid_from_ms: Some(10),
+                valid_to_ms: None,
+            },
+            None,
+        )
+        .unwrap();
+    store.add_entity(person("entity_sarah_b"), None).unwrap();
+    let stored = store
+        .claims_by_ids(&scope, std::slice::from_ref(&job.id))
+        .unwrap();
+
+    assert_eq!(written.subject_entity_id.as_deref(), Some("entity_sarah_a"));
+    assert_eq!(stored[0].subject_entity_id, None);
+}
+
+#[test]
+fn a_rule_that_fires_again_keeps_the_embedding_of_its_derived_claim() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("refired_derivation_keeps_embedding");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    let owner = make_claim(
+        &scope,
+        "claim_owner",
+        "project",
+        "owner",
+        Some("dana"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    store.seed_evidence(&scope, &[], &owner.source_episode_ids);
+    let mut span = span_record(&owner.source_span_ids[0], MemoryStatus::Active, None);
+    span.source_id = owner.source_episode_ids[0].clone();
+    insert_one(
+        &store.spans,
+        span_doc(&span, Some(&[0.0, 0.0, 1.0]), false).unwrap(),
+    )
+    .unwrap();
+    store
+        .apply_state_mutation_batch(StateMutationBatch {
+            extraction_job: None,
+            scope: scope.clone(),
+            transaction_time_ms: 20,
+            propagation_seed: "embedded-trigger".to_string(),
+            max_rule_hops: 8,
+            claims: vec![owner],
+            entities: Vec::new(),
+            rules: vec![make_derived_rule_inputs()],
+            slot_aliases: Vec::new(),
+            corrections: Vec::new(),
+        })
+        .unwrap();
+    let reviewer_slot_id = store
+        .scan_current_claims(&scope, usize::MAX, Some(30))
+        .unwrap()
+        .into_iter()
+        .find(|claim| claim.predicate.as_deref() == Some("reviewer"))
+        .and_then(|claim| claim.slot_id)
+        .unwrap();
+    let slots_near_span = |store: &MemoryStore| {
+        store
+            .query_claim_slot_ids(&scope, vec![0.0, 0.0, 1.0], 10, Some(30))
+            .unwrap()
+    };
+    assert!(slots_near_span(&store).contains(&reviewer_slot_id));
+
+    let mut approver_rule = make_derived_rule_inputs();
+    approver_rule.id = Some("rule_owner_approver".to_string());
+    approver_rule.target_predicate_key = "approver".to_string();
+    approver_rule.target_predicate = Some("approver".to_string());
+    store.add_rule(approver_rule).unwrap();
+
+    assert!(slots_near_span(&store).contains(&reviewer_slot_id));
+}
+
+/// A store with the owner-to-reviewer rule from 0 and owner "dana" from 10, so the rule derives
+/// reviewer "dana".
+fn store_with_derived_reviewer(name: &str) -> EvidencedStore {
+    let store = EvidencedStore::create(&temp_dir(name), 3).unwrap();
+    store.add_rule(make_derived_rule_inputs()).unwrap();
+    let owner = make_claim(
+        &scope(),
+        "claim_owner",
+        "project",
+        "owner",
+        Some("dana"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    store.append_claim(&owner, None).unwrap();
+    assert_eq!(
+        current_reviewer_values(&store),
+        vec![Some("dana".to_string())]
+    );
+    store
+}
+
+/// The reviewer values of the current claims and of the current or derived states at 30.
+fn current_reviewer_values(store: &MemoryStore) -> Vec<Option<String>> {
+    let claims = store
+        .scan_current_claims(&scope(), usize::MAX, Some(30))
+        .unwrap()
+        .into_iter()
+        .filter(|claim| claim.predicate.as_deref() == Some("reviewer"))
+        .filter(|claim| matches!(claim.status, MemoryStatus::Active))
+        .map(|claim| claim.object_value);
+    let states = store
+        .scan_state_records(&scope(), state_scan(usize::MAX, Some(30)))
+        .unwrap()
+        .into_iter()
+        .filter(|state| state.predicate.as_deref() == Some("reviewer"))
+        .filter(|state| {
+            matches!(
+                state.state_kind,
+                StateRecordKind::Current | StateRecordKind::Derived
+            )
+        })
+        .map(|state| state.object_value);
+    let mut values = claims.chain(states).collect::<Vec<_>>();
+    values.sort();
+    values.dedup();
+    values
+}
+
+fn rule_trigger_binding(store: &MemoryStore) -> RuleBindingStatus {
+    store
+        .scan_rules(&scope(), usize::MAX, None)
+        .unwrap()
+        .into_iter()
+        .find(|rule| rule.id == "rule_owner_reviewer")
+        .unwrap()
+        .trigger_binding_status
+}
+
+#[test]
+fn a_derived_value_stops_being_current_when_its_trigger_subject_becomes_ambiguous() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = store_with_derived_reviewer("derived_value_trigger_subject_ambiguous");
+    let project = |id: &str| EntityInput {
+        id: Some(id.to_string()),
+        scope: scope(),
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        entity_type: "project".to_string(),
+        canonical_name: "project".to_string(),
+        aliases: Vec::new(),
+        source_claim_ids: vec!["claim_owner".to_string()],
+        merge_parent_ids: Vec::new(),
+        split_from_id: None,
+        confidence: Some(1.0),
+    };
+    store.add_entity(project("entity_project_a"), None).unwrap();
+    store.add_entity(project("entity_project_b"), None).unwrap();
+
+    assert_eq!(rule_trigger_binding(&store), RuleBindingStatus::Ambiguous);
+    assert_eq!(
+        current_reviewer_values(&store),
+        Vec::<Option<String>>::new()
+    );
+}
+
+/// Writes owner "bea" from 20 for the entity "apollo" under the name "project", so the rule's
+/// trigger "project owner" has two slots.
+fn add_apollo_owner(store: &EvidencedStore) {
+    store
+        .add_entity(
+            EntityInput {
+                id: Some("entity_apollo".to_string()),
+                scope: scope(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                entity_type: "project".to_string(),
+                canonical_name: "apollo".to_string(),
+                aliases: Vec::new(),
+                source_claim_ids: Vec::new(),
+                merge_parent_ids: Vec::new(),
+                split_from_id: None,
+                confidence: Some(1.0),
+            },
+            None,
+        )
+        .unwrap();
+    let mut apollo_owner = make_claim(
+        &scope(),
+        "claim_apollo_owner",
+        "project",
+        "owner",
+        Some("bea"),
+        20,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    apollo_owner.subject_entity_id = Some("entity_apollo".to_string());
+    store.append_claim(&apollo_owner, None).unwrap();
+}
+
+#[test]
+fn a_derived_value_stops_being_current_when_its_trigger_binding_becomes_ambiguous() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = store_with_derived_reviewer("derived_value_trigger_binding_ambiguous");
+    add_apollo_owner(&store);
+
+    assert_eq!(rule_trigger_binding(&store), RuleBindingStatus::Ambiguous);
+    assert_eq!(
+        current_reviewer_values(&store),
+        Vec::<Option<String>>::new()
+    );
+}
+
+#[test]
+fn a_rule_binds_the_same_way_whatever_the_order_of_the_writes() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let outcome = |lead_first: bool| {
+        let store = store_with_derived_reviewer(&format!("rule_binding_write_order_{lead_first}"));
+        let lead = make_claim(
+            &scope(),
+            "claim_team_lead",
+            "team",
+            "lead",
+            Some("cy"),
+            15,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        );
+        if lead_first {
+            store.append_claim(&lead, None).unwrap();
+            add_apollo_owner(&store);
+        } else {
+            add_apollo_owner(&store);
+            store.append_claim(&lead, None).unwrap();
+        }
+        (
+            rule_trigger_binding(&store),
+            current_reviewer_values(&store),
+        )
+    };
+
+    assert_eq!(outcome(true), outcome(false));
+}
+
+#[test]
+fn a_derived_value_is_current_again_when_its_rule_binds_again() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = store_with_derived_reviewer("derived_value_rule_binds_again");
+    add_apollo_owner(&store);
+    assert_eq!(rule_trigger_binding(&store), RuleBindingStatus::Ambiguous);
+
+    // "project" becomes a name of apollo, so the two "project owner" slots become one.
+    store
+        .add_entity(
+            EntityInput {
+                id: Some("entity_apollo".to_string()),
+                scope: scope(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                entity_type: "project".to_string(),
+                canonical_name: "apollo".to_string(),
+                aliases: vec!["project".to_string()],
+                source_claim_ids: vec!["claim_apollo_owner".to_string()],
+                merge_parent_ids: Vec::new(),
+                split_from_id: None,
+                confidence: Some(1.0),
+            },
+            None,
+        )
+        .unwrap();
+
+    assert_eq!(rule_trigger_binding(&store), RuleBindingStatus::Bound);
+    // At 30 the one owner slot holds "bea", which apollo's owner states from 20.
+    assert_eq!(
+        current_reviewer_values(&store),
+        vec![Some("bea".to_string())]
+    );
+}
+
+#[test]
+fn a_rule_written_after_its_trigger_claims_binds_like_one_written_before() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let mut rule = make_derived_rule_inputs();
+    rule.valid_from_ms = Some(15);
+    let dana = make_claim(
+        &scope(),
+        "claim_owner",
+        "project",
+        "owner",
+        Some("dana"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    let outcome = |rule_first: bool| {
+        let store = EvidencedStore::create(&temp_dir("rule_bind_order"), 3).unwrap();
+        if rule_first {
+            store.add_rule(rule.clone()).unwrap();
+        }
+        store.append_claim(&dana, None).unwrap();
+        add_apollo_owner(&store);
+        if !rule_first {
+            store.add_rule(rule.clone()).unwrap();
+        }
+        (
+            rule_trigger_binding(&store),
+            current_reviewer_values(&store),
+        )
+    };
+
+    assert_eq!(outcome(false), outcome(true));
+}
+
+#[test]
+fn a_rule_chain_retires_every_hop_when_its_first_rule_becomes_ambiguous() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = EvidencedStore::create(&temp_dir("rule_chain_retired"), 3).unwrap();
+    let mut approver = make_derived_rule_inputs();
+    approver.id = Some("rule_reviewer_approver".to_string());
+    approver.trigger_predicate_key = "reviewer".to_string();
+    approver.trigger_predicate = Some("reviewer".to_string());
+    approver.target_predicate_key = "approver".to_string();
+    approver.target_predicate = Some("approver".to_string());
+    store.add_rule(make_derived_rule_inputs()).unwrap();
+    store.add_rule(approver).unwrap();
+    let owner = make_claim(
+        &scope(),
+        "claim_owner",
+        "project",
+        "owner",
+        Some("dana"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    store.append_claim(&owner, None).unwrap();
+    let approvers = || {
+        let claims = store
+            .scan_current_claims(&scope(), usize::MAX, Some(30))
+            .unwrap()
+            .into_iter()
+            .filter(|claim| claim.predicate.as_deref() == Some("approver"))
+            .filter(|claim| matches!(claim.status, MemoryStatus::Active))
+            .map(|claim| claim.object_value);
+        let states = store
+            .scan_state_records(&scope(), state_scan(usize::MAX, Some(30)))
+            .unwrap()
+            .into_iter()
+            .filter(|state| state.predicate.as_deref() == Some("approver"))
+            .filter(|state| matches!(state.state_kind, StateRecordKind::Derived))
+            .map(|state| state.object_value);
+        claims.chain(states).collect::<Vec<_>>()
+    };
+    assert!(!approvers().is_empty());
+
+    add_apollo_owner(&store);
+
+    assert_eq!(rule_trigger_binding(&store), RuleBindingStatus::Ambiguous);
+    assert_eq!(approvers(), Vec::<Option<String>>::new());
+}
+
+#[test]
+fn a_batch_retires_a_derived_value_at_its_own_transaction_time() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = EvidencedStore::create(&temp_dir("batch_retire_transaction_time"), 3).unwrap();
+    let dana = make_claim(
+        &scope(),
+        "claim_owner",
+        "project",
+        "owner",
+        Some("dana"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    let mut bea = make_claim(
+        &scope(),
+        "claim_apollo_owner",
+        "project",
+        "owner",
+        Some("bea"),
+        20,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    bea.subject_entity_id = Some("entity_apollo".to_string());
+    let apollo = |aliases: Vec<String>, sources: Vec<String>| EntityInput {
+        id: Some("entity_apollo".to_string()),
+        scope: scope(),
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        entity_type: "project".to_string(),
+        canonical_name: "apollo".to_string(),
+        aliases,
+        source_claim_ids: sources,
+        merge_parent_ids: Vec::new(),
+        split_from_id: None,
+        confidence: Some(1.0),
+    };
+    let batch = |time: i64,
+                 claims: Vec<ClaimRecord>,
+                 entities: Vec<EntityInput>,
+                 rules: Vec<RuleInput>,
+                 corrections: Vec<CorrectionRecord>| StateMutationBatch {
+        extraction_job: None,
+        scope: scope(),
+        transaction_time_ms: time,
+        propagation_seed: format!("batch-{time}"),
+        max_rule_hops: 8,
+        claims,
+        entities,
+        rules,
+        slot_aliases: Vec::new(),
+        corrections,
+    };
+    let derived_reviewers_known_at = |transaction_at_ms: i64| {
+        store
+            .scan_state_records(
+                &scope(),
+                StateRecordScan {
+                    limit: usize::MAX,
+                    temporal: BiTemporalQuery {
+                        valid_at_ms: Some(30),
+                        transaction_at_ms: Some(transaction_at_ms),
+                    },
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .filter(|state| state.predicate.as_deref() == Some("reviewer"))
+            .filter(|state| matches!(state.state_kind, StateRecordKind::Derived))
+            .map(|state| state.object_value)
+            .collect::<Vec<_>>()
+    };
+    store
+        .apply_state_mutation_batch(batch(
+            100,
+            vec![dana],
+            Vec::new(),
+            vec![make_derived_rule_inputs()],
+            Vec::new(),
+        ))
+        .unwrap();
+    assert_eq!(
+        derived_reviewers_known_at(150),
+        vec![Some("dana".to_string())]
+    );
+
+    store
+        .apply_state_mutation_batch(batch(
+            200,
+            vec![bea],
+            vec![apollo(Vec::new(), vec!["claim_apollo_owner".to_string()])],
+            Vec::new(),
+            Vec::new(),
+        ))
+        .unwrap();
+    assert_eq!(rule_trigger_binding(&store), RuleBindingStatus::Ambiguous);
+    assert_eq!(
+        derived_reviewers_known_at(250),
+        Vec::<Option<String>>::new()
+    );
+
+    // The rule binds again in the batch that retracts "bea", so "bea" derives nothing.
+    let retract_bea = claim_correction(
+        &scope(),
+        CorrectionOperation::Retract,
+        "claim_apollo_owner",
+        20,
+    );
+    store
+        .apply_state_mutation_batch(batch(
+            300,
+            Vec::new(),
+            vec![apollo(
+                vec!["project".to_string()],
+                vec!["claim_apollo_owner".to_string()],
+            )],
+            Vec::new(),
+            vec![retract_bea],
+        ))
+        .unwrap();
+    assert_eq!(rule_trigger_binding(&store), RuleBindingStatus::Bound);
+    assert!(!current_reviewer_values(&store).contains(&Some("bea".to_string())));
+}
+
+#[test]
+fn a_batch_entity_that_moves_claims_to_its_slots_projects_them_at_its_transaction_time() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = EvidencedStore::create(&temp_dir("batch_entity_move_transaction_time"), 3).unwrap();
+    let dana = make_claim(
+        &scope(),
+        "claim_owner",
+        "project",
+        "owner",
+        Some("dana"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    let project = EntityInput {
+        id: Some("entity_project".to_string()),
+        scope: scope(),
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        entity_type: "project".to_string(),
+        canonical_name: "project".to_string(),
+        aliases: Vec::new(),
+        source_claim_ids: vec!["claim_owner".to_string()],
+        merge_parent_ids: Vec::new(),
+        split_from_id: None,
+        confidence: Some(1.0),
+    };
+    let batch = |time: i64,
+                 claims: Vec<ClaimRecord>,
+                 entities: Vec<EntityInput>,
+                 rules: Vec<RuleInput>| StateMutationBatch {
+        extraction_job: None,
+        scope: scope(),
+        transaction_time_ms: time,
+        propagation_seed: format!("batch-{time}"),
+        max_rule_hops: 8,
+        claims,
+        entities,
+        rules,
+        slot_aliases: Vec::new(),
+        corrections: Vec::new(),
+    };
+    let derived_reviewers_known_at = |transaction_at_ms: i64| {
+        store
+            .scan_state_records(
+                &scope(),
+                StateRecordScan {
+                    limit: usize::MAX,
+                    temporal: BiTemporalQuery {
+                        valid_at_ms: Some(30),
+                        transaction_at_ms: Some(transaction_at_ms),
+                    },
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .filter(|state| state.predicate.as_deref() == Some("reviewer"))
+            .filter(|state| matches!(state.state_kind, StateRecordKind::Derived))
+            .map(|state| (state.object_value, state.subject_entity_id))
+            .collect::<Vec<_>>()
+    };
+    store
+        .apply_state_mutation_batch(batch(
+            100,
+            vec![dana],
+            Vec::new(),
+            vec![make_derived_rule_inputs()],
+        ))
+        .unwrap();
+    assert_eq!(
+        derived_reviewers_known_at(150),
+        vec![(Some("dana".to_string()), None)]
+    );
+
+    // The entity moves the owner claim, and the reviewer it derives, into the entity's slots.
+    let moved = store
+        .apply_state_mutation_batch(batch(200, Vec::new(), vec![project], Vec::new()))
+        .unwrap();
+    assert!(moved.state_records.iter().any(|state| {
+        state.object_value.as_deref() == Some("dana")
+            && state.subject_entity_id.as_deref() == Some("entity_project")
+    }));
+    assert_eq!(
+        derived_reviewers_known_at(150),
+        vec![(Some("dana".to_string()), None)]
+    );
+    assert_eq!(
+        derived_reviewers_known_at(250),
+        vec![(Some("dana".to_string()), Some("entity_project".to_string()))]
+    );
+}
+
+fn project_entity_input() -> EntityInput {
+    EntityInput {
+        id: Some("entity_project".to_string()),
+        scope: scope(),
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        entity_type: "project".to_string(),
+        canonical_name: "project".to_string(),
+        aliases: Vec::new(),
+        source_claim_ids: vec!["claim_owner".to_string()],
+        merge_parent_ids: Vec::new(),
+        split_from_id: None,
+        confidence: Some(1.0),
+    }
+}
+
+fn entity_move_batch(
+    time: i64,
+    max_rule_hops: usize,
+    claims: Vec<ClaimRecord>,
+    entities: Vec<EntityInput>,
+    rules: Vec<RuleInput>,
+) -> StateMutationBatch {
+    StateMutationBatch {
+        extraction_job: None,
+        scope: scope(),
+        transaction_time_ms: time,
+        propagation_seed: format!("batch-{time}"),
+        max_rule_hops,
+        claims,
+        entities,
+        rules,
+        slot_aliases: Vec::new(),
+        corrections: Vec::new(),
+    }
+}
+
+fn owner_claim(id: &str, subject: &str, value: &str, at_ms: i64) -> ClaimRecord {
+    make_claim(
+        &scope(),
+        id,
+        subject,
+        "owner",
+        Some(value),
+        at_ms,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    )
+}
+
+/// The values and entities of the active states of `predicate` at `valid_at_ms`.
+fn state_values_at(
+    store: &MemoryStore,
+    predicate: &str,
+    valid_at_ms: Option<i64>,
+) -> Vec<(StateRecordKind, Option<String>, Option<String>)> {
+    let mut values = store
+        .scan_state_records(&scope(), state_scan(usize::MAX, valid_at_ms))
+        .unwrap()
+        .into_iter()
+        .filter(|state| state.predicate.as_deref() == Some(predicate))
+        .map(|state| {
+            (
+                state.state_kind,
+                state.object_value,
+                state.subject_entity_id,
+            )
+        })
+        .collect::<Vec<_>>();
+    values.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    values
+}
+
+/// The claim ids that active states and traces cite but that no stored claim has.
+fn projected_claim_ids_not_stored(store: &MemoryStore) -> BTreeSet<MemoryId> {
+    let states = store
+        .scan_state_records(&scope(), state_scan(usize::MAX, None))
+        .unwrap();
+    let traces = store
+        .scan_dependency_traces(&scope(), usize::MAX, None)
+        .unwrap();
+    let cited = states
+        .into_iter()
+        .flat_map(|state| state.claim_ids)
+        .chain(
+            traces
+                .into_iter()
+                .flat_map(|trace| [trace.trigger_claim_id, trace.derived_claim_id]),
+        )
+        .collect::<BTreeSet<_>>();
+    let stored = store
+        .claims_by_ids(&scope(), &cited.iter().cloned().collect::<Vec<_>>())
+        .unwrap()
+        .into_iter()
+        .map(|claim| claim.id)
+        .collect::<BTreeSet<_>>();
+    cited.difference(&stored).cloned().collect()
+}
+
+#[test]
+fn a_batch_entity_that_moves_claims_returns_the_states_it_projects() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = EvidencedStore::create(&temp_dir("batch_entity_move_returns_states"), 3).unwrap();
+    store
+        .apply_state_mutation_batch(entity_move_batch(
+            100,
+            8,
+            vec![owner_claim("claim_owner", "project", "dana", 10)],
+            Vec::new(),
+            vec![make_derived_rule_inputs()],
+        ))
+        .unwrap();
+
+    let result = store
+        .apply_state_mutation_batch(entity_move_batch(
+            200,
+            8,
+            vec![owner_claim("claim_owner_2", "project", "eli", 50)],
+            vec![project_entity_input()],
+            Vec::new(),
+        ))
+        .unwrap();
+    let returned = result
+        .state_records
+        .iter()
+        .filter(|state| state.valid_from_ms == Some(50))
+        .map(|state| (state.state_kind.as_str(), state.object_value.clone()))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        returned,
+        BTreeSet::from([
+            (StateRecordKind::Current.as_str(), Some("eli".to_string())),
+            (StateRecordKind::Derived.as_str(), Some("eli".to_string())),
+        ])
+    );
+}
+
+#[test]
+fn a_batch_entity_move_without_rule_hops_projects_only_stored_claims() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = EvidencedStore::create(&temp_dir("batch_entity_move_no_hops"), 3).unwrap();
+    store
+        .apply_state_mutation_batch(entity_move_batch(
+            100,
+            8,
+            vec![owner_claim("claim_owner", "project", "dana", 10)],
+            Vec::new(),
+            vec![make_derived_rule_inputs()],
+        ))
+        .unwrap();
+    store
+        .apply_state_mutation_batch(entity_move_batch(
+            200,
+            0,
+            vec![owner_claim("claim_owner_2", "project", "eli", 50)],
+            vec![project_entity_input()],
+            Vec::new(),
+        ))
+        .unwrap();
+    // With no rule hops the batch derives nothing, so the moved reviewer stays the derived one.
+    assert_eq!(
+        state_values_at(&store, "reviewer", Some(60)),
+        vec![(
+            StateRecordKind::Derived,
+            Some("dana".to_string()),
+            Some("entity_project".to_string())
+        )]
+    );
+    assert_eq!(projected_claim_ids_not_stored(&store), BTreeSet::new());
+}
+
+#[test]
+fn a_batch_entity_move_keeps_the_states_of_a_slot_alias_before_it_starts() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = EvidencedStore::create(&temp_dir("batch_entity_move_alias_window"), 3).unwrap();
+    let city = |id: &str, subject: &str, value: &str| {
+        make_claim(
+            &scope(),
+            id,
+            subject,
+            "city",
+            Some(value),
+            10,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        )
+    };
+    let mut first = entity_move_batch(
+        100,
+        8,
+        vec![
+            owner_claim("claim_owner", "project", "dana", 10),
+            city("claim_home", "home", "Lima"),
+            city("claim_house", "household", "Denver"),
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    first.slot_aliases.push(SlotAliasInput {
+        id: Some("slot_alias_home_city".to_string()),
+        scope: scope(),
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        alias_subject: "home".to_string(),
+        alias_predicate: "city".to_string(),
+        canonical_slot_id: None,
+        target_claim_id: Some("claim_house".to_string()),
+        source_claim_ids: vec!["claim_house".to_string()],
+        valid_from_ms: Some(50),
+        valid_to_ms: None,
+    });
+    store.apply_state_mutation_batch(first).unwrap();
+    let cities_at_20 = state_values_at(&store, "city", Some(20));
+    assert_eq!(cities_at_20.len(), 2, "{cities_at_20:?}");
+
+    store
+        .apply_state_mutation_batch(entity_move_batch(
+            200,
+            8,
+            Vec::new(),
+            vec![project_entity_input()],
+            Vec::new(),
+        ))
+        .unwrap();
+    assert_eq!(state_values_at(&store, "city", Some(20)), cities_at_20);
+}
+
+#[test]
+fn an_entity_move_keeps_the_earlier_versions_of_the_moved_slots() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    for through_batch in [false, true] {
+        let store = EvidencedStore::create(&temp_dir("entity_move_keeps_history"), 3).unwrap();
+        store
+            .apply_state_mutation_batch(entity_move_batch(
+                100,
+                8,
+                vec![
+                    owner_claim("claim_owner", "project", "dana", 10),
+                    owner_claim("claim_owner_2", "project", "eli", 50),
+                ],
+                Vec::new(),
+                Vec::new(),
+            ))
+            .unwrap();
+        if through_batch {
+            store
+                .apply_state_mutation_batch(entity_move_batch(
+                    200,
+                    8,
+                    Vec::new(),
+                    vec![project_entity_input()],
+                    Vec::new(),
+                ))
+                .unwrap();
+        } else {
+            store.add_entity(project_entity_input(), None).unwrap();
+        }
+        let entity = Some("entity_project".to_string());
+        assert_eq!(
+            state_values_at(&store, "owner", Some(30)),
+            vec![(
+                StateRecordKind::Current,
+                Some("dana".to_string()),
+                entity.clone()
+            )],
+            "through batch: {through_batch}"
+        );
+        assert_eq!(
+            state_values_at(&store, "owner", Some(60)),
+            vec![(StateRecordKind::Current, Some("eli".to_string()), entity)],
+            "through batch: {through_batch}"
+        );
+    }
+}
+
+#[test]
+fn a_slot_alias_rebuild_writes_the_claims_it_derives() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = store_with_derived_reviewer("alias_rebuild_derived_claims");
+    store
+        .append_claim(&owner_claim("claim_proj_owner", "proj", "eli", 20), None)
+        .unwrap();
+    store
+        .add_slot_alias(
+            SlotAliasInput {
+                id: Some("slot_alias_proj_owner".to_string()),
+                scope: scope(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                alias_subject: "proj".to_string(),
+                alias_predicate: "owner".to_string(),
+                canonical_slot_id: None,
+                target_claim_id: Some("claim_owner".to_string()),
+                source_claim_ids: vec!["claim_owner".to_string()],
+                valid_from_ms: None,
+                valid_to_ms: None,
+            },
+            100,
+        )
+        .unwrap();
+    assert_eq!(projected_claim_ids_not_stored(&store), BTreeSet::new());
+}
+
+/// Denver at 10 on household/city and Lima at 20 on home/city, `correction`, and then an alias
+/// of home/city to household/city at every valid time.
+fn store_with_aliased_city_after(name: &str, correction: CorrectionRecord) -> EvidencedStore {
+    let store = EvidencedStore::create(&temp_dir(name), 3).unwrap();
+    let city = |id: &str, subject: &str, value: &str, at_ms: i64| {
+        make_claim(
+            &scope(),
+            id,
+            subject,
+            "city",
+            Some(value),
+            at_ms,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        )
+    };
+    store
+        .append_claim(&city("claim_house", "household", "Denver", 10), None)
+        .unwrap();
+    store
+        .append_claim(&city("claim_home", "home", "Lima", 20), None)
+        .unwrap();
+    store.add_correction(&correction).unwrap();
+    store
+        .add_slot_alias(
+            SlotAliasInput {
+                id: Some("slot_alias_home_city".to_string()),
+                scope: scope(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                alias_subject: "home".to_string(),
+                alias_predicate: "city".to_string(),
+                canonical_slot_id: None,
+                target_claim_id: Some("claim_house".to_string()),
+                source_claim_ids: vec!["claim_house".to_string()],
+                valid_from_ms: None,
+                valid_to_ms: None,
+            },
+            100,
+        )
+        .unwrap();
+    store
+}
+
+#[test]
+fn a_slot_alias_rebuild_corrects_the_claims_on_their_aliased_slots() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let retract_denver =
+        claim_correction(&scope(), CorrectionOperation::Retract, "claim_house", 30);
+    let store = store_with_aliased_city_after("alias_rebuild_corrects_canonical", retract_denver);
+    // Lima replaced Denver at 20, so the retraction of Denver at 30 does not rank above Lima.
+    for at_ms in [Some(25), Some(35), None] {
+        assert_eq!(
+            state_values_at(&store, "city", at_ms),
+            vec![(StateRecordKind::Current, Some("Lima".to_string()), None)],
+            "at {at_ms:?}"
+        );
+    }
+}
+
+#[test]
+fn an_ambiguous_rule_endpoint_names_no_entity() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = store_with_derived_reviewer("ambiguous_endpoint_entity");
+    let project = |id: &str| EntityInput {
+        id: Some(id.to_string()),
+        scope: scope(),
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        entity_type: "project".to_string(),
+        canonical_name: "project".to_string(),
+        aliases: Vec::new(),
+        source_claim_ids: vec!["claim_owner".to_string()],
+        merge_parent_ids: Vec::new(),
+        split_from_id: None,
+        confidence: Some(1.0),
+    };
+    store.add_entity(project("entity_project_a"), None).unwrap();
+    store.add_entity(project("entity_project_b"), None).unwrap();
+
+    let rule = store
+        .scan_rules(&scope(), usize::MAX, None)
+        .unwrap()
+        .into_iter()
+        .find(|rule| rule.id == "rule_owner_reviewer")
+        .unwrap();
+    assert_eq!(rule.trigger_binding_status, RuleBindingStatus::Ambiguous);
+    assert_eq!(
+        (
+            rule.trigger_subject_entity_id,
+            rule.target_subject_entity_id
+        ),
+        (None, None)
+    );
+}
+
+#[test]
+fn add_rule_returns_the_rule_as_stored_when_a_claim_commits_during_its_write() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = EvidencedStore::create(&temp_dir("add_rule_returns_stored"), 3).unwrap();
+    let mut owner = make_claim(
+        &scope(),
+        "claim_owner_elsewhere",
+        "project",
+        "owner",
+        Some("ana"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    owner.slot_id = Some("slot_owner_elsewhere".to_string());
+    let (started, held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let returned = std::thread::scope(|threads| {
+        let (store, owner) = (&store, &owner);
+        threads.spawn(move || {
+            // An open write that holds the scope lock commits a claim the rule binds to.
+            store
+                .with_state_mutation(&scope(), false, || {
+                    let doc = claim_doc(owner, None, false).map_err(json_error)?;
+                    insert_many(&store.claims, vec![doc])?;
+                    started.send(()).unwrap();
+                    released.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        held.recv().unwrap();
+        let adding = threads.spawn(move || store.add_rule(make_derived_rule_inputs()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        release.send(()).unwrap();
+        adding.join().unwrap()
+    });
+
+    let stored = store
+        .scan_rules(&scope(), usize::MAX, None)
+        .unwrap()
+        .into_iter()
+        .find(|rule| rule.id == returned.id)
+        .unwrap();
+    assert_eq!(returned, stored);
+    assert_eq!(
+        stored.trigger_slot_id.as_deref(),
+        Some("slot_owner_elsewhere")
+    );
+}
+
+/// A rule from `project`'s `trigger_predicate` to `target_subject`'s plan.
+fn plan_rule(
+    id: &str,
+    trigger_predicate: &str,
+    target_subject: &str,
+    activation: RuleActivation,
+) -> RuleInput {
+    let mut input = make_derived_rule_inputs();
+    input.id = Some(id.to_string());
+    input.trigger_predicate_key = trigger_predicate.to_string();
+    input.trigger_predicate = Some(trigger_predicate.to_string());
+    input.target_subject_key = target_subject.to_string();
+    input.target_subject = Some(target_subject.to_string());
+    input.target_predicate_key = "plan".to_string();
+    input.target_predicate = Some("plan".to_string());
+    input.activation = activation;
+    input
+}
+
+fn stored_rule(store: &MemoryStore, id: &str) -> RuleRecord {
+    store
+        .scan_rules(&scope(), usize::MAX, None)
+        .unwrap()
+        .into_iter()
+        .find(|rule| rule.id == id)
+        .unwrap()
+}
+
+#[test]
+fn a_derivation_adopts_its_sibling_trigger_when_an_entity_joins_their_targets() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let budget = make_claim(
+        &scope(),
+        "claim_budget",
+        "project",
+        "budget",
+        Some("10k"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    // The budget rule derives nothing yet, so no claim names the team and one rebind runs.
+    let mut projection = plan_rule(
+        "rule_budget_plan",
+        "budget",
+        "team",
+        RuleActivation::OnChange,
+    );
+    projection.action = RuleAction::MarkUnsupported;
+    let derivation = plan_rule(
+        "rule_funding_plan",
+        "funding",
+        "my_team",
+        RuleActivation::OnChange,
+    );
+    let team = EntityInput {
+        id: Some("entity_team".to_string()),
+        scope: scope(),
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        entity_type: "team".to_string(),
+        canonical_name: "team".to_string(),
+        aliases: vec!["my_team".to_string()],
+        source_claim_ids: vec!["claim_budget".to_string()],
+        merge_parent_ids: Vec::new(),
+        split_from_id: None,
+        confidence: Some(1.0),
+    };
+    for entity_first in [true, false] {
+        let store = EvidencedStore::create(&temp_dir("sibling_trigger_entity"), 3).unwrap();
+        store.append_claim(&budget, None).unwrap();
+        store.add_rule(projection.clone()).unwrap();
+        if entity_first {
+            store.add_entity(team.clone(), None).unwrap();
+            store.add_rule(derivation.clone()).unwrap();
+        } else {
+            store.add_rule(derivation.clone()).unwrap();
+            store.add_entity(team.clone(), None).unwrap();
+        }
+        let budget_slot = stored_rule(&store, "rule_budget_plan").trigger_slot_id;
+        assert!(budget_slot.is_some());
+        let trigger = stored_rule(&store, "rule_funding_plan").trigger_slot_id;
+        assert_eq!(trigger, budget_slot, "entity first: {entity_first}");
+    }
+}
+
+#[test]
+fn a_claim_on_a_later_slot_alias_rebinds_the_rules_the_alias_reaches() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let early = make_claim(
+        &scope(),
+        "claim_org_budget",
+        "my_org",
+        "budget",
+        Some("10k"),
+        50,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    let evidence = make_claim(
+        &scope(),
+        "claim_alias_evidence",
+        "schema",
+        "equivalence",
+        Some("my_org budget = project budget"),
+        5,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    for claim_first in [true, false] {
+        let store = EvidencedStore::create(&temp_dir("sibling_trigger_alias"), 3).unwrap();
+        store.append_claim(&evidence, None).unwrap();
+        let projection = store
+            .add_rule(plan_rule(
+                "rule_budget_plan",
+                "budget",
+                "team",
+                RuleActivation::ContinuousProjection,
+            ))
+            .unwrap();
+        store
+            .add_slot_alias(
+                SlotAliasInput {
+                    id: Some("slot_alias_org_budget".to_string()),
+                    scope: scope(),
+                    visibility: Visibility::Private,
+                    policy_tags: Vec::new(),
+                    alias_subject: "my_org".to_string(),
+                    alias_predicate: "budget".to_string(),
+                    canonical_slot_id: projection.trigger_slot_id.clone(),
+                    target_claim_id: None,
+                    source_claim_ids: vec![evidence.id.clone()],
+                    valid_from_ms: Some(100),
+                    valid_to_ms: None,
+                },
+                100,
+            )
+            .unwrap();
+        let derivation = plan_rule(
+            "rule_funding_plan",
+            "funding",
+            "team",
+            RuleActivation::OnChange,
+        );
+        if claim_first {
+            store.append_claim(&early, None).unwrap();
+            store.add_rule(derivation).unwrap();
+        } else {
+            store.add_rule(derivation).unwrap();
+            store.append_claim(&early, None).unwrap();
+        }
+        assert_eq!(
+            stored_rule(&store, "rule_funding_plan").trigger_slot_id,
+            projection.trigger_slot_id,
+            "claim first: {claim_first}"
+        );
+    }
+}
+
+/// An entity named `name` whose source claim is `source_claim_id`.
+fn plan_entity(id: &str, name: &str, aliases: &[&str], source_claim_id: &str) -> EntityInput {
+    EntityInput {
+        id: Some(id.to_string()),
+        scope: scope(),
+        visibility: Visibility::Private,
+        policy_tags: Vec::new(),
+        entity_type: "team".to_string(),
+        canonical_name: name.to_string(),
+        aliases: aliases.iter().map(|alias| alias.to_string()).collect(),
+        source_claim_ids: vec![source_claim_id.to_string()],
+        merge_parent_ids: Vec::new(),
+        split_from_id: None,
+        confidence: Some(1.0),
+    }
+}
+
+/// A project claim of `predicate` at 10.
+fn project_claim(id: &str, predicate: &str, value: &str) -> ClaimRecord {
+    make_claim(
+        &scope(),
+        id,
+        "project",
+        predicate,
+        Some(value),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    )
+}
+
+#[test]
+fn a_derivation_adopts_its_sibling_trigger_when_another_sibling_leaves_their_target() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = EvidencedStore::create(&temp_dir("sibling_leaves_target"), 3).unwrap();
+    store
+        .append_claim(&project_claim("claim_budget", "budget", "10k"), None)
+        .unwrap();
+    store
+        .append_claim(&project_claim("claim_headcount", "headcount", "5"), None)
+        .unwrap();
+    store
+        .add_entity(
+            plan_entity("entity_team", "team", &["my_team"], "claim_budget"),
+            None,
+        )
+        .unwrap();
+    for (id, trigger, target) in [
+        ("rule_budget_plan", "budget", "team"),
+        ("rule_headcount_plan", "headcount", "my_team"),
+    ] {
+        let mut mark = plan_rule(id, trigger, target, RuleActivation::OnChange);
+        mark.action = RuleAction::MarkUnsupported;
+        store.add_rule(mark).unwrap();
+    }
+    store
+        .add_rule(plan_rule(
+            "rule_funding_plan",
+            "funding",
+            "team",
+            RuleActivation::OnChange,
+        ))
+        .unwrap();
+    let budget_slot = stored_rule(&store, "rule_budget_plan").trigger_slot_id;
+    assert_ne!(
+        stored_rule(&store, "rule_funding_plan").trigger_slot_id,
+        budget_slot
+    );
+
+    // A second entity named "my_team" makes the headcount rule's target ambiguous.
+    store
+        .add_entity(
+            plan_entity("entity_other", "my_team", &[], "claim_headcount"),
+            None,
+        )
+        .unwrap();
+
+    assert_eq!(
+        stored_rule(&store, "rule_headcount_plan").target_slot_id,
+        None
+    );
+    assert_eq!(
+        stored_rule(&store, "rule_funding_plan").trigger_slot_id,
+        budget_slot
+    );
+}
+
+#[test]
+fn a_stored_derivation_adopts_the_trigger_of_a_sibling_rule_added_later() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let mut mark = plan_rule(
+        "rule_budget_plan",
+        "budget",
+        "team",
+        RuleActivation::OnChange,
+    );
+    mark.action = RuleAction::MarkUnsupported;
+    let mut mismatches = Vec::new();
+    for batch in [false, true] {
+        let store = EvidencedStore::create(&temp_dir("sibling_added_later"), 3).unwrap();
+        store
+            .append_claim(&project_claim("claim_budget", "budget", "10k"), None)
+            .unwrap();
+        store
+            .add_rule(plan_rule(
+                "rule_funding_plan",
+                "funding",
+                "team",
+                RuleActivation::OnChange,
+            ))
+            .unwrap();
+        if batch {
+            store
+                .apply_state_mutation_batch(StateMutationBatch {
+                    extraction_job: None,
+                    scope: scope(),
+                    transaction_time_ms: 40,
+                    propagation_seed: "sibling-added-later".to_string(),
+                    max_rule_hops: 8,
+                    claims: Vec::new(),
+                    entities: Vec::new(),
+                    rules: vec![mark.clone()],
+                    slot_aliases: Vec::new(),
+                    corrections: Vec::new(),
+                })
+                .unwrap();
+        } else {
+            store.add_rule(mark.clone()).unwrap();
+        }
+        let budget_slot = stored_rule(&store, "rule_budget_plan").trigger_slot_id;
+        let trigger = stored_rule(&store, "rule_funding_plan").trigger_slot_id;
+        if trigger != budget_slot {
+            mismatches.push((batch, trigger, budget_slot));
+        }
+    }
+    assert_eq!(mismatches, Vec::new());
 }

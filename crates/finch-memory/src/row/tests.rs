@@ -219,7 +219,7 @@ fn claim_doc_validates_and_round_trips() {
         valid_to_ms: None,
         correction_ids: Vec::new(),
     };
-    let doc = claim_doc(&record, Some(&[1.0, 0.0, 0.0])).unwrap();
+    let doc = claim_doc(&record, Some(&[1.0, 0.0, 0.0]), false).unwrap();
     doc.validate(&claim_schema(3), false).unwrap();
     assert_eq!(claim_from_doc(&doc).unwrap(), record);
 }

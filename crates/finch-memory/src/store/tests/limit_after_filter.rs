@@ -91,6 +91,242 @@ fn expired_spans_consume_vector_fetch_and_hide_active_span() {
 }
 
 #[test]
+fn tombstoned_spans_do_not_use_up_the_vector_fetch() {
+    // Spans that a correction hides must not fill the vector fetch ahead of a live span.
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_tombstone_vector_fetch");
+    let store = crate::test_store(&path, 3).unwrap();
+    let mut records = (0..VECTOR_FETCH_K)
+        .map(|i| {
+            (
+                span_record(&format!("hidden_{i}"), MemoryStatus::Active, Some(10)),
+                vec![1.0, 0.0, 0.0],
+            )
+        })
+        .collect::<Vec<_>>();
+    records.push((
+        span_record("live", MemoryStatus::Active, Some(10)),
+        vec![0.8, 0.6, 0.0],
+    ));
+    store.append_vector_spans(&records).unwrap();
+    for i in 0..VECTOR_FETCH_K {
+        store
+            .add_correction(&correction(
+                &format!("tomb_{i}"),
+                CorrectionOperation::Tombstone,
+                "span",
+                vec![format!("hidden_{i}")],
+                None,
+                20,
+            ))
+            .unwrap();
+    }
+    let hits = store
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(30))
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.span.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["live"]
+    );
+}
+
+#[test]
+fn tombstoned_spans_do_not_use_up_the_keyword_candidates() {
+    // Spans that a correction hides must not fill the keyword candidates ahead of a live span.
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_tombstone_keyword_fetch");
+    let store = crate::test_store(&path, 3).unwrap();
+    let hidden = (0..8).map(|i| {
+        let mut span = span_record(&format!("hidden_{i}"), MemoryStatus::Active, Some(10));
+        span.text = "beacon".to_string();
+        span
+    });
+    let mut live = span_record("live", MemoryStatus::Active, Some(10));
+    live.text = "beacon and other words of a longer span".to_string();
+    for mut span in hidden.chain(std::iter::once(live)) {
+        span.lexical_text = span.text.clone();
+        store.append_span(&span, None).unwrap();
+    }
+    for i in 0..8 {
+        store
+            .add_correction(&correction(
+                &format!("tomb_{i}"),
+                CorrectionOperation::Tombstone,
+                "span",
+                vec![format!("hidden_{i}")],
+                None,
+                20,
+            ))
+            .unwrap();
+    }
+    let hits = store
+        .keyword_search_spans(&scope(), "beacon", 1, 100, Some(30))
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.span.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["live"]
+    );
+}
+
+#[test]
+fn vector_search_reads_at_most_the_fetch_cap_past_corrected_spans() {
+    // A bounded read: a live span behind the fetch cap of hidden spans is out of reach.
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_tombstone_vector_cap");
+    let store = crate::test_store(&path, 3).unwrap();
+    let mut records = (0..MAX_VECTOR_QUERY_TOPK)
+        .map(|i| {
+            (
+                span_record(&format!("hidden_{i}"), MemoryStatus::Active, Some(10)),
+                vec![1.0, 0.0, 0.0],
+            )
+        })
+        .collect::<Vec<_>>();
+    records.push((
+        span_record("live", MemoryStatus::Active, Some(10)),
+        vec![0.8, 0.6, 0.0],
+    ));
+    store.append_vector_spans(&records).unwrap();
+    store
+        .add_correction(&correction(
+            "tomb_hidden",
+            CorrectionOperation::Tombstone,
+            "span",
+            Vec::new(),
+            Some("hidden"),
+            20,
+        ))
+        .unwrap();
+    let hits = store
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(30))
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert!(hits.is_empty(), "{hits:?}");
+}
+
+#[test]
+fn tombstoned_span_postings_do_not_use_up_the_keyword_scan_limit() {
+    // Spans that a correction hides must not fill the keyword scan limit ahead of a live span.
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_tombstone_keyword_scan");
+    let store = crate::test_store(&path, 3).unwrap();
+    let hidden_ids = (0..100).map(|i| format!("hidden_{i}")).collect::<Vec<_>>();
+    let hidden = hidden_ids
+        .iter()
+        .map(|id| span_record(id, MemoryStatus::Active, Some(10)));
+    let live = span_record("live", MemoryStatus::Active, Some(10));
+    for mut span in hidden.chain(std::iter::once(live)) {
+        span.text = "beacon".to_string();
+        span.lexical_text = span.text.clone();
+        store.append_span(&span, None).unwrap();
+    }
+    store
+        .add_correction(&correction(
+            "tomb_hidden",
+            CorrectionOperation::Tombstone,
+            "span",
+            hidden_ids,
+            None,
+            20,
+        ))
+        .unwrap();
+    let hits = store
+        .keyword_search_spans(&scope(), "beacon", 1, 100, Some(30))
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.span.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["live"]
+    );
+}
+
+#[test]
+fn the_keyword_scan_limit_counts_spans_not_term_postings() {
+    // Eight spans hold both query words, so a scan limit of 9 ranks all eight.
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_keyword_scan_counts_spans");
+    let store = crate::test_store(&path, 3).unwrap();
+    let plain = "zephyr quokka with many other words that make this span long and plain";
+    let texts = std::iter::repeat_n(plain, 7)
+        .chain(std::iter::once("zephyr quokka zephyr quokka zephyr quokka"));
+    for (i, text) in texts.enumerate() {
+        let mut span = span_record(&format!("span_{i}"), MemoryStatus::Active, Some(10));
+        span.text = text.to_string();
+        span.lexical_text = span.text.clone();
+        store.append_span(&span, None).unwrap();
+    }
+    let top = |scan_limit| {
+        store
+            .keyword_search_spans(&scope(), "zephyr quokka", 1, scan_limit, Some(30))
+            .unwrap()
+            .first()
+            .map(|hit| hit.span.id.clone())
+    };
+    let (hits, control) = (top(9), top(16));
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(
+        control.as_deref(),
+        Some("span_7"),
+        "setup: a full scan ranks span_7 first"
+    );
+    assert_eq!(hits.as_deref(), Some("span_7"));
+}
+
+#[test]
+fn keyword_search_reads_at_most_the_row_cap_past_hidden_spans() {
+    // A bounded read: a live span behind the row cap of hidden spans is out of reach.
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_tombstone_keyword_cap");
+    let store = crate::test_store(&path, 3).unwrap();
+    let hidden = (0..MAX_VECTOR_QUERY_TOPK).map(|i| {
+        let mut span = span_record(&format!("hidden_{i}"), MemoryStatus::Active, Some(10));
+        span.text = "beacon hidden".to_string();
+        span
+    });
+    let mut live = span_record("live", MemoryStatus::Active, Some(10));
+    live.text = "beacon".to_string();
+    for mut span in hidden.chain(std::iter::once(live)) {
+        span.lexical_text = span.text.clone();
+        store.append_span(&span, None).unwrap();
+    }
+    store
+        .add_correction(&correction(
+            "tomb_hidden",
+            CorrectionOperation::Tombstone,
+            "span",
+            Vec::new(),
+            Some("hidden"),
+            20,
+        ))
+        .unwrap();
+    let hits = store
+        .keyword_search_spans(&scope(), "beacon", 1, 1, Some(30))
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert!(hits.is_empty(), "{hits:?}");
+}
+
+#[test]
 fn future_claims_consume_vector_fetch_and_hide_valid_slot() {
     // Claims not yet valid must not fill the claim vector fetch ahead of a valid claim.
     let guard = crate::TEST_STORE_MUTEX.lock().unwrap();

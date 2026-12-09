@@ -380,19 +380,28 @@ impl MemoryStore {
         at_ms: Option<i64>,
     ) -> ZResult<Vec<SpanSearchHit>> {
         let _state_guard = self.lock_state_read(scope)?;
-        let fetch_k = expanded_span_vector_fetch_k(k);
-        let mut hits = self.query_span_candidates_with_corrections(
-            scope,
-            query_embedding,
-            fetch_k,
-            fetch_k,
-            at_ms,
-            &[],
-        )?;
-        let corrections = self.scan_span_corrections_for_hits(scope, &hits, at_ms)?;
-        hits = apply_corrections_to_span_hits_at(&hits, &corrections, at_ms);
-        hits.truncate(k);
-        self.mask_forgotten(scope, hits, at_ms)
+        // A source search passes its scan limit as k, so the hits stop at the vector fetch cap.
+        let k = k.min(MAX_VECTOR_QUERY_TOPK);
+        let mut window = expanded_span_vector_fetch_k(k);
+        loop {
+            let candidates = self.query_span_candidates_with_corrections(
+                scope,
+                query_embedding.clone(),
+                window,
+                window,
+                at_ms,
+                &[],
+            )?;
+            let corrections = self.scan_span_corrections_for_hits(scope, &candidates, at_ms)?;
+            let mut hits = apply_corrections_to_span_hits_at(&candidates, &corrections, at_ms);
+            let exhausted = candidates.len() < window;
+            if hits.len() >= k || exhausted || window == MAX_VECTOR_QUERY_TOPK {
+                hits.truncate(k);
+                return self.mask_forgotten(scope, hits, at_ms);
+            }
+            // Hidden spans filled the window, so a wider one, up to the cap, reaches the spans behind.
+            window = window.saturating_mul(2).min(MAX_VECTOR_QUERY_TOPK);
+        }
     }
 
     #[cfg(test)]
@@ -570,7 +579,11 @@ impl MemoryStore {
                 spans.sort_by_key(|span| span.span_index);
                 let mut ids = vec![source_id.as_str()];
                 ids.extend(spans.iter().map(|span| span.id.as_str()));
-                let text = forgotten.mask(&ids, &join_overlapping_spans(&spans));
+                let text = join_overlapping_spans(&spans);
+                let text = match spans.first() {
+                    Some(span) => forgotten.mask(&span.scope, &ids, &text, CutEdges::NONE),
+                    None => text,
+                };
                 (source_id, text)
             })
             .collect())
@@ -819,7 +832,7 @@ impl MemoryStore {
             })
             .collect::<Vec<_>>();
         let corrections = self.scan_claim_corrections_for_claims(scope, &hits, at_ms)?;
-        let hits = apply_corrections_to_claims(hits, &corrections, at_ms);
+        let hits = apply_corrections_to_claims(hits, &[], &corrections, at_ms);
         let mut seen = BTreeSet::new();
         Ok(hits
             .into_iter()
@@ -1048,6 +1061,17 @@ impl MemoryStore {
         claims: &[ClaimRecord],
         at_ms: Option<i64>,
     ) -> ZResult<Vec<CorrectionRecord>> {
+        self.scan_claim_corrections_matching(scope, claims, &active_correction_filter(at_ms))
+    }
+
+    /// The claim corrections that `active_filter` admits and that name one of `claims` or its
+    /// slot, or that have a selector.
+    pub(super) fn scan_claim_corrections_matching(
+        &self,
+        scope: &MemoryScope,
+        claims: &[ClaimRecord],
+        active_filter: &str,
+    ) -> ZResult<Vec<CorrectionRecord>> {
         let mut ids = claims
             .iter()
             .map(|claim| claim.id.as_str())
@@ -1057,14 +1081,13 @@ impl MemoryStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let active_filter = active_correction_filter(at_ms);
         let mut corrections = BTreeMap::<String, CorrectionRecord>::new();
         for chunk in ids.chunks(MAX_CONTAINS_FILTER_VALUES) {
             let target_filter = format!(
                 "target_ids contain_any ({})",
                 sql_string_list(chunk.iter().copied())
             );
-            let query = claim_correction_query(scope, &active_filter, &target_filter);
+            let query = claim_correction_query(scope, active_filter, &target_filter);
             for doc in self.corrections.scan_filter_only(query)? {
                 insert_scoped_correction(&mut corrections, scope, correction_from_doc(&doc)?);
             }
@@ -1080,7 +1103,7 @@ impl MemoryStore {
                 "({})",
                 sql_or_eq_list("target_slot_id", chunk.iter().copied())
             );
-            let query = claim_correction_query(scope, &active_filter, &target_filter);
+            let query = claim_correction_query(scope, active_filter, &target_filter);
             for doc in self.corrections.scan_filter_only(query)? {
                 insert_scoped_correction(&mut corrections, scope, correction_from_doc(&doc)?);
             }
@@ -1257,10 +1280,20 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
         // Every version must reach newest-wins resolution before the limit applies.
-        let claims = self.scan_claims(scope, usize::MAX, at_ms)?;
-        let corrections = self.scan_claim_corrections_for_claims(scope, &claims, at_ms)?;
-        let claims = apply_corrections_to_claims(claims, &corrections, at_ms);
+        let versions = self.scan_claims(scope, usize::MAX, None)?;
+        let claims = self.corrected_claims_at(scope, versions, at_ms)?;
         Ok(resolve_current_claims(claims, limit))
+    }
+
+    /// The `versions` valid at `at_ms`, with the corrections in effect then.
+    pub(super) fn corrected_claims_at(
+        &self,
+        scope: &MemoryScope,
+        versions: Vec<ClaimRecord>,
+        at_ms: Option<i64>,
+    ) -> ZResult<Vec<ClaimRecord>> {
+        let corrections = self.scan_claim_corrections_for_claims(scope, &versions, at_ms)?;
+        Ok(corrected_versions_at(versions, &corrections, at_ms))
     }
 
     pub(crate) fn scan_current_claims_for_slot_ids(
@@ -1270,10 +1303,9 @@ impl MemoryStore {
         limit: usize,
         at_ms: Option<i64>,
     ) -> ZResult<Vec<ClaimRecord>> {
-        let claims = self.scan_claim_versions_for_slot_ids(scope, slot_ids, usize::MAX, at_ms)?;
-        let corrections = self.scan_claim_corrections_for_claims(scope, &claims, at_ms)?;
+        let versions = self.scan_claim_versions_for_slot_ids(scope, slot_ids, usize::MAX, None)?;
         Ok(resolve_current_claims(
-            apply_corrections_to_claims(claims, &corrections, at_ms),
+            self.corrected_claims_at(scope, versions, at_ms)?,
             limit,
         ))
     }
@@ -1343,17 +1375,12 @@ impl MemoryStore {
             .map(|doc| claim_from_doc(doc))
             .collect::<ZResult<Vec<_>>>()?
             .into_iter()
-            .filter(|claim| {
-                claim.scope.matches_filter(scope)
-                    && claim_has_subject(claim, subjects)
-                    && interval_holds_at(claim.valid_from_ms, claim.valid_to_ms, at_ms)
-            })
+            .filter(|claim| claim.scope.matches_filter(scope) && claim_has_subject(claim, subjects))
             .map(|claim| (claim.id.clone(), claim))
             .collect::<BTreeMap<_, _>>();
-        let claims = by_id.into_values().collect::<Vec<_>>();
-        let corrections = self.scan_claim_corrections_for_claims(scope, &claims, at_ms)?;
+        let versions = by_id.into_values().collect::<Vec<_>>();
         Ok(resolve_current_claims(
-            apply_corrections_to_claims(claims, &corrections, at_ms),
+            self.corrected_claims_at(scope, versions, at_ms)?,
             limit,
         ))
     }

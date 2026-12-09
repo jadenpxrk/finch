@@ -5,6 +5,7 @@ mod dependency_closure;
 mod projector;
 mod read_plan;
 mod scans;
+pub(crate) use scans::TraceLink;
 mod selection_trace;
 use dependency_closure::{persisted_rule_outcomes, resolution_root_slot_ids};
 use read_plan::{answer_ready_read_plan, query_state_identity_matches};
