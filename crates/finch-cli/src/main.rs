@@ -1,5 +1,7 @@
 //! `finch`: commands that let an agent search and read a store of documents from its shell.
 
+mod ask;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,8 +10,8 @@ use std::sync::LazyLock;
 
 use finch_memory::{
     ingest_episode, lexical_terms, ActorKind, ChunkOptions, EpisodeInput, IndexedSource,
-    MemoryScope, MemoryStore, PostgresStore, SourceKind, SourceLexicalIndex,
-    SourceLexicalIndexBuilder, SourceSearch, SourceSpanSelection, Visibility,
+    MemoryScope, MemoryStore, PostgresStore, SourceFilter, SourceKind, SourceLexicalIndex,
+    SourceLexicalIndexBuilder, SourceSpanSelection, SpanSearchHit, Visibility,
 };
 use finch_types::{HnswIndexParams, MetricType, Status, StatusCode, ZResult};
 use regex::{Regex, RegexBuilder};
@@ -20,19 +22,28 @@ finch: search and read a store of documents.
   finch add DIR [--index-only]
       Adds each text file under DIR as one document and writes the keyword index.
       --index-only writes only the index, for documents that the store holds.
+  finch ask \"QUESTION\" [--model M] [--effort E] [--steps N] [--json]
+      Answers QUESTION with a Claude agent that uses the commands below, and cites documents.
+      The defaults are claude-opus-5-5, medium effort, and 20 steps.
+  finch prompt
+      Prints the system instructions that finch ask gives the agent.
   finch context \"QUESTION\" [--sources N] [--pool N] [--chars N]
       Prints the best passages of the documents that match QUESTION. Read it first.
-      With a rerank command, it reranks the best N documents (default 50) first.
+      With a rerank command, it reranks the best N documents (default 80) first.
   finch find \"QUERY\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
-             [--sort date] [--limit N] [--offset N] [--exact]
+             [--sort date] [--limit N] [--offset N] [--exact | --semantic]
       Lists the documents that match QUERY: id, date, folder, title, best line.
-      It ranks by keywords and by meaning. --exact uses keywords only.
+      It ranks by keywords and by meaning. --exact uses keywords only; --semantic uses meaning only.
+  finch list [DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--sort date] [--limit N] [--offset N]
+      Lists folders with document counts, or documents inside DIR.
   finch show ID [--grep TERM] [--lines A-B]
-      Prints one document. --grep prints only the paragraphs that contain TERM.
+      Prints one document with its metadata. --grep prints only the paragraphs that contain TERM.
+  finch links ID [--limit N]
+      Lists documents referenced by ID's metadata/text (related pages, tickets, PRs) and small-folder siblings.
   finch similar ID [--limit N]
-      Lists documents with the same rare words as ID: other versions, events or customers.
-  finch grep REGEX [--source DIR] [--limit N]
-      Finds exact text in the documents that best match the words of REGEX.
+      Lists documents similar by rare words and by meaning: other versions, events or customers.
+  finch grep REGEX [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--limit N] [--offset N]
+      Finds exact text in matching documents (or every document in DIR when small).
   finch check ID \"TEXT\"
       Prints the lines of ID that contain TEXT, or the closest lines.
   Put -- before text that starts with --, as in finch grep -- \"--force\".
@@ -44,19 +55,26 @@ Settings:
   FINCH_SPACE          Memory space of the documents. The default is memory.
   FINCH_EMBED_COMMAND  Shell command that embeds text. It reads a JSON array of strings
                        and writes a JSON array of vectors. Without it, find uses keywords only.
+  ANTHROPIC_API_KEY    Claude API key for finch ask. FINCH_ASK_MODEL sets its model.
   FINCH_RERANK_COMMAND Shell command that scores documents for context. It reads
                        {\"query\": Q, \"documents\": [...]} and writes a JSON array of scores.
+  FINCH_EXPAND_COMMAND Optional shell command that expands a query into alternate phrasings for
+                       context. It reads {\"query\": Q} and writes a JSON array of strings.
 ";
 
-const CONTEXT_SOURCES: usize = 10;
-const CONTEXT_POOL: usize = 50;
+const CONTEXT_SOURCES: usize = 20;
+const CONTEXT_POOL: usize = 80;
 const CONTEXT_SPANS_PER_SOURCE: usize = 3;
-const CONTEXT_CHARS: usize = 24_000;
+const CONTEXT_CHARS: usize = 95_000;
+const RERANK_DOC_CHARS: usize = 1_100;
 const FIND_LIMIT: usize = 20;
+const LIST_LIMIT: usize = 30;
+const LINKS_LIMIT: usize = 25;
+const SIBLING_FOLDER_MAX: usize = 25;
 const FILTERED_CANDIDATES: usize = 5_000;
 const SHOW_LINES: usize = 300;
 const SIMILAR_TERMS: usize = 24;
-const GREP_CANDIDATES: usize = 2_000;
+const GREP_CANDIDATES: usize = 5_000;
 const GREP_LIMIT: usize = 30;
 const TEXT_BATCH: usize = 100;
 const EMBED_BATCH: usize = 64;
@@ -68,20 +86,30 @@ static DATE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("fixed date pattern is valid")
 });
 
-// The header names that `Document` reads for its id, title, and date.
+// The header names that `Document` reads for its id, title, and date (latest update first).
 const ID_FIELDS: &[&str] = &["id", "document_id"];
 const TITLE_FIELDS: &[&str] = &["title", "subject"];
 const DATE_FIELDS: &[&str] = &[
+    "updated",
+    "updated_at",
+    "last_updated",
+    "last_modified",
     "date",
     "created",
     "created_at",
     "timestamp",
     "sent",
-    "updated",
 ];
 
 static HEADER_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([A-Za-z][A-Za-z_-]{0,30}):\s?(.*)$").expect("fixed header pattern is valid")
+});
+static TICKET_REF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b([A-Z]{2,6}-\d{2,7})\b").expect("fixed ticket ref pattern is valid")
+});
+static SLUG_REF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[\s/,:(])([a-z0-9]+(?:[-_][a-z0-9]+){2,})(?:\.[a-z]{2,5})?(?:$|[\s,)\]])")
+        .expect("fixed slug ref pattern is valid")
 });
 
 fn main() {
@@ -99,13 +127,19 @@ fn run(args: &[String]) -> ZResult<String> {
     let Some((command, rest)) = args.split_first() else {
         return Ok(HELP.to_string());
     };
+    if command == "prompt" {
+        return Ok(format!("{}\n", ask::SYSTEM));
+    }
     let options = Options::parse(rest)?;
     let settings = Settings::from_env()?;
     match command.as_str() {
         "add" => add(&settings, &options),
+        "ask" => ask::ask(&Memory::open(settings)?, &options),
         "context" => context(&Memory::open(settings)?, &options),
         "find" => find(&Memory::open(settings)?, &options),
+        "list" => list(&Memory::open(settings)?, &options),
         "show" => show(&Memory::open(settings)?, &options),
+        "links" => links(&Memory::open(settings)?, &options),
         "similar" => similar(&Memory::open(settings)?, &options),
         "grep" => grep(&Memory::open(settings)?, &options),
         "check" => check(&Memory::open(settings)?, &options),
@@ -113,7 +147,7 @@ fn run(args: &[String]) -> ZResult<String> {
     }
 }
 
-/// Positional words and `--name value` flags; `--exact` and `--index-only` take no value.
+/// Positional words and `--name value` flags; `--exact`, `--index-only`, and `--json` take no value.
 struct Options {
     words: Vec<String>,
     flags: BTreeMap<String, String>,
@@ -135,7 +169,7 @@ impl Options {
                 continue;
             };
             let value = match name {
-                "exact" | "index-only" => String::new(),
+                "exact" | "semantic" | "index-only" | "json" => String::new(),
                 _ => args
                     .next()
                     .cloned()
@@ -179,6 +213,7 @@ struct Settings {
     scope: MemoryScope,
     embed_command: Option<String>,
     rerank_command: Option<String>,
+    expand_command: Option<String>,
 }
 
 impl Settings {
@@ -195,6 +230,7 @@ impl Settings {
             scope: MemoryScope::new(var("FINCH_SPACE").unwrap_or_else(|| "memory".to_string())),
             embed_command: var("FINCH_EMBED_COMMAND"),
             rerank_command: var("FINCH_RERANK_COMMAND"),
+            expand_command: var("FINCH_EXPAND_COMMAND"),
         })
     }
 
@@ -228,6 +264,18 @@ impl Settings {
         }
         Ok(scores)
     }
+
+    /// Alternate query phrasings for `query` from `FINCH_EXPAND_COMMAND`.
+    fn expand(&self, command: &str, query: &str) -> ZResult<Vec<String>> {
+        let input = serde_json::json!({ "query": query });
+        let queries: Vec<String> = json_command("expand", command, &input)?;
+        Ok(queries
+            .into_iter()
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty())
+            .take(3)
+            .collect())
+    }
 }
 
 /// Runs the shell command `command`, writes `input` as JSON to it, and parses the JSON it writes.
@@ -259,6 +307,13 @@ fn json_command<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&output.stdout).map_err(|error| {
         Status::invalid_argument(format!("{name} command wrote no valid JSON: {error}"))
     })
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RankMode {
+    Hybrid,
+    Exact,
+    Semantic,
 }
 
 /// An open store with its keyword index.
@@ -304,29 +359,56 @@ impl Memory {
             .ok_or_else(|| Status::not_found(format!("no document {id}")))
     }
 
-    /// The `k` best documents for `query`, by keywords and, with `by_meaning` and an embed
-    /// command, by meaning.
-    fn ranked(&self, query: &str, k: usize, by_meaning: bool) -> ZResult<Vec<String>> {
-        let query_embedding = match &self.settings.embed_command {
-            Some(_) if by_meaning => self.settings.embed(&[query.to_string()])?.pop(),
-            _ => None,
+    /// The `k` best documents for `query` matching `filter`, plus any dense span hits.
+    fn ranked(
+        &self,
+        query: &str,
+        k: usize,
+        mode: RankMode,
+        filter: SourceFilter<'_>,
+    ) -> ZResult<(Vec<String>, Vec<SpanSearchHit>)> {
+        let scan_limit = k.max(1_000);
+        let lexical_ids = if mode == RankMode::Semantic {
+            Vec::new()
+        } else {
+            self.index
+                .search(query, scan_limit, 1.0, filter)?
+                .into_iter()
+                .map(|hit| hit.source_id)
+                .collect()
         };
-        Ok(self
-            .store
-            .search_sources(
-                &self.settings.scope,
-                SourceSearch {
-                    query_text: query,
-                    query_embedding,
-                    index: &self.index,
-                    k,
-                    scan_limit: k.max(200),
-                    at_ms: None,
-                },
-            )?
+        let dense_hits = match (&self.settings.embed_command, mode) {
+            (None, RankMode::Semantic) => {
+                return Err(Status::invalid_argument(
+                    "set FINCH_EMBED_COMMAND to use --semantic",
+                ));
+            }
+            (Some(_), RankMode::Hybrid | RankMode::Semantic) => {
+                match self.settings.embed(&[query.to_string()])?.pop() {
+                    Some(vec) => {
+                        self.store
+                            .query_spans(&self.settings.scope, vec, scan_limit, None)?
+                    }
+                    None => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        let dense_ids = unique_source_ids(&dense_hits, None)
             .into_iter()
-            .map(|(id, _)| id)
-            .collect())
+            .filter(|id| {
+                self.index
+                    .source_info(id)
+                    .is_some_and(|info| filter.matches(info.directory, info.date_ms))
+            })
+            .collect::<Vec<_>>();
+        let ids = match mode {
+            RankMode::Exact => lexical_ids.into_iter().take(k).collect(),
+            RankMode::Semantic => dense_ids.into_iter().take(k).collect(),
+            RankMode::Hybrid if dense_ids.is_empty() => lexical_ids.into_iter().take(k).collect(),
+            RankMode::Hybrid => fuse_source_rankings(&dense_ids, &lexical_ids, k),
+        };
+        Ok((ids, dense_hits))
     }
 
     /// The document line: id, date, folder, and title.
@@ -342,25 +424,12 @@ impl Memory {
     }
 
     /// Whether `id` passes the --source, --after, and --before filters.
-    fn passes(&self, id: &str, options: &Options) -> ZResult<bool> {
-        let Some(info) = self.index.source_info(id) else {
-            return Ok(false);
-        };
-        if let Some(source) = options.flag("source") {
-            let source = source.trim_end_matches('/');
-            let inside =
-                info.directory == source || info.directory.starts_with(&format!("{source}/"));
-            if !inside {
-                return Ok(false);
-            }
-        }
-        let (after, before) = (options.date("after")?, options.date("before")?);
-        if after.is_none() && before.is_none() {
-            return Ok(true);
-        }
-        Ok(info.date_ms.is_some_and(|date| {
-            after.is_none_or(|after| date >= after) && before.is_none_or(|before| date <= before)
-        }))
+    fn filter_from<'a>(&self, options: &'a Options) -> ZResult<SourceFilter<'a>> {
+        Ok(SourceFilter {
+            directory_prefix: options.flag("source"),
+            after_ms: options.date("after")?,
+            before_ms: options.date("before")?,
+        })
     }
 
     /// Prints `ids` from `offset`, at most `limit`, each with its best line for `terms`.
@@ -430,6 +499,7 @@ fn add(settings: &Settings, options: &Options) -> ZResult<String> {
         builder.add_source(IndexedSource {
             source_id: &document.id,
             title: &document.title,
+            metadata: &document.metadata,
             directory: &document.directory,
             body: &document.text,
             date_ms: document.date_ms,
@@ -579,6 +649,7 @@ struct Document {
     /// Whether a header line gives the id. Without one, the id is the path without extension.
     id_from_header: bool,
     title: String,
+    metadata: String,
     directory: String,
     date_ms: Option<i64>,
     text: String,
@@ -627,15 +698,36 @@ impl Document {
             .and_then(|value| first_date(&value))
             .or_else(|| first_date(&stem))
             .or_else(|| first_date(&text.lines().take(20).collect::<Vec<_>>().join("\n")));
+        let metadata = format_header_metadata(&header);
         Self {
             id,
             id_from_header,
             title: clip(&title, TITLE_CHARS).to_string(),
+            metadata,
             directory,
             date_ms,
             text: text.to_string(),
         }
     }
+}
+
+/// Formats non-id/title header fields in deterministic key order as `key: value` lines.
+fn format_header_metadata(header: &[(String, String)]) -> String {
+    let mut fields = BTreeMap::new();
+    for (key, value) in header {
+        if value.is_empty()
+            || ID_FIELDS.contains(&key.as_str())
+            || TITLE_FIELDS.contains(&key.as_str())
+        {
+            continue;
+        }
+        fields.insert(key.as_str(), value.as_str());
+    }
+    fields
+        .into_iter()
+        .map(|(k, v)| format!("{k}: {}", clip(v, 300)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The `name: value` lines at the top of a text, with lowercase names, and the body after the
@@ -677,8 +769,14 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
         Some(_) => options.number("pool", CONTEXT_POOL)?.max(sources),
         None => sources,
     };
-    let mut selections = memory
-        .ranked(&question, pool, options.flag("exact").is_none())?
+    let mode = if options.flag("exact").is_some() {
+        RankMode::Exact
+    } else {
+        RankMode::Hybrid
+    };
+    let (candidate_ids, dense_hits) =
+        context_candidates(memory, &question, pool, mode, rerank.is_some())?;
+    let mut selections = candidate_ids
         .into_iter()
         .map(|source_id| SourceSpanSelection {
             source_id,
@@ -689,7 +787,7 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
         &memory.settings.scope,
         &question,
         &selections,
-        &[],
+        &dense_hits,
         &memory.index,
         None,
     )?;
@@ -706,10 +804,8 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
             .iter()
             .map(|selection| {
                 let heading = memory.heading(&selection.source_id);
-                format!(
-                    "{heading}\n{}",
-                    passages_of(&selection.source_id).join("\n...\n")
-                )
+                let body = passages_of(&selection.source_id).join("\n...\n");
+                format!("{heading}\n{}", clip(&body, RERANK_DOC_CHARS))
             })
             .collect::<Vec<_>>();
         let scores = memory.settings.rerank(command, &question, &documents)?;
@@ -732,6 +828,147 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
         Some((end, _)) => format!("{}\n[cut at {max_chars} characters]\n", &output[..end]),
         None => output,
     })
+}
+
+/// Gathers context candidate source IDs and dense span hits, optionally appending unique hits from
+/// `FINCH_EXPAND_COMMAND` without diluting the primary lexical, dense, and hybrid rankings.
+fn context_candidates(
+    memory: &Memory,
+    question: &str,
+    pool: usize,
+    mode: RankMode,
+    use_rerank: bool,
+) -> ZResult<(Vec<String>, Vec<SpanSearchHit>)> {
+    let scan_limit = pool.max(1_000);
+    let primary_lex = if mode == RankMode::Semantic {
+        Vec::new()
+    } else {
+        memory
+            .index
+            .search(question, scan_limit, 1.0, SourceFilter::default())?
+            .into_iter()
+            .map(|hit| hit.source_id)
+            .collect::<Vec<_>>()
+    };
+    let expansions = match (memory.settings.expand_command.as_deref(), mode) {
+        (Some(cmd), RankMode::Hybrid) => memory.settings.expand(cmd, question)?,
+        _ => Vec::new(),
+    };
+    let mut queries = Vec::with_capacity(1 + expansions.len());
+    queries.push(question.to_string());
+    queries.extend(expansions);
+    let vectors = if memory.settings.embed_command.is_some() && mode != RankMode::Exact {
+        memory.settings.embed(&queries)?
+    } else {
+        Vec::new()
+    };
+    let mut all_dense_hits = match vectors.first() {
+        Some(vec) => {
+            memory
+                .store
+                .query_spans(&memory.settings.scope, vec.clone(), scan_limit, None)?
+        }
+        None => Vec::new(),
+    };
+    let primary_dense = unique_source_ids(&all_dense_hits, None);
+    let primary_hybrid = if mode == RankMode::Exact || primary_dense.is_empty() {
+        primary_lex.iter().take(pool).cloned().collect::<Vec<_>>()
+    } else {
+        fuse_source_rankings(&primary_dense, &primary_lex, pool)
+    };
+    let primary_pool = if use_rerank && mode == RankMode::Hybrid && !primary_dense.is_empty() {
+        // Protect top pure-lexical hits without shrinking hybrid and pure-dense depth.
+        let lex_cap = (pool / 5).max(1).min(primary_lex.len());
+        interleave_unique_many(
+            &[&primary_hybrid, &primary_dense, &primary_lex[..lex_cap]],
+            pool,
+        )
+    } else {
+        primary_hybrid
+    };
+    if queries.len() == 1 {
+        return Ok((primary_pool, all_dense_hits));
+    }
+    let exp_pool = expand_candidate_pool(
+        memory,
+        &queries[1..],
+        vectors.get(1..).unwrap_or(&[]),
+        scan_limit,
+        pool,
+        &mut all_dense_hits,
+    )?;
+    // Keep 70% of the rerank pool for primary rankings and fill the remainder with new expansions.
+    let primary_quota = (pool * 7 / 10).max(1);
+    let mut combined = primary_pool
+        .into_iter()
+        .take(primary_quota)
+        .collect::<Vec<_>>();
+    let mut seen = combined.iter().cloned().collect::<BTreeSet<_>>();
+    for id in exp_pool {
+        if combined.len() >= pool {
+            break;
+        }
+        if seen.insert(id.clone()) {
+            combined.push(id);
+        }
+    }
+    Ok((combined, all_dense_hits))
+}
+
+/// Searches expanded query phrasings and fuses their lexical and dense candidate rankings.
+fn expand_candidate_pool(
+    memory: &Memory,
+    expansions: &[String],
+    vectors: &[Vec<f32>],
+    scan_limit: usize,
+    pool: usize,
+    all_dense_hits: &mut Vec<SpanSearchHit>,
+) -> ZResult<Vec<String>> {
+    let mut exp_rankings = Vec::new();
+    let mut exp_dense = Vec::new();
+    for (idx, q) in expansions.iter().enumerate() {
+        let lex = memory
+            .index
+            .search(q, scan_limit, 1.0, SourceFilter::default())?
+            .into_iter()
+            .map(|hit| hit.source_id)
+            .collect::<Vec<_>>();
+        exp_rankings.push((1.0, lex));
+        if let Some(vec) = vectors.get(idx) {
+            let hits =
+                memory
+                    .store
+                    .query_spans(&memory.settings.scope, vec.clone(), scan_limit, None)?;
+            let ids = unique_source_ids(&hits, None);
+            exp_rankings.push((1.0, ids.clone()));
+            exp_dense.push((1.0, ids));
+            all_dense_hits.extend(hits);
+        }
+    }
+    let exp_fused = fuse_weighted_rankings(&exp_rankings, pool);
+    Ok(if !exp_dense.is_empty() {
+        let dense_fused = fuse_weighted_rankings(&exp_dense, pool);
+        interleave_unique_many(&[&exp_fused, &dense_fused], pool)
+    } else {
+        exp_fused
+    })
+}
+
+/// Weighted reciprocal-rank fusion across multiple source rankings, deterministic on ties.
+fn fuse_weighted_rankings(rankings: &[(f32, Vec<String>)], k: usize) -> Vec<String> {
+    let mut scores = BTreeMap::<&str, f32>::new();
+    for (weight, list) in rankings {
+        for (rank, id) in list.iter().enumerate() {
+            *scores.entry(id.as_str()).or_insert(0.0) += *weight / (60.0 + rank as f32 + 1.0);
+        }
+    }
+    let mut fused = scores.into_iter().collect::<Vec<_>>();
+    fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    fused
+        .into_iter()
+        .take(k)
+        .map(|(id, _)| id.to_string())
+        .collect()
 }
 
 /// The indexes of the `n` highest `scores`, best first; ties keep their order.
@@ -759,27 +996,289 @@ fn find(memory: &Memory, options: &Options) -> ZResult<String> {
     } else {
         offset + limit
     };
-    let mut ids = Vec::new();
-    for id in memory.ranked(&query, k, options.flag("exact").is_none())? {
-        if memory.passes(&id, options)? {
-            ids.push(id);
+    let mode = match (
+        options.flag("exact").is_some(),
+        options.flag("semantic").is_some(),
+    ) {
+        (true, true) => {
+            return Err(Status::invalid_argument(
+                "pass either --exact or --semantic, not both",
+            ));
         }
-    }
+        (true, false) => RankMode::Exact,
+        (false, true) => RankMode::Semantic,
+        (false, false) => RankMode::Hybrid,
+    };
+    let filter = memory.filter_from(options)?;
+    let mut ids = memory.ranked(&query, k, mode, filter)?.0;
     if options.flag("sort") == Some("date") {
-        // Undated documents go last.
-        ids.sort_by_key(|id| {
-            let date = memory.index.source_info(id).and_then(|info| info.date_ms);
-            (date.is_none(), date)
+        // Newest documents first; undated documents go last.
+        sort_newest_first(&mut ids, |id| {
+            memory.index.source_info(id).and_then(|info| info.date_ms)
         });
     }
     memory.list(&ids, &lexical_terms(&query), offset, limit)
+}
+
+fn list(memory: &Memory, options: &Options) -> ZResult<String> {
+    let dir_text = options.text();
+    let prefix = if !dir_text.trim().is_empty() {
+        Some(dir_text.trim())
+    } else {
+        options.flag("source")
+    };
+    let (offset, limit) = (
+        options.number("offset", 0)?,
+        options.number("limit", LIST_LIMIT)?,
+    );
+    let filter = SourceFilter {
+        directory_prefix: prefix,
+        after_ms: options.date("after")?,
+        before_ms: options.date("before")?,
+    };
+    let has_doc_flags = ["after", "before", "sort", "offset"]
+        .iter()
+        .any(|name| options.flag(name).is_some());
+    let dirs = memory.index.list_directories(prefix);
+    if (prefix.is_none() || dirs.len() > 1) && !has_doc_flags {
+        let mut output = format!(
+            "{} folders matching {}:\n",
+            dirs.len(),
+            prefix.unwrap_or("*")
+        );
+        for (dir, count) in dirs.iter().take(40) {
+            output.push_str(&format!("  {dir}  ({count} documents)\n"));
+        }
+        if dirs.len() > 40 {
+            output.push_str(&format!("... {} more folders\n", dirs.len() - 40));
+        }
+        let direct = prefix
+            .map(|dir| memory.index.sources_in_directory(dir.trim_end_matches('/')))
+            .unwrap_or_default();
+        if !direct.is_empty() {
+            output.push_str(&format!(
+                "\n{} documents directly in folder:\n",
+                direct.len()
+            ));
+            for (n, id) in direct.iter().take(limit).enumerate() {
+                output.push_str(&format!("{:>3}. {}\n", n + 1, memory.heading(id)));
+            }
+        }
+        return Ok(output);
+    }
+    let mut ids = memory
+        .index
+        .sources_matching(filter)
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if options.flag("sort") == Some("date") {
+        sort_newest_first(&mut ids, |id| {
+            memory.index.source_info(id).and_then(|info| info.date_ms)
+        });
+    }
+    let mut output = format!("{} documents\n", ids.len());
+    for (n, id) in ids.iter().skip(offset).take(limit).enumerate() {
+        output.push_str(&format!("{:>3}. {}\n", offset + n + 1, memory.heading(id)));
+    }
+    let rest = ids.len().saturating_sub(offset + limit);
+    if rest > 0 {
+        output.push_str(&format!(
+            "... {rest} more: add --offset {}\n",
+            offset + limit
+        ));
+    }
+    Ok(output)
+}
+
+fn links(memory: &Memory, options: &Options) -> ZResult<String> {
+    let id = options.text();
+    let limit = options.number("limit", LINKS_LIMIT)?;
+    let text = memory.text(&id)?;
+    let info = memory.index.source_info(&id);
+    let meta = info.map_or("", |info| info.metadata);
+    let linked = resolve_references(memory, &id, meta, &text, limit, false)?;
+    let mut seen = BTreeSet::new();
+    seen.insert(id.clone());
+    for (target, _) in &linked {
+        seen.insert(target.clone());
+    }
+    let siblings = info
+        .map(|info| info.directory)
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| memory.index.sources_in_directory(dir))
+        .filter(|docs| docs.len() <= SIBLING_FOLDER_MAX)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|other| *other != id && !seen.contains(*other))
+        .take(limit)
+        .collect::<Vec<_>>();
+    let mut output = format!("links for {}:\n", memory.heading(&id));
+    if linked.is_empty() && siblings.is_empty() {
+        output.push_str("no referenced documents or small-folder siblings found\n");
+        return Ok(output);
+    }
+    if !linked.is_empty() {
+        output.push_str("Referenced documents:\n");
+        for (n, (target, via)) in linked.iter().enumerate() {
+            output.push_str(&format!(
+                "{:>3}. {}  (via {via})\n",
+                n + 1,
+                memory.heading(target)
+            ));
+        }
+    }
+    if !siblings.is_empty() {
+        output.push_str(&format!("Same-folder siblings ({}):\n", siblings.len()));
+        for (n, sibling) in siblings.iter().enumerate() {
+            output.push_str(&format!("{:>3}. {}\n", n + 1, memory.heading(sibling)));
+        }
+    }
+    Ok(output)
+}
+
+/// Resolves cross-references extracted from `metadata` and `body` against the lexical index.
+/// When `strict` is true, only high-confidence title/key matches are returned (for inline summaries).
+fn resolve_references(
+    memory: &Memory,
+    self_id: &str,
+    metadata: &str,
+    body: &str,
+    limit: usize,
+    strict: bool,
+) -> ZResult<Vec<(String, String)>> {
+    let refs = extract_cross_references(metadata, body);
+    let mut seen = BTreeSet::new();
+    seen.insert(self_id.to_string());
+    let mut linked = Vec::new();
+    for reference in refs {
+        let query = reference.replace(['-', '_'], " ");
+        let ref_terms = lexical_terms(&query);
+        if ref_terms.is_empty() {
+            continue;
+        }
+        let is_ticket = TICKET_REF.is_match(&reference);
+        let mut hits = memory
+            .index
+            .search(&query, 20, 1.0, SourceFilter::default())?;
+        let title_match = |id: &str| {
+            let info = memory.index.source_info(id);
+            let title = info.map_or("", |info| info.title);
+            let title_terms = lexical_terms(title).into_iter().collect::<BTreeSet<_>>();
+            let matched = ref_terms
+                .iter()
+                .filter(|term| title_terms.contains(term.as_str()))
+                .count();
+            (matched, title_terms.len().abs_diff(ref_terms.len()))
+        };
+        hits.sort_by(|a, b| {
+            let (ma, da) = title_match(&a.source_id);
+            let (mb, db) = title_match(&b.source_id);
+            mb.cmp(&ma)
+                .then(da.cmp(&db))
+                .then_with(|| b.score.total_cmp(&a.score))
+        });
+        let per_ref = if strict { 1 } else { 2 };
+        for hit in hits.into_iter().take(per_ref) {
+            if strict {
+                let (matched, _) = title_match(&hit.source_id);
+                let confident = if is_ticket {
+                    matched >= ref_terms.len()
+                } else {
+                    matched >= 2 && matched * 2 >= ref_terms.len()
+                };
+                if !confident {
+                    continue;
+                }
+            }
+            if seen.insert(hit.source_id.clone()) {
+                linked.push((hit.source_id, reference.clone()));
+                if linked.len() >= limit {
+                    return Ok(linked);
+                }
+            }
+        }
+    }
+    Ok(linked)
+}
+
+/// Extracts ticket/ADR/PR keys and hyphenated/underscored document slugs from metadata and body.
+fn extract_cross_references(metadata: &str, body: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut refs = Vec::new();
+    for source in [metadata, body] {
+        for cap in TICKET_REF.captures_iter(source) {
+            let token = cap[1].to_string();
+            if seen.insert(token.clone()) {
+                refs.push(token);
+                if refs.len() >= 18 {
+                    break;
+                }
+            }
+        }
+    }
+    let mut slugs = 0usize;
+    for source in [metadata, body] {
+        for cap in SLUG_REF.captures_iter(source) {
+            let slug = cap[1].to_string();
+            if slug.len() >= 10
+                && slug.bytes().any(|b| b.is_ascii_alphabetic())
+                && !looks_like_opaque_id(&slug)
+                && seen.insert(slug.clone())
+            {
+                refs.push(slug);
+                slugs += 1;
+                if slugs >= 20 {
+                    break;
+                }
+            }
+        }
+    }
+    refs
+}
+
+/// Returns true for opaque `<prefix>_<hex>` identifiers so they are not treated as document slugs.
+fn looks_like_opaque_id(token: &str) -> bool {
+    token
+        .split_once('_')
+        .is_some_and(|(_, tail)| tail.len() >= 12 && tail.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Interleaves ranked lists without duplicates up to `limit`, preserving relative priority.
+fn interleave_unique_many(lists: &[&[String]], limit: usize) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(limit);
+    let max_len = lists.iter().map(|list| list.len()).max().unwrap_or(0);
+    for i in 0..max_len {
+        for list in lists {
+            if let Some(id) = list.get(i) {
+                if seen.insert(id.as_str()) {
+                    out.push(id.clone());
+                    if out.len() >= limit {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn show(memory: &Memory, options: &Options) -> ZResult<String> {
     let id = options.text();
     let text = memory.text(&id)?;
     let lines = text.lines().collect::<Vec<_>>();
-    let mut output = format!("# {}\n{} lines\n\n", memory.heading(&id), lines.len());
+    let mut output = format!("# {}\n", memory.heading(&id));
+    let meta = memory
+        .index
+        .source_info(&id)
+        .map(|info| info.metadata)
+        .unwrap_or("");
+    if !meta.is_empty() {
+        output.push_str(meta);
+        output.push('\n');
+    }
+    output.push_str(&format!("{} lines\n\n", lines.len()));
     if let Some(term) = options.flag("grep") {
         output.push_str(&matching_paragraphs(&lines, term)?);
         return Ok(output);
@@ -800,16 +1299,40 @@ fn show(memory: &Memory, options: &Options) -> ZResult<String> {
             end + SHOW_LINES
         ));
     }
+    if options.flag("lines").is_none() {
+        let inline_links = resolve_references(memory, &id, meta, &text, 6, true)?;
+        if !inline_links.is_empty() {
+            output.push_str("\nReferenced documents (run links for all):\n");
+            for (target, via) in inline_links {
+                output.push_str(&format!("  - {}  (via {via})\n", memory.heading(&target)));
+            }
+        }
+    }
     Ok(output)
 }
 
-/// The paragraphs that contain `term`; a long paragraph shows only its matching lines and two
-/// lines around each.
+/// The paragraphs that contain `term` (regex when valid and matching, else literal substring);
+/// a long paragraph shows only its matching lines and two lines around each.
 fn matching_paragraphs(lines: &[&str], term: &str) -> ZResult<String> {
-    let pattern = RegexBuilder::new(&regex::escape(term))
+    if let Ok(regex) = RegexBuilder::new(term).case_insensitive(true).build() {
+        let matched = collect_matching_paragraphs(lines, &regex);
+        if !matched.is_empty() {
+            return Ok(matched);
+        }
+    }
+    let literal = RegexBuilder::new(&regex::escape(term))
         .case_insensitive(true)
         .build()
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    let matched = collect_matching_paragraphs(lines, &literal);
+    if matched.is_empty() {
+        Ok(format!("no paragraph contains \"{term}\"\n"))
+    } else {
+        Ok(matched)
+    }
+}
+
+fn collect_matching_paragraphs(lines: &[&str], pattern: &Regex) -> String {
     let mut output = String::new();
     let mut paragraph = Vec::<(usize, &str)>::new();
     for (n, line) in lines.iter().chain(std::iter::once(&"")).enumerate() {
@@ -838,10 +1361,7 @@ fn matching_paragraphs(lines: &[&str], term: &str) -> ZResult<String> {
         }
         paragraph.clear();
     }
-    if output.is_empty() {
-        output.push_str(&format!("no paragraph contains \"{term}\"\n"));
-    }
-    Ok(output)
+    output
 }
 
 fn similar(memory: &Memory, options: &Options) -> ZResult<String> {
@@ -871,19 +1391,91 @@ fn similar(memory: &Memory, options: &Options) -> ZResult<String> {
         terms.extend(lexical_terms(info.title));
     }
     let limit = options.number("limit", 15)?;
-    let ids = memory
+    let candidate_k = limit.max(50);
+    let lexical_ids = memory
         .index
-        .search(&terms.join(" "), limit + 1, 1.0)?
+        .search(
+            &terms.join(" "),
+            candidate_k + 1,
+            1.0,
+            SourceFilter::default(),
+        )?
         .into_iter()
         .map(|hit| hit.source_id)
         .filter(|other| *other != id)
-        .take(limit)
+        .take(candidate_k)
         .collect::<Vec<_>>();
+    let dense_ids = similar_dense_ids(memory, &id, candidate_k)?;
+    let ids = if dense_ids.is_empty() {
+        lexical_ids.into_iter().take(limit).collect()
+    } else {
+        fuse_source_rankings(&dense_ids, &lexical_ids, limit)
+    };
     Ok(format!(
         "documents like {}:\n{}",
         memory.heading(&id),
         memory.list(&ids, &terms, 0, limit)?
     ))
+}
+
+/// Finds documents semantically nearest to `id` via its stored leading span embedding.
+fn similar_dense_ids(memory: &Memory, id: &str, limit: usize) -> ZResult<Vec<String>> {
+    let Some(first_span) = memory
+        .index
+        .span_ids_for_source(id)
+        .and_then(|spans| spans.first())
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(embedding) = memory
+        .store
+        .span_embedding(&memory.settings.scope, first_span, None)?
+    else {
+        return Ok(Vec::new());
+    };
+    let hits = memory.store.query_spans(
+        &memory.settings.scope,
+        embedding,
+        (limit * 4).max(200),
+        None,
+    )?;
+    Ok(unique_source_ids(&hits, Some(id))
+        .into_iter()
+        .take(limit)
+        .collect())
+}
+
+fn unique_source_ids(hits: &[SpanSearchHit], exclude: Option<&str>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::new();
+    for hit in hits {
+        let source_id = hit.span.source_id.as_str();
+        if exclude == Some(source_id) {
+            continue;
+        }
+        if seen.insert(source_id) {
+            ids.push(source_id.to_string());
+        }
+    }
+    ids
+}
+
+/// Reciprocal-rank fusion of two source rankings, deterministic on ties.
+fn fuse_source_rankings(first: &[String], second: &[String], k: usize) -> Vec<String> {
+    let mut scores = BTreeMap::<&str, f32>::new();
+    for (rank, id) in first.iter().enumerate() {
+        *scores.entry(id.as_str()).or_insert(0.0) += 1.0 / (60.0 + rank as f32 + 1.0);
+    }
+    for (rank, id) in second.iter().enumerate() {
+        *scores.entry(id.as_str()).or_insert(0.0) += 1.0 / (60.0 + rank as f32 + 1.0);
+    }
+    let mut fused = scores.into_iter().collect::<Vec<_>>();
+    fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    fused
+        .into_iter()
+        .take(k)
+        .map(|(id, _)| id.to_string())
+        .collect()
 }
 
 fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
@@ -892,19 +1484,8 @@ fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
         .case_insensitive(true)
         .build()
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    let words = lexical_terms(&pattern.replace(|c: char| !c.is_alphanumeric(), " "));
-    if words.is_empty() {
-        return Err(Status::invalid_argument(
-            "finch grep needs a word in the pattern",
-        ));
-    }
-    let candidates = memory
-        .index
-        .search(&words.join(" "), GREP_CANDIDATES, 1.0)?
-        .into_iter()
-        .map(|hit| hit.source_id)
-        .filter(|id| memory.passes(id, options).unwrap_or(false))
-        .collect::<Vec<_>>();
+    let filter = memory.filter_from(options)?;
+    let (candidates, scanned_label, folder_total) = grep_candidates(memory, &pattern, filter)?;
     let texts = memory.texts(&candidates)?;
     let mut matches = candidates
         .iter()
@@ -918,27 +1499,182 @@ fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
         })
         .collect::<Vec<_>>();
     matches.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let limit = options.number("limit", GREP_LIMIT)?;
-    let mut output = format!(
-        "{} documents match, among the {} best keyword matches\n",
-        matches.len(),
-        candidates.len()
+    let (offset, limit) = (
+        options.number("offset", 0)?,
+        options.number("limit", GREP_LIMIT)?,
     );
-    for (count, _, id, first) in matches.iter().take(limit) {
+    let mut output = match folder_total {
+        Some(total) => format!(
+            "{} documents match, among {} {scanned_label} (out of {total} in folder; narrow with --after/--before for an exhaustive count)\n",
+            matches.len(),
+            candidates.len()
+        ),
+        None => format!(
+            "{} documents match, among {} {scanned_label}\n",
+            matches.len(),
+            candidates.len()
+        ),
+    };
+    if matches.len() > 1 {
+        let matched_ids = matches
+            .iter()
+            .map(|(_, _, id, _)| id.as_str())
+            .collect::<Vec<_>>();
+        if let Some(line) = folder_breakdown(memory, &matched_ids) {
+            output.push_str(&line);
+        }
+    }
+    let shown = matches.iter().skip(offset).take(limit).collect::<Vec<_>>();
+    for (count, _, id, first) in &shown {
         output.push_str(&format!(
             "{count:>4}x {}\n       {}\n",
             memory.heading(id),
             clip(first, 220)
         ));
     }
-    if matches.len() > limit {
+    let rest = matches.len().saturating_sub(offset + shown.len());
+    if rest > 0 {
         output.push_str(&format!(
-            "... {} more: add --limit {} or narrow with --source\n",
-            matches.len() - limit,
-            limit + GREP_LIMIT
+            "... {rest} more: add --offset {} or narrow with --source\n",
+            offset + shown.len()
         ));
     }
     Ok(output)
+}
+
+/// Selects candidate document IDs for `grep`: full folder scan when small, else BM25 prefilter.
+fn grep_candidates(
+    memory: &Memory,
+    pattern: &str,
+    filter: SourceFilter<'_>,
+) -> ZResult<(Vec<String>, &'static str, Option<usize>)> {
+    let folder_docs = filter
+        .directory_prefix
+        .map(|_| memory.index.sources_matching(filter));
+    match folder_docs {
+        // Small folders scan every document directly so complex regexes never miss a match.
+        Some(docs) if docs.len() <= GREP_CANDIDATES => Ok((
+            docs.into_iter().map(str::to_string).collect(),
+            "documents in folder",
+            None,
+        )),
+        other => {
+            let total = other.map(|docs| docs.len());
+            let words = grep_lexical_terms(pattern);
+            if words.is_empty() {
+                return Err(Status::invalid_argument(
+                    "finch grep needs a word in the pattern",
+                ));
+            }
+            let ids = memory
+                .index
+                .search(&words.join(" "), GREP_CANDIDATES, 1.0, filter)?
+                .into_iter()
+                .map(|hit| hit.source_id)
+                .collect();
+            Ok((ids, "best keyword matches", total))
+        }
+    }
+}
+
+/// Formats the top 10 folder document counts when `ids` span multiple folders.
+fn folder_breakdown(memory: &Memory, ids: &[&str]) -> Option<String> {
+    let mut by_dir = BTreeMap::<&str, usize>::new();
+    for id in ids {
+        let dir = memory
+            .index
+            .source_info(id)
+            .map_or("", |info| info.directory);
+        if !dir.is_empty() {
+            *by_dir.entry(dir).or_insert(0) += 1;
+        }
+    }
+    if by_dir.len() <= 1 {
+        return None;
+    }
+    let mut ranked = by_dir.into_iter().collect::<Vec<_>>();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let summary = ranked
+        .into_iter()
+        .take(10)
+        .map(|(dir, count)| format!("{dir} ({count})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!("By folder: {summary}\n"))
+}
+
+fn sort_newest_first(ids: &mut [String], date_of: impl Fn(&str) -> Option<i64>) {
+    ids.sort_by_key(|id| {
+        let date = date_of(id);
+        (date.is_none(), std::cmp::Reverse(date))
+    });
+}
+
+/// Extracts lexical prefilter terms from a regex without turning escapes, flags, quantifiers, or
+/// character classes into bogus words.
+fn grep_lexical_terms(pattern: &str) -> Vec<String> {
+    let mut cleaned = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some('b' | 'B' | 'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'n' | 'r' | 't') => {
+                    cleaned.push(' ');
+                }
+                Some(other) if other.is_alphanumeric() => cleaned.push(other),
+                Some(_) | None => cleaned.push(' '),
+            },
+            '(' if chars.peek() == Some(&'?') => {
+                chars.next();
+                // Skip inline flag prefix such as `(?i)` or `(?:`.
+                while let Some(&next) = chars.peek() {
+                    if matches!(next, 'a'..='z' | 'A'..='Z' | '-' | ':') {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                cleaned.push(' ');
+            }
+            '{' => {
+                // Skip repetition quantifiers like `{0,120}` so numbers do not enter BM25.
+                for next in chars.by_ref() {
+                    if next == '}' {
+                        break;
+                    }
+                }
+                cleaned.push(' ');
+            }
+            '[' => {
+                let mut class = Vec::new();
+                let mut has_escape = false;
+                while let Some(next) = chars.next() {
+                    if next == '\\' {
+                        let _ = chars.next();
+                        has_escape = true;
+                        continue;
+                    }
+                    if next == ']' {
+                        break;
+                    }
+                    class.push(next);
+                }
+                // Collapse a single-letter case pair like `[Mm]` into `m`; drop ranges/negations.
+                if !has_escape
+                    && class.len() == 2
+                    && class[0].is_alphabetic()
+                    && class[0].eq_ignore_ascii_case(&class[1])
+                {
+                    cleaned.push(class[0].to_ascii_lowercase());
+                } else {
+                    cleaned.push(' ');
+                }
+            }
+            c if c.is_alphanumeric() => cleaned.push(c),
+            _ => cleaned.push(' '),
+        }
+    }
+    lexical_terms(&cleaned)
 }
 
 fn check(memory: &Memory, options: &Options) -> ZResult<String> {
@@ -1161,5 +1897,99 @@ mod tests {
         assert!(matching_paragraphs(&lines, "beta")
             .unwrap()
             .contains("alpha one"));
+    }
+
+    #[test]
+    fn sort_newest_first_orders_descending_with_undated_last() {
+        let mut ids = vec!["old", "none", "new"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        sort_newest_first(&mut ids, |id| match id {
+            "old" => parse_date("2025-01-01"),
+            "new" => parse_date("2026-03-01"),
+            _ => None,
+        });
+        assert_eq!(ids, ["new", "old", "none"]);
+    }
+
+    #[test]
+    fn grep_lexical_terms_strips_regex_escape_tokens() {
+        assert_eq!(grep_lexical_terms(r"\bSUP-76618\b"), ["sup", "76618"]);
+        assert_eq!(
+            grep_lexical_terms(r"kvcache\.refcount\s+\d+"),
+            ["kvcache", "refcount"]
+        );
+        assert_eq!(
+            grep_lexical_terms(r"(?i)[Mm]ission[^\n]{0,120}(statement|policy)"),
+            ["mission", "statement", "policy"]
+        );
+    }
+
+    #[test]
+    fn document_prefers_updated_date_and_preserves_extra_metadata() {
+        let doc = Document::read(
+            Path::new("docs/conventions.md"),
+            "id: doc_1\ntitle: Event conventions\ncreated_at: 2025-02-05\nlast_updated: 2025-03-01\nstatus: published\nrelated_pages: adr-1\n\nbody text"
+                .to_string(),
+        );
+        assert_eq!(doc.date_ms, parse_date("2025-03-01"));
+        assert!(doc.metadata.contains("created_at: 2025-02-05"));
+        assert!(doc.metadata.contains("last_updated: 2025-03-01"));
+        assert!(doc.metadata.contains("related_pages: adr-1"));
+        assert!(!doc.metadata.contains("title:"));
+    }
+
+    #[test]
+    fn fuse_source_rankings_combines_dense_and_lexical_deterministically() {
+        let dense = ["a", "b", "c"].map(String::from);
+        let lexical = ["b", "d", "a"].map(String::from);
+        let fused = fuse_source_rankings(&dense, &lexical, 3);
+        assert_eq!(fused, ["b", "a", "d"]);
+    }
+
+    #[test]
+    fn matching_paragraphs_supports_regex_and_falls_back_to_literal() {
+        let lines = ["cost is $25 per seat", "", "enabled automatic failover", ""];
+        assert!(matching_paragraphs(&lines, "fallback|failover")
+            .unwrap()
+            .contains("automatic failover"));
+        assert!(matching_paragraphs(&lines, "$25")
+            .unwrap()
+            .contains("$25 per seat"));
+        assert!(matching_paragraphs(&lines, "[unclosed")
+            .unwrap()
+            .contains("no paragraph contains"));
+    }
+
+    #[test]
+    fn interleave_unique_many_preserves_all_rankings_without_duplicates() {
+        let a = ["x", "y", "z"].map(String::from);
+        let b = ["y", "w", "v"].map(String::from);
+        let c = ["q", "x", "r"].map(String::from);
+        assert_eq!(
+            interleave_unique_many(&[&a, &b, &c], 5),
+            ["x", "y", "q", "w", "z"]
+        );
+    }
+
+    #[test]
+    fn extract_cross_references_finds_tickets_and_slugs() {
+        let meta = "created_at: 2024-08-19\nlinked_jira: SUP-3812\nrelated_pages: confluence://eng/adr-streaming-tool-call-payload-shape";
+        let body = "See PR-23988 and doc_abc123def4567890 for context.";
+        let refs = extract_cross_references(meta, body);
+        assert!(refs.contains(&"SUP-3812".to_string()));
+        assert!(refs.contains(&"PR-23988".to_string()));
+        assert!(refs.contains(&"adr-streaming-tool-call-payload-shape".to_string()));
+        assert!(!refs.iter().any(|r| r.starts_with("doc_")));
+        assert!(!refs.contains(&"2024-08-19".to_string()));
+    }
+
+    #[test]
+    fn fuse_weighted_rankings_respects_weights_and_ties() {
+        let primary = ["a", "b", "c"].map(String::from).to_vec();
+        let expanded = ["c", "d", "a"].map(String::from).to_vec();
+        let fused = fuse_weighted_rankings(&[(1.0, primary), (0.6, expanded)], 3);
+        assert_eq!(fused, ["a", "c", "b"]);
     }
 }
