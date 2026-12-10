@@ -608,93 +608,89 @@ pub(crate) fn canonicalize_claim(
     claim
 }
 
-pub(crate) fn canonicalize_rule(mut rule: RuleRecord, registry: &CanonicalRegistry) -> RuleRecord {
-    let resolved_trigger_entity_id = registry.subject_entity_id(rule.trigger_subject.as_deref());
-    let resolved_target_entity_id = registry.subject_entity_id(rule.target_subject.as_deref());
-    let trigger_entity_newly_resolved =
-        rule.trigger_subject_entity_id.is_none() && resolved_trigger_entity_id.is_some();
-    let target_entity_newly_resolved =
-        rule.target_subject_entity_id.is_none() && resolved_target_entity_id.is_some();
-    rule.trigger_subject_entity_id = rule
-        .trigger_subject_entity_id
-        .take()
-        .or(resolved_trigger_entity_id);
-    rule.target_subject_entity_id = rule
-        .target_subject_entity_id
-        .take()
-        .or(resolved_target_entity_id);
-    let aliased_trigger_slot_id = registry.slot_id(
-        rule.trigger_subject_entity_id.as_deref(),
-        &rule.trigger_subject_key,
-        &rule.trigger_predicate_key,
+struct RuleEndpoint<'a> {
+    subject: Option<&'a str>,
+    subject_key: &'a str,
+    predicate_key: &'a str,
+    subject_entity_id: &'a mut Option<MemoryId>,
+    slot_id: &'a mut Option<MemoryId>,
+    binding_status: &'a mut RuleBindingStatus,
+    allow_subject_only: bool,
+}
+
+fn canonicalize_rule_endpoint(endpoint: RuleEndpoint<'_>, registry: &CanonicalRegistry) {
+    let resolved_entity_id = registry.subject_entity_id(endpoint.subject);
+    let entity_newly_resolved =
+        endpoint.subject_entity_id.is_none() && resolved_entity_id.is_some();
+    *endpoint.subject_entity_id = endpoint.subject_entity_id.take().or(resolved_entity_id);
+    let aliased_slot_id = registry.slot_id(
+        endpoint.subject_entity_id.as_deref(),
+        endpoint.subject_key,
+        endpoint.predicate_key,
     );
-    rule.trigger_slot_id = aliased_trigger_slot_id.or_else(|| {
-        if trigger_entity_newly_resolved {
+    *endpoint.slot_id = aliased_slot_id.or_else(|| {
+        if entity_newly_resolved {
             Some(canonical_slot_id(
-                rule.trigger_subject_entity_id.as_deref(),
-                &rule.trigger_subject_key,
-                &rule.trigger_predicate_key,
+                endpoint.subject_entity_id.as_deref(),
+                endpoint.subject_key,
+                endpoint.predicate_key,
             ))
         } else {
-            rule.trigger_slot_id.take()
+            endpoint.slot_id.take()
         }
     });
-    rule.trigger_binding_status = if registry.subject_is_ambiguous(rule.trigger_subject.as_deref())
+    let subject_ambiguous = registry.subject_is_ambiguous(endpoint.subject);
+    *endpoint.binding_status = if subject_ambiguous
         || registry.slot_is_ambiguous(
-            rule.trigger_subject_entity_id.as_deref(),
-            &rule.trigger_subject_key,
-            &rule.trigger_predicate_key,
+            endpoint.subject_entity_id.as_deref(),
+            endpoint.subject_key,
+            endpoint.predicate_key,
         ) {
         RuleBindingStatus::Ambiguous
-    } else if rule.trigger_slot_id.is_some() {
-        RuleBindingStatus::Bound
-    } else {
-        RuleBindingStatus::Pending
-    };
-    // An ambiguous endpoint names no slot, as the binder leaves it, and a shared name no entity.
-    if matches!(rule.trigger_binding_status, RuleBindingStatus::Ambiguous) {
-        rule.trigger_slot_id = None;
-    }
-    if registry.subject_is_ambiguous(rule.trigger_subject.as_deref()) {
-        rule.trigger_subject_entity_id = None;
-    }
-    let aliased_target_slot_id = registry.slot_id(
-        rule.target_subject_entity_id.as_deref(),
-        &rule.target_subject_key,
-        &rule.target_predicate_key,
-    );
-    rule.target_slot_id = aliased_target_slot_id.or_else(|| {
-        if target_entity_newly_resolved {
-            Some(canonical_slot_id(
-                rule.target_subject_entity_id.as_deref(),
-                &rule.target_subject_key,
-                &rule.target_predicate_key,
-            ))
-        } else {
-            rule.target_slot_id.take()
-        }
-    });
-    rule.target_binding_status = if registry.subject_is_ambiguous(rule.target_subject.as_deref())
-        || registry.slot_is_ambiguous(
-            rule.target_subject_entity_id.as_deref(),
-            &rule.target_subject_key,
-            &rule.target_predicate_key,
-        ) {
-        RuleBindingStatus::Ambiguous
-    } else if rule.target_slot_id.is_some()
-        || (matches!(rule.target_match, RuleTargetMatch::AnyActiveSlotForSubject)
-            && rule.target_subject_entity_id.is_some())
+    } else if endpoint.slot_id.is_some()
+        || (endpoint.allow_subject_only && endpoint.subject_entity_id.is_some())
     {
         RuleBindingStatus::Bound
     } else {
         RuleBindingStatus::Pending
     };
-    if matches!(rule.target_binding_status, RuleBindingStatus::Ambiguous) {
-        rule.target_slot_id = None;
+    // An ambiguous endpoint names no slot, as the binder leaves it, and a shared name no entity.
+    if matches!(*endpoint.binding_status, RuleBindingStatus::Ambiguous) {
+        *endpoint.slot_id = None;
     }
-    if registry.subject_is_ambiguous(rule.target_subject.as_deref()) {
-        rule.target_subject_entity_id = None;
+    if subject_ambiguous {
+        *endpoint.subject_entity_id = None;
     }
+}
+
+pub(crate) fn canonicalize_rule(mut rule: RuleRecord, registry: &CanonicalRegistry) -> RuleRecord {
+    canonicalize_rule_endpoint(
+        RuleEndpoint {
+            subject: rule.trigger_subject.as_deref(),
+            subject_key: &rule.trigger_subject_key,
+            predicate_key: &rule.trigger_predicate_key,
+            subject_entity_id: &mut rule.trigger_subject_entity_id,
+            slot_id: &mut rule.trigger_slot_id,
+            binding_status: &mut rule.trigger_binding_status,
+            allow_subject_only: false,
+        },
+        registry,
+    );
+    canonicalize_rule_endpoint(
+        RuleEndpoint {
+            subject: rule.target_subject.as_deref(),
+            subject_key: &rule.target_subject_key,
+            predicate_key: &rule.target_predicate_key,
+            subject_entity_id: &mut rule.target_subject_entity_id,
+            slot_id: &mut rule.target_slot_id,
+            binding_status: &mut rule.target_binding_status,
+            allow_subject_only: matches!(
+                rule.target_match,
+                RuleTargetMatch::AnyActiveSlotForSubject
+            ),
+        },
+        registry,
+    );
     rule
 }
 

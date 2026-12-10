@@ -127,8 +127,20 @@ impl MemoryStore {
             .iter()
             .map(|(slot_id, _)| slot_id.clone())
             .collect::<BTreeSet<_>>();
+        let trigger_slot_key_refs = trigger_slot_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
         let mut slots = self
-            .scan_slots(scope, usize::MAX, at_ms)?
+            .scan_slots_bitemporal_where_in(
+                scope,
+                "slot_key",
+                &trigger_slot_key_refs,
+                BiTemporalQuery {
+                    valid_at_ms: at_ms,
+                    transaction_at_ms: None,
+                },
+            )?
             .into_iter()
             .map(|slot| ((slot.slot_key.clone(), slot.scope.clone()), slot))
             .filter(|(key, _)| trigger_slots.contains(key))

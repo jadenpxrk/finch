@@ -76,7 +76,7 @@ fn remember(
                 chunker_version: "eval".to_string(),
             },
         )
-        .unwrap();
+        .expect("ingest test episode");
     ingested.spans[0].id.clone()
 }
 

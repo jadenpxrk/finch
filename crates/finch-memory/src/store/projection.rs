@@ -19,7 +19,6 @@ struct StateReadPlan {
     candidate_slot_ids: BTreeSet<MemoryId>,
     evidence_slot_ids: BTreeSet<MemoryId>,
     mentioned_entity_ids: BTreeSet<MemoryId>,
-    entities: Vec<EntityRecord>,
     canonical_slots: Vec<CanonicalSlotRecord>,
 }
 
@@ -201,7 +200,7 @@ impl MemoryStore {
         &self,
         scope: &MemoryScope,
         request: &AnswerReadyStateRequest<'_>,
-        plan: StateReadPlan,
+        mut plan: StateReadPlan,
         selection_views: &BTreeMap<MemoryId, StateReadView>,
         resolution_root_slot_ids: &BTreeSet<MemoryId>,
         mut projection: AnswerReadyStateProjection,
@@ -215,6 +214,28 @@ impl MemoryStore {
         } else {
             resolution_root_slot_ids
         };
+        let loaded_slot_keys = plan
+            .canonical_slots
+            .iter()
+            .map(|slot| slot.slot_key.as_str())
+            .collect::<BTreeSet<_>>();
+        let missing_slot_keys = support_target_slot_ids
+            .iter()
+            .filter(|slot_id| !loaded_slot_keys.contains(slot_id.as_str()))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if !missing_slot_keys.is_empty() {
+            plan.canonical_slots
+                .extend(self.scan_slots_bitemporal_where_in(
+                    scope,
+                    "slot_key",
+                    &missing_slot_keys,
+                    BiTemporalQuery {
+                        valid_at_ms: at_ms,
+                        transaction_at_ms: None,
+                    },
+                )?);
+        }
         projection.support = support_contract_for_target_slots(
             &projection.claims,
             &projection.set_states,
@@ -226,12 +247,55 @@ impl MemoryStore {
             selection_views,
             &projection.slot_histories,
         );
-        projection.entities = plan
-            .entities
-            .into_iter()
-            .take(request.entity_limit)
-            .collect();
+        projection.entities = self.load_projection_entities(
+            scope,
+            &projection,
+            &plan.mentioned_entity_ids,
+            request.entity_limit,
+        )?;
         Ok(projection)
+    }
+
+    fn load_projection_entities(
+        &self,
+        scope: &MemoryScope,
+        projection: &AnswerReadyStateProjection,
+        mentioned_entity_ids: &BTreeSet<MemoryId>,
+        entity_limit: usize,
+    ) -> ZResult<Vec<EntityRecord>> {
+        if entity_limit == 0 {
+            return Ok(Vec::new());
+        }
+        let entity_ids = mentioned_entity_ids
+            .iter()
+            .cloned()
+            .chain(
+                projection
+                    .claims
+                    .iter()
+                    .filter_map(|claim| claim.subject_entity_id.clone()),
+            )
+            .chain(
+                projection
+                    .set_states
+                    .iter()
+                    .filter_map(|state| state.subject_entity_id.clone()),
+            )
+            .chain(
+                projection
+                    .slot_histories
+                    .iter()
+                    .filter_map(|history| history.subject_entity_id.clone()),
+            )
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if entity_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut entities = self.entities_by_ids(scope, &entity_ids)?;
+        entities.truncate(entity_limit);
+        Ok(entities)
     }
 }
 

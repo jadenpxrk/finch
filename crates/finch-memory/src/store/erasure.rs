@@ -75,6 +75,9 @@ impl ErasedIds {
 impl MemoryStore {
     /// Deletes every row of `scope` and of each scope inside it, in every table, as one write.
     /// Rows of broader and sibling scopes stay unchanged.
+    ///
+    /// Deletes rows with SQL `DELETE`. Postgres keeps the old row data in its files until
+    /// `VACUUM` reuses that space.
     pub fn erase_scope(&self, scope: &MemoryScope) -> ZResult<ErasureReport> {
         self.with_state_mutation(scope, true, || {
             let filter = scope_filter(scope);
@@ -93,6 +96,9 @@ impl MemoryStore {
     /// corrections that cite them, and every record derived from those. Then projects the state
     /// of each affected scope again. The spans of an episode go also when the store holds only
     /// its spans.
+    ///
+    /// Deletes rows with SQL `DELETE`. Postgres keeps the old row data in its files until
+    /// `VACUUM` reuses that space.
     pub fn erase_episodes(
         &self,
         scope: &MemoryScope,
@@ -147,6 +153,9 @@ impl MemoryStore {
     /// forgotten values in the text of every span and episode of the scope of the forget. Every
     /// forget that names a deleted claim, a later one too, loses the text of its value. A second
     /// purge finds nothing more to delete.
+    ///
+    /// Deletes rows with SQL `DELETE`. Postgres keeps the old row data in its files until
+    /// `VACUUM` reuses that space.
     pub fn purge_forgotten(&self, scope: &MemoryScope, before_ms: i64) -> ZResult<PurgeReport> {
         self.with_state_mutation(scope, true, || {
             // Every target is read before the first delete, so each forget sees all of its claims.
@@ -297,33 +306,9 @@ impl MemoryStore {
             });
             // A restore or a newer value undid this forget, or a later value can still replace
             // the claim before it, so a marker would show a tombstone that the slot did not hold.
-            let mut tombstoned = targets
-                .iter()
-                .filter(|claim| {
-                    let key = (claim.id.clone(), forget.id.clone());
-                    forget.effective_at_ms < before_ms
-                        && snapshot.lifecycle.contains(&key)
-                        && !restored_after(forget, claim, &snapshot.restores)
-                })
-                .map(|claim| claim.id.clone())
-                .collect::<BTreeSet<_>>();
             let forget_names_none = targets.is_empty();
-            // A claim that a rule derived from a tombstoned claim goes with it, so its slot keeps
-            // a tombstone too and an older derived value does not become current.
-            let mut derived = ErasedIds::default();
-            for id in &tombstoned {
-                derived.insert(CLAIMS_COLLECTION, id.clone());
-            }
-            self.add_derived_claims(&snapshot.traces, &mut derived)?;
-            for claim in &snapshot.claims {
-                if derived.of(CLAIMS_COLLECTION).contains(&claim.id)
-                    && purged.contains(&claim.id)
-                    && claim.scope == forget.scope
-                    && tombstoned.insert(claim.id.clone())
-                {
-                    targets.push(claim);
-                }
-            }
+            let tombstoned =
+                self.collect_tombstoned_targets(snapshot, forget, purged, before_ms, &mut targets)?;
             let explicit_subject_entities = targets
                 .iter()
                 .filter(|claim| snapshot.explicit_subject_entities.contains(&claim.id))
@@ -350,51 +335,17 @@ impl MemoryStore {
                 deleted_values,
             };
             let id = renamed.get(&forget.id).unwrap_or(&forget.id).clone();
-            let (stored_id, stored) = self.marker_forget_of(snapshot, forget)?;
-            let marker_id = if id == forget.id {
-                stored_id
-            } else {
-                self.marker_forget_of(
-                    snapshot,
-                    &CorrectionRecord {
-                        id: id.clone(),
-                        ..forget.clone()
-                    },
-                )?
-                .0
-            };
+            let (marker_id, stored) = self.resolve_marker_forget_id(snapshot, forget, &id)?;
             let plan = plans.entry(forget.scope.clone()).or_default();
             let (stripped, mut marker_forget) =
                 plan_forget(forget.clone(), (id, marker_id.clone()), forgotten, plan);
-            // Earlier purges of this forget wrote markers that its marker forgets still hold.
-            if let Some(first) = stored.first() {
-                let mut held = Vec::new();
-                for record in &stored {
-                    extend_unique(&mut held, record.target_ids.clone());
-                }
-                match marker_forget.as_mut() {
-                    Some(new) => {
-                        let ids = std::mem::replace(&mut new.target_ids, held);
-                        extend_unique(&mut new.target_ids, ids);
-                    }
-                    None if stripped.id != forget.id => {
-                        marker_forget = Some(CorrectionRecord {
-                            id: marker_id,
-                            target_ids: held,
-                            ..first.clone()
-                        });
-                    }
-                    None => {}
-                }
-                // An old id holds the old id of the forget, which can name a purged value.
-                if let Some(new) = &marker_forget {
-                    for old in stored.iter().filter(|old| old.id != new.id) {
-                        self.corrections
-                            .delete(&format!("id = '{}'", sql_escape(&old.id)))?;
-                        plan.correction_ids.insert(old.id.clone());
-                    }
-                }
-            }
+            self.merge_stored_marker_forgets(
+                &stored,
+                &marker_id,
+                stripped.id != forget.id,
+                &mut marker_forget,
+                plan,
+            )?;
             if stripped.id != forget.id {
                 self.corrections
                     .delete(&format!("id = '{}'", sql_escape(&forget.id)))?;
@@ -407,6 +358,106 @@ impl MemoryStore {
             upsert_many(&self.corrections, docs)?;
         }
         Ok((plans, values))
+    }
+
+    fn collect_tombstoned_targets<'a>(
+        &self,
+        snapshot: &'a ForgetSnapshot,
+        forget: &CorrectionRecord,
+        purged: &BTreeSet<MemoryId>,
+        before_ms: i64,
+        targets: &mut Vec<&'a ClaimRecord>,
+    ) -> ZResult<BTreeSet<MemoryId>> {
+        let mut tombstoned = targets
+            .iter()
+            .filter(|claim| {
+                let key = (claim.id.clone(), forget.id.clone());
+                forget.effective_at_ms < before_ms
+                    && snapshot.lifecycle.contains(&key)
+                    && !restored_after(forget, claim, &snapshot.restores)
+            })
+            .map(|claim| claim.id.clone())
+            .collect::<BTreeSet<_>>();
+        // A claim that a rule derived from a tombstoned claim goes with it, so its slot keeps
+        // a tombstone too and an older derived value does not become current.
+        let mut derived = ErasedIds::default();
+        for id in &tombstoned {
+            derived.insert(CLAIMS_COLLECTION, id.clone());
+        }
+        self.add_derived_claims(&snapshot.traces, &mut derived)?;
+        for claim in &snapshot.claims {
+            if derived.of(CLAIMS_COLLECTION).contains(&claim.id)
+                && purged.contains(&claim.id)
+                && claim.scope == forget.scope
+                && tombstoned.insert(claim.id.clone())
+            {
+                targets.push(claim);
+            }
+        }
+        Ok(tombstoned)
+    }
+
+    fn resolve_marker_forget_id(
+        &self,
+        snapshot: &ForgetSnapshot,
+        forget: &CorrectionRecord,
+        id: &str,
+    ) -> ZResult<(MemoryId, Vec<CorrectionRecord>)> {
+        let (stored_id, stored) = self.marker_forget_of(snapshot, forget)?;
+        let marker_id = if id == forget.id {
+            stored_id
+        } else {
+            self.marker_forget_of(
+                snapshot,
+                &CorrectionRecord {
+                    id: id.to_string(),
+                    ..forget.clone()
+                },
+            )?
+            .0
+        };
+        Ok((marker_id, stored))
+    }
+
+    fn merge_stored_marker_forgets(
+        &self,
+        stored: &[CorrectionRecord],
+        marker_id: &str,
+        forget_renamed: bool,
+        marker_forget: &mut Option<CorrectionRecord>,
+        plan: &mut ForgetPlan,
+    ) -> ZResult<()> {
+        // Earlier purges of this forget wrote markers that its marker forgets still hold.
+        let Some(first) = stored.first() else {
+            return Ok(());
+        };
+        let mut held = Vec::new();
+        for record in stored {
+            extend_unique(&mut held, record.target_ids.clone());
+        }
+        match marker_forget.as_mut() {
+            Some(new) => {
+                let ids = std::mem::replace(&mut new.target_ids, held);
+                extend_unique(&mut new.target_ids, ids);
+            }
+            None if forget_renamed => {
+                *marker_forget = Some(CorrectionRecord {
+                    id: marker_id.to_string(),
+                    target_ids: held,
+                    ..first.clone()
+                });
+            }
+            None => {}
+        }
+        // An old id holds the old id of the forget, which can name a purged value.
+        if let Some(new) = marker_forget.as_ref() {
+            for old in stored.iter().filter(|old| old.id != new.id) {
+                self.corrections
+                    .delete(&format!("id = '{}'", sql_escape(&old.id)))?;
+                plan.correction_ids.insert(old.id.clone());
+            }
+        }
+        Ok(())
     }
 
     /// Writes each restore that names a value of a `purged` claim without the text of that value.
@@ -824,6 +875,10 @@ impl MemoryStore {
 
     /// Adds to `erased` every row that cites an erased row, and deletes them all. Entities,
     /// aliases, and slots that keep other evidence stay, without the erased ids.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "walks one ordered erasure dependency cascade across all tables in a single pass"
+    )]
     fn erase_with_dependents(
         &self,
         scope: &MemoryScope,

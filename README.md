@@ -13,8 +13,8 @@ Finch is a memory layer for language-model agents, written in Rust. It does thes
 |---|---|
 | `crates/finch-types` | Value and error types |
 | `crates/finch-memory` | The memory layer, stored in Postgres with pgvector |
+| `crates/finch-cli` | The `finch` command for agent search over documents |
 | `finch-py`, `finch-node` | Python and Node.js bindings |
-| `crates/finch-cli` | The `finch` command that agents use to search documents |
 
 ## Postgres
 
@@ -56,7 +56,8 @@ The Python API follows the Rust one. Its definitions are in `finch-py/python/fin
 
 ## Documentation
 
-`docs/architecture.md` describes how the memory layer stores, corrects, and packs claims.
+Run `cargo doc --no-deps` for the Rust API reference. `docs/agent-search.md` gives the agent
+prompt and operational notes for `finch`.
 
 ## Benchmarks
 
@@ -99,8 +100,8 @@ queries, reranked the results, and wrote the answers.
 
 ## Status
 
-The crates have 460 tests. The memory tests run against a Postgres server with pgvector. All
-tests use synthetic data. The repository contains no cached benchmark replays.
+The memory tests run against a Postgres server with pgvector. All tests use synthetic data.
+The repository contains no cached benchmark replays.
 
 The project has not had a public release.
 

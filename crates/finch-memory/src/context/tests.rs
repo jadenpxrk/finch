@@ -1,3 +1,8 @@
+#![allow(
+    clippy::too_many_lines,
+    reason = "context packing tests build multi-record fixtures inline"
+)]
+
 use super::*;
 use crate::retrieval::SpanSearchHit;
 use crate::types::{

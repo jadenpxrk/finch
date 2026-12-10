@@ -17,3 +17,6 @@ serde_json.workspace = true
 sqlparser.workspace = true
 tokio-postgres-rustls = "0.14.0"
 webpki-roots = "1.0.9"
+
+[lints]
+workspace = true

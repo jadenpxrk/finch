@@ -34,6 +34,7 @@ finch-scale-test-policy.json
 
 # agent session scratch
 .agents/
+.claude/
 
 # Node addon that `npm run build` writes
 finch-node/index.node

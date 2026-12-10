@@ -422,7 +422,7 @@ impl MemoryStore {
         }
         let mut by_id = BTreeMap::new();
         for chunk in alias_keys.chunks(MAX_CONTAINS_FILTER_VALUES) {
-            let query = VectorQuery::new("", Vec::new(), MAX_VECTOR_QUERY_TOPK)
+            let query = VectorQuery::new("", Vec::new(), usize::MAX)
                 .with_filter(format!(
                     "{} AND status = 'active' AND ({})",
                     scope_filter(scope),
@@ -431,7 +431,7 @@ impl MemoryStore {
                 .with_output_fields(output_fields(ENTITY_ALIAS_OUTPUT_FIELDS));
             for record in self
                 .entity_aliases
-                .query(query)?
+                .scan_filter_only(query)?
                 .into_iter()
                 .map(|doc| entity_alias_from_doc(&doc))
                 .collect::<ZResult<Vec<_>>>()?

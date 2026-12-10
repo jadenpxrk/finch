@@ -7,6 +7,17 @@ members = [
     "finch-py",
     "finch-node",
 ]
+default-members = [
+    "crates/finch-types",
+    "crates/finch-memory",
+    "crates/finch-cli",
+]
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+allow_attributes_without_reason = "deny"
+too_many_lines = "warn"
 
 [workspace.package]
 version = "0.1.0"

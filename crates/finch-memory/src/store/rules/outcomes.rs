@@ -24,11 +24,27 @@ impl MemoryStore {
             rule_targets: BTreeSet::new(),
             rules: Vec::new(),
         };
-        let subject_wide_target_slots = self
-            .scan_slots(scope, usize::MAX, at_ms)?
-            .into_iter()
-            .filter(|slot| subject_wide_target_slot_ids.contains(&slot.slot_key))
-            .collect::<Vec<_>>();
+        let has_subject_wide_rule = rules
+            .iter()
+            .any(|rule| matches!(rule.target_match, RuleTargetMatch::AnyActiveSlotForSubject));
+        let subject_wide_target_slots =
+            if has_subject_wide_rule && !subject_wide_target_slot_ids.is_empty() {
+                let slot_keys = subject_wide_target_slot_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                self.scan_slots_bitemporal_where_in(
+                    scope,
+                    "slot_key",
+                    &slot_keys,
+                    BiTemporalQuery {
+                        valid_at_ms: at_ms,
+                        transaction_at_ms: None,
+                    },
+                )?
+            } else {
+                Vec::new()
+            };
 
         for _ in 0..max_hops {
             let mut next = BTreeSet::new();
