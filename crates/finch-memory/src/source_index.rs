@@ -10,7 +10,7 @@
 //! statistics keyed by the term itself, and the registry holds span
 //! identifiers. Span text is hydrated from the memory store at query time.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -55,6 +55,8 @@ struct SourceRow {
     spans: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    metadata: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     date_ms: Option<i64>,
 }
@@ -65,6 +67,8 @@ pub struct IndexedSource<'a> {
     pub source_id: &'a str,
     /// Title of the source. Its words count in the BM25 score like body words.
     pub title: &'a str,
+    /// Optional metadata lines (such as `status: published`). Indexed for BM25 alongside title/body.
+    pub metadata: &'a str,
     /// Directory the source belongs to, such as a folder or a channel.
     pub directory: &'a str,
     /// Full text of the source.
@@ -82,8 +86,47 @@ pub struct IndexedSourceInfo<'a> {
     pub directory: &'a str,
     /// Title of the source. Empty means no title.
     pub title: &'a str,
+    /// Metadata lines of the source. Empty means no metadata.
+    pub metadata: &'a str,
     /// Time the source was written, in Unix ms. `None` means unknown.
     pub date_ms: Option<i64>,
+}
+
+/// Optional directory and date bounds for source index queries and listings.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SourceFilter<'a> {
+    /// Only sources in this directory or any subdirectory beneath it.
+    pub directory_prefix: Option<&'a str>,
+    /// Only sources dated on or after this Unix ms timestamp.
+    pub after_ms: Option<i64>,
+    /// Only sources dated on or before this Unix ms timestamp.
+    pub before_ms: Option<i64>,
+}
+
+impl SourceFilter<'_> {
+    /// Returns true when `directory` and `date_ms` satisfy all configured bounds.
+    pub fn matches(&self, directory: &str, date_ms: Option<i64>) -> bool {
+        if let Some(prefix) = self
+            .directory_prefix
+            .map(|p| p.trim_end_matches('/'))
+            .filter(|p| !p.is_empty())
+        {
+            let inside = directory == prefix
+                || directory
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if !inside {
+                return false;
+            }
+        }
+        if self.after_ms.is_none() && self.before_ms.is_none() {
+            return true;
+        }
+        date_ms.is_some_and(|date| {
+            self.after_ms.is_none_or(|after| date >= after)
+                && self.before_ms.is_none_or(|before| date <= before)
+        })
+    }
 }
 
 /// A source that a lexical index search returned, with its BM25 score.
@@ -101,6 +144,7 @@ struct SourceEntry {
     doc_len: u32,
     span_ids: Vec<String>,
     title: String,
+    metadata: String,
     date_ms: Option<i64>,
 }
 
@@ -130,6 +174,7 @@ impl SourceLexicalIndexBuilder {
         let IndexedSource {
             source_id,
             title,
+            metadata,
             directory,
             body,
             date_ms,
@@ -140,7 +185,11 @@ impl SourceLexicalIndexBuilder {
         })?;
         let mut term_freq = HashMap::<String, u32>::new();
         let mut doc_len = 0u32;
-        for term in lexical_terms(title).into_iter().chain(lexical_terms(body)) {
+        for term in lexical_terms(title)
+            .into_iter()
+            .chain(lexical_terms(metadata))
+            .chain(lexical_terms(body))
+        {
             doc_len = doc_len.saturating_add(1);
             *term_freq.entry(term).or_insert(0) += 1;
         }
@@ -158,6 +207,7 @@ impl SourceLexicalIndexBuilder {
             len: doc_len,
             spans: span_ids,
             title: title.to_string(),
+            metadata: metadata.to_string(),
             date_ms,
         });
         Ok(())
@@ -325,6 +375,7 @@ impl SourceLexicalIndex {
                 doc_len: row.len,
                 span_ids: row.spans,
                 title: row.title,
+                metadata: row.metadata,
                 date_ms: row.date_ms,
             });
         }
@@ -385,13 +436,14 @@ impl SourceLexicalIndex {
         Some(&self.sources[ordinal as usize].directory)
     }
 
-    /// Directory, title, and date recorded for one source, if the source is indexed.
+    /// Directory, title, metadata, and date recorded for one source, if the source is indexed.
     pub fn source_info(&self, source_id: &str) -> Option<IndexedSourceInfo<'_>> {
         let ordinal = *self.ordinal_by_source.get(source_id)?;
         let source = &self.sources[ordinal as usize];
         Some(IndexedSourceInfo {
             directory: &source.directory,
             title: &source.title,
+            metadata: &source.metadata,
             date_ms: source.date_ms,
         })
     }
@@ -416,13 +468,39 @@ impl SourceLexicalIndex {
             .collect()
     }
 
-    /// BM25 search over whole sources. Terms present in more than
+    /// Directories matching `prefix` (exact or child path) with their document counts, sorted.
+    pub fn list_directories(&self, prefix: Option<&str>) -> BTreeMap<String, usize> {
+        let filter = SourceFilter {
+            directory_prefix: prefix,
+            after_ms: None,
+            before_ms: None,
+        };
+        let mut counts = BTreeMap::new();
+        for (dir, ordinals) in &self.ordinals_by_directory {
+            if filter.matches(dir, None) {
+                counts.insert(dir.clone(), ordinals.len());
+            }
+        }
+        counts
+    }
+
+    /// All source ids matching `filter`, in index insertion order.
+    pub fn sources_matching(&self, filter: SourceFilter<'_>) -> Vec<&str> {
+        self.sources
+            .iter()
+            .filter(|source| filter.matches(&source.directory, source.date_ms))
+            .map(|source| source.id.as_str())
+            .collect()
+    }
+
+    /// BM25 search over whole sources matching `filter`. Terms present in more than
     /// `max_df_ratio` of all sources are skipped as non-discriminative.
     pub fn search(
         &self,
         query_text: &str,
         k: usize,
         max_df_ratio: f32,
+        filter: SourceFilter<'_>,
     ) -> ZResult<Vec<SourceLexicalHit>> {
         if k == 0 || self.sources.is_empty() {
             return Ok(Vec::new());
@@ -452,6 +530,9 @@ impl SourceLexicalIndex {
                 let Some(source) = self.sources.get(ordinal as usize) else {
                     continue;
                 };
+                if !filter.matches(&source.directory, source.date_ms) {
+                    continue;
+                }
                 let tf = f32::from(tf);
                 let doc_len = source.doc_len as f32;
                 let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * doc_len / avg_len);
@@ -506,15 +587,16 @@ mod tests {
     fn build_index(dir: &Path) -> SourceLexicalIndex {
         let mut builder = SourceLexicalIndexBuilder::new();
         builder
-            .add_source(IndexedSource { source_id: "doc_alpha", title: "", directory: "projects/kestrel", body: "Kestrel deployment runbook. The kestrel rollout freezes traffic during failover.", date_ms: None, span_ids: vec!["span_a0".to_string(), "span_a1".to_string()] })
+            .add_source(IndexedSource { source_id: "doc_alpha", title: "", metadata: "", directory: "projects/kestrel", body: "Kestrel deployment runbook. The kestrel rollout freezes traffic during failover.", date_ms: None, span_ids: vec!["span_a0".to_string(), "span_a1".to_string()] })
             .unwrap();
         builder
-            .add_source(IndexedSource { source_id: "doc_beta", title: "", directory: "departments/finance", body: "Quarterly finance summary. Revenue grew while the deployment budget stayed flat.", date_ms: None, span_ids: vec!["span_b0".to_string()] })
+            .add_source(IndexedSource { source_id: "doc_beta", title: "", metadata: "", directory: "departments/finance", body: "Quarterly finance summary. Revenue grew while the deployment budget stayed flat.", date_ms: None, span_ids: vec!["span_b0".to_string()] })
             .unwrap();
         builder
             .add_source(IndexedSource {
                 source_id: "doc_gamma",
                 title: "",
+                metadata: "",
                 directory: "teams/people",
                 body: "Weekly team notes. The team discussed hiring, onboarding, and the offsite.",
                 date_ms: None,
@@ -540,6 +622,7 @@ mod tests {
                 .add_source(IndexedSource {
                     source_id: "doc",
                     title: "",
+                    metadata: "",
                     directory: "",
                     body: "kestrel",
                     date_ms: None,
@@ -567,10 +650,14 @@ mod tests {
         let index = build_index(&dir);
         assert_eq!(index.source_count(), 3);
 
-        let hits = index.search("kestrel failover", 10, 1.0).unwrap();
+        let hits = index
+            .search("kestrel failover", 10, 1.0, SourceFilter::default())
+            .unwrap();
         assert_eq!(hits[0].source_id, "doc_alpha");
 
-        let hits = index.search("finance revenue budget", 10, 1.0).unwrap();
+        let hits = index
+            .search("finance revenue budget", 10, 1.0, SourceFilter::default())
+            .unwrap();
         assert_eq!(hits[0].source_id, "doc_beta");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -585,6 +672,7 @@ mod tests {
             .add_source(IndexedSource {
                 source_id: "title_match",
                 title: "Kestrel",
+                metadata: "",
                 directory: "",
                 body: "Operations brief",
                 date_ms: None,
@@ -595,6 +683,7 @@ mod tests {
             .add_source(IndexedSource {
                 source_id: "body_match",
                 title: "",
+                metadata: "",
                 directory: "",
                 body: "Kestrel operations brief",
                 date_ms: None,
@@ -604,7 +693,9 @@ mod tests {
         builder.write(&dir).unwrap();
         let index = SourceLexicalIndex::open(&dir).unwrap();
 
-        let hits = index.search("kestrel", 10, 1.0).unwrap();
+        let hits = index
+            .search("kestrel", 10, 1.0, SourceFilter::default())
+            .unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].score, hits[1].score);
         let _ = fs::remove_dir_all(&dir);
@@ -639,6 +730,7 @@ mod tests {
                 .add_source(IndexedSource {
                     source_id,
                     title: "",
+                    metadata: "",
                     directory,
                     body: "product knowledge",
                     date_ms: None,
@@ -666,7 +758,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let index = build_index(&dir);
         // "the" appears in every source; with a strict ratio it contributes nothing.
-        let hits = index.search("the", 10, 0.5).unwrap();
+        let hits = index
+            .search("the", 10, 0.5, SourceFilter::default())
+            .unwrap();
         assert!(hits.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -681,6 +775,7 @@ mod tests {
             .add_source(IndexedSource {
                 source_id: "doc_x",
                 title: "",
+                metadata: "",
                 directory: "",
                 body: "kestrel kestrel",
                 date_ms: None,
@@ -691,6 +786,7 @@ mod tests {
             .add_source(IndexedSource {
                 source_id: "doc_y",
                 title: "",
+                metadata: "",
                 directory: "",
                 body: "osprey",
                 date_ms: None,
@@ -707,10 +803,63 @@ mod tests {
         {
             let postings = index.read_postings(&index.terms[term]).unwrap();
             assert_eq!(postings, vec![(ordinal, tf)]);
-            let hits = index.search(term, 10, 1.0).unwrap();
+            let hits = index
+                .search(term, 10, 1.0, SourceFilter::default())
+                .unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].source_id, source_id);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_round_trips_and_is_searchable() {
+        let dir =
+            std::env::temp_dir().join(format!("finch-source-index-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut builder = SourceLexicalIndexBuilder::new();
+        builder
+            .add_source(IndexedSource {
+                source_id: "doc_meta",
+                title: "Policy",
+                metadata: "author: Kira\nstatus: published\nrelated_pages: adr-stream-shape",
+                directory: "docs/policies",
+                body: "Standard overview",
+                date_ms: None,
+                span_ids: vec!["span_m0".to_string()],
+            })
+            .unwrap();
+        builder.write(&dir).unwrap();
+        let index = SourceLexicalIndex::open(&dir).unwrap();
+
+        let info = index.source_info("doc_meta").unwrap();
+        assert!(info.metadata.contains("related_pages: adr-stream-shape"));
+        let hits = index
+            .search("adr-stream-shape", 5, 1.0, SourceFilter::default())
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source_id, "doc_meta");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_restricts_search_and_lists_directories() {
+        let dir =
+            std::env::temp_dir().join(format!("finch-source-index-filter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let index = build_index(&dir);
+        let dirs = index.list_directories(Some("projects"));
+        assert_eq!(dirs.get("projects/kestrel"), Some(&1));
+        assert_eq!(dirs.len(), 1);
+        let filter = SourceFilter {
+            directory_prefix: Some("departments"),
+            after_ms: None,
+            before_ms: None,
+        };
+        let hits = index.search("deployment", 10, 1.0, filter).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source_id, "doc_beta");
+        assert_eq!(index.sources_matching(filter), vec!["doc_beta"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

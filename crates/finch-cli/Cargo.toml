@@ -12,6 +12,7 @@ path = "src/main.rs"
 finch-types.workspace = true
 finch-memory.workspace = true
 regex = "1"
+ureq = "2"
 serde.workspace = true
 serde_json.workspace = true
 

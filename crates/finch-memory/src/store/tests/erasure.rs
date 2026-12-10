@@ -1398,6 +1398,7 @@ fn source_text_masks_a_forgotten_value_after_it_joins_overlapping_spans() {
         .add_source(crate::source_index::IndexedSource {
             source_id: "ep_doc",
             title: "Stops",
+            metadata: "",
             directory: "docs",
             body: &text,
             date_ms: None,
@@ -1705,6 +1706,7 @@ fn source_text_joins_overlapping_spans_that_a_purge_made_shorter() {
         .add_source(crate::source_index::IndexedSource {
             source_id: "ep_doc",
             title: "Stops",
+            metadata: "",
             directory: "docs",
             body: &text,
             date_ms: None,
@@ -1894,6 +1896,7 @@ fn forget_of_a_space_masks_the_value_in_a_tenant_read() {
         .add_source(crate::source_index::IndexedSource {
             source_id: "doc_space",
             title: "Weather",
+            metadata: "",
             directory: "docs",
             body: "Denver is cold.",
             date_ms: None,
