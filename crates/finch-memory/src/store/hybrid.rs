@@ -159,6 +159,25 @@ impl MemoryStore {
         Ok(spans)
     }
 
+    /// Returns the stored embedding vector of an active span, if present in `scope`.
+    pub fn span_embedding(
+        &self,
+        scope: &MemoryScope,
+        span_id: &str,
+        at_ms: Option<i64>,
+    ) -> ZResult<Option<Vec<f32>>> {
+        let _state_guard = self.lock_state_read(scope)?;
+        let docs = self.spans.fetch(vec![span_id.to_string()])?;
+        let Some(doc) = docs.get(span_id) else {
+            return Ok(None);
+        };
+        let span = span_from_doc(doc)?;
+        if !span.scope.matches_filter(scope) || !span_active_at(&span, at_ms) {
+            return Ok(None);
+        }
+        Ok(doc.get_vec_f32("embedding").map(<[f32]>::to_vec))
+    }
+
     /// Spans by id that are also not hidden by a span correction effective at `at_ms`.
     pub(super) fn fetch_uncorrected_spans_by_ids(
         &self,

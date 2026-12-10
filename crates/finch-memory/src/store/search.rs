@@ -255,6 +255,7 @@ fn fuse_primary_sources(
             &expansion.text,
             options.lexical_source_k,
             options.lexical_max_df_ratio,
+            crate::SourceFilter::default(),
         )?;
         for (rank, hit) in expansion_hits.iter().enumerate() {
             *fused.entry(hit.source_id.clone()).or_insert(0.0) +=
@@ -519,9 +520,12 @@ impl MemoryStore {
         scope: &MemoryScope,
         search: SourceSearch<'_>,
     ) -> ZResult<Vec<(String, f32)>> {
-        let lexical_hits = search
-            .index
-            .search(search.query_text, search.scan_limit, 1.0)?;
+        let lexical_hits = search.index.search(
+            search.query_text,
+            search.scan_limit,
+            1.0,
+            crate::SourceFilter::default(),
+        )?;
         let dense_hits = match search.query_embedding {
             Some(embedding) => {
                 self.query_spans(scope, embedding, search.scan_limit, search.at_ms)?
@@ -618,6 +622,7 @@ impl MemoryStore {
             query_text,
             options.lexical_source_k,
             options.lexical_max_df_ratio,
+            crate::SourceFilter::default(),
         )?;
         let (mut dense_by_source, dense_source_order) = group_hits_by_source(dense_hits);
         let fused = fuse_primary_sources(
@@ -679,6 +684,7 @@ impl MemoryStore {
                 &query.text,
                 options.lexical_source_k,
                 options.lexical_max_df_ratio,
+                crate::SourceFilter::default(),
             )?;
             for (rank, hit) in lexical_hits.iter().enumerate() {
                 *fused.entry(hit.source_id.clone()).or_insert(0.0) += rrf_share(1.0, rank);

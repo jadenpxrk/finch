@@ -423,6 +423,7 @@ fn memory_store_hybrid_source_diverse_search_fuses_lexical_sources_and_hydrates_
         .add_source(IndexedSource {
             source_id: "document_alpha",
             title: "",
+            metadata: "",
             directory: "",
             body: "general overview more detail",
             date_ms: None,
@@ -433,6 +434,7 @@ fn memory_store_hybrid_source_diverse_search_fuses_lexical_sources_and_hydrates_
         .add_source(IndexedSource {
             source_id: "document_beta",
             title: "",
+            metadata: "",
             directory: "",
             body: "kestrel failover runbook kestrel steps",
             date_ms: None,
@@ -521,6 +523,7 @@ fn memory_store_hybrid_source_diverse_search_fuses_expansion_lexical_sources() {
         .add_source(IndexedSource {
             source_id: "document_overview",
             title: "",
+            metadata: "",
             directory: "",
             body: "general orientation",
             date_ms: None,
@@ -531,6 +534,7 @@ fn memory_store_hybrid_source_diverse_search_fuses_expansion_lexical_sources() {
         .add_source(IndexedSource {
             source_id: "document_checklist",
             title: "",
+            metadata: "",
             directory: "",
             body: "avionics checklist",
             date_ms: None,
@@ -541,6 +545,7 @@ fn memory_store_hybrid_source_diverse_search_fuses_expansion_lexical_sources() {
         .add_source(IndexedSource {
             source_id: "document_release",
             title: "",
+            metadata: "",
             directory: "",
             body: "deployment playbook",
             date_ms: None,
@@ -644,6 +649,7 @@ fn memory_store_hybrid_source_diverse_search_appends_supplemental_sources() {
         .add_source(IndexedSource {
             source_id: "document_handbook",
             title: "",
+            metadata: "",
             directory: "",
             body: "incident response handbook",
             date_ms: None,
@@ -654,6 +660,7 @@ fn memory_store_hybrid_source_diverse_search_appends_supplemental_sources() {
         .add_source(IndexedSource {
             source_id: "document_runbook",
             title: "",
+            metadata: "",
             directory: "",
             body: "incident response runbook",
             date_ms: None,
@@ -664,6 +671,7 @@ fn memory_store_hybrid_source_diverse_search_appends_supplemental_sources() {
         .add_source(IndexedSource {
             source_id: "document_release",
             title: "",
+            metadata: "",
             directory: "",
             body: "quarterly release schedule",
             date_ms: None,
@@ -815,6 +823,7 @@ fn memory_store_searches_matching_passages_inside_selected_sources() {
             .add_source(IndexedSource {
                 source_id,
                 title: "",
+                metadata: "",
                 directory: "",
                 body: &texts.join(" "),
                 date_ms: None,
@@ -942,6 +951,7 @@ fn memory_store_hydrates_explicit_source_selections_in_round_robin_order() {
             .add_source(IndexedSource {
                 source_id,
                 title: "",
+                metadata: "",
                 directory: "",
                 body: source_id,
                 date_ms: None,
@@ -1372,6 +1382,7 @@ fn selected_source_hydration_skips_forgotten_span() {
         .add_source(IndexedSource {
             source_id: &span.source_id,
             title: "",
+            metadata: "",
             directory: "",
             body: &span.text,
             date_ms: None,
@@ -1489,6 +1500,7 @@ fn memory_store_rebuilds_source_text_and_ranks_whole_sources() {
             .add_source(IndexedSource {
                 source_id: id,
                 title,
+                metadata: "",
                 directory: "docs",
                 body: text,
                 date_ms: Some(1_000 * sequence_no as i64),
