@@ -60,6 +60,7 @@ Settings:
                        and writes a JSON array of vectors. Without it, find uses keywords only.
   ANTHROPIC_API_KEY    Claude API key for finch ask. FINCH_ASK_MODEL sets its model.
   GEMINI_API_KEY       Gemini API key when --model or --synth-model starts with gemini-.
+                       Set FINCH_GEMINI_VERTEX=1 to route gemini- models through Vertex AI.
   FINCH_RERANK_COMMAND Shell command that scores documents for context. It reads
                        {\"query\": Q, \"documents\": [...]} and writes a JSON array of scores.
   FINCH_EXPAND_COMMAND Optional shell command that expands a query into alternate phrasings for

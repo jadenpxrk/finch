@@ -10,6 +10,7 @@ use finch_types::{Status, ZResult};
 
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 const GEMINI_URL_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+const VERTEX_URL_BASE: &str = "https://aiplatform.googleapis.com/v1/publishers/google/models";
 const BETAS: &str = "context-management-2025-06-27,server-side-fallback-2026-07-01";
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
 const DEFAULT_EFFORT: &str = "medium";
@@ -904,6 +905,18 @@ fn call_turn(provider: Provider, model: &str, key: &str, request: &Value) -> ZRe
     }
 }
 
+fn gemini_endpoint(model: &str) -> String {
+    let vertex = std::env::var("FINCH_GEMINI_VERTEX")
+        .ok()
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
+    let base = if vertex {
+        VERTEX_URL_BASE
+    } else {
+        GEMINI_URL_BASE
+    };
+    format!("{base}/{model}:generateContent")
+}
+
 /// Posts `request` to the provider endpoint and retries on rate limits, overload, and server errors.
 fn call_http(provider: Provider, model: &str, key: &str, request: &Value) -> ZResult<Value> {
     let body = request.to_string();
@@ -914,8 +927,7 @@ fn call_http(provider: Provider, model: &str, key: &str, request: &Value) -> ZRe
                 .set("x-api-key", key)
                 .set("anthropic-version", "2023-06-01")
                 .set("anthropic-beta", BETAS),
-            Provider::Gemini => ureq::post(&format!("{GEMINI_URL_BASE}/{model}:generateContent"))
-                .set("x-goog-api-key", key),
+            Provider::Gemini => ureq::post(&gemini_endpoint(model)).set("x-goog-api-key", key),
         };
         let response = req
             .set("content-type", "application/json")
