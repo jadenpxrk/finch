@@ -79,6 +79,7 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     let mut usage = json!({});
     let mut tool_calls = 0;
     let mut trace = Vec::new();
+    let mut nudged = false;
     for step in 0..steps + 3 {
         let response = call(&key, &request)?;
         add_usage(&mut usage, &response["usage"]);
@@ -93,6 +94,34 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
                 && invalid_answer_ids(&block["input"], |id| memory.index.source_info(id).is_some())
                     .is_none()
         }) {
+            let followup = if !nudged && step + 2 < steps {
+                answer_followup_nudge(&answer["input"], &trace)
+            } else {
+                None
+            };
+            if let Some(message) = followup {
+                nudged = true;
+                let mut results = Vec::with_capacity(uses.len());
+                for block in &uses {
+                    if block["id"] == answer["id"] {
+                        results.push(json!({
+                            "type": "tool_result",
+                            "tool_use_id": block["id"],
+                            "is_error": true,
+                            "content": message,
+                        }));
+                    } else {
+                        results.push(json!({
+                            "type": "tool_result",
+                            "tool_use_id": block["id"],
+                            "is_error": true,
+                            "content": "skipped: finish verification before calling answer",
+                        }));
+                    }
+                }
+                push_message(&mut request, "user", json!(results))?;
+                continue;
+            }
             return Ok(report(
                 options,
                 &answer["input"],
@@ -198,6 +227,61 @@ fn run_tool_turn(
         results.push(json!({"type": "text", "text": "You reached the step limit. Call the answer tool now with the best answer the documents support."}));
     }
     results
+}
+
+/// Returns a one-time structural verification prompt before accepting an incomplete multi-doc or
+/// premature "not found" answer, leaving concise single-document answers untouched.
+fn answer_followup_nudge(input: &Value, trace: &[Value]) -> Option<String> {
+    let answer_text = input["answer"].as_str().unwrap_or("");
+    let ids = input["document_ids"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let context_calls = trace.iter().filter(|t| t["tool"] == "context").count();
+    let lower = answer_text.to_ascii_lowercase();
+    let gave_up = ids.is_empty()
+        || lower.contains("could not find")
+        || lower.contains("cannot confirm")
+        || lower.contains("no document");
+    if gave_up && context_calls < 2 {
+        return Some(
+            "Before concluding the information is missing, call context once more with a rewritten \
+             query using concrete technical jargon, acronyms, or alternate service/product terms \
+             to check for paraphrased documents."
+                .to_string(),
+        );
+    }
+    if ids.len() >= 2 {
+        let shown = trace
+            .iter()
+            .filter(|t| t["tool"] == "show")
+            .filter_map(|t| t["input"]["id"].as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let unread = ids
+            .iter()
+            .copied()
+            .filter(|id| !shown.contains(id))
+            .take(5)
+            .collect::<Vec<_>>();
+        if !unread.is_empty() {
+            return Some(format!(
+                "You cited {} without reading them in full with show. Call show on them (and check \
+                 their Referenced documents) so your answer does not omit concrete requirements, \
+                 values, or caveats, then call answer again.",
+                unread.join(", ")
+            ));
+        }
+        if answer_text.chars().count() < 900 {
+            return Some(
+                "Your multi-document answer is brief. Expand it to include every concrete \
+                 requirement, value, error/reason code, header, flag, owner, threshold, validation \
+                 or rollback step, and exception supported by your cited documents, then call \
+                 answer again."
+                    .to_string(),
+            );
+        }
+    }
+    None
 }
 
 /// Rejects non-array or nonexistent cited document IDs so the agent can fix typos before returning.
@@ -446,5 +530,39 @@ mod tests {
             .expect("unknown id should be rejected");
         assert!(err.contains("doc_typo"));
         assert!(invalid_answer_ids(&json!({"document_ids": "doc_a"}), valid).is_some());
+    }
+
+    #[test]
+    fn answer_followup_nudge_flags_unread_multidoc_and_single_pass_not_found() {
+        let one_ctx = vec![json!({"tool": "context", "input": {"question": "q"}})];
+        assert!(answer_followup_nudge(
+            &json!({"answer": "Could not find this.", "document_ids": []}),
+            &one_ctx
+        )
+        .is_some());
+        let two_ctx = vec![
+            json!({"tool": "context", "input": {"question": "q"}}),
+            json!({"tool": "context", "input": {"question": "q2"}}),
+        ];
+        assert!(answer_followup_nudge(
+            &json!({"answer": "Could not find this.", "document_ids": []}),
+            &two_ctx
+        )
+        .is_none());
+        let trace_one_show = vec![
+            json!({"tool": "context", "input": {"question": "q"}}),
+            json!({"tool": "show", "input": {"id": "doc_a"}}),
+        ];
+        assert!(answer_followup_nudge(
+            &json!({"answer": "Short single-doc answer.", "document_ids": ["doc_a"]}),
+            &trace_one_show
+        )
+        .is_none());
+        assert!(answer_followup_nudge(
+            &json!({"answer": "Brief.", "document_ids": ["doc_a", "doc_b"]}),
+            &trace_one_show
+        )
+        .expect("unread second cited doc should trigger nudge")
+        .contains("doc_b"));
     }
 }
