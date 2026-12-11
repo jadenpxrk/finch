@@ -22,10 +22,11 @@ finch: search and read a store of documents.
   finch add DIR [--index-only]
       Adds each text file under DIR as one document and writes the keyword index.
       --index-only writes only the index, for documents that the store holds.
-  finch ask \"QUESTION\" [--model M] [--effort E] [--steps N] [--verify] [--json]
+  finch ask \"QUESTION\" [--model M] [--synth-model M] [--effort E] [--steps N] [--verify] [--json]
       Answers QUESTION with a Claude agent that uses the commands below, and cites documents.
       The defaults are claude-opus-5-5, medium effort, and 20 steps. --verify runs a second
-      independent alternate-phrasing search and evidence-grounded synthesis on hard questions.
+      independent alternate-phrasing search and evidence-grounded synthesis on hard questions;
+      --synth-model overrides the model used only for that final synthesis call.
   finch prompt
       Prints the system instructions that finch ask gives the agent.
   finch context \"QUESTION\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
@@ -1596,18 +1597,8 @@ fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
         options.number("offset", 0)?,
         options.number("limit", GREP_LIMIT)?,
     );
-    let mut output = match folder_total {
-        Some(total) => format!(
-            "{} documents match, among {} {scanned_label} (out of {total} in folder; narrow with --after/--before for an exhaustive count)\n",
-            matches.len(),
-            candidates.len()
-        ),
-        None => format!(
-            "{} documents match, among {} {scanned_label}\n",
-            matches.len(),
-            candidates.len()
-        ),
-    };
+    let mut output =
+        grep_count_header(matches.len(), candidates.len(), scanned_label, folder_total);
     if matches.len() > 1 {
         let matched_ids = matches
             .iter()
@@ -1633,6 +1624,27 @@ fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
         ));
     }
     Ok(output)
+}
+
+/// Reports whether a `grep` count is exhaustive or truncated at `GREP_CANDIDATES`.
+fn grep_count_header(
+    matched: usize,
+    candidates: usize,
+    scanned_label: &str,
+    folder_total: Option<usize>,
+) -> String {
+    match folder_total {
+        Some(total) if candidates >= GREP_CANDIDATES => format!(
+            "{matched} documents match, among {candidates} {scanned_label} (out of {total} in folder; narrow with --after/--before for an exhaustive count)\n"
+        ),
+        Some(total) => format!(
+            "{matched} documents match, among {candidates} {scanned_label} (exhaustive across all {total} documents in folder)\n"
+        ),
+        None if candidates >= GREP_CANDIDATES => format!(
+            "{matched} documents match, among {candidates} {scanned_label} (candidate cap reached; narrow with --source/--after/--before for an exhaustive count)\n"
+        ),
+        None => format!("{matched} documents match, among {candidates} {scanned_label} (exhaustive)\n"),
+    }
 }
 
 /// Selects candidate document IDs for `grep`: full folder scan when small, else BM25 prefilter.
@@ -2094,5 +2106,13 @@ mod tests {
         let expanded = ["c", "d", "a"].map(String::from).to_vec();
         let fused = fuse_weighted_rankings(&[(1.0, primary), (0.6, expanded)], 3);
         assert_eq!(fused, ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn grep_count_header_marks_exhaustive_below_candidate_cap() {
+        let exhaustive = grep_count_header(13, 180, "best keyword matches", Some(15_000));
+        assert!(exhaustive.contains("exhaustive across all 15000 documents in folder"));
+        let capped = grep_count_header(420, GREP_CANDIDATES, "best keyword matches", Some(15_000));
+        assert!(capped.contains("narrow with --after/--before"));
     }
 }

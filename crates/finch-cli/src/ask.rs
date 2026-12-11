@@ -117,6 +117,7 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
         .ok_or_else(|| Status::invalid_argument("set ANTHROPIC_API_KEY"))?;
     let steps = options.number("steps", DEFAULT_STEPS)?;
     let mut pass1 = run_pass(memory, &key, &question, options, SYSTEM, steps)?;
+    let mut synth_usage = json!({});
     if options.flag("verify").is_some() && pass1.tool_calls >= VERIFY_MIN_TOOLS {
         let alt_system = format!("{VERIFY_ALT_PREFIX}{SYSTEM}");
         let pass2 = run_pass(memory, &key, &question, options, &alt_system, steps)?;
@@ -130,16 +131,18 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
             &question,
             &pass1.answer,
             &pass2.answer,
-            &mut pass1.usage,
+            &mut synth_usage,
         ) {
             pass1.answer = merged;
         }
+        add_usage(&mut pass1.usage, &synth_usage);
     }
     Ok(report(
         options,
         &pass1.answer,
         pass1.tool_calls,
         &pass1.usage,
+        &synth_usage,
         &pass1.trace,
     ))
 }
@@ -244,7 +247,7 @@ fn synthesize_answers(
         memory.texts(&id_list)?
     };
     let prompt = format_synthesis_prompt(memory, question, cand_a, cand_b, &id_list, &texts);
-    let model = ask_model(options);
+    let model = synth_model(options);
     let answer_tool = json!([{
         "name": "answer",
         "description": "Gives the final verified answer and ONLY its supporting document IDs.",
@@ -349,6 +352,18 @@ fn ask_model(options: &Options) -> String {
         .unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }
 
+fn synth_model(options: &Options) -> String {
+    options
+        .flag("synth-model")
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("FINCH_SYNTH_MODEL")
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| ask_model(options))
+}
+
 fn initial_request(question: &str, options: &Options, system: &str) -> Value {
     json!({
         "model": ask_model(options),
@@ -398,44 +413,76 @@ fn run_tool_turn(
     tool_calls: &mut usize,
     trace: &mut Vec<Value>,
 ) -> Vec<Value> {
-    let mut results = uses
-        .iter()
-        .map(|block| {
-            if block["name"] == "answer" {
-                let message =
-                    invalid_answer_ids(&block["input"], |id| memory.index.source_info(id).is_some())
-                        .unwrap_or_else(|| {
-                            "error: give document_ids as an array of the cited document IDs"
-                                .to_string()
-                        });
-                return json!({"type": "tool_result", "tool_use_id": block["id"], "is_error": true,
-                              "content": message});
-            }
-            if step >= steps {
-                return json!({"type": "tool_result", "tool_use_id": block["id"], "is_error": true,
-                              "content": "step limit reached: no more search calls are allowed; call the answer tool now with the best answer the documents support"});
-            }
+    let outcomes = std::thread::scope(|scope| {
+        let handles = uses
+            .iter()
+            .map(|block| scope.spawn(move || execute_tool_block(memory, block, step, steps)))
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap_or_else(|_| ToolOutcome {
+                    result: json!({"type": "text", "text": "error: tool worker panicked"}),
+                    trace_entry: None,
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut results = Vec::with_capacity(outcomes.len() + 1);
+    for outcome in outcomes {
+        if let Some(entry) = outcome.trace_entry {
             *tool_calls += 1;
-            let (text, is_error) = match run_tool(memory, block) {
-                Ok(text) => (text, false),
-                Err(error) => (format!("error: {}", error.message()), true),
-            };
-            trace.push(json!({
-                "step": step + 1,
-                "tool": block["name"],
-                "input": block["input"],
-                "chars": text.len(),
-                "is_error": is_error,
-            }));
-            json!({"type": "tool_result", "tool_use_id": block["id"], "content": text, "is_error": is_error})
-        })
-        .collect::<Vec<_>>();
+            trace.push(entry);
+        }
+        results.push(outcome.result);
+    }
     if uses.is_empty() {
         results.push(json!({"type": "text", "text": "Call the answer tool with your answer and the cited document IDs."}));
     } else if step + 1 >= steps {
         results.push(json!({"type": "text", "text": "You reached the step limit. Call the answer tool now with the best answer the documents support."}));
     }
     results
+}
+
+struct ToolOutcome {
+    result: Value,
+    trace_entry: Option<Value>,
+}
+
+fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize) -> ToolOutcome {
+    if block["name"] == "answer" {
+        let message =
+            invalid_answer_ids(&block["input"], |id| memory.index.source_info(id).is_some())
+                .unwrap_or_else(|| {
+                    "error: give document_ids as an array of the cited document IDs".to_string()
+                });
+        return ToolOutcome {
+            result: json!({"type": "tool_result", "tool_use_id": block["id"], "is_error": true,
+                           "content": message}),
+            trace_entry: None,
+        };
+    }
+    if step >= steps {
+        return ToolOutcome {
+            result: json!({"type": "tool_result", "tool_use_id": block["id"], "is_error": true,
+                           "content": "step limit reached: no more search calls are allowed; call the answer tool now with the best answer the documents support"}),
+            trace_entry: None,
+        };
+    }
+    let (text, is_error) = match run_tool(memory, block) {
+        Ok(text) => (text, false),
+        Err(error) => (format!("error: {}", error.message()), true),
+    };
+    ToolOutcome {
+        trace_entry: Some(json!({
+            "step": step + 1,
+            "tool": block["name"],
+            "input": block["input"],
+            "chars": text.len(),
+            "is_error": is_error,
+        })),
+        result: json!({"type": "tool_result", "tool_use_id": block["id"], "content": text, "is_error": is_error}),
+    }
 }
 
 /// Returns a one-time structural verification prompt before accepting an incomplete multi-doc or
@@ -521,6 +568,7 @@ fn report(
     answer: &Value,
     tool_calls: usize,
     usage: &Value,
+    synth_usage: &Value,
     trace: &[Value],
 ) -> String {
     if options.flag("json").is_some() {
@@ -531,6 +579,8 @@ fn report(
                 "document_ids": answer["document_ids"],
                 "tool_calls": tool_calls,
                 "usage": usage,
+                "synth_usage": synth_usage,
+                "synth_model": synth_model(options),
                 "trace": trace,
             })
         );
@@ -773,5 +823,21 @@ mod tests {
         )
         .expect("unread second cited doc should trigger nudge")
         .contains("doc_b"));
+    }
+
+    #[test]
+    fn synth_model_prefers_explicit_flag_then_falls_back_to_model() {
+        let base = Options::parse(&["--model".into(), "claude-haiku-5-5".into(), "q".into()])
+            .expect("options parse");
+        assert_eq!(synth_model(&base), "claude-haiku-5-5");
+        let split = Options::parse(&[
+            "--model".into(),
+            "claude-haiku-5-5".into(),
+            "--synth-model".into(),
+            "claude-sonnet-5-5".into(),
+            "q".into(),
+        ])
+        .expect("options parse");
+        assert_eq!(synth_model(&split), "claude-sonnet-5-5");
     }
 }
