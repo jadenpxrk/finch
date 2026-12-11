@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use super::{check, clip, context, find, grep, links, list, show, similar, Memory, Options};
 use finch_types::{Status, ZResult};
 
-const API_URL: &str = "https://api.anthropic.com/v1/messages";
+const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
+const GEMINI_URL_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const BETAS: &str = "context-management-2025-06-27,server-side-fallback-2026-07-01";
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
 const DEFAULT_EFFORT: &str = "medium";
@@ -105,32 +106,72 @@ answer without omitting concrete details.
 documents conflict.
 Finish by calling the answer tool once with the final answer and ONLY the supporting document IDs.";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Provider {
+    Anthropic,
+    Gemini,
+}
+
+fn provider_for(model: &str) -> Provider {
+    if model.starts_with("gemini-") {
+        Provider::Gemini
+    } else {
+        Provider::Anthropic
+    }
+}
+
+fn api_key_for(provider: Provider) -> ZResult<String> {
+    let env_var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    match provider {
+        Provider::Anthropic => env_var("ANTHROPIC_API_KEY")
+            .ok_or_else(|| Status::invalid_argument("set ANTHROPIC_API_KEY")),
+        Provider::Gemini => env_var("GEMINI_API_KEY")
+            .or_else(|| env_var("GOOGLE_API_KEY"))
+            .ok_or_else(|| Status::invalid_argument("set GEMINI_API_KEY")),
+    }
+}
+
+struct ApiTarget<'a> {
+    model: &'a str,
+    key: &'a str,
+    effort: &'a str,
+}
+
 /// The answer, its cited documents, and what the loop used.
 pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     let question = options.text();
     if question.trim().is_empty() {
         return Err(Status::invalid_argument("finch ask needs a question"));
     }
-    let key = std::env::var("ANTHROPIC_API_KEY")
-        .ok()
-        .filter(|key| !key.is_empty())
-        .ok_or_else(|| Status::invalid_argument("set ANTHROPIC_API_KEY"))?;
+    let model = ask_model(options);
+    let key = api_key_for(provider_for(&model))?;
+    let effort = options.flag("effort").unwrap_or(DEFAULT_EFFORT);
+    let target = ApiTarget {
+        model: &model,
+        key: &key,
+        effort,
+    };
     let steps = options.number("steps", DEFAULT_STEPS)?;
-    let mut pass1 = run_pass(memory, &key, &question, options, SYSTEM, steps)?;
+    let mut pass1 = run_pass(memory, &target, &question, SYSTEM, steps)?;
     let mut synth_usage = json!({});
     if options.flag("verify").is_some() && pass1.tool_calls >= VERIFY_MIN_TOOLS {
         let alt_system = format!("{VERIFY_ALT_PREFIX}{SYSTEM}");
-        let pass2 = run_pass(memory, &key, &question, options, &alt_system, steps)?;
+        let pass2 = run_pass(memory, &target, &question, &alt_system, steps)?;
         add_usage(&mut pass1.usage, &pass2.usage);
         pass1.tool_calls += pass2.tool_calls;
         pass1.trace.extend(pass2.trace);
+        let s_model = synth_model(options);
+        let synth_key = api_key_for(provider_for(&s_model))?;
+        let synth_target = ApiTarget {
+            model: &s_model,
+            key: &synth_key,
+            effort,
+        };
         if let Ok(merged) = synthesize_answers(
             memory,
-            &key,
-            options,
+            &synth_target,
             &question,
-            &pass1.answer,
-            &pass2.answer,
+            (&pass1.answer, &pass2.answer),
             &mut synth_usage,
         ) {
             pass1.answer = merged;
@@ -149,27 +190,33 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
 
 fn run_pass(
     memory: &Memory,
-    key: &str,
+    target: &ApiTarget<'_>,
     question: &str,
-    options: &Options,
     system: &str,
     steps: usize,
 ) -> ZResult<PassResult> {
-    let mut request = initial_request(question, options, system);
+    let provider = provider_for(target.model);
+    let mut request = build_request(
+        provider,
+        target.model,
+        question,
+        target.effort,
+        system,
+        &tools(),
+        true,
+    );
     let mut usage = json!({});
     let mut tool_calls = 0;
     let mut trace = Vec::new();
     let mut nudged = false;
     for step in 0..steps + 3 {
-        let response = call(key, &request)?;
-        add_usage(&mut usage, &response["usage"]);
-        if response["stop_reason"] == "refusal" {
+        let turn = call_turn(provider, target.model, target.key, &request)?;
+        add_usage(&mut usage, &turn.usage);
+        if turn.refusal {
             return Err(Status::internal("the model declined the question"));
         }
-        let content = response["content"].clone();
-        push_message(&mut request, "assistant", content.clone())?;
-        let uses = tool_uses(&content);
-        if let Some(answer) = uses.iter().find(|block| {
+        push_assistant_turn(provider, &mut request, turn.assistant_payload)?;
+        if let Some(answer) = turn.uses.iter().find(|block| {
             block["name"] == "answer"
                 && invalid_answer_ids(&block["input"], |id| memory.index.source_info(id).is_some())
                     .is_none()
@@ -181,8 +228,8 @@ fn run_pass(
             };
             if let Some(message) = followup {
                 nudged = true;
-                let results = skipped_answer_results(&uses, &answer["id"], &message);
-                push_message(&mut request, "user", json!(results))?;
+                let items = skipped_answer_items(&turn.uses, &answer["id"], &message);
+                push_tool_turn(provider, &mut request, &items, None)?;
                 continue;
             }
             return Ok(PassResult {
@@ -192,8 +239,9 @@ fn run_pass(
                 trace,
             });
         }
-        let results = run_tool_turn(memory, &uses, step, steps, &mut tool_calls, &mut trace);
-        push_message(&mut request, "user", json!(results))?;
+        let (items, trailing) =
+            run_tool_turn(memory, &turn.uses, step, steps, &mut tool_calls, &mut trace);
+        push_tool_turn(provider, &mut request, &items, trailing)?;
     }
     Err(Status::internal(format!(
         "no answer after {} steps",
@@ -201,20 +249,27 @@ fn run_pass(
     )))
 }
 
-fn skipped_answer_results(uses: &[Value], answer_id: &Value, message: &str) -> Vec<Value> {
+struct ToolResultItem {
+    id: Value,
+    name: String,
+    content: String,
+    is_error: bool,
+}
+
+fn skipped_answer_items(uses: &[Value], answer_id: &Value, message: &str) -> Vec<ToolResultItem> {
     uses.iter()
         .map(|block| {
             let content = if &block["id"] == answer_id {
-                message
+                message.to_string()
             } else {
-                "skipped: finish verification before calling answer"
+                "skipped: finish verification before calling answer".to_string()
             };
-            json!({
-                "type": "tool_result",
-                "tool_use_id": block["id"],
-                "is_error": true,
-                "content": content,
-            })
+            ToolResultItem {
+                id: block["id"].clone(),
+                name: block["name"].as_str().unwrap_or("answer").to_string(),
+                content,
+                is_error: true,
+            }
         })
         .collect()
 }
@@ -222,13 +277,12 @@ fn skipped_answer_results(uses: &[Value], answer_id: &Value, message: &str) -> V
 /// Hydrates documents cited by both passes and synthesizes a verified final answer in one call.
 fn synthesize_answers(
     memory: &Memory,
-    key: &str,
-    options: &Options,
+    target: &ApiTarget<'_>,
     question: &str,
-    cand_a: &Value,
-    cand_b: &Value,
+    candidates: (&Value, &Value),
     usage: &mut Value,
 ) -> ZResult<Value> {
+    let (cand_a, cand_b) = candidates;
     let mut ids = BTreeSet::new();
     for cand in [cand_a, cand_b] {
         for id in cand["document_ids"]
@@ -247,7 +301,9 @@ fn synthesize_answers(
         memory.texts(&id_list)?
     };
     let prompt = format_synthesis_prompt(memory, question, cand_a, cand_b, &id_list, &texts);
-    let model = synth_model(options);
+    let user_msg = format!(
+        "{prompt}\n\nCall the answer tool now with your final verified answer and ONLY its supporting document IDs."
+    );
     let answer_tool = json!([{
         "name": "answer",
         "description": "Gives the final verified answer and ONLY its supporting document IDs.",
@@ -261,19 +317,19 @@ fn synthesize_answers(
             "additionalProperties": false
         }
     }]);
-    let request = json!({
-        "model": model,
-        "max_tokens": MAX_TOKENS,
-        "system": SYNTH_SYSTEM,
-        "tools": answer_tool,
-        "output_config": {"effort": options.flag("effort").unwrap_or(DEFAULT_EFFORT)},
-        "fallbacks": "default",
-        "messages": [{"role": "user", "content": format!("{prompt}\n\nCall the answer tool now with your final verified answer and ONLY its supporting document IDs.")}],
-    });
-    let response = call(key, &request)?;
-    add_usage(usage, &response["usage"]);
-    let uses = tool_uses(&response["content"]);
-    let Some(answer) = uses.into_iter().find(|block| {
+    let provider = provider_for(target.model);
+    let request = build_request(
+        provider,
+        target.model,
+        &user_msg,
+        target.effort,
+        SYNTH_SYSTEM,
+        &answer_tool,
+        false,
+    );
+    let turn = call_turn(provider, target.model, target.key, &request)?;
+    add_usage(usage, &turn.usage);
+    let Some(answer) = turn.uses.into_iter().find(|block| {
         block["name"] == "answer"
             && invalid_answer_ids(&block["input"], |id| memory.index.source_info(id).is_some())
                 .is_none()
@@ -364,24 +420,176 @@ fn synth_model(options: &Options) -> String {
         .unwrap_or_else(|| ask_model(options))
 }
 
-fn initial_request(question: &str, options: &Options, system: &str) -> Value {
-    json!({
-        "model": ask_model(options),
-        "max_tokens": MAX_TOKENS,
-        "system": system,
-        "tools": tools(),
-        "output_config": {"effort": options.flag("effort").unwrap_or(DEFAULT_EFFORT)},
-        "cache_control": {"type": "ephemeral"},
-        "fallbacks": "default",
-        "context_management": {"edits": [{
-            "type": "clear_tool_uses_20250919",
-            "trigger": {"type": "input_tokens", "value": 82_000},
-            "keep": {"type": "tool_uses", "value": 14},
-            "clear_at_least": {"type": "input_tokens", "value": 20_000},
-            "exclude_tools": ["answer"],
-        }]},
-        "messages": [{"role": "user", "content": question}],
-    })
+struct TurnResponse {
+    usage: Value,
+    refusal: bool,
+    assistant_payload: Value,
+    uses: Vec<Value>,
+}
+
+fn build_request(
+    provider: Provider,
+    model: &str,
+    user_text: &str,
+    effort: &str,
+    system: &str,
+    tool_defs: &Value,
+    with_context_mgmt: bool,
+) -> Value {
+    match provider {
+        Provider::Anthropic => {
+            let mut req = json!({
+                "model": model,
+                "max_tokens": MAX_TOKENS,
+                "system": system,
+                "tools": tool_defs,
+                "output_config": {"effort": effort},
+                "fallbacks": "default",
+                "messages": [{"role": "user", "content": user_text}],
+            });
+            if with_context_mgmt {
+                req["cache_control"] = json!({"type": "ephemeral"});
+                req["context_management"] = json!({"edits": [{
+                    "type": "clear_tool_uses_20250919",
+                    "trigger": {"type": "input_tokens", "value": 82_000},
+                    "keep": {"type": "tool_uses", "value": 14},
+                    "clear_at_least": {"type": "input_tokens", "value": 20_000},
+                    "exclude_tools": ["answer"],
+                }]});
+            }
+            req
+        }
+        Provider::Gemini => json!({
+            "systemInstruction": {"parts": [{"text": system}]},
+            "generationConfig": {
+                "maxOutputTokens": MAX_TOKENS,
+                "thinkingConfig": {"thinkingLevel": gemini_thinking_level(effort)},
+            },
+            "tools": [{"functionDeclarations": anthropic_tools_to_gemini(tool_defs)}],
+            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+        }),
+    }
+}
+
+fn gemini_thinking_level(effort: &str) -> &'static str {
+    match effort.to_ascii_lowercase().as_str() {
+        "low" => "LOW",
+        "high" => "HIGH",
+        "xhigh" | "max" => "XHIGH",
+        _ => "MEDIUM",
+    }
+}
+
+/// Converts Anthropic tool schemas to Gemini `functionDeclarations` (uppercased types, no `additionalProperties`).
+fn anthropic_tools_to_gemini(tool_defs: &Value) -> Value {
+    let decls = tool_defs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tool| {
+            json!({
+                "name": tool["name"],
+                "description": tool["description"],
+                "parameters": to_gemini_schema(&tool["input_schema"]),
+            })
+        })
+        .collect::<Vec<_>>();
+    Value::Array(decls)
+}
+
+fn to_gemini_schema(schema: &Value) -> Value {
+    let Some(obj) = schema.as_object() else {
+        return schema.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        if k == "additionalProperties" {
+            continue;
+        }
+        let mapped = match k.as_str() {
+            "type" => v
+                .as_str()
+                .map_or_else(|| v.clone(), |t| json!(t.to_ascii_uppercase())),
+            "properties" => v
+                .as_object()
+                .map(|props| {
+                    let mut m = serde_json::Map::new();
+                    for (pk, pv) in props {
+                        m.insert(pk.clone(), to_gemini_schema(pv));
+                    }
+                    Value::Object(m)
+                })
+                .unwrap_or_else(|| v.clone()),
+            "items" => to_gemini_schema(v),
+            _ => v.clone(),
+        };
+        out.insert(k.clone(), mapped);
+    }
+    Value::Object(out)
+}
+
+fn push_assistant_turn(provider: Provider, request: &mut Value, payload: Value) -> ZResult<()> {
+    match provider {
+        Provider::Anthropic => push_message(request, "assistant", payload),
+        Provider::Gemini => {
+            request["contents"]
+                .as_array_mut()
+                .ok_or_else(|| Status::internal("gemini request has no contents"))?
+                .push(payload);
+            Ok(())
+        }
+    }
+}
+
+fn push_tool_turn(
+    provider: Provider,
+    request: &mut Value,
+    items: &[ToolResultItem],
+    trailing_text: Option<&str>,
+) -> ZResult<()> {
+    match provider {
+        Provider::Anthropic => {
+            let mut results = items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "type": "tool_result",
+                        "tool_use_id": item.id,
+                        "content": item.content,
+                        "is_error": item.is_error,
+                    })
+                })
+                .collect::<Vec<_>>();
+            if let Some(text) = trailing_text {
+                results.push(json!({"type": "text", "text": text}));
+            }
+            push_message(request, "user", json!(results))
+        }
+        Provider::Gemini => {
+            let mut parts = items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "functionResponse": {
+                            "name": item.name,
+                            "response": {
+                                "content": item.content,
+                                "is_error": item.is_error,
+                            }
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            if let Some(text) = trailing_text {
+                parts.push(json!({"text": text}));
+            }
+            request["contents"]
+                .as_array_mut()
+                .ok_or_else(|| Status::internal("gemini request has no contents"))?
+                .push(json!({"role": "user", "parts": parts}));
+            Ok(())
+        }
+    }
 }
 
 fn push_message(request: &mut Value, role: &str, content: Value) -> ZResult<()> {
@@ -405,6 +613,37 @@ fn tool_uses(content: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+fn gemini_tool_uses(content: &Value) -> Vec<Value> {
+    content["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(idx, part)| {
+            let call = part.get("functionCall")?;
+            let name = call.get("name")?.as_str()?;
+            let input = call.get("args").cloned().unwrap_or_else(|| json!({}));
+            Some(json!({
+                "id": format!("gem_{idx}"),
+                "name": name,
+                "input": input,
+            }))
+        })
+        .collect()
+}
+
+fn gemini_usage(meta: &Value) -> Value {
+    let prompt = meta["promptTokenCount"].as_u64().unwrap_or(0);
+    let cached = meta["cachedContentTokenCount"].as_u64().unwrap_or(0);
+    let candidates = meta["candidatesTokenCount"].as_u64().unwrap_or(0);
+    let thoughts = meta["thoughtsTokenCount"].as_u64().unwrap_or(0);
+    json!({
+        "input_tokens": prompt.saturating_sub(cached),
+        "cache_read_input_tokens": cached,
+        "output_tokens": candidates.saturating_add(thoughts),
+    })
+}
+
 fn run_tool_turn(
     memory: &Memory,
     uses: &[Value],
@@ -412,7 +651,7 @@ fn run_tool_turn(
     steps: usize,
     tool_calls: &mut usize,
     trace: &mut Vec<Value>,
-) -> Vec<Value> {
+) -> (Vec<ToolResultItem>, Option<&'static str>) {
     let outcomes = std::thread::scope(|scope| {
         let handles = uses
             .iter()
@@ -422,50 +661,66 @@ fn run_tool_turn(
             .into_iter()
             .map(|handle| {
                 handle.join().unwrap_or_else(|_| ToolOutcome {
-                    result: json!({"type": "text", "text": "error: tool worker panicked"}),
+                    item: ToolResultItem {
+                        id: Value::Null,
+                        name: String::new(),
+                        content: "error: tool worker panicked".to_string(),
+                        is_error: true,
+                    },
                     trace_entry: None,
                 })
             })
             .collect::<Vec<_>>()
     });
-    let mut results = Vec::with_capacity(outcomes.len() + 1);
+    let mut items = Vec::with_capacity(outcomes.len());
     for outcome in outcomes {
         if let Some(entry) = outcome.trace_entry {
             *tool_calls += 1;
             trace.push(entry);
         }
-        results.push(outcome.result);
+        items.push(outcome.item);
     }
-    if uses.is_empty() {
-        results.push(json!({"type": "text", "text": "Call the answer tool with your answer and the cited document IDs."}));
+    let trailing = if uses.is_empty() {
+        Some("Call the answer tool with your answer and the cited document IDs.")
     } else if step + 1 >= steps {
-        results.push(json!({"type": "text", "text": "You reached the step limit. Call the answer tool now with the best answer the documents support."}));
-    }
-    results
+        Some("You reached the step limit. Call the answer tool now with the best answer the documents support.")
+    } else {
+        None
+    };
+    (items, trailing)
 }
 
 struct ToolOutcome {
-    result: Value,
+    item: ToolResultItem,
     trace_entry: Option<Value>,
 }
 
 fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize) -> ToolOutcome {
-    if block["name"] == "answer" {
+    let name = block["name"].as_str().unwrap_or("").to_string();
+    if name == "answer" {
         let message =
             invalid_answer_ids(&block["input"], |id| memory.index.source_info(id).is_some())
                 .unwrap_or_else(|| {
                     "error: give document_ids as an array of the cited document IDs".to_string()
                 });
         return ToolOutcome {
-            result: json!({"type": "tool_result", "tool_use_id": block["id"], "is_error": true,
-                           "content": message}),
+            item: ToolResultItem {
+                id: block["id"].clone(),
+                name,
+                content: message,
+                is_error: true,
+            },
             trace_entry: None,
         };
     }
     if step >= steps {
         return ToolOutcome {
-            result: json!({"type": "tool_result", "tool_use_id": block["id"], "is_error": true,
-                           "content": "step limit reached: no more search calls are allowed; call the answer tool now with the best answer the documents support"}),
+            item: ToolResultItem {
+                id: block["id"].clone(),
+                name,
+                content: "step limit reached: no more search calls are allowed; call the answer tool now with the best answer the documents support".to_string(),
+                is_error: true,
+            },
             trace_entry: None,
         };
     }
@@ -476,12 +731,17 @@ fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize)
     ToolOutcome {
         trace_entry: Some(json!({
             "step": step + 1,
-            "tool": block["name"],
+            "tool": name,
             "input": block["input"],
             "chars": text.len(),
             "is_error": is_error,
         })),
-        result: json!({"type": "tool_result", "tool_use_id": block["id"], "content": text, "is_error": is_error}),
+        item: ToolResultItem {
+            id: block["id"].clone(),
+            name,
+            content: text,
+            is_error,
+        },
     }
 }
 
@@ -608,15 +868,56 @@ fn add_usage(total: &mut Value, usage: &Value) {
     }
 }
 
-/// Posts `request` and retries on rate limits, overload, and server errors.
-fn call(key: &str, request: &Value) -> ZResult<Value> {
+/// Dispatches one turn to either Anthropic or Gemini and normalizes its tool calls and usage.
+fn call_turn(provider: Provider, model: &str, key: &str, request: &Value) -> ZResult<TurnResponse> {
+    let response = call_http(provider, model, key, request)?;
+    match provider {
+        Provider::Anthropic => {
+            let content = response["content"].clone();
+            let uses = tool_uses(&content);
+            Ok(TurnResponse {
+                usage: response["usage"].clone(),
+                refusal: response["stop_reason"] == "refusal",
+                assistant_payload: content,
+                uses,
+            })
+        }
+        Provider::Gemini => {
+            let cand = response["candidates"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .ok_or_else(|| Status::internal("gemini returned no candidates"))?;
+            let reason = cand["finishReason"].as_str().unwrap_or("");
+            let refusal = matches!(reason, "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT");
+            let content = cand
+                .get("content")
+                .cloned()
+                .unwrap_or_else(|| json!({"role": "model", "parts": []}));
+            let uses = gemini_tool_uses(&content);
+            Ok(TurnResponse {
+                usage: gemini_usage(&response["usageMetadata"]),
+                refusal,
+                assistant_payload: content,
+                uses,
+            })
+        }
+    }
+}
+
+/// Posts `request` to the provider endpoint and retries on rate limits, overload, and server errors.
+fn call_http(provider: Provider, model: &str, key: &str, request: &Value) -> ZResult<Value> {
     let body = request.to_string();
     let mut wait = Duration::from_secs(5);
     for _ in 0..RETRIES {
-        let response = ureq::post(API_URL)
-            .set("x-api-key", key)
-            .set("anthropic-version", "2023-06-01")
-            .set("anthropic-beta", BETAS)
+        let req = match provider {
+            Provider::Anthropic => ureq::post(ANTHROPIC_URL)
+                .set("x-api-key", key)
+                .set("anthropic-version", "2023-06-01")
+                .set("anthropic-beta", BETAS),
+            Provider::Gemini => ureq::post(&format!("{GEMINI_URL_BASE}/{model}:generateContent"))
+                .set("x-goog-api-key", key),
+        };
+        let response = req
             .set("content-type", "application/json")
             .timeout(Duration::from_secs(600))
             .send_string(&body);
@@ -839,5 +1140,35 @@ mod tests {
         ])
         .expect("options parse");
         assert_eq!(synth_model(&split), "claude-sonnet-5-5");
+    }
+
+    #[test]
+    fn gemini_helpers_convert_tools_calls_and_usage() {
+        assert_eq!(provider_for("gemini-4-hydrogen"), Provider::Gemini);
+        assert_eq!(provider_for("claude-haiku-5-5"), Provider::Anthropic);
+        let decls = anthropic_tools_to_gemini(&tools());
+        let first = &decls.as_array().expect("declarations")[0];
+        assert_eq!(first["name"], "context");
+        assert_eq!(first["parameters"]["type"], "OBJECT");
+        assert!(first["parameters"].get("additionalProperties").is_none());
+        let content = json!({
+            "role": "model",
+            "parts": [
+                {"thoughtSignature": "sig123", "functionCall": {"name": "find", "args": {"query": "ttl"}}}
+            ]
+        });
+        let uses = gemini_tool_uses(&content);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0]["name"], "find");
+        assert_eq!(uses[0]["input"]["query"], "ttl");
+        let usage = gemini_usage(&json!({
+            "promptTokenCount": 1000,
+            "cachedContentTokenCount": 400,
+            "candidatesTokenCount": 120,
+            "thoughtsTokenCount": 80
+        }));
+        assert_eq!(usage["input_tokens"], 600);
+        assert_eq!(usage["cache_read_input_tokens"], 400);
+        assert_eq!(usage["output_tokens"], 200);
     }
 }
