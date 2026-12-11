@@ -668,22 +668,33 @@ fn push_tool_turn(
             push_message(request, "user", json!(results))
         }
         Provider::Gemini => {
+            // Vertex rejects mixing trailing text parts into a functionResponse turn, so fold it
+            // into the final tool response instead.
             let mut parts = items
                 .iter()
-                .map(|item| {
+                .enumerate()
+                .map(|(idx, item)| {
+                    let content = match trailing_text {
+                        Some(text) if idx + 1 == items.len() => {
+                            format!("{}\n\n{text}", item.content)
+                        }
+                        _ => item.content.clone(),
+                    };
                     json!({
                         "functionResponse": {
                             "name": item.name,
                             "response": {
-                                "content": item.content,
+                                "content": content,
                                 "is_error": item.is_error,
                             }
                         }
                     })
                 })
                 .collect::<Vec<_>>();
-            if let Some(text) = trailing_text {
-                parts.push(json!({"text": text}));
+            if parts.is_empty() {
+                if let Some(text) = trailing_text {
+                    parts.push(json!({"text": text}));
+                }
             }
             request["contents"]
                 .as_array_mut()
@@ -1333,6 +1344,29 @@ mod tests {
         assert_eq!(usage["input_tokens"], 600);
         assert_eq!(usage["cache_read_input_tokens"], 400);
         assert_eq!(usage["output_tokens"], 200);
+    }
+
+    #[test]
+    fn gemini_tool_turn_folds_trailing_text_into_function_response() {
+        let mut req = json!({"contents": []});
+        let items = vec![ToolResultItem {
+            id: json!("gem_0"),
+            name: "find".to_string(),
+            content: "hit 1".to_string(),
+            is_error: false,
+        }];
+        push_tool_turn(Provider::Gemini, &mut req, &items, Some("step limit")).expect("push");
+        let parts = req["contents"][0]["parts"].as_array().expect("parts");
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].get("text").is_none());
+        let content = parts[0]["functionResponse"]["response"]["content"]
+            .as_str()
+            .expect("content");
+        assert!(content.contains("hit 1") && content.contains("step limit"));
+
+        let mut text_only = json!({"contents": []});
+        push_tool_turn(Provider::Gemini, &mut text_only, &[], Some("call answer")).expect("push");
+        assert_eq!(text_only["contents"][0]["parts"][0]["text"], "call answer");
     }
 
     #[test]
