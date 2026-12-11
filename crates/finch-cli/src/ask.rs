@@ -16,8 +16,8 @@ const DEFAULT_STEPS: usize = 20;
 const MAX_TOKENS: u64 = 16_000;
 const RETRIES: u32 = 8;
 const VERIFY_MIN_TOOLS: usize = 7;
-const SYNTH_DOC_CHARS: usize = 4_500;
-const SYNTH_MAX_TOTAL_CHARS: usize = 55_000;
+const SYNTH_DOC_CHARS: usize = 24_000;
+const SYNTH_MAX_TOTAL_CHARS: usize = 160_000;
 
 pub(super) const SYSTEM: &str = "\
 You answer questions from the company memory, a store of documents, with the tools. Use only \
@@ -32,7 +32,8 @@ paraphrased documents that un-reranked find misses.
 other wordings and with the names, systems, numbers and dates from the question. Pass \
 semantic: true on find (with the default limit of 20 or higher) when the question may \
 paraphrase the documents with different words. Do not add after or before date filters unless \
-the question specifies a date or timeframe. You can call several tools in one turn.
+the question names an explicit year, month, or date (never guess dates for vague words like \
+'recent' or 'latest'). You can call several tools in one turn.
 3. Read the best candidates with show (without grep for short documents so you do not miss \
 context). When show lists Referenced documents at the bottom, or on key policy, incident, or \
 project documents, follow those references and call links to inspect related pages, tickets, \
@@ -86,13 +87,16 @@ verify every detail of the question before calling answer.\n\n";
 const SYNTH_SYSTEM: &str = "\
 You are verifying and synthesizing two independent search passes over a company document store. \
 You are given the user's question, two candidate answers (A and B), and the actual hydrated text \
-of every document cited by either candidate. Use ONLY the hydrated documents below.
+of every document cited by either candidate. Use ONLY the hydrated documents below; if a document \
+is marked [truncated], do not dismiss a candidate fact from that document as unconfirmed solely \
+because it fell after the truncation point.
 1. Check every single detail of the question (who, which customer, product, system, region, \
 timeframe, exact mechanism, numbers, flags, error codes, approvers) against the actual document \
 texts.
 2. If one candidate found a document that directly matches every detail of the question while the \
 other relied on a near-duplicate, different event/customer, or gave up, commit decisively to the \
-exact-matching document and cite ONLY its supporting document IDs.
+exact-matching document, cite ONLY its supporting document IDs, and do not carry over conflicting \
+rules, approvers, or thresholds from the rejected candidate's text.
 3. If the question requires combining multiple complementary documents (policies, ADRs, runbooks, \
 incidents, tickets), merge every unique verified requirement, value, code, header, flag, owner, \
 threshold, step, and exception supported by the documents into one thorough, contradiction-free \
@@ -307,7 +311,7 @@ fn format_synthesis_prompt(
     let per_doc = if id_list.is_empty() {
         SYNTH_DOC_CHARS
     } else {
-        (SYNTH_MAX_TOTAL_CHARS / id_list.len()).clamp(1_500, SYNTH_DOC_CHARS)
+        (SYNTH_MAX_TOTAL_CHARS / id_list.len()).clamp(4_000, SYNTH_DOC_CHARS)
     };
     for id in id_list {
         if used_chars >= SYNTH_MAX_TOTAL_CHARS {
@@ -321,10 +325,15 @@ fn format_synthesis_prompt(
             .unwrap_or("");
         let body = texts.get(id).map(String::as_str).unwrap_or("");
         let clipped = clip(body, per_doc);
-        let section = if meta.is_empty() {
-            format!("\n## {heading}\n{clipped}\n")
+        let truncated = if clipped.len() < body.len() {
+            "\n[truncated]"
         } else {
-            format!("\n## {heading}\n{meta}\n\n{clipped}\n")
+            ""
+        };
+        let section = if meta.is_empty() {
+            format!("\n## {heading}\n{clipped}{truncated}\n")
+        } else {
+            format!("\n## {heading}\n{meta}\n\n{clipped}{truncated}\n")
         };
         used_chars += section.len();
         out.push_str(&section);
