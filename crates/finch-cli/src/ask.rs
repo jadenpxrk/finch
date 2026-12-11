@@ -1,7 +1,9 @@
 //! `finch ask`: an agent loop on the Claude API that answers a question with the search commands.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -11,6 +13,7 @@ use finch_types::{Status, ZResult};
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 const GEMINI_URL_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const VERTEX_URL_BASE: &str = "https://aiplatform.googleapis.com/v1/publishers/google/models";
+const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const BETAS: &str = "context-management-2025-06-27,server-side-fallback-2026-07-01";
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
 const DEFAULT_EFFORT: &str = "medium";
@@ -121,20 +124,118 @@ fn provider_for(model: &str) -> Provider {
     }
 }
 
-fn api_key_for(provider: Provider) -> ZResult<String> {
-    let env_var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+#[derive(Clone, Debug)]
+enum ProviderAuth {
+    AnthropicKey(String),
+    GeminiApiKey {
+        key: String,
+        vertex: bool,
+    },
+    VertexAdc {
+        project: String,
+        location: String,
+        client_id: String,
+        client_secret: String,
+        refresh_token: String,
+    },
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn auth_for(provider: Provider) -> ZResult<ProviderAuth> {
     match provider {
-        Provider::Anthropic => env_var("ANTHROPIC_API_KEY")
+        Provider::Anthropic => env_nonempty("ANTHROPIC_API_KEY")
+            .map(ProviderAuth::AnthropicKey)
             .ok_or_else(|| Status::invalid_argument("set ANTHROPIC_API_KEY")),
-        Provider::Gemini => env_var("GEMINI_API_KEY")
-            .or_else(|| env_var("GOOGLE_API_KEY"))
-            .ok_or_else(|| Status::invalid_argument("set GEMINI_API_KEY")),
+        Provider::Gemini => gemini_auth(),
     }
+}
+
+fn gemini_auth() -> ZResult<ProviderAuth> {
+    let vertex = env_nonempty("FINCH_GEMINI_VERTEX")
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
+    if vertex || env_nonempty("FINCH_VERTEX_PROJECT").is_some() {
+        if let Some(adc) = load_vertex_adc()? {
+            return Ok(adc);
+        }
+    }
+    if let Some(key) = env_nonempty("GEMINI_API_KEY").or_else(|| env_nonempty("GOOGLE_API_KEY")) {
+        return Ok(ProviderAuth::GeminiApiKey { key, vertex });
+    }
+    if let Some(adc) = load_vertex_adc()? {
+        return Ok(adc);
+    }
+    Err(Status::invalid_argument(
+        "set GEMINI_API_KEY or configure Vertex ADC (gcloud auth application-default login)",
+    ))
+}
+
+fn default_adc_path() -> Option<PathBuf> {
+    if let Some(path) = env_nonempty("GOOGLE_APPLICATION_CREDENTIALS") {
+        return Some(PathBuf::from(path));
+    }
+    let home = env_nonempty("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("gcloud")
+            .join("application_default_credentials.json"),
+    )
+}
+
+fn load_vertex_adc() -> ZResult<Option<ProviderAuth>> {
+    let Some(path) = default_adc_path() else {
+        return Ok(None);
+    };
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path).map_err(Status::from)?;
+    parse_vertex_adc(
+        &text,
+        env_nonempty("FINCH_VERTEX_PROJECT")
+            .or_else(|| env_nonempty("GOOGLE_CLOUD_PROJECT"))
+            .as_deref(),
+        env_nonempty("FINCH_VERTEX_LOCATION").as_deref(),
+    )
+    .map(Some)
+}
+
+fn parse_vertex_adc(
+    json_text: &str,
+    project_override: Option<&str>,
+    location_override: Option<&str>,
+) -> ZResult<ProviderAuth> {
+    let val: Value = serde_json::from_str(json_text)
+        .map_err(|e| Status::invalid_argument(format!("bad ADC credentials JSON: {e}")))?;
+    let field = |name: &str| {
+        val[name]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| Status::invalid_argument(format!("ADC JSON missing {name}")))
+    };
+    let project = project_override
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| field("quota_project_id").ok())
+        .ok_or_else(|| {
+            Status::invalid_argument("set FINCH_VERTEX_PROJECT or ADC quota_project_id")
+        })?;
+    Ok(ProviderAuth::VertexAdc {
+        project,
+        location: location_override.unwrap_or("global").to_string(),
+        client_id: field("client_id")?,
+        client_secret: field("client_secret")?,
+        refresh_token: field("refresh_token")?,
+    })
 }
 
 struct ApiTarget<'a> {
     model: &'a str,
-    key: &'a str,
+    auth: &'a ProviderAuth,
     effort: &'a str,
 }
 
@@ -145,11 +246,11 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
         return Err(Status::invalid_argument("finch ask needs a question"));
     }
     let model = ask_model(options);
-    let key = api_key_for(provider_for(&model))?;
+    let auth = auth_for(provider_for(&model))?;
     let effort = options.flag("effort").unwrap_or(DEFAULT_EFFORT);
     let target = ApiTarget {
         model: &model,
-        key: &key,
+        auth: &auth,
         effort,
     };
     let steps = options.number("steps", DEFAULT_STEPS)?;
@@ -162,10 +263,10 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
         pass1.tool_calls += pass2.tool_calls;
         pass1.trace.extend(pass2.trace);
         let s_model = synth_model(options);
-        let synth_key = api_key_for(provider_for(&s_model))?;
+        let synth_auth = auth_for(provider_for(&s_model))?;
         let synth_target = ApiTarget {
             model: &s_model,
-            key: &synth_key,
+            auth: &synth_auth,
             effort,
         };
         if let Ok(merged) = synthesize_answers(
@@ -211,7 +312,7 @@ fn run_pass(
     let mut trace = Vec::new();
     let mut nudged = false;
     for step in 0..steps + 3 {
-        let turn = call_turn(provider, target.model, target.key, &request)?;
+        let turn = call_turn(provider, target.model, target.auth, &request)?;
         add_usage(&mut usage, &turn.usage);
         if turn.refusal {
             return Err(Status::internal("the model declined the question"));
@@ -328,7 +429,7 @@ fn synthesize_answers(
         &answer_tool,
         false,
     );
-    let turn = call_turn(provider, target.model, target.key, &request)?;
+    let turn = call_turn(provider, target.model, target.auth, &request)?;
     add_usage(usage, &turn.usage);
     let Some(answer) = turn.uses.into_iter().find(|block| {
         block["name"] == "answer"
@@ -870,8 +971,13 @@ fn add_usage(total: &mut Value, usage: &Value) {
 }
 
 /// Dispatches one turn to either Anthropic or Gemini and normalizes its tool calls and usage.
-fn call_turn(provider: Provider, model: &str, key: &str, request: &Value) -> ZResult<TurnResponse> {
-    let response = call_http(provider, model, key, request)?;
+fn call_turn(
+    provider: Provider,
+    model: &str,
+    auth: &ProviderAuth,
+    request: &Value,
+) -> ZResult<TurnResponse> {
+    let response = call_http(model, auth, request)?;
     match provider {
         Provider::Anthropic => {
             let content = response["content"].clone();
@@ -905,29 +1011,74 @@ fn call_turn(provider: Provider, model: &str, key: &str, request: &Value) -> ZRe
     }
 }
 
-fn gemini_endpoint(model: &str) -> String {
-    let vertex = std::env::var("FINCH_GEMINI_VERTEX")
-        .ok()
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
-    let base = if vertex {
-        VERTEX_URL_BASE
-    } else {
-        GEMINI_URL_BASE
-    };
-    format!("{base}/{model}:generateContent")
+/// Refreshes and caches a Google OAuth2 access token from ADC authorized_user credentials.
+fn vertex_adc_token(client_id: &str, client_secret: &str, refresh_token: &str) -> ZResult<String> {
+    static CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((token, expires_at)) = guard.as_ref() {
+            if Instant::now() + Duration::from_secs(300) < *expires_at {
+                return Ok(token.clone());
+            }
+        }
+    }
+    let response = ureq::post(GOOGLE_TOKEN_URL)
+        .timeout(Duration::from_secs(30))
+        .send_form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("refresh_token", refresh_token),
+        ])
+        .map_err(|e| Status::internal(format!("ADC token refresh failed: {e}")))?;
+    let text = response.into_string().map_err(Status::from)?;
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|e| Status::internal(format!("bad ADC token response: {e}")))?;
+    let token = parsed["access_token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Status::internal("ADC token response missing access_token"))?
+        .to_string();
+    let ttl = parsed["expires_in"].as_u64().unwrap_or(3600);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((token.clone(), Instant::now() + Duration::from_secs(ttl)));
+    }
+    Ok(token)
 }
 
 /// Posts `request` to the provider endpoint and retries on rate limits, overload, and server errors.
-fn call_http(provider: Provider, model: &str, key: &str, request: &Value) -> ZResult<Value> {
+fn call_http(model: &str, auth: &ProviderAuth, request: &Value) -> ZResult<Value> {
     let body = request.to_string();
     let mut wait = Duration::from_secs(5);
     for _ in 0..RETRIES {
-        let req = match provider {
-            Provider::Anthropic => ureq::post(ANTHROPIC_URL)
+        let req = match auth {
+            ProviderAuth::AnthropicKey(key) => ureq::post(ANTHROPIC_URL)
                 .set("x-api-key", key)
                 .set("anthropic-version", "2023-06-01")
                 .set("anthropic-beta", BETAS),
-            Provider::Gemini => ureq::post(&gemini_endpoint(model)).set("x-goog-api-key", key),
+            ProviderAuth::GeminiApiKey { key, vertex } => {
+                let base = if *vertex {
+                    VERTEX_URL_BASE
+                } else {
+                    GEMINI_URL_BASE
+                };
+                ureq::post(&format!("{base}/{model}:generateContent")).set("x-goog-api-key", key)
+            }
+            ProviderAuth::VertexAdc {
+                project,
+                location,
+                client_id,
+                client_secret,
+                refresh_token,
+            } => {
+                let token = vertex_adc_token(client_id, client_secret, refresh_token)?;
+                let url = format!(
+                    "https://aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
+                );
+                ureq::post(&url)
+                    .set("Authorization", &format!("Bearer {token}"))
+                    .set("x-goog-user-project", project)
+            }
         };
         let response = req
             .set("content-type", "application/json")
@@ -1182,5 +1333,27 @@ mod tests {
         assert_eq!(usage["input_tokens"], 600);
         assert_eq!(usage["cache_read_input_tokens"], 400);
         assert_eq!(usage["output_tokens"], 200);
+    }
+
+    #[test]
+    fn parse_vertex_adc_reads_project_and_oauth_fields() {
+        let raw = r#"{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok","quota_project_id":"proj-1"}"#;
+        let auth = parse_vertex_adc(raw, None, None).expect("adc parse");
+        match auth {
+            ProviderAuth::VertexAdc {
+                project,
+                location,
+                client_id,
+                client_secret,
+                refresh_token,
+            } => {
+                assert_eq!(project, "proj-1");
+                assert_eq!(location, "global");
+                assert_eq!(client_id, "cid");
+                assert_eq!(client_secret, "csec");
+                assert_eq!(refresh_token, "rtok");
+            }
+            _ => panic!("expected VertexAdc"),
+        }
     }
 }
