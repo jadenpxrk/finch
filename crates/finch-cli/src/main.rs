@@ -22,12 +22,14 @@ finch: search and read a store of documents.
   finch add DIR [--index-only]
       Adds each text file under DIR as one document and writes the keyword index.
       --index-only writes only the index, for documents that the store holds.
-  finch ask \"QUESTION\" [--model M] [--effort E] [--steps N] [--json]
+  finch ask \"QUESTION\" [--model M] [--effort E] [--steps N] [--verify] [--json]
       Answers QUESTION with a Claude agent that uses the commands below, and cites documents.
-      The defaults are claude-opus-5-5, medium effort, and 20 steps.
+      The defaults are claude-opus-5-5, medium effort, and 20 steps. --verify runs a second
+      independent alternate-phrasing search and evidence-grounded synthesis on hard questions.
   finch prompt
       Prints the system instructions that finch ask gives the agent.
-  finch context \"QUESTION\" [--sources N] [--pool N] [--chars N]
+  finch context \"QUESTION\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
+                [--sources N] [--pool N] [--chars N]
       Prints the best passages of the documents that match QUESTION. Read it first.
       With a rerank command, it reranks the best N documents (default 80) first.
   finch find \"QUERY\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
@@ -107,6 +109,8 @@ static HEADER_LINE: LazyLock<Regex> = LazyLock::new(|| {
 static TICKET_REF: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b([A-Z]{2,6}-\d{2,7})\b").expect("fixed ticket ref pattern is valid")
 });
+static PR_REF: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bPR[\s#]+(\d{3,7})\b").expect("fixed PR ref pattern is valid"));
 static SLUG_REF: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|[\s/,:(])([a-z0-9]+(?:[-_][a-z0-9]+){2,})(?:\.[a-z]{2,5})?(?:$|[\s,)\]])")
         .expect("fixed slug ref pattern is valid")
@@ -169,7 +173,7 @@ impl Options {
                 continue;
             };
             let value = match name {
-                "exact" | "semantic" | "index-only" | "json" => String::new(),
+                "exact" | "semantic" | "index-only" | "json" | "verify" => String::new(),
                 _ => args
                     .next()
                     .cloned()
@@ -774,8 +778,9 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
     } else {
         RankMode::Hybrid
     };
+    let filter = memory.filter_from(options)?;
     let (candidate_ids, dense_hits) =
-        context_candidates(memory, &question, pool, mode, rerank.is_some())?;
+        context_candidates(memory, &question, pool, mode, rerank.is_some(), filter)?;
     let mut selections = candidate_ids
         .into_iter()
         .map(|source_id| SourceSpanSelection {
@@ -804,8 +809,13 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
             .iter()
             .map(|selection| {
                 let heading = memory.heading(&selection.source_id);
+                let meta = compact_metadata(memory, &selection.source_id, 180);
                 let body = passages_of(&selection.source_id).join("\n...\n");
-                format!("{heading}\n{}", clip(&body, RERANK_DOC_CHARS))
+                if meta.is_empty() {
+                    format!("{heading}\n{}", clip(&body, RERANK_DOC_CHARS))
+                } else {
+                    format!("{heading}\n{meta}\n{}", clip(&body, RERANK_DOC_CHARS))
+                }
             })
             .collect::<Vec<_>>();
         let scores = memory.settings.rerank(command, &question, &documents)?;
@@ -830,6 +840,20 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
     })
 }
 
+/// Compact one-line metadata snippet for reranking so status, keys, and owners are visible.
+fn compact_metadata(memory: &Memory, id: &str, max_chars: usize) -> String {
+    let raw = memory
+        .index
+        .source_info(id)
+        .map(|info| info.metadata)
+        .unwrap_or("");
+    if raw.is_empty() {
+        return String::new();
+    }
+    let joined = raw.lines().collect::<Vec<_>>().join(" | ");
+    clip(&joined, max_chars).to_string()
+}
+
 /// Gathers context candidate source IDs and dense span hits, optionally appending unique hits from
 /// `FINCH_EXPAND_COMMAND` without diluting the primary lexical, dense, and hybrid rankings.
 fn context_candidates(
@@ -838,6 +862,7 @@ fn context_candidates(
     pool: usize,
     mode: RankMode,
     use_rerank: bool,
+    filter: SourceFilter<'_>,
 ) -> ZResult<(Vec<String>, Vec<SpanSearchHit>)> {
     let scan_limit = pool.max(1_000);
     let primary_lex = if mode == RankMode::Semantic {
@@ -845,7 +870,7 @@ fn context_candidates(
     } else {
         memory
             .index
-            .search(question, scan_limit, 1.0, SourceFilter::default())?
+            .search(question, scan_limit, 1.0, filter)?
             .into_iter()
             .map(|hit| hit.source_id)
             .collect::<Vec<_>>()
@@ -870,7 +895,7 @@ fn context_candidates(
         }
         None => Vec::new(),
     };
-    let primary_dense = unique_source_ids(&all_dense_hits, None);
+    let primary_dense = filtered_dense_ids(memory, &all_dense_hits, filter);
     let primary_hybrid = if mode == RankMode::Exact || primary_dense.is_empty() {
         primary_lex.iter().take(pool).cloned().collect::<Vec<_>>()
     } else {
@@ -895,6 +920,7 @@ fn context_candidates(
         vectors.get(1..).unwrap_or(&[]),
         scan_limit,
         pool,
+        filter,
         &mut all_dense_hits,
     )?;
     // Keep 70% of the rerank pool for primary rankings and fill the remainder with new expansions.
@@ -915,6 +941,22 @@ fn context_candidates(
     Ok((combined, all_dense_hits))
 }
 
+fn filtered_dense_ids(
+    memory: &Memory,
+    hits: &[SpanSearchHit],
+    filter: SourceFilter<'_>,
+) -> Vec<String> {
+    unique_source_ids(hits, None)
+        .into_iter()
+        .filter(|id| {
+            memory
+                .index
+                .source_info(id)
+                .is_some_and(|info| filter.matches(info.directory, info.date_ms))
+        })
+        .collect()
+}
+
 /// Searches expanded query phrasings and fuses their lexical and dense candidate rankings.
 fn expand_candidate_pool(
     memory: &Memory,
@@ -922,6 +964,7 @@ fn expand_candidate_pool(
     vectors: &[Vec<f32>],
     scan_limit: usize,
     pool: usize,
+    filter: SourceFilter<'_>,
     all_dense_hits: &mut Vec<SpanSearchHit>,
 ) -> ZResult<Vec<String>> {
     let mut exp_rankings = Vec::new();
@@ -929,7 +972,7 @@ fn expand_candidate_pool(
     for (idx, q) in expansions.iter().enumerate() {
         let lex = memory
             .index
-            .search(q, scan_limit, 1.0, SourceFilter::default())?
+            .search(q, scan_limit, 1.0, filter)?
             .into_iter()
             .map(|hit| hit.source_id)
             .collect::<Vec<_>>();
@@ -939,7 +982,7 @@ fn expand_candidate_pool(
                 memory
                     .store
                     .query_spans(&memory.settings.scope, vec.clone(), scan_limit, None)?;
-            let ids = unique_source_ids(&hits, None);
+            let ids = filtered_dense_ids(memory, &hits, filter);
             exp_rankings.push((1.0, ids.clone()));
             exp_dense.push((1.0, ids));
             all_dense_hits.extend(hits);
@@ -1164,10 +1207,21 @@ fn resolve_references(
         let title_match = |id: &str| {
             let info = memory.index.source_info(id);
             let title = info.map_or("", |info| info.title);
+            let meta = info.map_or("", |info| info.metadata);
             let title_terms = lexical_terms(title).into_iter().collect::<BTreeSet<_>>();
+            // Ticket/PR keys often live in metadata headers rather than the document title.
+            let header_terms = if is_ticket && !meta.is_empty() {
+                title_terms
+                    .iter()
+                    .cloned()
+                    .chain(lexical_terms(meta))
+                    .collect::<BTreeSet<_>>()
+            } else {
+                title_terms.clone()
+            };
             let matched = ref_terms
                 .iter()
-                .filter(|term| title_terms.contains(term.as_str()))
+                .filter(|term| header_terms.contains(term.as_str()))
                 .count();
             (matched, title_terms.len().abs_diff(ref_terms.len()))
         };
@@ -1212,6 +1266,15 @@ fn extract_cross_references(metadata: &str, body: &str) -> Vec<String> {
             if seen.insert(token.clone()) {
                 refs.push(token);
                 if refs.len() >= 18 {
+                    break;
+                }
+            }
+        }
+        for cap in PR_REF.captures_iter(source) {
+            let token = format!("PR-{}", &cap[1]);
+            if seen.insert(token.clone()) {
+                refs.push(token);
+                if refs.len() >= 22 {
                     break;
                 }
             }
@@ -1300,7 +1363,7 @@ fn show(memory: &Memory, options: &Options) -> ZResult<String> {
         ));
     }
     if options.flag("lines").is_none() {
-        let inline_links = resolve_references(memory, &id, meta, &text, 6, true)?;
+        let inline_links = resolve_references(memory, &id, meta, &text, 8, true)?;
         if !inline_links.is_empty() {
             output.push_str("\nReferenced documents (run links for all):\n");
             for (target, via) in inline_links {
@@ -1418,19 +1481,21 @@ fn similar(memory: &Memory, options: &Options) -> ZResult<String> {
     ))
 }
 
-/// Finds documents semantically nearest to `id` via its stored leading span embedding.
+/// Finds documents semantically nearest to `id` via the mean embedding of up to its first 3 spans.
 fn similar_dense_ids(memory: &Memory, id: &str, limit: usize) -> ZResult<Vec<String>> {
-    let Some(first_span) = memory
-        .index
-        .span_ids_for_source(id)
-        .and_then(|spans| spans.first())
-    else {
+    let Some(spans) = memory.index.span_ids_for_source(id) else {
         return Ok(Vec::new());
     };
-    let Some(embedding) = memory
-        .store
-        .span_embedding(&memory.settings.scope, first_span, None)?
-    else {
+    let mut vectors = Vec::new();
+    for span_id in spans.iter().take(3) {
+        if let Some(vec) = memory
+            .store
+            .span_embedding(&memory.settings.scope, span_id, None)?
+        {
+            vectors.push(vec);
+        }
+    }
+    let Some(embedding) = mean_unit_vector(&vectors) else {
         return Ok(Vec::new());
     };
     let hits = memory.store.query_spans(
@@ -1443,6 +1508,34 @@ fn similar_dense_ids(memory: &Memory, id: &str, limit: usize) -> ZResult<Vec<Str
         .into_iter()
         .take(limit)
         .collect())
+}
+
+/// Computes the L2-normalized mean of non-empty equal-length vectors.
+fn mean_unit_vector(vectors: &[Vec<f32>]) -> Option<Vec<f32>> {
+    let dim = vectors.first()?.len();
+    if dim == 0 {
+        return None;
+    }
+    let mut sum = vec![0.0f32; dim];
+    let mut count = 0usize;
+    for vec in vectors {
+        if vec.len() == dim {
+            for (dst, src) in sum.iter_mut().zip(vec.iter()) {
+                *dst += *src;
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let norm = sum.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for v in &mut sum {
+            *v /= norm;
+        }
+    }
+    Some(sum)
 }
 
 fn unique_source_ids(hits: &[SpanSearchHit], exclude: Option<&str>) -> Vec<String> {
@@ -1974,15 +2067,25 @@ mod tests {
     }
 
     #[test]
-    fn extract_cross_references_finds_tickets_and_slugs() {
+    fn extract_cross_references_finds_tickets_prs_and_slugs() {
         let meta = "created_at: 2024-08-19\nlinked_jira: SUP-3812\nrelated_pages: confluence://eng/adr-streaming-tool-call-payload-shape";
-        let body = "See PR-23988 and doc_abc123def4567890 for context.";
+        let body = "See PR-23988, PR #28522, PR 42781, and doc_abc123def4567890 for context.";
         let refs = extract_cross_references(meta, body);
         assert!(refs.contains(&"SUP-3812".to_string()));
         assert!(refs.contains(&"PR-23988".to_string()));
+        assert!(refs.contains(&"PR-28522".to_string()));
+        assert!(refs.contains(&"PR-42781".to_string()));
         assert!(refs.contains(&"adr-streaming-tool-call-payload-shape".to_string()));
         assert!(!refs.iter().any(|r| r.starts_with("doc_")));
         assert!(!refs.contains(&"2024-08-19".to_string()));
+    }
+
+    #[test]
+    fn mean_unit_vector_averages_and_normalizes() {
+        let avg = mean_unit_vector(&[vec![1.0, 0.0], vec![0.0, 1.0]]).unwrap();
+        assert!((avg[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        assert!((avg[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        assert!(mean_unit_vector(&[]).is_none());
     }
 
     #[test]
