@@ -1,10 +1,11 @@
 //! `finch ask`: an agent loop on the Claude API that answers a question with the search commands.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::{check, context, find, grep, links, list, show, similar, Memory, Options};
+use super::{check, clip, context, find, grep, links, list, show, similar, Memory, Options};
 use finch_types::{Status, ZResult};
 
 const API_URL: &str = "https://api.anthropic.com/v1/messages";
@@ -14,6 +15,9 @@ const DEFAULT_EFFORT: &str = "medium";
 const DEFAULT_STEPS: usize = 20;
 const MAX_TOKENS: u64 = 16_000;
 const RETRIES: u32 = 8;
+const VERIFY_MIN_TOOLS: usize = 7;
+const SYNTH_DOC_CHARS: usize = 4_500;
+const SYNTH_MAX_TOTAL_CHARS: usize = 55_000;
 
 pub(super) const SYSTEM: &str = "\
 You answer questions from the company memory, a store of documents, with the tools. Use only \
@@ -64,6 +68,39 @@ Finish with the answer tool. Cite only the document IDs whose facts directly sup
 answer; omit rejected or tangential candidates. If nothing supports an answer, say that you \
 could not find the information.";
 
+struct PassResult {
+    answer: Value,
+    tool_calls: usize,
+    usage: Value,
+    trace: Vec<Value>,
+}
+
+const VERIFY_ALT_PREFIX: &str = "\
+You are running an independent second-pass search to catch paraphrased or linked documents that a \
+first search using the user's literal wording can miss. For your very first context call, \
+translate the question into concrete internal engineering or operational jargon, acronyms, system \
+names, or alternate terminology rather than copying the user's wording verbatim. Search across \
+diverse document types (notes, chat threads, tickets, PRs, emails, transcripts, wiki pages) and \
+verify every detail of the question before calling answer.\n\n";
+
+const SYNTH_SYSTEM: &str = "\
+You are verifying and synthesizing two independent search passes over a company document store. \
+You are given the user's question, two candidate answers (A and B), and the actual hydrated text \
+of every document cited by either candidate. Use ONLY the hydrated documents below.
+1. Check every single detail of the question (who, which customer, product, system, region, \
+timeframe, exact mechanism, numbers, flags, error codes, approvers) against the actual document \
+texts.
+2. If one candidate found a document that directly matches every detail of the question while the \
+other relied on a near-duplicate, different event/customer, or gave up, commit decisively to the \
+exact-matching document and cite ONLY its supporting document IDs.
+3. If the question requires combining multiple complementary documents (policies, ADRs, runbooks, \
+incidents, tickets), merge every unique verified requirement, value, code, header, flag, owner, \
+threshold, step, and exception supported by the documents into one thorough, contradiction-free \
+answer without omitting concrete details.
+4. Prefer authoritative, approved, or widely confirmed values over draft or superseded notes when \
+documents conflict.
+Finish by calling the answer tool once with the final answer and ONLY the supporting document IDs.";
+
 /// The answer, its cited documents, and what the loop used.
 pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     let question = options.text();
@@ -75,13 +112,49 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
         .filter(|key| !key.is_empty())
         .ok_or_else(|| Status::invalid_argument("set ANTHROPIC_API_KEY"))?;
     let steps = options.number("steps", DEFAULT_STEPS)?;
-    let mut request = initial_request(&question, options);
+    let mut pass1 = run_pass(memory, &key, &question, options, SYSTEM, steps)?;
+    if options.flag("verify").is_some() && pass1.tool_calls >= VERIFY_MIN_TOOLS {
+        let alt_system = format!("{VERIFY_ALT_PREFIX}{SYSTEM}");
+        let pass2 = run_pass(memory, &key, &question, options, &alt_system, steps)?;
+        add_usage(&mut pass1.usage, &pass2.usage);
+        pass1.tool_calls += pass2.tool_calls;
+        pass1.trace.extend(pass2.trace);
+        if let Ok(merged) = synthesize_answers(
+            memory,
+            &key,
+            options,
+            &question,
+            &pass1.answer,
+            &pass2.answer,
+            &mut pass1.usage,
+        ) {
+            pass1.answer = merged;
+        }
+    }
+    Ok(report(
+        options,
+        &pass1.answer,
+        pass1.tool_calls,
+        &pass1.usage,
+        &pass1.trace,
+    ))
+}
+
+fn run_pass(
+    memory: &Memory,
+    key: &str,
+    question: &str,
+    options: &Options,
+    system: &str,
+    steps: usize,
+) -> ZResult<PassResult> {
+    let mut request = initial_request(question, options, system);
     let mut usage = json!({});
     let mut tool_calls = 0;
     let mut trace = Vec::new();
     let mut nudged = false;
     for step in 0..steps + 3 {
-        let response = call(&key, &request)?;
+        let response = call(key, &request)?;
         add_usage(&mut usage, &response["usage"]);
         if response["stop_reason"] == "refusal" {
             return Err(Status::internal("the model declined the question"));
@@ -101,34 +174,16 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
             };
             if let Some(message) = followup {
                 nudged = true;
-                let mut results = Vec::with_capacity(uses.len());
-                for block in &uses {
-                    if block["id"] == answer["id"] {
-                        results.push(json!({
-                            "type": "tool_result",
-                            "tool_use_id": block["id"],
-                            "is_error": true,
-                            "content": message,
-                        }));
-                    } else {
-                        results.push(json!({
-                            "type": "tool_result",
-                            "tool_use_id": block["id"],
-                            "is_error": true,
-                            "content": "skipped: finish verification before calling answer",
-                        }));
-                    }
-                }
+                let results = skipped_answer_results(&uses, &answer["id"], &message);
                 push_message(&mut request, "user", json!(results))?;
                 continue;
             }
-            return Ok(report(
-                options,
-                &answer["input"],
+            return Ok(PassResult {
+                answer: answer["input"].clone(),
                 tool_calls,
-                &usage,
-                &trace,
-            ));
+                usage,
+                trace,
+            });
         }
         let results = run_tool_turn(memory, &uses, step, steps, &mut tool_calls, &mut trace);
         push_message(&mut request, "user", json!(results))?;
@@ -139,16 +194,157 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     )))
 }
 
-fn initial_request(question: &str, options: &Options) -> Value {
-    let model = options
+fn skipped_answer_results(uses: &[Value], answer_id: &Value, message: &str) -> Vec<Value> {
+    uses.iter()
+        .map(|block| {
+            let content = if &block["id"] == answer_id {
+                message
+            } else {
+                "skipped: finish verification before calling answer"
+            };
+            json!({
+                "type": "tool_result",
+                "tool_use_id": block["id"],
+                "is_error": true,
+                "content": content,
+            })
+        })
+        .collect()
+}
+
+/// Hydrates documents cited by both passes and synthesizes a verified final answer in one call.
+fn synthesize_answers(
+    memory: &Memory,
+    key: &str,
+    options: &Options,
+    question: &str,
+    cand_a: &Value,
+    cand_b: &Value,
+    usage: &mut Value,
+) -> ZResult<Value> {
+    let mut ids = BTreeSet::new();
+    for cand in [cand_a, cand_b] {
+        for id in cand["document_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            ids.insert(id.to_string());
+        }
+    }
+    let id_list = ids.into_iter().collect::<Vec<_>>();
+    let texts = if id_list.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        memory.texts(&id_list)?
+    };
+    let prompt = format_synthesis_prompt(memory, question, cand_a, cand_b, &id_list, &texts);
+    let model = ask_model(options);
+    let answer_tool = json!([{
+        "name": "answer",
+        "description": "Gives the final verified answer and ONLY its supporting document IDs.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "answer": {"type": "string", "description": "The complete verified answer."},
+                "document_ids": {"type": "array", "items": {"type": "string"}, "description": "IDs of the supporting documents."}
+            },
+            "required": ["answer", "document_ids"],
+            "additionalProperties": false
+        }
+    }]);
+    let request = json!({
+        "model": model,
+        "max_tokens": MAX_TOKENS,
+        "system": SYNTH_SYSTEM,
+        "tools": answer_tool,
+        "output_config": {"effort": options.flag("effort").unwrap_or(DEFAULT_EFFORT)},
+        "fallbacks": "default",
+        "messages": [{"role": "user", "content": format!("{prompt}\n\nCall the answer tool now with your final verified answer and ONLY its supporting document IDs.")}],
+    });
+    let response = call(key, &request)?;
+    add_usage(usage, &response["usage"]);
+    let uses = tool_uses(&response["content"]);
+    let Some(answer) = uses.into_iter().find(|block| {
+        block["name"] == "answer"
+            && invalid_answer_ids(&block["input"], |id| memory.index.source_info(id).is_some())
+                .is_none()
+    }) else {
+        return Err(Status::internal("synthesis returned no valid answer"));
+    };
+    Ok(answer["input"].clone())
+}
+
+fn format_synthesis_prompt(
+    memory: &Memory,
+    question: &str,
+    cand_a: &Value,
+    cand_b: &Value,
+    id_list: &[String],
+    texts: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let fmt_ids = |cand: &Value| {
+        cand["document_ids"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
+    };
+    let mut out = format!(
+        "Question:\n{question}\n\nCandidate A (cited: {}):\n{}\n\nCandidate B (cited: {}):\n{}\n\nHydrated cited documents ({}):\n",
+        fmt_ids(cand_a),
+        cand_a["answer"].as_str().unwrap_or(""),
+        fmt_ids(cand_b),
+        cand_b["answer"].as_str().unwrap_or(""),
+        id_list.len()
+    );
+    let mut used_chars = 0usize;
+    let per_doc = if id_list.is_empty() {
+        SYNTH_DOC_CHARS
+    } else {
+        (SYNTH_MAX_TOTAL_CHARS / id_list.len()).clamp(1_500, SYNTH_DOC_CHARS)
+    };
+    for id in id_list {
+        if used_chars >= SYNTH_MAX_TOTAL_CHARS {
+            break;
+        }
+        let heading = memory.heading(id);
+        let meta = memory
+            .index
+            .source_info(id)
+            .map(|info| info.metadata)
+            .unwrap_or("");
+        let body = texts.get(id).map(String::as_str).unwrap_or("");
+        let clipped = clip(body, per_doc);
+        let section = if meta.is_empty() {
+            format!("\n## {heading}\n{clipped}\n")
+        } else {
+            format!("\n## {heading}\n{meta}\n\n{clipped}\n")
+        };
+        used_chars += section.len();
+        out.push_str(&section);
+    }
+    out
+}
+
+fn ask_model(options: &Options) -> String {
+    options
         .flag("model")
         .map(str::to_string)
         .or_else(|| std::env::var("FINCH_ASK_MODEL").ok())
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+}
+
+fn initial_request(question: &str, options: &Options, system: &str) -> Value {
     json!({
-        "model": model,
+        "model": ask_model(options),
         "max_tokens": MAX_TOKENS,
-        "system": SYSTEM,
+        "system": system,
         "tools": tools(),
         "output_config": {"effort": options.flag("effort").unwrap_or(DEFAULT_EFFORT)},
         "cache_control": {"type": "ephemeral"},

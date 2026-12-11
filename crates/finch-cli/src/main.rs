@@ -22,9 +22,10 @@ finch: search and read a store of documents.
   finch add DIR [--index-only]
       Adds each text file under DIR as one document and writes the keyword index.
       --index-only writes only the index, for documents that the store holds.
-  finch ask \"QUESTION\" [--model M] [--effort E] [--steps N] [--json]
+  finch ask \"QUESTION\" [--model M] [--effort E] [--steps N] [--verify] [--json]
       Answers QUESTION with a Claude agent that uses the commands below, and cites documents.
-      The defaults are claude-opus-5-5, medium effort, and 20 steps.
+      The defaults are claude-opus-5-5, medium effort, and 20 steps. --verify runs a second
+      independent alternate-phrasing search and evidence-grounded synthesis on hard questions.
   finch prompt
       Prints the system instructions that finch ask gives the agent.
   finch context \"QUESTION\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
@@ -172,7 +173,7 @@ impl Options {
                 continue;
             };
             let value = match name {
-                "exact" | "semantic" | "index-only" | "json" => String::new(),
+                "exact" | "semantic" | "index-only" | "json" | "verify" => String::new(),
                 _ => args
                     .next()
                     .cloned()
