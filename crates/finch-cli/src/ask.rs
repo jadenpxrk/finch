@@ -411,6 +411,10 @@ fn run_tool_turn(
                 return json!({"type": "tool_result", "tool_use_id": block["id"], "is_error": true,
                               "content": message});
             }
+            if step >= steps {
+                return json!({"type": "tool_result", "tool_use_id": block["id"], "is_error": true,
+                              "content": "step limit reached: no more search calls are allowed; call the answer tool now with the best answer the documents support"});
+            }
             *tool_calls += 1;
             let (text, is_error) = match run_tool(memory, block) {
                 Ok(text) => (text, false),
