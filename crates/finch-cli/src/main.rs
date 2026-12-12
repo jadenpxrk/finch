@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 use finch_memory::{
     ingest_episode, lexical_terms, ActorKind, ChunkOptions, EpisodeInput, IndexedSource,
     MemoryScope, MemoryStore, PostgresStore, SourceFilter, SourceKind, SourceLexicalIndex,
-    SourceLexicalIndexBuilder, SourceSpanSelection, SpanSearchHit, Visibility,
+    SourceLexicalIndexBuilder, SourceSpanSelection, SpanRecord, SpanSearchHit, Visibility,
 };
 use finch_types::{HnswIndexParams, MetricType, Status, StatusCode, ZResult};
 use regex::{Regex, RegexBuilder};
@@ -377,7 +377,12 @@ impl Memory {
         Ok(texts)
     }
 
-    fn incomplete_sources(&self, ids: &[String]) -> ZResult<usize> {
+    /// Hydrates document texts and counts incomplete sources from the same DB snapshot.
+    fn texts_with_completeness(
+        &self,
+        ids: &[String],
+    ) -> ZResult<(BTreeMap<String, String>, usize)> {
+        let mut texts = BTreeMap::new();
         let mut incomplete = 0usize;
         for batch in ids.chunks(TEXT_BATCH) {
             let selections = batch
@@ -388,23 +393,19 @@ impl Memory {
                     max_spans: usize::MAX,
                 })
                 .collect::<Vec<_>>();
-            // Use the same correction-aware span hydration path that `source_texts` uses.
-            let loaded = self
-                .store
-                .hydrate_selected_sources(
-                    &self.settings.scope,
-                    &selections,
-                    &[],
-                    &self.index,
-                    None,
-                )?
-                .into_iter()
-                .map(|hit| hit.span.id)
-                .collect::<BTreeSet<_>>();
-            incomplete +=
-                count_incomplete_sources(batch, |id| self.index.span_ids_for_source(id), &loaded);
+            let hits = self.store.hydrate_selected_sources(
+                &self.settings.scope,
+                &selections,
+                &[],
+                &self.index,
+                None,
+            )?;
+            let (batch_texts, batch_incomplete) =
+                reconstruct_sources_with_completeness(batch, &self.index, &hits);
+            texts.extend(batch_texts);
+            incomplete += batch_incomplete;
         }
-        Ok(incomplete)
+        Ok((texts, incomplete))
     }
 
     fn text(&self, id: &str) -> ZResult<String> {
@@ -432,6 +433,7 @@ impl Memory {
                 .map(|hit| hit.source_id)
                 .collect()
         };
+        let dense_ran = self.settings.embed_command.is_some() && mode != RankMode::Exact;
         let dense_hits = match (&self.settings.embed_command, mode) {
             (None, RankMode::Semantic) => {
                 return Err(Status::invalid_argument(
@@ -449,10 +451,18 @@ impl Memory {
             }
             _ => Vec::new(),
         };
-        // `query_spans` caps at 1,024 spans internally, so hitting either cap means truncation.
+        let total_indexed_spans = if dense_ran {
+            self.index
+                .source_ids()
+                .filter_map(|id| self.index.span_ids_for_source(id))
+                .map(<[String]>::len)
+                .sum()
+        } else {
+            0
+        };
         let truncated = lexical_ids.len() >= scan_limit
-            || dense_hits.len() >= 1_024
-            || dense_hits.len() >= scan_limit;
+            || (dense_ran
+                && dense_retrieval_capped(dense_hits.len(), scan_limit, total_indexed_spans));
         let dense_ids = unique_source_ids(&dense_hits, None)
             .into_iter()
             .filter(|id| {
@@ -1651,13 +1661,12 @@ fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
     let filter = memory.filter_from(options)?;
     let scan = grep_candidates(memory, &pattern, filter)?;
-    let texts = memory.texts(&scan.candidates)?;
-    let missing = if scan.full_scan {
-        memory
-            .incomplete_sources(&scan.candidates)?
-            .max(scan.candidates.len().saturating_sub(texts.len()))
+    let (texts, missing) = if scan.full_scan {
+        memory.texts_with_completeness(&scan.candidates)?
     } else {
-        scan.candidates.len().saturating_sub(texts.len())
+        let texts = memory.texts(&scan.candidates)?;
+        let missing = scan.candidates.len().saturating_sub(texts.len());
+        (texts, missing)
     };
     let mut matches = scan
         .candidates
@@ -1716,6 +1725,72 @@ struct GrepScan {
     scanned_label: &'static str,
     scope_total: Option<usize>,
     full_scan: bool,
+}
+
+fn dense_retrieval_capped(
+    returned_spans: usize,
+    scan_limit: usize,
+    total_indexed_spans: usize,
+) -> bool {
+    let effective_cap = scan_limit.min(1_024);
+    returned_spans >= effective_cap || total_indexed_spans > effective_cap
+}
+
+fn reconstruct_sources_with_completeness(
+    candidates: &[String],
+    index: &SourceLexicalIndex,
+    hits: &[SpanSearchHit],
+) -> (BTreeMap<String, String>, usize) {
+    let mut spans_by_source = BTreeMap::<String, Vec<&SpanRecord>>::new();
+    let mut loaded_span_ids = BTreeSet::new();
+    for hit in hits {
+        loaded_span_ids.insert(hit.span.id.clone());
+        spans_by_source
+            .entry(hit.span.source_id.clone())
+            .or_default()
+            .push(&hit.span);
+    }
+    let texts = spans_by_source
+        .into_iter()
+        .map(|(source_id, mut spans)| {
+            spans.sort_by_key(|span| span.span_index);
+            (source_id, join_hydrated_spans(&spans))
+        })
+        .collect();
+    let incomplete = count_incomplete_sources(
+        candidates,
+        |id| index.span_ids_for_source(id),
+        &loaded_span_ids,
+    );
+    (texts, incomplete)
+}
+
+fn join_hydrated_spans(spans: &[&SpanRecord]) -> String {
+    let mut text = String::new();
+    let mut written_to = 0i64;
+    for span in spans {
+        let overlap = usize::try_from(written_to - span.byte_start).unwrap_or(0);
+        let skip = if overlap == 0 {
+            0
+        } else {
+            let limit = overlap.min(span.text.len());
+            let boundary = (0..=limit)
+                .rev()
+                .find(|&at| span.text.is_char_boundary(at))
+                .unwrap_or(0);
+            if text.ends_with(&span.text[..boundary]) {
+                boundary
+            } else {
+                (0..=boundary)
+                    .rev()
+                    .find(|&at| span.text.is_char_boundary(at) && text.ends_with(&span.text[..at]))
+                    .unwrap_or(0)
+            }
+        };
+        text.push_str(&span.text[skip..]);
+        written_to = written_to.max(span.byte_end);
+    }
+    text
 }
 
 fn count_incomplete_sources<'a>(
@@ -2093,7 +2168,11 @@ fn parse_ascii_uint(text: &str) -> Option<i64> {
 }
 
 fn parse_date_day_ms(date: &str) -> Option<i64> {
-    if date.len() != 10 || date.as_bytes()[4] != b'-' || date.as_bytes()[7] != b'-' {
+    if !date.is_ascii()
+        || date.len() != 10
+        || date.as_bytes()[4] != b'-'
+        || date.as_bytes()[7] != b'-'
+    {
         return None;
     }
     let year = parse_ascii_uint(&date[0..4])?;
@@ -2102,10 +2181,17 @@ fn parse_date_day_ms(date: &str) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    Some(days_from_civil(year, month, day) * 86_400_000)
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    Some(days * 86_400_000)
 }
 
 fn parse_time_ms(text: &str) -> Option<i64> {
+    if !text.is_ascii() {
+        return None;
+    }
     let hour = parse_ascii_uint(text.get(0..2)?)?;
     if text.as_bytes().get(2) != Some(&b':') {
         return None;
@@ -2141,10 +2227,10 @@ fn parse_time_ms(text: &str) -> Option<i64> {
 }
 
 fn parse_utc_offset_ms(text: &str) -> Option<i64> {
-    if text.is_empty() {
-        return Some(0);
+    if !text.is_ascii() {
+        return None;
     }
-    if text == "Z" || text == "z" {
+    if text.is_empty() || text == "Z" || text == "z" {
         return Some(0);
     }
     let sign = match text.as_bytes().first() {
@@ -2237,12 +2323,16 @@ mod tests {
         assert!(early_ms < half_sec && half_sec < late_ms);
         assert_eq!(half_sec - early_ms, 400);
         assert_eq!(late_ms - early_ms, 800);
-        // Reject trailing garbage, signed components, and out-of-range offsets.
+        // Reject trailing garbage, signed components, non-ASCII offsets, and impossible dates.
         assert_eq!(parse_date("2026-05-01T10:00junk"), None);
         assert_eq!(parse_date("2026-05-01junk"), None);
         assert_eq!(parse_date("2026-05-01T-1:00"), None);
         assert_eq!(parse_date("2026-05-01T10:-5"), None);
         assert_eq!(parse_date("2026-05-01T10:00+24:00"), None);
+        assert_eq!(parse_date("2026-05-01T10:00+1€"), None);
+        assert_eq!(parse_date("2026-02-29"), None);
+        assert_eq!(parse_date("2026-04-31"), None);
+        assert!(parse_date("2024-02-29").is_some());
     }
 
     #[test]
@@ -2448,26 +2538,104 @@ mod tests {
             0,
         );
         assert!(capped.contains("keyword-prefiltered cap reached"));
+        // Even if one retracted span drops returned hits to 1,023, >1,024 indexed spans is capped.
+        assert!(dense_retrieval_capped(1_023, FILTERED_CANDIDATES, 1_500));
+        assert!(!dense_retrieval_capped(500, FILTERED_CANDIDATES, 500));
         assert!(sort_cap_note(Some("oldest"), FILTERED_CANDIDATES, false).is_some());
         assert!(sort_cap_note(Some("oldest"), 10, true).is_some());
         assert!(sort_cap_note(Some("oldest"), 10, false).is_none());
         assert!(sort_cap_note(None, FILTERED_CANDIDATES, true).is_none());
+    }
 
-        let spans_a = vec!["s1".to_string(), "s2".to_string()];
-        let spans_b = vec!["s3".to_string()];
-        let loaded = BTreeSet::from(["s1".to_string(), "s3".to_string()]);
+    fn chunked_test_spans(id: &str, text: &str) -> Vec<SpanRecord> {
+        let input = EpisodeInput {
+            id: Some(id.to_string()),
+            scope: MemoryScope::new("memory"),
+            visibility: Visibility::Shared,
+            policy_tags: Vec::new(),
+            source_kind: SourceKind::Import,
+            actor: ActorKind::External,
+            sequence_no: 1,
+            event_time_ms: None,
+            valid_from_ms: None,
+            valid_to_ms: None,
+            raw_text: text.to_string(),
+            blob_ref: None,
+            mime_type: Some("text/plain".to_string()),
+            causal_parent_ids: Vec::new(),
+            metadata_json: None,
+        };
+        let chunk = ChunkOptions {
+            max_chars: 12,
+            overlap_chars: 4,
+            ..ChunkOptions::default()
+        };
+        ingest_episode(input, 1, &chunk).spans
+    }
+
+    #[test]
+    fn reconstruct_sources_with_completeness_tracks_partial_spans() {
+        let spans_a = chunked_test_spans("doc_a", "alpha beta gamma delta epsilon");
+        assert!(spans_a.len() >= 2);
+        let spans_b = chunked_test_spans("doc_b", "short note");
+        let mut builder = SourceLexicalIndexBuilder::new();
+        for (source_id, body, spans) in [
+            ("doc_a", "alpha beta gamma delta epsilon", &spans_a),
+            ("doc_b", "short note", &spans_b),
+        ] {
+            builder
+                .add_source(IndexedSource {
+                    source_id,
+                    body,
+                    span_ids: spans.iter().map(|s| s.id.clone()).collect(),
+                    title: source_id,
+                    directory: "notes",
+                    metadata: "",
+                    date_ms: None,
+                })
+                .unwrap();
+        }
+        let tmp = std::env::temp_dir().join(format!("finch-cli-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        builder.write(&tmp).unwrap();
+        let index = SourceLexicalIndex::open(&tmp).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+
         let ids = ["doc_a".to_string(), "doc_b".to_string()];
+        // Complete hydration rebuilds the exact full overlapping text with 0 incomplete sources.
+        let full_hits = spans_a
+            .iter()
+            .chain(spans_b.iter())
+            .cloned()
+            .map(|span| SpanSearchHit { span, score: 1.0 })
+            .collect::<Vec<_>>();
+        let (full_texts, full_incomplete) =
+            reconstruct_sources_with_completeness(&ids, &index, &full_hits);
         assert_eq!(
-            count_incomplete_sources(
-                &ids,
-                |id| match id {
-                    "doc_a" => Some(spans_a.as_slice()),
-                    "doc_b" => Some(spans_b.as_slice()),
-                    _ => None,
-                },
-                &loaded
-            ),
-            1
+            full_texts.get("doc_a").map(String::as_str),
+            Some("alpha beta gamma delta epsilon")
         );
+        assert_eq!(full_incomplete, 0);
+
+        // Omit one span from doc_a (simulating a retracted/missing span) -> incomplete == 1.
+        let partial_hits = spans_a[..1]
+            .iter()
+            .chain(spans_b.iter())
+            .cloned()
+            .map(|span| SpanSearchHit { span, score: 1.0 })
+            .collect::<Vec<_>>();
+        let (partial_texts, incomplete) =
+            reconstruct_sources_with_completeness(&ids, &index, &partial_hits);
+        assert_eq!(partial_texts.len(), 2);
+        assert_eq!(incomplete, 1);
+        let hdr = grep_count_header(
+            1,
+            partial_texts.len(),
+            "documents",
+            Some(2),
+            true,
+            incomplete,
+        );
+        assert!(!hdr.contains("exhaustive"));
     }
 }

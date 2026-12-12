@@ -722,28 +722,43 @@ fn build_request(
             }
             req
         }
-        Provider::Gemini => json!({
-            "systemInstruction": {"parts": [{"text": system}]},
-            "generationConfig": {
-                "maxOutputTokens": MAX_TOKENS,
-                "thinkingConfig": {"thinkingLevel": gemini_thinking_level(model, effort)},
-            },
-            "tools": [{"functionDeclarations": anthropic_tools_to_gemini(tool_defs)}],
-            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-        }),
+        Provider::Gemini => {
+            let mut gen_cfg = json!({"maxOutputTokens": MAX_TOKENS});
+            if gemini_supports_thinking_level(model) {
+                gen_cfg["thinkingConfig"] =
+                    json!({"thinkingLevel": gemini_thinking_level(model, effort)});
+            }
+            json!({
+                "systemInstruction": {"parts": [{"text": system}]},
+                "generationConfig": gen_cfg,
+                "tools": [{"functionDeclarations": anthropic_tools_to_gemini(tool_defs)}],
+                "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+            })
+        }
     }
+}
+
+fn gemini_supports_thinking_level(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    !lower.starts_with("gemini-1") && !lower.starts_with("gemini-2")
 }
 
 fn supports_xhigh(provider: Provider, model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     match provider {
         Provider::Anthropic => {
-            lower.contains("-5-5")
-                || lower.contains("-5.5")
-                || lower.contains("-5-6")
-                || lower.contains("-6-")
+            lower.contains("opus-4-7")
+                || lower.contains("opus-4.7")
+                || lower.contains("opus-4-8")
+                || lower.contains("opus-4.8")
+                || lower.contains("opus-5")
+                || lower.contains("sonnet-5")
+                || lower.contains("haiku-5")
+                || lower.contains("opus-6")
+                || lower.contains("sonnet-6")
+                || lower.contains("haiku-6")
         }
-        Provider::Gemini => lower.contains("hydrogen"),
+        Provider::Gemini => lower.contains("hydrogen") || lower.contains("neon"),
     }
 }
 
@@ -1807,20 +1822,54 @@ mod tests {
 
     #[test]
     fn validate_effort_and_empty_gemini_turn_reject_invalid_inputs() {
-        assert!(validate_effort(Provider::Anthropic, "claude-opus-5-5", "xhigh").is_ok());
-        assert!(validate_effort(Provider::Anthropic, "claude-sonnet-5-5", "xhigh").is_ok());
-        assert!(validate_effort(Provider::Anthropic, "claude-haiku-5-5", "xhigh").is_ok());
+        for model in [
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-sonnet-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ] {
+            assert!(validate_effort(Provider::Anthropic, model, "xhigh").is_ok());
+        }
         assert!(validate_effort(Provider::Anthropic, "claude-3-5-sonnet", "xhigh").is_err());
         assert!(validate_effort(Provider::Gemini, "gemini-4-hydrogen", "xhigh").is_ok());
+        assert!(validate_effort(Provider::Gemini, "gemini-4-neon", "xhigh").is_ok());
         assert!(validate_effort(Provider::Gemini, "gemini-3.1-pro-preview", "xhigh").is_err());
         assert!(validate_effort(Provider::Gemini, "gemini-4-carbon", "xhigh").is_err());
         assert!(validate_effort(Provider::Gemini, "gemini-3-flash", "xhigh").is_err());
         assert_eq!(gemini_thinking_level("gemini-4-hydrogen", "max"), "XHIGH");
+        assert_eq!(gemini_thinking_level("gemini-4-neon", "max"), "XHIGH");
         assert_eq!(
             gemini_thinking_level("gemini-3.1-pro-preview", "max"),
             "HIGH"
         );
         assert_eq!(gemini_thinking_level("gemini-4-carbon", "max"), "HIGH");
+        // Pre-Gemini-3 models must omit thinkingConfig.thinkingLevel.
+        let legacy = build_request(
+            Provider::Gemini,
+            "gemini-2.5-pro",
+            "q",
+            "medium",
+            "sys",
+            &json!([]),
+            false,
+        );
+        assert!(legacy["generationConfig"].get("thinkingConfig").is_none());
+        let modern = build_request(
+            Provider::Gemini,
+            "gemini-4-neon",
+            "q",
+            "max",
+            "sys",
+            &json!([]),
+            false,
+        );
+        assert_eq!(
+            modern["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "XHIGH"
+        );
         assert!(validate_effort(Provider::Gemini, "gemini-4-hydrogen", "med").is_err());
         assert!(validate_effort(Provider::Anthropic, "claude-opus-5-5", "bogus").is_err());
         let empty = json!({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"role": "model", "parts": []}}]});
