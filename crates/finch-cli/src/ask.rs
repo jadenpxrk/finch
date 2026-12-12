@@ -1,4 +1,4 @@
-//! `finch ask`: an agent loop on the Claude API that answers a question with the search commands.
+//! `finch ask`: an agent loop over Anthropic or Gemini that answers a question with the search commands.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -20,6 +20,7 @@ const DEFAULT_EFFORT: &str = "medium";
 const DEFAULT_STEPS: usize = 20;
 const MAX_TOKENS: u64 = 16_000;
 const RETRIES: u32 = 8;
+const MAX_PARALLEL_TOOLS: usize = 8;
 const VERIFY_MIN_TOOLS: usize = 7;
 const SYNTH_DOC_CHARS: usize = 24_000;
 const SYNTH_MAX_TOTAL_CHARS: usize = 160_000;
@@ -124,7 +125,7 @@ fn provider_for(model: &str) -> Provider {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum ProviderAuth {
     AnthropicKey(String),
     GeminiApiKey {
@@ -210,6 +211,13 @@ fn parse_vertex_adc(
 ) -> ZResult<ProviderAuth> {
     let val: Value = serde_json::from_str(json_text)
         .map_err(|e| Status::invalid_argument(format!("bad ADC credentials JSON: {e}")))?;
+    if let Some(cred_type) = val["type"].as_str() {
+        if cred_type != "authorized_user" {
+            return Err(Status::invalid_argument(format!(
+                "unsupported ADC credential type '{cred_type}'; expected authorized_user"
+            )));
+        }
+    }
     let field = |name: &str| {
         val[name]
             .as_str()
@@ -246,8 +254,19 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
         return Err(Status::invalid_argument("finch ask needs a question"));
     }
     let model = ask_model(options);
-    let auth = auth_for(provider_for(&model))?;
+    let provider = provider_for(&model);
     let effort = options.flag("effort").unwrap_or(DEFAULT_EFFORT);
+    validate_effort(provider, effort)?;
+    let auth = auth_for(provider)?;
+    let verify = options.flag("verify").is_some();
+    let s_model = synth_model(options);
+    let synth_auth = if verify {
+        let s_provider = provider_for(&s_model);
+        validate_effort(s_provider, effort)?;
+        Some(auth_for(s_provider)?)
+    } else {
+        None
+    };
     let target = ApiTarget {
         model: &model,
         auth: &auth,
@@ -256,38 +275,43 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     let steps = options.number("steps", DEFAULT_STEPS)?;
     let mut pass1 = run_pass(memory, &target, &question, SYSTEM, steps)?;
     let mut synth_usage = json!({});
-    if options.flag("verify").is_some() && pass1.tool_calls >= VERIFY_MIN_TOOLS {
+    let mut ran_synth = false;
+    if verify && pass1.tool_calls >= VERIFY_MIN_TOOLS {
         let alt_system = format!("{VERIFY_ALT_PREFIX}{SYSTEM}");
         let pass2 = run_pass(memory, &target, &question, &alt_system, steps)?;
         add_usage(&mut pass1.usage, &pass2.usage);
         pass1.tool_calls += pass2.tool_calls;
         pass1.trace.extend(pass2.trace);
-        let s_model = synth_model(options);
-        let synth_auth = auth_for(provider_for(&s_model))?;
-        let synth_target = ApiTarget {
-            model: &s_model,
-            auth: &synth_auth,
-            effort,
-        };
-        if let Ok(merged) = synthesize_answers(
-            memory,
-            &synth_target,
-            &question,
-            (&pass1.answer, &pass2.answer),
-            &mut synth_usage,
-        ) {
-            pass1.answer = merged;
+        if let Some(ref s_auth) = synth_auth {
+            let synth_target = ApiTarget {
+                model: &s_model,
+                auth: s_auth,
+                effort,
+            };
+            if let Ok(merged) = synthesize_answers(
+                memory,
+                &synth_target,
+                &question,
+                (&pass1.answer, &pass2.answer),
+                &mut synth_usage,
+            ) {
+                pass1.answer = merged;
+                ran_synth = true;
+            }
         }
-        add_usage(&mut pass1.usage, &synth_usage);
     }
-    Ok(report(
-        options,
-        &pass1.answer,
-        pass1.tool_calls,
-        &pass1.usage,
-        &synth_usage,
-        &pass1.trace,
-    ))
+    let search_usage = pass1.usage.clone();
+    add_usage(&mut pass1.usage, &synth_usage);
+    let outcome = AskReport {
+        answer: &pass1.answer,
+        tool_calls: pass1.tool_calls,
+        usage: &pass1.usage,
+        search_usage: &search_usage,
+        synth_usage: &synth_usage,
+        synth_model: ran_synth.then_some(s_model.as_str()),
+        trace: &pass1.trace,
+    };
+    Ok(report(options, &outcome))
 }
 
 fn run_pass(
@@ -573,6 +597,21 @@ fn build_request(
     }
 }
 
+fn validate_effort(provider: Provider, effort: &str) -> ZResult<()> {
+    let lower = effort.to_ascii_lowercase();
+    let valid = match provider {
+        Provider::Anthropic => matches!(lower.as_str(), "low" | "medium" | "high" | "max"),
+        Provider::Gemini => matches!(lower.as_str(), "low" | "medium" | "high" | "xhigh" | "max"),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument(format!(
+            "unsupported --effort '{effort}'; use low, medium, high, or max"
+        )))
+    }
+}
+
 fn gemini_thinking_level(effort: &str) -> &'static str {
     match effort.to_ascii_lowercase().as_str() {
         "low" => "LOW",
@@ -765,26 +804,30 @@ fn run_tool_turn(
     tool_calls: &mut usize,
     trace: &mut Vec<Value>,
 ) -> (Vec<ToolResultItem>, Option<&'static str>) {
-    let outcomes = std::thread::scope(|scope| {
-        let handles = uses
-            .iter()
-            .map(|block| scope.spawn(move || execute_tool_block(memory, block, step, steps)))
-            .collect::<Vec<_>>();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle.join().unwrap_or_else(|_| ToolOutcome {
-                    item: ToolResultItem {
-                        id: Value::Null,
-                        name: String::new(),
-                        content: "error: tool worker panicked".to_string(),
-                        is_error: true,
-                    },
-                    trace_entry: None,
+    let mut outcomes = Vec::with_capacity(uses.len());
+    for batch in uses.chunks(MAX_PARALLEL_TOOLS) {
+        let batch_outcomes = std::thread::scope(|scope| {
+            let handles = batch
+                .iter()
+                .map(|block| scope.spawn(move || execute_tool_block(memory, block, step, steps)))
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| ToolOutcome {
+                        item: ToolResultItem {
+                            id: Value::Null,
+                            name: String::new(),
+                            content: "error: tool worker panicked".to_string(),
+                            is_error: true,
+                        },
+                        trace_entry: None,
+                    })
                 })
-            })
-            .collect::<Vec<_>>()
-    });
+                .collect::<Vec<_>>()
+        });
+        outcomes.extend(batch_outcomes);
+    }
     let mut items = Vec::with_capacity(outcomes.len());
     for outcome in outcomes {
         if let Some(entry) = outcome.trace_entry {
@@ -936,35 +979,39 @@ fn invalid_answer_ids(input: &Value, exists: impl Fn(&str) -> bool) -> Option<St
     }
 }
 
-fn report(
-    options: &Options,
-    answer: &Value,
+struct AskReport<'a> {
+    answer: &'a Value,
     tool_calls: usize,
-    usage: &Value,
-    synth_usage: &Value,
-    trace: &[Value],
-) -> String {
+    usage: &'a Value,
+    search_usage: &'a Value,
+    synth_usage: &'a Value,
+    synth_model: Option<&'a str>,
+    trace: &'a [Value],
+}
+
+fn report(options: &Options, outcome: &AskReport<'_>) -> String {
     if options.flag("json").is_some() {
         return format!(
             "{}\n",
             json!({
-                "answer": answer["answer"],
-                "document_ids": answer["document_ids"],
-                "tool_calls": tool_calls,
-                "usage": usage,
-                "synth_usage": synth_usage,
-                "synth_model": synth_model(options),
-                "trace": trace,
+                "answer": outcome.answer["answer"],
+                "document_ids": outcome.answer["document_ids"],
+                "tool_calls": outcome.tool_calls,
+                "usage": outcome.usage,
+                "search_usage": outcome.search_usage,
+                "synth_usage": outcome.synth_usage,
+                "synth_model": outcome.synth_model,
+                "trace": outcome.trace,
             })
         );
     }
-    let ids = answer["document_ids"]
+    let ids = outcome.answer["document_ids"]
         .as_array()
         .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>())
         .unwrap_or_default();
     format!(
         "{}\n\nSources: {}\n",
-        answer["answer"].as_str().unwrap_or(""),
+        outcome.answer["answer"].as_str().unwrap_or(""),
         ids.join(", ")
     )
 }
@@ -1000,35 +1047,67 @@ fn call_turn(
                 uses,
             })
         }
-        Provider::Gemini => {
-            let cand = response["candidates"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .ok_or_else(|| Status::internal("gemini returned no candidates"))?;
-            let reason = cand["finishReason"].as_str().unwrap_or("");
-            let refusal = matches!(reason, "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT");
-            let content = cand
-                .get("content")
-                .cloned()
-                .unwrap_or_else(|| json!({"role": "model", "parts": []}));
-            let uses = gemini_tool_uses(&content);
-            Ok(TurnResponse {
-                usage: gemini_usage(&response["usageMetadata"]),
-                refusal,
-                assistant_payload: content,
-                uses,
-            })
-        }
+        Provider::Gemini => parse_gemini_turn(&response),
     }
+}
+
+fn parse_gemini_turn(response: &Value) -> ZResult<TurnResponse> {
+    let cand = response["candidates"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| Status::internal("gemini returned no candidates"))?;
+    let reason = cand["finishReason"].as_str().unwrap_or("");
+    let refusal = matches!(reason, "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT");
+    let content = cand
+        .get("content")
+        .cloned()
+        .unwrap_or_else(|| json!({"role": "model", "parts": []}));
+    let has_parts = content["parts"]
+        .as_array()
+        .is_some_and(|parts| !parts.is_empty());
+    if !refusal && !has_parts {
+        return Err(Status::internal(format!(
+            "gemini returned empty candidate content (finishReason={reason})"
+        )));
+    }
+    let uses = gemini_tool_uses(&content);
+    Ok(TurnResponse {
+        usage: gemini_usage(&response["usageMetadata"]),
+        refusal,
+        assistant_payload: content,
+        uses,
+    })
+}
+
+fn vertex_adc_cache() -> &'static Mutex<Option<(String, String, Instant)>> {
+    static CACHE: OnceLock<Mutex<Option<(String, String, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn clear_vertex_adc_cache() {
+    if let Ok(mut guard) = vertex_adc_cache().lock() {
+        *guard = None;
+    }
+}
+
+/// Builds the Vertex AI generateContent URL, using the regional host for non-global locations.
+fn vertex_generate_url(project: &str, location: &str, model: &str) -> String {
+    let host = if location == "global" {
+        "aiplatform.googleapis.com".to_string()
+    } else {
+        format!("{location}-aiplatform.googleapis.com")
+    };
+    format!(
+        "https://{host}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
+    )
 }
 
 /// Refreshes and caches a Google OAuth2 access token from ADC authorized_user credentials.
 fn vertex_adc_token(client_id: &str, client_secret: &str, refresh_token: &str) -> ZResult<String> {
-    static CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((token, expires_at)) = guard.as_ref() {
-            if Instant::now() + Duration::from_secs(300) < *expires_at {
+    let cache_key = format!("{client_id}:{refresh_token}");
+    if let Ok(guard) = vertex_adc_cache().lock() {
+        if let Some((key, token, expires_at)) = guard.as_ref() {
+            if key == &cache_key && Instant::now() + Duration::from_secs(300) < *expires_at {
                 return Ok(token.clone());
             }
         }
@@ -1051,8 +1130,12 @@ fn vertex_adc_token(client_id: &str, client_secret: &str, refresh_token: &str) -
         .ok_or_else(|| Status::internal("ADC token response missing access_token"))?
         .to_string();
     let ttl = parsed["expires_in"].as_u64().unwrap_or(3600);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((token.clone(), Instant::now() + Duration::from_secs(ttl)));
+    if let Ok(mut guard) = vertex_adc_cache().lock() {
+        *guard = Some((
+            cache_key,
+            token.clone(),
+            Instant::now() + Duration::from_secs(ttl),
+        ));
     }
     Ok(token)
 }
@@ -1061,6 +1144,7 @@ fn vertex_adc_token(client_id: &str, client_secret: &str, refresh_token: &str) -
 fn call_http(model: &str, auth: &ProviderAuth, request: &Value) -> ZResult<Value> {
     let body = request.to_string();
     let mut wait = Duration::from_secs(5);
+    let mut refreshed_on_401 = false;
     for _ in 0..RETRIES {
         let req = match auth {
             ProviderAuth::AnthropicKey(key) => ureq::post(ANTHROPIC_URL)
@@ -1083,9 +1167,7 @@ fn call_http(model: &str, auth: &ProviderAuth, request: &Value) -> ZResult<Value
                 refresh_token,
             } => {
                 let token = vertex_adc_token(client_id, client_secret, refresh_token)?;
-                let url = format!(
-                    "https://aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
-                );
+                let url = vertex_generate_url(project, location, model);
                 ureq::post(&url)
                     .set("Authorization", &format!("Bearer {token}"))
                     .set("x-goog-user-project", project)
@@ -1100,6 +1182,12 @@ fn call_http(model: &str, auth: &ProviderAuth, request: &Value) -> ZResult<Value
                 let text = response.into_string().map_err(Status::from)?;
                 return serde_json::from_str(&text)
                     .map_err(|error| Status::internal(format!("bad API response: {error}")));
+            }
+            Err(ureq::Error::Status(401, _))
+                if matches!(auth, ProviderAuth::VertexAdc { .. }) && !refreshed_on_401 =>
+            {
+                clear_vertex_adc_cache();
+                refreshed_on_401 = true;
             }
             Err(ureq::Error::Status(code, response)) if code == 429 || code >= 500 => {
                 let retry_after = response
@@ -1389,5 +1477,32 @@ mod tests {
             }
             _ => panic!("expected VertexAdc"),
         }
+        let sa = r#"{"type":"service_account","project_id":"proj-1"}"#;
+        let err = parse_vertex_adc(sa, None, None).err().expect("sa rejected");
+        assert!(err.message().contains("service_account"));
+    }
+
+    #[test]
+    fn vertex_generate_url_uses_regional_host_when_not_global() {
+        assert_eq!(
+            vertex_generate_url("p1", "global", "gemini-4-hydrogen"),
+            "https://aiplatform.googleapis.com/v1/projects/p1/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent"
+        );
+        assert_eq!(
+            vertex_generate_url("p1", "us-central1", "gemini-4-hydrogen"),
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p1/locations/us-central1/publishers/google/models/gemini-4-hydrogen:generateContent"
+        );
+    }
+
+    #[test]
+    fn validate_effort_and_empty_gemini_turn_reject_invalid_inputs() {
+        assert!(validate_effort(Provider::Anthropic, "high").is_ok());
+        assert!(validate_effort(Provider::Gemini, "xhigh").is_ok());
+        assert!(validate_effort(Provider::Gemini, "med").is_err());
+        assert!(validate_effort(Provider::Anthropic, "xhigh").is_err());
+        let empty = json!({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"role": "model", "parts": []}}]});
+        assert!(parse_gemini_turn(&empty).is_err());
+        let safety = json!({"candidates": [{"finishReason": "SAFETY"}]});
+        assert!(parse_gemini_turn(&safety).expect("refusal ok").refusal);
     }
 }

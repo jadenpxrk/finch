@@ -23,7 +23,7 @@ finch: search and read a store of documents.
       Adds each text file under DIR as one document and writes the keyword index.
       --index-only writes only the index, for documents that the store holds.
   finch ask \"QUESTION\" [--model M] [--synth-model M] [--effort E] [--steps N] [--verify] [--json]
-      Answers QUESTION with a Claude agent that uses the commands below, and cites documents.
+      Answers QUESTION with an LLM agent that uses the commands below, and cites documents.
       The defaults are claude-opus-5-5, medium effort, and 20 steps. --verify runs a second
       independent alternate-phrasing search and evidence-grounded synthesis on hard questions;
       --synth-model overrides the model used only for that final synthesis call.
@@ -58,9 +58,11 @@ Settings:
   FINCH_SPACE          Memory space of the documents. The default is memory.
   FINCH_EMBED_COMMAND  Shell command that embeds text. It reads a JSON array of strings
                        and writes a JSON array of vectors. Without it, find uses keywords only.
-  ANTHROPIC_API_KEY    Claude API key for finch ask. FINCH_ASK_MODEL sets its model.
+  ANTHROPIC_API_KEY    Claude API key for finch ask. FINCH_ASK_MODEL / FINCH_SYNTH_MODEL set models.
   GEMINI_API_KEY       Gemini API key when --model or --synth-model starts with gemini-.
-                       Set FINCH_GEMINI_VERTEX=1 to route gemini- models through Vertex AI.
+                       Set FINCH_GEMINI_VERTEX=1 (or FINCH_VERTEX_PROJECT / FINCH_VERTEX_LOCATION)
+                       to route gemini- models through Vertex AI (prefers authorized_user ADC from
+                       gcloud auth application-default login, falling back to GEMINI_API_KEY).
   FINCH_RERANK_COMMAND Shell command that scores documents for context. It reads
                        {\"query\": Q, \"documents\": [...]} and writes a JSON array of scores.
   FINCH_EXPAND_COMMAND Optional shell command that expands a query into alternate phrasings for
