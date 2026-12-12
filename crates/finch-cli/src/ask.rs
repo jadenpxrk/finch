@@ -336,14 +336,14 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     }
     let model = ask_model(options);
     let provider = provider_for(&model);
-    let effort = options.flag("effort").unwrap_or(DEFAULT_EFFORT);
-    validate_effort(provider, &model, effort)?;
+    let effort = normalize_effort(options.flag("effort").unwrap_or(DEFAULT_EFFORT));
+    validate_effort(provider, &model, &effort)?;
     let auth = auth_for(provider)?;
     let verify = options.flag("verify").is_some();
     let s_model = synth_model(options);
     let synth_auth = if verify {
         let s_provider = provider_for(&s_model);
-        validate_effort(s_provider, &s_model, effort)?;
+        validate_effort(s_provider, &s_model, &effort)?;
         Some(auth_for(s_provider)?)
     } else {
         None
@@ -351,7 +351,7 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     let target = ApiTarget {
         model: &model,
         auth: &auth,
-        effort,
+        effort: &effort,
     };
     let steps = options.number("steps", DEFAULT_STEPS)?;
     let pass1_system = system_prompt(false);
@@ -368,7 +368,7 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
             let synth_target = ApiTarget {
                 model: &s_model,
                 auth: s_auth,
-                effort,
+                effort: &effort,
             };
             pass1.answer = synthesize_answers(
                 memory,
@@ -743,6 +743,10 @@ fn gemini_supports_thinking_level(model: &str) -> bool {
     !lower.starts_with("gemini-1") && !lower.starts_with("gemini-2")
 }
 
+fn normalize_effort(effort: &str) -> String {
+    effort.trim().to_ascii_lowercase()
+}
+
 fn supports_xhigh(provider: Provider, model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     match provider {
@@ -754,17 +758,20 @@ fn supports_xhigh(provider: Provider, model: &str) -> bool {
                 || lower.contains("opus-5")
                 || lower.contains("sonnet-5")
                 || lower.contains("haiku-5")
+                || lower.contains("fable-5")
+                || lower.contains("mythos-5")
                 || lower.contains("opus-6")
                 || lower.contains("sonnet-6")
                 || lower.contains("haiku-6")
+                || lower.contains("fable-6")
+                || lower.contains("mythos-6")
         }
         Provider::Gemini => lower.contains("hydrogen") || lower.contains("neon"),
     }
 }
 
 fn validate_effort(provider: Provider, model: &str, effort: &str) -> ZResult<()> {
-    let lower = effort.to_ascii_lowercase();
-    let valid = match lower.as_str() {
+    let valid = match effort {
         "low" | "medium" | "high" | "max" => true,
         "xhigh" => supports_xhigh(provider, model),
         _ => false,
@@ -779,7 +786,7 @@ fn validate_effort(provider: Provider, model: &str, effort: &str) -> ZResult<()>
 }
 
 fn gemini_thinking_level(model: &str, effort: &str) -> &'static str {
-    match effort.to_ascii_lowercase().as_str() {
+    match effort {
         "low" => "LOW",
         "high" => "HIGH",
         "xhigh" | "max" if supports_xhigh(Provider::Gemini, model) => "XHIGH",
@@ -1830,9 +1837,27 @@ mod tests {
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
+            "claude-fable-5",
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-mythos-5",
+            "claude-mythos-5-1",
+            "claude-mythos-5-2",
         ] {
             assert!(validate_effort(Provider::Anthropic, model, "xhigh").is_ok());
         }
+        let norm = normalize_effort(" HIGH ");
+        assert_eq!(norm, "high");
+        let anth_req = build_request(
+            Provider::Anthropic,
+            "claude-haiku-5-5",
+            "q",
+            &norm,
+            "sys",
+            &json!([]),
+            false,
+        );
+        assert_eq!(anth_req["output_config"]["effort"], "high");
         assert!(validate_effort(Provider::Anthropic, "claude-3-5-sonnet", "xhigh").is_err());
         assert!(validate_effort(Provider::Gemini, "gemini-4-hydrogen", "xhigh").is_ok());
         assert!(validate_effort(Provider::Gemini, "gemini-4-neon", "xhigh").is_ok());

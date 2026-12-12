@@ -193,7 +193,8 @@ fn memory_store_appends_persistent_vector_only_spans() {
     let reopened = crate::reopen_test_store(&dir).unwrap();
     let vector_hits = reopened
         .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, None)
-        .unwrap();
+        .unwrap()
+        .hits;
     assert_eq!(vector_hits[0].span.source_id, "external_document");
     assert!(reopened
         .keyword_search_spans(&scope(), "external", 10, 100, None)
@@ -1086,7 +1087,8 @@ fn memory_store_queries_persisted_spans_and_applies_corrections() {
     let reopened = crate::reopen_test_store(&dir).unwrap();
     let hits = reopened
         .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(10))
-        .unwrap();
+        .unwrap()
+        .hits;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].span.id, "active");
 
@@ -1114,7 +1116,8 @@ fn memory_store_queries_persisted_spans_and_applies_corrections() {
 
     let recall_20_hits = reopened
         .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 20, Some(10))
-        .unwrap();
+        .unwrap()
+        .hits;
     assert_eq!(recall_20_hits.len(), 1);
     assert_eq!(recall_20_hits[0].span.id, "active");
 
@@ -1168,12 +1171,14 @@ fn memory_store_queries_persisted_spans_and_applies_corrections() {
     reopened.add_correction(&correction).unwrap();
     let historical_hits = reopened
         .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(10))
-        .unwrap();
+        .unwrap()
+        .hits;
     assert_eq!(historical_hits.len(), 1);
 
     let hits = reopened
         .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(12))
-        .unwrap();
+        .unwrap()
+        .hits;
     assert!(hits.is_empty());
 
     let hits = reopened
@@ -1209,7 +1214,8 @@ fn memory_store_vector_span_limit_applies_after_scope_filtering() {
 
     let hits = store
         .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 1, Some(2))
-        .unwrap();
+        .unwrap()
+        .hits;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].span.id, "span_target_vector");
 }
@@ -1278,11 +1284,13 @@ fn memory_store_span_selector_tombstone_survives_future_correction_saturation() 
 
     let historical = store
         .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 10, Some(10))
-        .unwrap();
+        .unwrap()
+        .hits;
     assert_eq!(historical.len(), 1);
     let current = store
         .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 10, Some(12))
-        .unwrap();
+        .unwrap()
+        .hits;
     assert!(current.is_empty());
 }
 
@@ -1417,7 +1425,8 @@ fn selected_source_hydration_skips_forgotten_span() {
     let reopened = crate::reopen_test_store(&path).unwrap();
     let direct = reopened
         .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30))
-        .unwrap();
+        .unwrap()
+        .hits;
     let index = crate::source_index::SourceLexicalIndex::open(&index_path).unwrap();
     let hydrated = reopened
         .hydrate_selected_sources(
@@ -1512,7 +1521,7 @@ fn memory_store_rebuilds_source_text_and_ranks_whole_sources() {
     let index = crate::source_index::SourceLexicalIndex::open(&index_dir).unwrap();
     assert!(index.span_ids_for_source("policy").unwrap().len() > 1);
 
-    let texts = store
+    let hydrated = store
         .source_texts(
             &scope(),
             &index,
@@ -1520,8 +1529,9 @@ fn memory_store_rebuilds_source_text_and_ranks_whole_sources() {
             None,
         )
         .unwrap();
-    assert_eq!(texts.len(), 1);
-    assert_eq!(texts["policy"], long_text);
+    assert_eq!(hydrated.texts.len(), 1);
+    assert_eq!(hydrated.incomplete_sources, 1);
+    assert_eq!(hydrated.texts["policy"], long_text);
 
     let info = index.source_info("runbook").unwrap();
     assert_eq!(
@@ -1554,4 +1564,34 @@ fn memory_store_rebuilds_source_text_and_ranks_whole_sources() {
     fused.sort();
     assert_eq!(fused, vec!["policy", "runbook"]);
     let _ = std::fs::remove_dir_all(&index_dir);
+}
+
+#[test]
+fn query_spans_reports_truncation_when_candidates_fill_fetch_window() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("query_spans_truncated");
+    let store = crate::test_store(&dir, 3).unwrap();
+    let spans = (0..10)
+        .map(|i| {
+            (
+                span_record(&format!("sp_{i}"), MemoryStatus::Active, Some(10)),
+                vec![1.0, 0.0, 0.0],
+            )
+        })
+        .collect::<Vec<_>>();
+    store.append_vector_spans(&spans).unwrap();
+
+    // Asking for k=20 exhausts all 10 spans.
+    let all = store
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 20, Some(20))
+        .unwrap();
+    assert_eq!(all.hits.len(), 10);
+    assert!(!all.truncated);
+
+    // Asking for k=1 truncates the 10-span store.
+    let one = store
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(20))
+        .unwrap();
+    assert_eq!(one.hits.len(), 1);
+    assert!(one.truncated);
 }

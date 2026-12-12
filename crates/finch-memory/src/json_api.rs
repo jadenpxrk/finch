@@ -228,7 +228,7 @@ impl MemoryStore {
         at_ms: Option<i64>,
     ) -> ZResult<String> {
         let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let hits = self.query_spans(&scope, query_embedding, k, at_ms)?;
+        let hits = self.query_spans(&scope, query_embedding, k, at_ms)?.hits;
         serde_json::to_string(&hits).map_err(json_status)
     }
 

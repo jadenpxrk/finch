@@ -53,6 +53,24 @@ pub struct SourceSpanSelection {
     pub max_spans: usize,
 }
 
+/// Full source texts hydrated from a single store snapshot, with completeness metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceTexts {
+    /// Rebuilt full text for each hydrated source ID, with forgotten values masked.
+    pub texts: BTreeMap<String, String>,
+    /// Number of requested sources missing from the index or missing any indexed span.
+    pub incomplete_sources: usize,
+}
+
+/// Span vector query results with whether the underlying fetch hit its candidate cap.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpanQueryResult {
+    /// Matching spans after corrections and forgotten-value masking.
+    pub hits: Vec<SpanSearchHit>,
+    /// Whether the underlying vector fetch did not exhaust the store before truncation.
+    pub truncated: bool,
+}
+
 /// A search for whole sources: the keyword ranking of a source index, fused with the dense
 /// ranking of the spans when the query has an embedding.
 pub struct SourceSearch<'a> {
@@ -372,15 +390,19 @@ impl MemoryStore {
         Ok(ingested)
     }
 
-    /// Returns the `k` spans nearest to the embedding, after corrections.
+    /// Returns the `k` spans nearest to the embedding, after corrections, and whether the fetch
+    /// hit a candidate cap before exhausting the store.
     pub fn query_spans(
         &self,
         scope: &MemoryScope,
         query_embedding: Vec<f32>,
         k: usize,
         at_ms: Option<i64>,
-    ) -> ZResult<Vec<SpanSearchHit>> {
+    ) -> ZResult<SpanQueryResult> {
         let _state_guard = self.lock_state_read(scope)?;
+        if k == 0 {
+            return Ok(SpanQueryResult::default());
+        }
         // A source search passes its scan limit as k, so the hits stop at the vector fetch cap.
         let k = k.min(MAX_VECTOR_QUERY_TOPK);
         let mut window = expanded_span_vector_fetch_k(k);
@@ -397,8 +419,10 @@ impl MemoryStore {
             let mut hits = apply_corrections_to_span_hits_at(&candidates, &corrections, at_ms);
             let exhausted = candidates.len() < window;
             if hits.len() >= k || exhausted || window == MAX_VECTOR_QUERY_TOPK {
+                let truncated = !exhausted || hits.len() > k;
                 hits.truncate(k);
-                return self.mask_forgotten(scope, hits, at_ms);
+                let hits = self.mask_forgotten(scope, hits, at_ms)?;
+                return Ok(SpanQueryResult { hits, truncated });
             }
             // Hidden spans filled the window, so a wider one, up to the cap, reaches the spans behind.
             window = window.saturating_mul(2).min(MAX_VECTOR_QUERY_TOPK);
@@ -419,7 +443,9 @@ impl MemoryStore {
         if candidate_k == 0 || max_sources == 0 || max_spans_per_source == 0 {
             return Ok(Vec::new());
         }
-        let candidates = self.query_spans(scope, query_embedding, candidate_k, at_ms)?;
+        let candidates = self
+            .query_spans(scope, query_embedding, candidate_k, at_ms)?
+            .hits;
         Ok(source_diverse_span_hits(
             candidates,
             max_sources,
@@ -529,6 +555,7 @@ impl MemoryStore {
         let dense_hits = match search.query_embedding {
             Some(embedding) => {
                 self.query_spans(scope, embedding, search.scan_limit, search.at_ms)?
+                    .hits
             }
             None => Vec::new(),
         };
@@ -550,15 +577,15 @@ impl MemoryStore {
         Ok(fused)
     }
 
-    /// The full text of each indexed source, rebuilt from its spans in order, with forgotten
-    /// values masked. A source that the index does not hold has no entry.
+    /// The full text of each indexed source, rebuilt from its spans in order within one store
+    /// snapshot, with forgotten values masked and incomplete sources counted.
     pub fn source_texts(
         &self,
         scope: &MemoryScope,
         index: &SourceLexicalIndex,
         source_ids: &[String],
         at_ms: Option<i64>,
-    ) -> ZResult<BTreeMap<String, String>> {
+    ) -> ZResult<SourceTexts> {
         let selections = source_ids
             .iter()
             .filter(|source_id| index.span_ids_for_source(source_id).is_some())
@@ -569,15 +596,26 @@ impl MemoryStore {
             .collect::<Vec<_>>();
         let _state_guard = self.lock_state_read(scope)?;
         let mut spans_by_source = BTreeMap::<String, Vec<SpanRecord>>::new();
+        let mut loaded_span_ids = BTreeSet::new();
         for hit in self.selected_source_hits(scope, &selections, &[], index, at_ms)? {
+            loaded_span_ids.insert(hit.span.id.clone());
             spans_by_source
                 .entry(hit.span.source_id.clone())
                 .or_default()
                 .push(hit.span);
         }
+        let incomplete_sources = source_ids
+            .iter()
+            .filter(|source_id| match index.span_ids_for_source(source_id) {
+                Some(expected) if !expected.is_empty() => expected
+                    .iter()
+                    .any(|span_id| !loaded_span_ids.contains(span_id)),
+                _ => true,
+            })
+            .count();
         // The join reads byte offsets of the stored text, so the mask comes after it.
         let forgotten = self.forgotten_text_values(scope, at_ms)?;
-        Ok(spans_by_source
+        let texts = spans_by_source
             .into_iter()
             .map(|(source_id, mut spans)| {
                 spans.sort_by_key(|span| span.span_index);
@@ -590,7 +628,11 @@ impl MemoryStore {
                 };
                 (source_id, text)
             })
-            .collect())
+            .collect();
+        Ok(SourceTexts {
+            texts,
+            incomplete_sources,
+        })
     }
 
     /// Hybrid company-knowledge retrieval: dense span candidates and
@@ -617,7 +659,9 @@ impl MemoryStore {
         {
             return Ok(Vec::new());
         }
-        let dense_hits = self.query_spans(scope, query_embedding, options.candidate_k, at_ms)?;
+        let dense_hits = self
+            .query_spans(scope, query_embedding, options.candidate_k, at_ms)?
+            .hits;
         let lexical_hits = index.search(
             query_text,
             options.lexical_source_k,
@@ -696,12 +740,14 @@ impl MemoryStore {
             else {
                 continue;
             };
-            let dense_hits = self.query_spans(
-                scope,
-                embedding.clone(),
-                options.supplemental_candidate_k,
-                search.at_ms,
-            )?;
+            let dense_hits = self
+                .query_spans(
+                    scope,
+                    embedding.clone(),
+                    options.supplemental_candidate_k,
+                    search.at_ms,
+                )?
+                .hits;
             fuse_supplemental_dense_hits(dense_hits, &mut fused, &mut dense_by_source);
         }
         let mut fused = fused
