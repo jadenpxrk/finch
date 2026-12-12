@@ -167,26 +167,50 @@ fn wants_vertex(vertex_flag: Option<&str>, project: Option<&str>, location: Opti
         || location.is_some_and(|v| !v.is_empty())
 }
 
-fn gemini_auth() -> ZResult<ProviderAuth> {
-    let vertex = wants_vertex(
-        env_nonempty("FINCH_GEMINI_VERTEX").as_deref(),
-        env_nonempty("FINCH_VERTEX_PROJECT").as_deref(),
-        env_nonempty("FINCH_VERTEX_LOCATION").as_deref(),
-    );
+fn resolve_gemini_auth(
+    vertex_flag: Option<&str>,
+    project: Option<&str>,
+    location: Option<&str>,
+    api_key: Option<String>,
+    adc: Option<ProviderAuth>,
+) -> ZResult<ProviderAuth> {
+    let vertex = wants_vertex(vertex_flag, project, location);
+    let pinned_routing = project.is_some_and(|v| !v.is_empty())
+        || location.is_some_and(|v| !v.is_empty() && v != "global");
     if vertex {
-        if let Some(adc) = load_vertex_adc()? {
+        if let Some(adc) = adc {
             return Ok(adc);
         }
+        if pinned_routing {
+            return Err(Status::invalid_argument(
+                "Vertex ADC credentials are required when FINCH_VERTEX_PROJECT or a non-global FINCH_VERTEX_LOCATION is set",
+            ));
+        }
     }
-    if let Some(key) = env_nonempty("GEMINI_API_KEY").or_else(|| env_nonempty("GOOGLE_API_KEY")) {
+    if let Some(key) = api_key {
         return Ok(ProviderAuth::GeminiApiKey { key, vertex });
     }
-    if let Some(adc) = load_vertex_adc()? {
+    if let Some(adc) = adc {
         return Ok(adc);
     }
     Err(Status::invalid_argument(
         "set GEMINI_API_KEY or configure Vertex ADC (gcloud auth application-default login)",
     ))
+}
+
+fn gemini_auth() -> ZResult<ProviderAuth> {
+    let vertex_flag = env_nonempty("FINCH_GEMINI_VERTEX");
+    let project = env_nonempty("FINCH_VERTEX_PROJECT");
+    let location = env_nonempty("FINCH_VERTEX_LOCATION");
+    let api_key = env_nonempty("GEMINI_API_KEY").or_else(|| env_nonempty("GOOGLE_API_KEY"));
+    let adc = load_vertex_adc()?;
+    resolve_gemini_auth(
+        vertex_flag.as_deref(),
+        project.as_deref(),
+        location.as_deref(),
+        api_key,
+        adc,
+    )
 }
 
 fn default_adc_path() -> Option<PathBuf> {
@@ -310,13 +334,13 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     let model = ask_model(options);
     let provider = provider_for(&model);
     let effort = options.flag("effort").unwrap_or(DEFAULT_EFFORT);
-    validate_effort(provider, effort)?;
+    validate_effort(provider, &model, effort)?;
     let auth = auth_for(provider)?;
     let verify = options.flag("verify").is_some();
     let s_model = synth_model(options);
     let synth_auth = if verify {
         let s_provider = provider_for(&s_model);
-        validate_effort(s_provider, effort)?;
+        validate_effort(s_provider, &s_model, effort)?;
         Some(auth_for(s_provider)?)
     } else {
         None
@@ -343,16 +367,14 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
                 auth: s_auth,
                 effort,
             };
-            if let Ok(merged) = synthesize_answers(
+            pass1.answer = synthesize_answers(
                 memory,
                 &synth_target,
                 &question,
                 (&pass1.answer, &pass2.answer),
                 &mut synth_usage,
-            ) {
-                pass1.answer = merged;
-                ran_synth = true;
-            }
+            )?;
+            ran_synth = true;
         }
     }
     let search_usage = pass1.usage.clone();
@@ -397,7 +419,7 @@ fn run_pass(
             return Err(Status::internal("the model declined the question"));
         }
         push_assistant_turn(provider, &mut request, turn.assistant_payload)?;
-        if let Some(answer) = turn.uses.iter().find(|block| {
+        if let Some((answer_idx, answer)) = turn.uses.iter().enumerate().find(|(_, block)| {
             block["name"] == "answer"
                 && invalid_answer_ids(&block["input"], |id| memory.index.source_info(id).is_some())
                     .is_none()
@@ -409,7 +431,7 @@ fn run_pass(
             };
             if let Some(message) = followup {
                 nudged = true;
-                let items = skipped_answer_items(&turn.uses, &answer["id"], &message);
+                let items = skipped_answer_items(&turn.uses, answer_idx, &message);
                 push_tool_turn(provider, &mut request, &items, None)?;
                 continue;
             }
@@ -437,10 +459,11 @@ struct ToolResultItem {
     is_error: bool,
 }
 
-fn skipped_answer_items(uses: &[Value], answer_id: &Value, message: &str) -> Vec<ToolResultItem> {
+fn skipped_answer_items(uses: &[Value], answer_idx: usize, message: &str) -> Vec<ToolResultItem> {
     uses.iter()
-        .map(|block| {
-            let content = if &block["id"] == answer_id {
+        .enumerate()
+        .map(|(idx, block)| {
+            let content = if idx == answer_idx {
                 message.to_string()
             } else {
                 "skipped: finish verification before calling answer".to_string()
@@ -578,25 +601,36 @@ fn append_hydrated_docs(
     }
     let mut used_chars = 0usize;
     let per_doc = (max_total_chars / available).clamp(4_000.min(max_doc_chars), max_doc_chars);
+    let trunc_tag = "\n[truncated]";
+    let trunc_chars = trunc_tag.chars().count();
     for (id, heading, meta, body) in docs {
         let Some(body) = body else {
             continue;
         };
-        if used_chars >= max_total_chars {
+        let remaining = max_total_chars.saturating_sub(used_chars);
+        let prefix = if meta.is_empty() {
+            format!("\n## {heading}\n")
+        } else {
+            format!("\n## {heading}\n{meta}\n\n")
+        };
+        let prefix_chars = prefix.chars().count();
+        // Reserve 1 char for the trailing newline after the body.
+        if prefix_chars + 1 >= remaining {
             break;
         }
-        let clipped = clip(body, per_doc);
-        let truncated = if clipped.len() < body.len() {
-            "\n[truncated]"
+        let max_body_fit = remaining - prefix_chars - 1;
+        let body_chars = body.chars().count();
+        let section = if body_chars <= per_doc && body_chars <= max_body_fit {
+            format!("{prefix}{body}\n")
         } else {
-            ""
+            if max_body_fit <= trunc_chars {
+                break;
+            }
+            let take_chars = per_doc.min(max_body_fit - trunc_chars);
+            let clipped = clip(body, take_chars);
+            format!("{prefix}{clipped}{trunc_tag}\n")
         };
-        let section = if meta.is_empty() {
-            format!("\n## {heading}\n{clipped}{truncated}\n")
-        } else {
-            format!("\n## {heading}\n{meta}\n\n{clipped}{truncated}\n")
-        };
-        used_chars += section.len();
+        used_chars += section.chars().count();
         out.push_str(&section);
         hydrated.insert((*id).to_string());
     }
@@ -667,7 +701,7 @@ fn build_request(
             "systemInstruction": {"parts": [{"text": system}]},
             "generationConfig": {
                 "maxOutputTokens": MAX_TOKENS,
-                "thinkingConfig": {"thinkingLevel": gemini_thinking_level(effort)},
+                "thinkingConfig": {"thinkingLevel": gemini_thinking_level(model, effort)},
             },
             "tools": [{"functionDeclarations": anthropic_tools_to_gemini(tool_defs)}],
             "contents": [{"role": "user", "parts": [{"text": user_text}]}],
@@ -675,23 +709,38 @@ fn build_request(
     }
 }
 
-fn validate_effort(_provider: Provider, effort: &str) -> ZResult<()> {
+fn supports_xhigh(provider: Provider, model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    match provider {
+        Provider::Anthropic => lower.contains("opus-5-5") || lower.contains("opus-5.5"),
+        Provider::Gemini => {
+            !lower.contains("carbon") && !lower.contains("argon") && !lower.contains("flash")
+        }
+    }
+}
+
+fn validate_effort(provider: Provider, model: &str, effort: &str) -> ZResult<()> {
     let lower = effort.to_ascii_lowercase();
-    let valid = matches!(lower.as_str(), "low" | "medium" | "high" | "xhigh" | "max");
+    let valid = match lower.as_str() {
+        "low" | "medium" | "high" | "max" => true,
+        "xhigh" => supports_xhigh(provider, model),
+        _ => false,
+    };
     if valid {
         Ok(())
     } else {
         Err(Status::invalid_argument(format!(
-            "unsupported --effort '{effort}'; use low, medium, high, xhigh, or max"
+            "unsupported --effort '{effort}' for model '{model}'"
         )))
     }
 }
 
-fn gemini_thinking_level(effort: &str) -> &'static str {
+fn gemini_thinking_level(model: &str, effort: &str) -> &'static str {
     match effort.to_ascii_lowercase().as_str() {
         "low" => "LOW",
         "high" => "HIGH",
-        "xhigh" | "max" => "XHIGH",
+        "xhigh" | "max" if supports_xhigh(Provider::Gemini, model) => "XHIGH",
+        "xhigh" | "max" => "HIGH",
         _ => "MEDIUM",
     }
 }
@@ -888,13 +937,14 @@ fn run_tool_turn(
                 .iter()
                 .map(|block| scope.spawn(move || execute_tool_block(memory, block, step, steps)))
                 .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .map(|handle| {
+            batch
+                .iter()
+                .zip(handles)
+                .map(|(block, handle)| {
                     handle.join().unwrap_or_else(|_| ToolOutcome {
                         item: ToolResultItem {
-                            id: Value::Null,
-                            name: String::new(),
+                            id: block["id"].clone(),
+                            name: block["name"].as_str().unwrap_or("").to_string(),
                             content: "error: tool worker panicked".to_string(),
                             is_error: true,
                         },
@@ -1440,11 +1490,12 @@ mod tests {
             ("doc_b", "doc_b | B".to_string(), "", Some("second body")),
         ];
         let mut out = String::new();
-        let hydrated = append_hydrated_docs(&mut out, &docs, 20, 100);
+        let hydrated = append_hydrated_docs(&mut out, &docs, 32, 100);
         assert!(hydrated.contains("doc_a"));
         assert!(!hydrated.contains("doc_missing"));
         assert!(!hydrated.contains("doc_b"));
         assert!(!out.contains("doc_missing"));
+        assert!(out.chars().count() <= 32);
         assert!(
             invalid_answer_ids(&json!({"document_ids": ["doc_a"]}), |id| hydrated
                 .contains(id))
@@ -1460,6 +1511,26 @@ mod tests {
                 .contains(id))
             .is_some()
         );
+
+        // Multi-byte UTF-8 bodies count in characters, not bytes, and never exceed the cap.
+        let utf8_body = "é".repeat(25);
+        let utf8_docs = [("doc_u", "u".to_string(), "", Some(utf8_body.as_str()))];
+        let mut utf8_out = String::new();
+        let utf8_hydrated = append_hydrated_docs(&mut utf8_out, &utf8_docs, 35, 100);
+        assert!(utf8_hydrated.contains("doc_u"));
+        assert_eq!(utf8_out.chars().count(), 32);
+        assert!(utf8_out.len() > 35);
+    }
+
+    #[test]
+    fn skipped_answer_items_targets_only_selected_index_with_null_ids() {
+        let uses = [
+            json!({"id": null, "name": "find", "input": {"query": "q"}}),
+            json!({"id": null, "name": "answer", "input": {"answer": "a", "document_ids": []}}),
+        ];
+        let items = skipped_answer_items(&uses, 1, "verify first");
+        assert!(items[0].content.starts_with("skipped:"));
+        assert_eq!(items[1].content, "verify first");
     }
 
     #[test]
@@ -1530,11 +1601,24 @@ mod tests {
     }
 
     #[test]
-    fn wants_vertex_honors_flag_project_and_location() {
+    fn wants_vertex_and_auth_resolution_protect_pinned_routing() {
         assert!(!wants_vertex(None, None, None));
         assert!(wants_vertex(Some("1"), None, None));
         assert!(wants_vertex(None, Some("my-proj"), None));
         assert!(wants_vertex(None, None, Some("us-central1")));
+        // Pinned project or regional location must not silently fall back to global API-key host.
+        assert!(resolve_gemini_auth(None, Some("my-proj"), None, Some("k".into()), None).is_err());
+        assert!(
+            resolve_gemini_auth(None, None, Some("us-central1"), Some("k".into()), None).is_err()
+        );
+        assert!(matches!(
+            resolve_gemini_auth(Some("1"), None, Some("global"), Some("k".into()), None).unwrap(),
+            ProviderAuth::GeminiApiKey { vertex: true, .. }
+        ));
+        assert!(matches!(
+            resolve_gemini_auth(None, None, None, Some("k".into()), None).unwrap(),
+            ProviderAuth::GeminiApiKey { vertex: false, .. }
+        ));
     }
 
     #[test]
@@ -1643,11 +1727,16 @@ mod tests {
 
     #[test]
     fn validate_effort_and_empty_gemini_turn_reject_invalid_inputs() {
-        assert!(validate_effort(Provider::Anthropic, "high").is_ok());
-        assert!(validate_effort(Provider::Anthropic, "xhigh").is_ok());
-        assert!(validate_effort(Provider::Gemini, "xhigh").is_ok());
-        assert!(validate_effort(Provider::Gemini, "med").is_err());
-        assert!(validate_effort(Provider::Anthropic, "bogus").is_err());
+        assert!(validate_effort(Provider::Anthropic, "claude-opus-5-5", "high").is_ok());
+        assert!(validate_effort(Provider::Anthropic, "claude-opus-5-5", "xhigh").is_ok());
+        assert!(validate_effort(Provider::Anthropic, "claude-haiku-5-5", "xhigh").is_err());
+        assert!(validate_effort(Provider::Gemini, "gemini-4-hydrogen", "xhigh").is_ok());
+        assert!(validate_effort(Provider::Gemini, "gemini-4-carbon", "xhigh").is_err());
+        assert!(validate_effort(Provider::Gemini, "gemini-3-flash", "xhigh").is_err());
+        assert_eq!(gemini_thinking_level("gemini-4-hydrogen", "max"), "XHIGH");
+        assert_eq!(gemini_thinking_level("gemini-4-carbon", "max"), "HIGH");
+        assert!(validate_effort(Provider::Gemini, "gemini-4-hydrogen", "med").is_err());
+        assert!(validate_effort(Provider::Anthropic, "claude-opus-5-5", "bogus").is_err());
         let empty = json!({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"role": "model", "parts": []}}]});
         assert!(parse_gemini_turn(&empty).is_err());
         let safety = json!({"candidates": [{"finishReason": "SAFETY"}]});

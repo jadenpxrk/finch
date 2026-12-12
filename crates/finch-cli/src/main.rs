@@ -377,6 +377,28 @@ impl Memory {
         Ok(texts)
     }
 
+    fn incomplete_sources(&self, ids: &[String]) -> ZResult<usize> {
+        let mut incomplete = 0usize;
+        for batch in ids.chunks(TEXT_BATCH) {
+            let mut expected = BTreeSet::new();
+            for id in batch {
+                if let Some(spans) = self.index.span_ids_for_source(id) {
+                    expected.extend(spans.iter().cloned());
+                }
+            }
+            let expected_vec = expected.into_iter().collect::<Vec<_>>();
+            let loaded = self
+                .store
+                .fetch_spans_by_ids(&self.settings.scope, &expected_vec, None)?
+                .into_iter()
+                .map(|span| span.id)
+                .collect::<BTreeSet<_>>();
+            incomplete +=
+                count_incomplete_sources(batch, |id| self.index.span_ids_for_source(id), &loaded);
+        }
+        Ok(incomplete)
+    }
+
     fn text(&self, id: &str) -> ZResult<String> {
         self.texts(&[id.to_string()])?
             .remove(id)
@@ -1614,7 +1636,13 @@ fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
     let filter = memory.filter_from(options)?;
     let scan = grep_candidates(memory, &pattern, filter)?;
     let texts = memory.texts(&scan.candidates)?;
-    let missing = scan.candidates.len().saturating_sub(texts.len());
+    let missing = if scan.full_scan {
+        memory
+            .incomplete_sources(&scan.candidates)?
+            .max(scan.candidates.len().saturating_sub(texts.len()))
+    } else {
+        scan.candidates.len().saturating_sub(texts.len())
+    };
     let mut matches = scan
         .candidates
         .iter()
@@ -1672,6 +1700,22 @@ struct GrepScan {
     scanned_label: &'static str,
     scope_total: Option<usize>,
     full_scan: bool,
+}
+
+fn count_incomplete_sources<'a>(
+    candidates: &[String],
+    expected_spans: impl Fn(&str) -> Option<&'a [String]>,
+    loaded_spans: &BTreeSet<String>,
+) -> usize {
+    candidates
+        .iter()
+        .filter(|id| match expected_spans(id) {
+            Some(spans) if !spans.is_empty() => {
+                spans.iter().any(|span_id| !loaded_spans.contains(span_id))
+            }
+            _ => true,
+        })
+        .count()
 }
 
 /// Reports whether a `grep` count came from a complete full scan or keyword prefiltering.
@@ -2049,14 +2093,25 @@ fn parse_time_ms(text: &str) -> Option<i64> {
     if hour > 23 || minute > 59 || second > 59 {
         return None;
     }
+    let mut millis = 0i64;
     if text.as_bytes().get(pos) == Some(&b'.') {
         pos += 1;
+        let start = pos;
         while text.as_bytes().get(pos).is_some_and(u8::is_ascii_digit) {
             pos += 1;
         }
+        let frac = &text[start..pos];
+        if frac.is_empty() {
+            return None;
+        }
+        let mut scale = 100i64;
+        for byte in frac.bytes().take(3) {
+            millis += i64::from(byte - b'0') * scale;
+            scale /= 10;
+        }
     }
     let offset_ms = parse_utc_offset_ms(&text[pos..])?;
-    Some((hour * 3_600 + minute * 60 + second) * 1_000 - offset_ms)
+    Some((hour * 3_600 + minute * 60 + second) * 1_000 + millis - offset_ms)
 }
 
 fn parse_utc_offset_ms(text: &str) -> Option<i64> {
@@ -2140,6 +2195,12 @@ mod tests {
             first_date("logged 2026-05-01T10:00+02:00 in EU"),
             Some(plus_two)
         );
+        let early_ms = parse_date("2026-05-01T10:00:00.100Z").unwrap();
+        let half_sec = parse_date("2026-05-01T10:00:00.5Z").unwrap();
+        let late_ms = parse_date("2026-05-01T10:00:00.900Z").unwrap();
+        assert!(early_ms < half_sec && half_sec < late_ms);
+        assert_eq!(half_sec - early_ms, 400);
+        assert_eq!(late_ms - early_ms, 800);
     }
 
     #[test]
@@ -2348,5 +2409,22 @@ mod tests {
         assert!(sort_cap_note(Some("oldest"), FILTERED_CANDIDATES).is_some());
         assert!(sort_cap_note(Some("oldest"), 10).is_none());
         assert!(sort_cap_note(None, FILTERED_CANDIDATES).is_none());
+
+        let spans_a = vec!["s1".to_string(), "s2".to_string()];
+        let spans_b = vec!["s3".to_string()];
+        let loaded = BTreeSet::from(["s1".to_string(), "s3".to_string()]);
+        let ids = ["doc_a".to_string(), "doc_b".to_string()];
+        assert_eq!(
+            count_incomplete_sources(
+                &ids,
+                |id| match id {
+                    "doc_a" => Some(spans_a.as_slice()),
+                    "doc_b" => Some(spans_b.as_slice()),
+                    _ => None,
+                },
+                &loaded
+            ),
+            1
+        );
     }
 }
