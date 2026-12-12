@@ -209,14 +209,14 @@ fn vector_search_reads_at_most_the_fetch_cap_past_corrected_spans() {
             20,
         ))
         .unwrap();
-    let hits = store
+    let res = store
         .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(30))
-        .unwrap()
-        .hits;
+        .unwrap();
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);
-    assert!(hits.is_empty(), "{hits:?}");
+    assert!(res.hits.is_empty(), "{:?}", res.hits);
+    assert!(res.truncated);
 }
 
 #[test]

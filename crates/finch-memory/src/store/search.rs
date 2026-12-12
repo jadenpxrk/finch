@@ -286,6 +286,53 @@ fn fuse_primary_sources(
     Ok(fused)
 }
 
+/// Joins contiguous span runs and masks forgotten values using actual cut edges on gapped runs.
+fn mask_source_span_runs(
+    source_id: &str,
+    spans: &[SpanRecord],
+    expected_span_count: usize,
+    complete: bool,
+    forgotten: &super::erasure::ForgottenValues,
+) -> String {
+    let mut runs: Vec<&[SpanRecord]> = Vec::new();
+    let mut start = 0usize;
+    for idx in 1..spans.len() {
+        let contiguous = !complete
+            && spans[idx].span_index == spans[idx - 1].span_index + 1
+            && spans[idx].byte_start <= spans[idx - 1].byte_end;
+        if !complete && !contiguous {
+            runs.push(&spans[start..idx]);
+            start = idx;
+        }
+    }
+    if start < spans.len() {
+        runs.push(&spans[start..]);
+    }
+    runs.into_iter()
+        .map(|run| {
+            let mut ids = vec![source_id];
+            ids.extend(run.iter().map(|span| span.id.as_str()));
+            let joined = join_overlapping_spans(run);
+            match (run.first(), run.last()) {
+                (Some(first), Some(last)) => {
+                    let cut = if complete {
+                        CutEdges::NONE
+                    } else {
+                        CutEdges {
+                            start: first.span_index > 0,
+                            end: usize::try_from(last.span_index)
+                                .is_ok_and(|idx| idx + 1 < expected_span_count),
+                        }
+                    };
+                    forgotten.mask(&first.scope, &ids, &joined, cut)
+                }
+                _ => joined,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Joins spans in text order; neighbor spans overlap, and the byte offsets say how much is
 /// already written.
 fn join_overlapping_spans(spans: &[SpanRecord]) -> String {
@@ -586,49 +633,53 @@ impl MemoryStore {
         source_ids: &[String],
         at_ms: Option<i64>,
     ) -> ZResult<SourceTexts> {
-        let selections = source_ids
-            .iter()
-            .filter(|source_id| index.span_ids_for_source(source_id).is_some())
-            .map(|source_id| SourceSpanSelection {
-                source_id: source_id.clone(),
-                max_spans: usize::MAX,
-            })
-            .collect::<Vec<_>>();
         let _state_guard = self.lock_state_read(scope)?;
-        let mut spans_by_source = BTreeMap::<String, Vec<SpanRecord>>::new();
-        let mut loaded_span_ids = BTreeSet::new();
-        for hit in self.selected_source_hits(scope, &selections, &[], index, at_ms)? {
-            loaded_span_ids.insert(hit.span.id.clone());
-            spans_by_source
-                .entry(hit.span.source_id.clone())
-                .or_default()
-                .push(hit.span);
-        }
-        let incomplete_sources = source_ids
-            .iter()
-            .filter(|source_id| match index.span_ids_for_source(source_id) {
-                Some(expected) if !expected.is_empty() => expected
-                    .iter()
-                    .any(|span_id| !loaded_span_ids.contains(span_id)),
-                _ => true,
-            })
-            .count();
-        // The join reads byte offsets of the stored text, so the mask comes after it.
         let forgotten = self.forgotten_text_values(scope, at_ms)?;
-        let texts = spans_by_source
-            .into_iter()
-            .map(|(source_id, mut spans)| {
-                spans.sort_by_key(|span| span.span_index);
-                let mut ids = vec![source_id.as_str()];
-                ids.extend(spans.iter().map(|span| span.id.as_str()));
-                let text = join_overlapping_spans(&spans);
-                let text = match spans.first() {
-                    Some(span) => forgotten.mask(&span.scope, &ids, &text, CutEdges::NONE),
-                    None => text,
+        let mut texts = BTreeMap::new();
+        let mut incomplete_sources = 0usize;
+        // Process in bounded batches inside the single snapshot without round-robin interleaving.
+        for batch in source_ids.chunks(100) {
+            let batch_span_ids = batch
+                .iter()
+                .filter_map(|source_id| index.span_ids_for_source(source_id))
+                .flatten()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let fetched_by_id = self
+                .fetch_uncorrected_spans_by_ids(scope, &batch_span_ids, at_ms)?
+                .into_iter()
+                .map(|span| (span.id.clone(), span))
+                .collect::<BTreeMap<_, _>>();
+            for source_id in batch {
+                let Some(expected) = index
+                    .span_ids_for_source(source_id)
+                    .filter(|spans| !spans.is_empty())
+                else {
+                    incomplete_sources += 1;
+                    continue;
                 };
-                (source_id, text)
-            })
-            .collect();
+                // Validate each expected span belongs to `source_id`, rejecting stale mappings.
+                let mut spans = expected
+                    .iter()
+                    .filter_map(|span_id| fetched_by_id.get(span_id))
+                    .filter(|span| span.source_id == *source_id)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let complete = spans.len() == expected.len();
+                if !complete {
+                    incomplete_sources += 1;
+                }
+                if spans.is_empty() {
+                    continue;
+                }
+                spans.sort_by_key(|span| span.span_index);
+                let text =
+                    mask_source_span_runs(source_id, &spans, expected.len(), complete, &forgotten);
+                texts.insert(source_id.clone(), text);
+            }
+        }
         Ok(SourceTexts {
             texts,
             incomplete_sources,

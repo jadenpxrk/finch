@@ -369,15 +369,14 @@ impl Memory {
             .ok_or_else(|| Status::not_found(format!("no document {id}")))
     }
 
-    /// The `k` best documents for `query` matching `filter`, dense span hits, and whether any
-    /// underlying retrieval stage hit its candidate cap before deduplication/filtering.
+    /// The `k` best documents for `query` matching `filter` and whether retrieval hit a cap.
     fn ranked(
         &self,
         query: &str,
         k: usize,
         mode: RankMode,
         filter: SourceFilter<'_>,
-    ) -> ZResult<(Vec<String>, Vec<SpanSearchHit>, bool)> {
+    ) -> ZResult<RankedDocs> {
         let scan_limit = k.max(1_000);
         let lexical_ids = if mode == RankMode::Semantic {
             Vec::new()
@@ -407,7 +406,7 @@ impl Memory {
             }
             _ => (Vec::new(), false),
         };
-        let truncated = lexical_ids.len() >= scan_limit || dense_truncated;
+        let lexical_truncated = lexical_ids.len() >= scan_limit;
         let dense_ids = unique_source_ids(&dense_hits, None)
             .into_iter()
             .filter(|id| {
@@ -422,7 +421,11 @@ impl Memory {
             RankMode::Hybrid if dense_ids.is_empty() => lexical_ids.into_iter().take(k).collect(),
             RankMode::Hybrid => fuse_source_rankings(&dense_ids, &lexical_ids, k),
         };
-        Ok((ids, dense_hits, truncated))
+        Ok(RankedDocs {
+            ids,
+            lexical_truncated,
+            dense_truncated,
+        })
     }
 
     /// The document line: id, date, folder, and title.
@@ -1064,22 +1067,42 @@ fn find(memory: &Memory, options: &Options) -> ZResult<String> {
         (false, false) => RankMode::Hybrid,
     };
     let filter = memory.filter_from(options)?;
-    let (mut ids, _, truncated) = memory.ranked(&query, k, mode, filter)?;
+    let RankedDocs {
+        mut ids,
+        lexical_truncated,
+        dense_truncated,
+    } = memory.ranked(&query, k, mode, filter)?;
     let sort = options.flag("sort");
     apply_sort_flag(&mut ids, sort, |id| {
         memory.index.source_info(id).and_then(|info| info.date_ms)
     })?;
     let body = memory.list(&ids, &lexical_terms(&query), offset, limit)?;
-    match sort_cap_note(sort, ids.len(), truncated) {
+    match sort_cap_note(sort, ids.len(), lexical_truncated, dense_truncated) {
         Some(note) => Ok(format!("{note}{body}")),
         None => Ok(body),
     }
 }
 
-fn sort_cap_note(sort: Option<&str>, candidate_count: usize, truncated: bool) -> Option<String> {
-    if sort.is_some() && (truncated || candidate_count >= FILTERED_CANDIDATES) {
+struct RankedDocs {
+    ids: Vec<String>,
+    lexical_truncated: bool,
+    dense_truncated: bool,
+}
+
+fn sort_cap_note(
+    sort: Option<&str>,
+    candidate_count: usize,
+    lexical_truncated: bool,
+    dense_truncated: bool,
+) -> Option<String> {
+    sort?;
+    if dense_truncated {
         Some(format!(
-            "Note: sorted only the top {candidate_count} relevance matches (candidate cap reached); narrow with --source/--after/--before to include other matches.\n"
+            "Note: sorted only the top {candidate_count} relevance matches (vector retrieval cap reached before source/date filtering; use --exact with --source/--after/--before or finch list for complete chronological scans).\n"
+        ))
+    } else if lexical_truncated || candidate_count >= FILTERED_CANDIDATES {
+        Some(format!(
+            "Note: sorted only the top {candidate_count} relevance matches (keyword cap reached); narrow with --source/--after/--before to include other matches.\n"
         ))
     } else {
         None
@@ -2406,9 +2429,11 @@ mod tests {
             0,
         );
         assert!(capped.contains("keyword-prefiltered cap reached"));
-        assert!(sort_cap_note(Some("oldest"), FILTERED_CANDIDATES, false).is_some());
-        assert!(sort_cap_note(Some("oldest"), 10, true).is_some());
-        assert!(sort_cap_note(Some("oldest"), 10, false).is_none());
-        assert!(sort_cap_note(None, FILTERED_CANDIDATES, true).is_none());
+        let lex_note = sort_cap_note(Some("oldest"), FILTERED_CANDIDATES, false, false).unwrap();
+        assert!(lex_note.contains("keyword cap reached"));
+        let dense_note = sort_cap_note(Some("oldest"), 10, false, true).unwrap();
+        assert!(dense_note.contains("vector retrieval cap reached"));
+        assert!(sort_cap_note(Some("oldest"), 10, false, false).is_none());
+        assert!(sort_cap_note(None, FILTERED_CANDIDATES, true, true).is_none());
     }
 }

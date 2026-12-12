@@ -1493,6 +1493,74 @@ fn source_texts_masks_short_overlap_value_and_counts_retracted_spans() {
 }
 
 #[test]
+fn source_texts_masks_cut_edge_fragment_when_neighbor_span_is_retracted() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("forget_cut_edge_retract");
+    let index_dir = temp_dir("forget_cut_edge_retract_index");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_cut_retract");
+    // 199 words of 6 chars split "Quixadaville" across the end of span 0 ("Quixad").
+    let text = format!("{}Quixadaville is where I live.", "lorem ".repeat(199));
+    let said = ingest(&store, &scope, "ep_cut", &text, 10);
+    assert_eq!(said.spans.len(), 2, "setup: the text makes two spans");
+    assert!(said.spans[0].text.ends_with("lorem Quixad"), "setup");
+    let span_ids = said
+        .spans
+        .iter()
+        .map(|span| span.id.clone())
+        .collect::<Vec<_>>();
+    let mut claim = make_claim(
+        &scope,
+        "claim_city_cut",
+        "user",
+        "city",
+        Some("Quixadaville"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    claim.source_span_ids = span_ids.clone();
+    claim.source_episode_ids = vec![said.episode.id.clone()];
+    store.append_claim(&claim, None).unwrap();
+    store
+        .add_correction(&forget(&scope, "forget_city_cut", "Quixadaville", 20))
+        .unwrap();
+    let mut retract = claim_correction(&scope, CorrectionOperation::Tombstone, &span_ids[1], 30);
+    retract.target_type = "span".to_string();
+    retract.source_span_ids.clear();
+    retract.source_episode_ids.clear();
+    store.add_correction(&retract).unwrap();
+
+    let mut builder = crate::source_index::SourceLexicalIndexBuilder::new();
+    builder
+        .add_source(crate::source_index::IndexedSource {
+            source_id: "ep_cut",
+            title: "City",
+            metadata: "",
+            directory: "docs",
+            body: &text,
+            date_ms: None,
+            span_ids,
+        })
+        .unwrap();
+    builder.write(&index_dir).unwrap();
+    let index = crate::source_index::SourceLexicalIndex::open(&index_dir).unwrap();
+    let res = store
+        .source_texts(&scope, &index, &["ep_cut".to_string()], None)
+        .unwrap();
+    drop(store);
+    let _ = std::fs::remove_dir_all(path);
+    let _ = std::fs::remove_dir_all(index_dir);
+    drop(guard);
+
+    assert_eq!(res.incomplete_sources, 1);
+    assert!(
+        !res.texts["ep_cut"].contains("Quixad"),
+        "surviving cut-edge fragment must be masked: {:?}",
+        res.texts["ep_cut"]
+    );
+}
+
+#[test]
 fn forgetting_one_preference_keeps_the_slot_supported_by_its_other_members() {
     let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let path = temp_dir("forget_preference_member");

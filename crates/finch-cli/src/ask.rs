@@ -770,9 +770,18 @@ fn supports_xhigh(provider: Provider, model: &str) -> bool {
     }
 }
 
+fn supports_max_effort(provider: Provider, model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    match provider {
+        Provider::Anthropic => !lower.contains("opus-4-5") && !lower.contains("opus-4.5"),
+        Provider::Gemini => true,
+    }
+}
+
 fn validate_effort(provider: Provider, model: &str, effort: &str) -> ZResult<()> {
     let valid = match effort {
-        "low" | "medium" | "high" | "max" => true,
+        "low" | "medium" | "high" => true,
+        "max" => supports_max_effort(provider, model),
         "xhigh" => supports_xhigh(provider, model),
         _ => false,
     };
@@ -1859,6 +1868,8 @@ mod tests {
         );
         assert_eq!(anth_req["output_config"]["effort"], "high");
         assert!(validate_effort(Provider::Anthropic, "claude-3-5-sonnet", "xhigh").is_err());
+        assert!(validate_effort(Provider::Anthropic, "claude-opus-4-5", "max").is_err());
+        assert!(validate_effort(Provider::Anthropic, "claude-opus-4-5", "high").is_ok());
         assert!(validate_effort(Provider::Gemini, "gemini-4-hydrogen", "xhigh").is_ok());
         assert!(validate_effort(Provider::Gemini, "gemini-4-neon", "xhigh").is_ok());
         assert!(validate_effort(Provider::Gemini, "gemini-3.1-pro-preview", "xhigh").is_err());
