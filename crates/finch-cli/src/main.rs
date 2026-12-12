@@ -22,10 +22,11 @@ finch: search and read a store of documents.
   finch add DIR [--index-only]
       Adds each text file under DIR as one document and writes the keyword index.
       --index-only writes only the index, for documents that the store holds.
-  finch ask \"QUESTION\" [--model M] [--effort E] [--steps N] [--verify] [--json]
-      Answers QUESTION with a Claude agent that uses the commands below, and cites documents.
+  finch ask \"QUESTION\" [--model M] [--synth-model M] [--effort E] [--steps N] [--verify] [--json]
+      Answers QUESTION with an LLM agent that uses the commands below, and cites documents.
       The defaults are claude-opus-5-5, medium effort, and 20 steps. --verify runs a second
-      independent alternate-phrasing search and evidence-grounded synthesis on hard questions.
+      independent alternate-phrasing search and evidence-grounded synthesis on hard questions;
+      --synth-model overrides the model used only for that final synthesis call.
   finch prompt
       Prints the system instructions that finch ask gives the agent.
   finch context \"QUESTION\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
@@ -57,7 +58,11 @@ Settings:
   FINCH_SPACE          Memory space of the documents. The default is memory.
   FINCH_EMBED_COMMAND  Shell command that embeds text. It reads a JSON array of strings
                        and writes a JSON array of vectors. Without it, find uses keywords only.
-  ANTHROPIC_API_KEY    Claude API key for finch ask. FINCH_ASK_MODEL sets its model.
+  ANTHROPIC_API_KEY    Claude API key for finch ask. FINCH_ASK_MODEL / FINCH_SYNTH_MODEL set models.
+  GEMINI_API_KEY       Gemini API key when --model or --synth-model starts with gemini-.
+                       Set FINCH_GEMINI_VERTEX=1 (or FINCH_VERTEX_PROJECT / FINCH_VERTEX_LOCATION)
+                       to route gemini- models through Vertex AI (prefers authorized_user ADC from
+                       gcloud auth application-default login, falling back to GEMINI_API_KEY).
   FINCH_RERANK_COMMAND Shell command that scores documents for context. It reads
                        {\"query\": Q, \"documents\": [...]} and writes a JSON array of scores.
   FINCH_EXPAND_COMMAND Optional shell command that expands a query into alternate phrasings for
@@ -1596,18 +1601,8 @@ fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
         options.number("offset", 0)?,
         options.number("limit", GREP_LIMIT)?,
     );
-    let mut output = match folder_total {
-        Some(total) => format!(
-            "{} documents match, among {} {scanned_label} (out of {total} in folder; narrow with --after/--before for an exhaustive count)\n",
-            matches.len(),
-            candidates.len()
-        ),
-        None => format!(
-            "{} documents match, among {} {scanned_label}\n",
-            matches.len(),
-            candidates.len()
-        ),
-    };
+    let mut output =
+        grep_count_header(matches.len(), candidates.len(), scanned_label, folder_total);
     if matches.len() > 1 {
         let matched_ids = matches
             .iter()
@@ -1633,6 +1628,27 @@ fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
         ));
     }
     Ok(output)
+}
+
+/// Reports whether a `grep` count is exhaustive or truncated at `GREP_CANDIDATES`.
+fn grep_count_header(
+    matched: usize,
+    candidates: usize,
+    scanned_label: &str,
+    folder_total: Option<usize>,
+) -> String {
+    match folder_total {
+        Some(total) if candidates >= GREP_CANDIDATES => format!(
+            "{matched} documents match, among {candidates} {scanned_label} (out of {total} in folder; narrow with --after/--before for an exhaustive count)\n"
+        ),
+        Some(total) => format!(
+            "{matched} documents match, among {candidates} {scanned_label} (exhaustive across all {total} documents in folder)\n"
+        ),
+        None if candidates >= GREP_CANDIDATES => format!(
+            "{matched} documents match, among {candidates} {scanned_label} (candidate cap reached; narrow with --source/--after/--before for an exhaustive count)\n"
+        ),
+        None => format!("{matched} documents match, among {candidates} {scanned_label} (exhaustive)\n"),
+    }
 }
 
 /// Selects candidate document IDs for `grep`: full folder scan when small, else BM25 prefilter.
@@ -2008,14 +2024,14 @@ mod tests {
 
     #[test]
     fn grep_lexical_terms_strips_regex_escape_tokens() {
-        assert_eq!(grep_lexical_terms(r"\bSUP-76618\b"), ["sup", "76618"]);
+        assert_eq!(grep_lexical_terms(r"\bPROJ-104\b"), ["proj", "104"]);
         assert_eq!(
-            grep_lexical_terms(r"kvcache\.refcount\s+\d+"),
-            ["kvcache", "refcount"]
+            grep_lexical_terms(r"cache\.entries\s+\d+"),
+            ["cache", "entries"]
         );
         assert_eq!(
-            grep_lexical_terms(r"(?i)[Mm]ission[^\n]{0,120}(statement|policy)"),
-            ["mission", "statement", "policy"]
+            grep_lexical_terms(r"(?i)[Rr]etry[^\n]{0,120}(policy|limit)"),
+            ["retry", "policy", "limit"]
         );
     }
 
@@ -2068,14 +2084,14 @@ mod tests {
 
     #[test]
     fn extract_cross_references_finds_tickets_prs_and_slugs() {
-        let meta = "created_at: 2024-08-19\nlinked_jira: SUP-3812\nrelated_pages: confluence://eng/adr-streaming-tool-call-payload-shape";
-        let body = "See PR-23988, PR #28522, PR 42781, and doc_abc123def4567890 for context.";
+        let meta = "created_at: 2024-08-19\nlinked_issue: ENG-205\nrelated_pages: wiki://eng/design-streaming-protocol-v1";
+        let body = "See PR-1024, PR #2048, PR 3072, and doc_abc123def4567890 for context.";
         let refs = extract_cross_references(meta, body);
-        assert!(refs.contains(&"SUP-3812".to_string()));
-        assert!(refs.contains(&"PR-23988".to_string()));
-        assert!(refs.contains(&"PR-28522".to_string()));
-        assert!(refs.contains(&"PR-42781".to_string()));
-        assert!(refs.contains(&"adr-streaming-tool-call-payload-shape".to_string()));
+        assert!(refs.contains(&"ENG-205".to_string()));
+        assert!(refs.contains(&"PR-1024".to_string()));
+        assert!(refs.contains(&"PR-2048".to_string()));
+        assert!(refs.contains(&"PR-3072".to_string()));
+        assert!(refs.contains(&"design-streaming-protocol-v1".to_string()));
         assert!(!refs.iter().any(|r| r.starts_with("doc_")));
         assert!(!refs.contains(&"2024-08-19".to_string()));
     }
@@ -2094,5 +2110,13 @@ mod tests {
         let expanded = ["c", "d", "a"].map(String::from).to_vec();
         let fused = fuse_weighted_rankings(&[(1.0, primary), (0.6, expanded)], 3);
         assert_eq!(fused, ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn grep_count_header_marks_exhaustive_below_candidate_cap() {
+        let exhaustive = grep_count_header(13, 180, "best keyword matches", Some(15_000));
+        assert!(exhaustive.contains("exhaustive across all 15000 documents in folder"));
+        let capped = grep_count_header(420, GREP_CANDIDATES, "best keyword matches", Some(15_000));
+        assert!(capped.contains("narrow with --after/--before"));
     }
 }
