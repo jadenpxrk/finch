@@ -2024,14 +2024,14 @@ mod tests {
 
     #[test]
     fn grep_lexical_terms_strips_regex_escape_tokens() {
-        assert_eq!(grep_lexical_terms(r"\bSUP-76618\b"), ["sup", "76618"]);
+        assert_eq!(grep_lexical_terms(r"\bPROJ-104\b"), ["proj", "104"]);
         assert_eq!(
-            grep_lexical_terms(r"kvcache\.refcount\s+\d+"),
-            ["kvcache", "refcount"]
+            grep_lexical_terms(r"cache\.entries\s+\d+"),
+            ["cache", "entries"]
         );
         assert_eq!(
-            grep_lexical_terms(r"(?i)[Mm]ission[^\n]{0,120}(statement|policy)"),
-            ["mission", "statement", "policy"]
+            grep_lexical_terms(r"(?i)[Rr]etry[^\n]{0,120}(policy|limit)"),
+            ["retry", "policy", "limit"]
         );
     }
 
@@ -2084,14 +2084,14 @@ mod tests {
 
     #[test]
     fn extract_cross_references_finds_tickets_prs_and_slugs() {
-        let meta = "created_at: 2024-08-19\nlinked_jira: SUP-3812\nrelated_pages: confluence://eng/adr-streaming-tool-call-payload-shape";
-        let body = "See PR-23988, PR #28522, PR 42781, and doc_abc123def4567890 for context.";
+        let meta = "created_at: 2024-08-19\nlinked_issue: ENG-205\nrelated_pages: wiki://eng/design-streaming-protocol-v1";
+        let body = "See PR-1024, PR #2048, PR 3072, and doc_abc123def4567890 for context.";
         let refs = extract_cross_references(meta, body);
-        assert!(refs.contains(&"SUP-3812".to_string()));
-        assert!(refs.contains(&"PR-23988".to_string()));
-        assert!(refs.contains(&"PR-28522".to_string()));
-        assert!(refs.contains(&"PR-42781".to_string()));
-        assert!(refs.contains(&"adr-streaming-tool-call-payload-shape".to_string()));
+        assert!(refs.contains(&"ENG-205".to_string()));
+        assert!(refs.contains(&"PR-1024".to_string()));
+        assert!(refs.contains(&"PR-2048".to_string()));
+        assert!(refs.contains(&"PR-3072".to_string()));
+        assert!(refs.contains(&"design-streaming-protocol-v1".to_string()));
         assert!(!refs.iter().any(|r| r.starts_with("doc_")));
         assert!(!refs.contains(&"2024-08-19".to_string()));
     }
