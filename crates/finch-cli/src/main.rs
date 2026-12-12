@@ -90,8 +90,10 @@ const STORE_BATCH_DOCUMENTS: usize = 256;
 const TITLE_CHARS: usize = 120;
 
 static DATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|\D)((?:19|20)\d{2}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?)(?:\D|$)")
-        .expect("fixed date pattern is valid")
+    Regex::new(
+        r"(?:^|\D)((?:19|20)\d{2}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})?)?)(?:\D|$)",
+    )
+    .expect("fixed date pattern is valid")
 });
 
 // The header names that `Document` reads for its id, title, and date (latest update first).
@@ -1072,10 +1074,25 @@ fn find(memory: &Memory, options: &Options) -> ZResult<String> {
     };
     let filter = memory.filter_from(options)?;
     let mut ids = memory.ranked(&query, k, mode, filter)?.0;
-    apply_sort_flag(&mut ids, options.flag("sort"), |id| {
+    let sort = options.flag("sort");
+    apply_sort_flag(&mut ids, sort, |id| {
         memory.index.source_info(id).and_then(|info| info.date_ms)
     })?;
-    memory.list(&ids, &lexical_terms(&query), offset, limit)
+    let body = memory.list(&ids, &lexical_terms(&query), offset, limit)?;
+    match sort_cap_note(sort, ids.len()) {
+        Some(note) => Ok(format!("{note}{body}")),
+        None => Ok(body),
+    }
+}
+
+fn sort_cap_note(sort: Option<&str>, candidate_count: usize) -> Option<String> {
+    if sort.is_some() && candidate_count >= FILTERED_CANDIDATES {
+        Some(format!(
+            "Note: sorted only the top {candidate_count} relevance matches; narrow with --source/--after/--before to include other matches.\n"
+        ))
+    } else {
+        None
+    }
 }
 
 fn list(memory: &Memory, options: &Options) -> ZResult<String> {
@@ -1597,6 +1614,7 @@ fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
     let filter = memory.filter_from(options)?;
     let scan = grep_candidates(memory, &pattern, filter)?;
     let texts = memory.texts(&scan.candidates)?;
+    let missing = scan.candidates.len().saturating_sub(texts.len());
     let mut matches = scan
         .candidates
         .iter()
@@ -1616,10 +1634,11 @@ fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
     );
     let mut output = grep_count_header(
         matches.len(),
-        scan.candidates.len(),
+        texts.len(),
         scan.scanned_label,
         scan.scope_total,
         scan.full_scan,
+        missing,
     );
     if matches.len() > 1 {
         let matched_ids = matches
@@ -1655,54 +1674,88 @@ struct GrepScan {
     full_scan: bool,
 }
 
-/// Reports whether a `grep` count came from a full scan or keyword prefiltering.
+/// Reports whether a `grep` count came from a complete full scan or keyword prefiltering.
 fn grep_count_header(
     matched: usize,
-    candidates: usize,
+    loaded: usize,
     scanned_label: &str,
     scope_total: Option<usize>,
     full_scan: bool,
+    missing: usize,
 ) -> String {
+    if missing > 0 {
+        return format!(
+            "{matched} documents match, among {loaded} {scanned_label} ({missing} candidate documents failed to load; count is incomplete)\n"
+        );
+    }
     if full_scan {
         return match scope_total {
             Some(total) => format!(
-                "{matched} documents match, among {candidates} {scanned_label} (exhaustive across all {total} documents in scope)\n"
+                "{matched} documents match, among {loaded} {scanned_label} (exhaustive across all {total} documents in scope)\n"
             ),
             None => {
-                format!("{matched} documents match, among {candidates} {scanned_label} (exhaustive)\n")
+                format!("{matched} documents match, among {loaded} {scanned_label} (exhaustive)\n")
             }
         };
     }
     let scope_note =
         scope_total.map_or_else(String::new, |total| format!("out of {total} in scope; "));
-    if candidates >= GREP_CANDIDATES {
+    if loaded >= GREP_CANDIDATES {
         format!(
-            "{matched} documents match, among {candidates} {scanned_label} ({scope_note}keyword-prefiltered cap reached; narrow with --source/--after/--before for an exhaustive scan)\n"
+            "{matched} documents match, among {loaded} {scanned_label} ({scope_note}keyword-prefiltered cap reached; narrow with --source/--after/--before for an exhaustive scan)\n"
         )
     } else {
         format!(
-            "{matched} documents match, among {candidates} {scanned_label} ({scope_note}keyword-prefiltered, not a full regex scan; narrow with --source/--after/--before for an exhaustive scan)\n"
+            "{matched} documents match, among {loaded} {scanned_label} ({scope_note}keyword-prefiltered, not a full regex scan; narrow with --source/--after/--before for an exhaustive scan)\n"
         )
     }
 }
 
 /// Selects candidate document IDs for `grep`: full filtered scan when small, else BM25 prefilter.
 fn grep_candidates(memory: &Memory, pattern: &str, filter: SourceFilter<'_>) -> ZResult<GrepScan> {
-    let matching = memory.index.sources_matching(filter);
-    let total = matching.len();
-    if total <= GREP_CANDIDATES {
-        let label = if filter.directory_prefix.is_some() {
-            "documents in folder"
-        } else {
-            "documents"
-        };
-        return Ok(GrepScan {
-            candidates: matching.into_iter().map(str::to_string).collect(),
-            scanned_label: label,
-            scope_total: Some(total),
-            full_scan: true,
-        });
-    }
+    let unrestricted = filter.directory_prefix.is_none()
+        && filter.after_ms.is_none()
+        && filter.before_ms.is_none();
+    let total = if unrestricted {
+        let count = memory.index.source_count();
+        if count <= GREP_CANDIDATES {
+            return Ok(GrepScan {
+                candidates: memory.index.source_ids().map(str::to_string).collect(),
+                scanned_label: "documents",
+                scope_total: Some(count),
+                full_scan: true,
+            });
+        }
+        count
+    } else {
+        let mut bounded = Vec::new();
+        let mut count = 0usize;
+        for id in memory.index.source_ids() {
+            let Some(info) = memory.index.source_info(id) else {
+                continue;
+            };
+            if filter.matches(info.directory, info.date_ms) {
+                count += 1;
+                if bounded.len() <= GREP_CANDIDATES {
+                    bounded.push(id.to_string());
+                }
+            }
+        }
+        if count <= GREP_CANDIDATES {
+            let label = if filter.directory_prefix.is_some() {
+                "documents in folder"
+            } else {
+                "documents"
+            };
+            return Ok(GrepScan {
+                candidates: bounded,
+                scanned_label: label,
+                scope_total: Some(count),
+                full_scan: true,
+            });
+        }
+        count
+    };
     let words = grep_lexical_terms(pattern);
     if words.is_empty() {
         return Err(Status::invalid_argument(
@@ -1988,15 +2041,42 @@ fn parse_time_ms(text: &str) -> Option<i64> {
         return None;
     }
     let minute = text.get(3..5)?.parse::<i64>().ok()?;
-    let second = if text.as_bytes().get(5) == Some(&b':') {
-        text.get(6..8)?.parse::<i64>().ok()?
+    let (second, mut pos) = if text.as_bytes().get(5) == Some(&b':') {
+        (text.get(6..8)?.parse::<i64>().ok()?, 8)
     } else {
-        0
+        (0, 5)
     };
     if hour > 23 || minute > 59 || second > 59 {
         return None;
     }
-    Some((hour * 3_600 + minute * 60 + second) * 1_000)
+    if text.as_bytes().get(pos) == Some(&b'.') {
+        pos += 1;
+        while text.as_bytes().get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+    }
+    let offset_ms = parse_utc_offset_ms(&text[pos..])?;
+    Some((hour * 3_600 + minute * 60 + second) * 1_000 - offset_ms)
+}
+
+fn parse_utc_offset_ms(text: &str) -> Option<i64> {
+    let sign = match text.as_bytes().first() {
+        None | Some(b'Z' | b'z') => return Some(0),
+        Some(b'+') => 1,
+        Some(b'-') => -1,
+        _ => return Some(0),
+    };
+    let rest = &text[1..];
+    let hours = rest.get(0..2)?.parse::<i64>().ok()?;
+    let minutes = match rest.as_bytes().get(2) {
+        Some(b':') => rest.get(3..5)?.parse::<i64>().ok()?,
+        Some(b) if b.is_ascii_digit() => rest.get(2..4)?.parse::<i64>().ok()?,
+        _ => return None,
+    };
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3_600 + minutes * 60) * 1_000)
 }
 
 fn format_date(ms: i64) -> String {
@@ -2051,6 +2131,15 @@ mod tests {
         assert!(morning < afternoon);
         assert_eq!(format_date(morning), "2026-05-01");
         assert!(afternoon <= parse_date_upper_bound("2026-05-01").unwrap());
+        let plus_two = parse_date("2026-05-01T10:00+02:00").unwrap();
+        let nine_utc = parse_date("2026-05-01T09:00Z").unwrap();
+        assert!(plus_two < nine_utc);
+        let late_minus_two = parse_date("2026-05-01T23:30-02:00").unwrap();
+        assert!(late_minus_two > parse_date_upper_bound("2026-05-01").unwrap());
+        assert_eq!(
+            first_date("logged 2026-05-01T10:00+02:00 in EU"),
+            Some(plus_two)
+        );
     }
 
     #[test]
@@ -2237,10 +2326,14 @@ mod tests {
     }
 
     #[test]
-    fn grep_count_header_marks_exhaustive_only_on_full_scan() {
-        let full = grep_count_header(13, 180, "documents in folder", Some(180), true);
+    fn grep_count_header_marks_exhaustive_only_on_complete_full_scan() {
+        let full = grep_count_header(13, 180, "documents in folder", Some(180), true, 0);
         assert!(full.contains("exhaustive across all 180 documents in scope"));
-        let prefiltered = grep_count_header(13, 180, "best keyword matches", Some(15_000), false);
+        let incomplete = grep_count_header(13, 178, "documents in folder", Some(180), true, 2);
+        assert!(!incomplete.contains("exhaustive"));
+        assert!(incomplete.contains("2 candidate documents failed to load"));
+        let prefiltered =
+            grep_count_header(13, 180, "best keyword matches", Some(15_000), false, 0);
         assert!(!prefiltered.contains("exhaustive across"));
         assert!(prefiltered.contains("keyword-prefiltered, not a full regex scan"));
         let capped = grep_count_header(
@@ -2249,7 +2342,11 @@ mod tests {
             "best keyword matches",
             Some(15_000),
             false,
+            0,
         );
         assert!(capped.contains("keyword-prefiltered cap reached"));
+        assert!(sort_cap_note(Some("oldest"), FILTERED_CANDIDATES).is_some());
+        assert!(sort_cap_note(Some("oldest"), 10).is_none());
+        assert!(sort_cap_note(None, FILTERED_CANDIDATES).is_none());
     }
 }

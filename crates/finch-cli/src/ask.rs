@@ -111,9 +111,11 @@ exact-matching document, cite ONLY its supporting document IDs, and do not carry
 details from the rejected candidate's text.
 3. If the question requires combining multiple complementary documents, merge every unique \
 verified fact, value, condition, step, and exception supported by the documents into one \
-thorough, contradiction-free answer without omitting concrete details.
-4. Prefer authoritative, approved, or widely confirmed values over draft or superseded notes when \
-documents conflict.
+thorough, concrete answer without omitting details.
+4. Compare document dates and sequence order when documents conflict: if a later document \
+explicitly updates, corrects, or supersedes an earlier one, report the latest value; if \
+documents contain genuinely conflicting statements without a clear update, state the \
+contradiction clearly and cite both sides.
 Finish by calling the answer tool once with the final answer and ONLY the supporting document IDs.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -159,10 +161,19 @@ fn auth_for(provider: Provider) -> ZResult<ProviderAuth> {
     }
 }
 
+fn wants_vertex(vertex_flag: Option<&str>, project: Option<&str>, location: Option<&str>) -> bool {
+    vertex_flag.is_some_and(|v| matches!(v, "1" | "true" | "TRUE" | "yes"))
+        || project.is_some_and(|v| !v.is_empty())
+        || location.is_some_and(|v| !v.is_empty())
+}
+
 fn gemini_auth() -> ZResult<ProviderAuth> {
-    let vertex = env_nonempty("FINCH_GEMINI_VERTEX")
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
-    if vertex || env_nonempty("FINCH_VERTEX_PROJECT").is_some() {
+    let vertex = wants_vertex(
+        env_nonempty("FINCH_GEMINI_VERTEX").as_deref(),
+        env_nonempty("FINCH_VERTEX_PROJECT").as_deref(),
+        env_nonempty("FINCH_VERTEX_LOCATION").as_deref(),
+    );
+    if vertex {
         if let Some(adc) = load_vertex_adc()? {
             return Ok(adc);
         }
@@ -237,13 +248,51 @@ fn parse_vertex_adc(
         .ok_or_else(|| {
             Status::invalid_argument("set FINCH_VERTEX_PROJECT or ADC quota_project_id")
         })?;
+    let location = location_override
+        .filter(|s| !s.is_empty())
+        .unwrap_or("global")
+        .to_string();
+    validate_vertex_segment("project", &project)?;
+    validate_vertex_location(&location)?;
     Ok(ProviderAuth::VertexAdc {
         project,
-        location: location_override.unwrap_or("global").to_string(),
+        location,
         client_id: field("client_id")?,
         client_secret: field("client_secret")?,
         refresh_token: field("refresh_token")?,
     })
+}
+
+fn validate_vertex_location(location: &str) -> ZResult<()> {
+    let valid = !location.is_empty()
+        && location.len() <= 63
+        && !location.starts_with('-')
+        && !location.ends_with('-')
+        && location
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument(format!(
+            "invalid Vertex location '{location}'; expected 'global' or a region like 'us-central1'"
+        )))
+    }
+}
+
+fn validate_vertex_segment(label: &str, value: &str) -> ZResult<()> {
+    let valid = !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+    if valid {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument(format!(
+            "invalid Vertex {label} '{value}'"
+        )))
+    }
 }
 
 struct ApiTarget<'a> {
@@ -507,7 +556,7 @@ fn format_synthesis_prompt(
                 .source_info(id)
                 .map(|info| info.metadata)
                 .unwrap_or("");
-            let body = texts.get(id).map(String::as_str).unwrap_or("");
+            let body = texts.get(id).map(String::as_str);
             (id.as_str(), heading, meta, body)
         })
         .collect::<Vec<_>>();
@@ -518,18 +567,21 @@ fn format_synthesis_prompt(
 
 fn append_hydrated_docs(
     out: &mut String,
-    docs: &[(&str, String, &str, &str)],
+    docs: &[(&str, String, &str, Option<&str>)],
     max_total_chars: usize,
     max_doc_chars: usize,
 ) -> BTreeSet<String> {
     let mut hydrated = BTreeSet::new();
+    let available = docs.iter().filter(|(_, _, _, body)| body.is_some()).count();
+    if available == 0 {
+        return hydrated;
+    }
     let mut used_chars = 0usize;
-    let per_doc = if docs.is_empty() {
-        max_doc_chars
-    } else {
-        (max_total_chars / docs.len()).clamp(4_000.min(max_doc_chars), max_doc_chars)
-    };
+    let per_doc = (max_total_chars / available).clamp(4_000.min(max_doc_chars), max_doc_chars);
     for (id, heading, meta, body) in docs {
+        let Some(body) = body else {
+            continue;
+        };
         if used_chars >= max_total_chars {
             break;
         }
@@ -559,16 +611,17 @@ fn ask_model(options: &Options) -> String {
         .unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }
 
+fn resolve_synth_model(flag: Option<&str>, env_synth: Option<&str>, fallback: &str) -> String {
+    flag.filter(|v| !v.is_empty())
+        .or_else(|| env_synth.filter(|v| !v.is_empty()))
+        .unwrap_or(fallback)
+        .to_string()
+}
+
 fn synth_model(options: &Options) -> String {
-    options
-        .flag("synth-model")
-        .map(str::to_string)
-        .or_else(|| {
-            std::env::var("FINCH_SYNTH_MODEL")
-                .ok()
-                .filter(|v| !v.is_empty())
-        })
-        .unwrap_or_else(|| ask_model(options))
+    let env_synth = env_nonempty("FINCH_SYNTH_MODEL");
+    let fallback = ask_model(options);
+    resolve_synth_model(options.flag("synth-model"), env_synth.as_deref(), &fallback)
 }
 
 struct TurnResponse {
@@ -622,17 +675,14 @@ fn build_request(
     }
 }
 
-fn validate_effort(provider: Provider, effort: &str) -> ZResult<()> {
+fn validate_effort(_provider: Provider, effort: &str) -> ZResult<()> {
     let lower = effort.to_ascii_lowercase();
-    let valid = match provider {
-        Provider::Anthropic => matches!(lower.as_str(), "low" | "medium" | "high" | "max"),
-        Provider::Gemini => matches!(lower.as_str(), "low" | "medium" | "high" | "xhigh" | "max"),
-    };
+    let valid = matches!(lower.as_str(), "low" | "medium" | "high" | "xhigh" | "max");
     if valid {
         Ok(())
     } else {
         Err(Status::invalid_argument(format!(
-            "unsupported --effort '{effort}'; use low, medium, high, or max"
+            "unsupported --effort '{effort}'; use low, medium, high, xhigh, or max"
         )))
     }
 }
@@ -744,15 +794,17 @@ fn push_tool_turn(
                         }
                         _ => item.content.clone(),
                     };
-                    json!({
-                        "functionResponse": {
-                            "name": item.name,
-                            "response": {
-                                "content": content,
-                                "is_error": item.is_error,
-                            }
+                    let mut function_response = json!({
+                        "name": item.name,
+                        "response": {
+                            "content": content,
+                            "is_error": item.is_error,
                         }
-                    })
+                    });
+                    if let Some(id) = item.id.as_str().filter(|s| !s.is_empty()) {
+                        function_response["id"] = json!(id);
+                    }
+                    json!({ "functionResponse": function_response })
                 })
                 .collect::<Vec<_>>();
             if parts.is_empty() {
@@ -795,13 +847,13 @@ fn gemini_tool_uses(content: &Value) -> Vec<Value> {
         .as_array()
         .into_iter()
         .flatten()
-        .enumerate()
-        .filter_map(|(idx, part)| {
+        .filter_map(|part| {
             let call = part.get("functionCall")?;
             let name = call.get("name")?.as_str()?;
             let input = call.get("args").cloned().unwrap_or_else(|| json!({}));
+            let id = call.get("id").cloned().unwrap_or(Value::Null);
             Some(json!({
-                "id": format!("gem_{idx}"),
+                "id": id,
                 "name": name,
                 "input": input,
             }))
@@ -1107,15 +1159,18 @@ fn clear_vertex_adc_cache() {
 }
 
 /// Builds the Vertex AI generateContent URL, using the regional host for non-global locations.
-fn vertex_generate_url(project: &str, location: &str, model: &str) -> String {
+fn vertex_generate_url(project: &str, location: &str, model: &str) -> ZResult<String> {
+    validate_vertex_segment("project", project)?;
+    validate_vertex_location(location)?;
+    validate_vertex_segment("model", model)?;
     let host = if location == "global" {
         "aiplatform.googleapis.com".to_string()
     } else {
         format!("{location}-aiplatform.googleapis.com")
     };
-    format!(
+    Ok(format!(
         "https://{host}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
-    )
+    ))
 }
 
 /// Refreshes and caches a Google OAuth2 access token from ADC authorized_user credentials.
@@ -1182,8 +1237,8 @@ fn call_http(model: &str, auth: &ProviderAuth, request: &Value) -> ZResult<Value
                 client_secret,
                 refresh_token,
             } => {
+                let url = vertex_generate_url(project, location, model)?;
                 let token = vertex_adc_token(client_id, client_secret, refresh_token)?;
-                let url = vertex_generate_url(project, location, model);
                 ureq::post(&url)
                     .set("Authorization", &format!("Bearer {token}"))
                     .set("x-goog-user-project", project)
@@ -1286,7 +1341,7 @@ fn tools() -> Value {
                "input_schema": {"type": "object", "properties": properties, "required": required, "additionalProperties": false}})
     };
     json!([
-        tool("context", "The best reranked passages of documents matching the question. Call it first with the exact question, and call it again with rewritten technical/domain jargon (optionally filtered by source/date) if the first pass lacks an exact match.",
+        tool("context", "The best reranked passages of documents matching the query (optionally filtered by source or date). Follow the system instructions for query phrasing and follow-up rewrites.",
              json!({"question": text("The question or rewritten technical search query."),
                     "source": text("Only documents in this folder prefix."),
                     "after": text("Only documents dated on or after YYYY-MM-DD."),
@@ -1364,22 +1419,41 @@ mod tests {
         assert!(pass1.contains("exact question first"));
         assert!(!pass2.contains("exact question first"));
         assert!(pass2.contains("independent second-pass search"));
+        let full_req = build_request(
+            Provider::Anthropic,
+            "claude-haiku-5-5",
+            "q",
+            "medium",
+            &pass2,
+            &tools(),
+            false,
+        );
+        let serialized = full_req.to_string();
+        assert!(!serialized.contains("exact question"));
     }
 
     #[test]
-    fn hydrated_docs_cap_tracks_only_included_ids_for_citation_validation() {
+    fn hydrated_docs_cap_and_missing_bodies_track_only_present_ids() {
         let docs = [
-            ("doc_a", "doc_a | A".to_string(), "", "first body"),
-            ("doc_b", "doc_b | B".to_string(), "", "second body"),
+            ("doc_a", "doc_a | A".to_string(), "", Some("first body")),
+            ("doc_missing", "doc_missing | M".to_string(), "", None),
+            ("doc_b", "doc_b | B".to_string(), "", Some("second body")),
         ];
         let mut out = String::new();
         let hydrated = append_hydrated_docs(&mut out, &docs, 20, 100);
         assert!(hydrated.contains("doc_a"));
+        assert!(!hydrated.contains("doc_missing"));
         assert!(!hydrated.contains("doc_b"));
+        assert!(!out.contains("doc_missing"));
         assert!(
             invalid_answer_ids(&json!({"document_ids": ["doc_a"]}), |id| hydrated
                 .contains(id))
             .is_none()
+        );
+        assert!(
+            invalid_answer_ids(&json!({"document_ids": ["doc_missing"]}), |id| hydrated
+                .contains(id))
+            .is_some()
         );
         assert!(
             invalid_answer_ids(&json!({"document_ids": ["doc_b"]}), |id| hydrated
@@ -1436,19 +1510,31 @@ mod tests {
     }
 
     #[test]
-    fn synth_model_prefers_explicit_flag_then_falls_back_to_model() {
-        let base = Options::parse(&["--model".into(), "claude-haiku-5-5".into(), "q".into()])
-            .expect("options parse");
-        assert_eq!(synth_model(&base), "claude-haiku-5-5");
-        let split = Options::parse(&[
-            "--model".into(),
-            "claude-haiku-5-5".into(),
-            "--synth-model".into(),
-            "claude-sonnet-5-5".into(),
-            "q".into(),
-        ])
-        .expect("options parse");
-        assert_eq!(synth_model(&split), "claude-sonnet-5-5");
+    fn synth_model_prefers_explicit_flag_then_env_then_fallback() {
+        assert_eq!(
+            resolve_synth_model(None, None, "claude-haiku-5-5"),
+            "claude-haiku-5-5"
+        );
+        assert_eq!(
+            resolve_synth_model(None, Some("claude-sonnet-5-5"), "claude-haiku-5-5"),
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(
+            resolve_synth_model(
+                Some("claude-opus-5-5"),
+                Some("claude-sonnet-5-5"),
+                "claude-haiku-5-5"
+            ),
+            "claude-opus-5-5"
+        );
+    }
+
+    #[test]
+    fn wants_vertex_honors_flag_project_and_location() {
+        assert!(!wants_vertex(None, None, None));
+        assert!(wants_vertex(Some("1"), None, None));
+        assert!(wants_vertex(None, Some("my-proj"), None));
+        assert!(wants_vertex(None, None, Some("us-central1")));
     }
 
     #[test]
@@ -1463,11 +1549,12 @@ mod tests {
         let content = json!({
             "role": "model",
             "parts": [
-                {"thoughtSignature": "sig123", "functionCall": {"name": "find", "args": {"query": "ttl"}}}
+                {"thoughtSignature": "sig123", "functionCall": {"id": "call_abc", "name": "find", "args": {"query": "ttl"}}}
             ]
         });
         let uses = gemini_tool_uses(&content);
         assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0]["id"], "call_abc");
         assert_eq!(uses[0]["name"], "find");
         assert_eq!(uses[0]["input"]["query"], "ttl");
         let usage = gemini_usage(&json!({
@@ -1482,22 +1569,32 @@ mod tests {
     }
 
     #[test]
-    fn gemini_tool_turn_folds_trailing_text_into_function_response() {
+    fn gemini_tool_turn_preserves_call_id_and_folds_trailing_text() {
         let mut req = json!({"contents": []});
-        let items = vec![ToolResultItem {
-            id: json!("gem_0"),
-            name: "find".to_string(),
-            content: "hit 1".to_string(),
-            is_error: false,
-        }];
+        let items = vec![
+            ToolResultItem {
+                id: json!("call_123"),
+                name: "find".to_string(),
+                content: "hit 1".to_string(),
+                is_error: false,
+            },
+            ToolResultItem {
+                id: Value::Null,
+                name: "find".to_string(),
+                content: "hit 2".to_string(),
+                is_error: false,
+            },
+        ];
         push_tool_turn(Provider::Gemini, &mut req, &items, Some("step limit")).expect("push");
         let parts = req["contents"][0]["parts"].as_array().expect("parts");
-        assert_eq!(parts.len(), 1);
-        assert!(parts[0].get("text").is_none());
-        let content = parts[0]["functionResponse"]["response"]["content"]
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["functionResponse"]["id"], "call_123");
+        assert!(parts[1]["functionResponse"].get("id").is_none());
+        assert!(parts[1].get("text").is_none());
+        let content = parts[1]["functionResponse"]["response"]["content"]
             .as_str()
             .expect("content");
-        assert!(content.contains("hit 1") && content.contains("step limit"));
+        assert!(content.contains("hit 2") && content.contains("step limit"));
 
         let mut text_only = json!({"contents": []});
         push_tool_turn(Provider::Gemini, &mut text_only, &[], Some("call answer")).expect("push");
@@ -1530,23 +1627,27 @@ mod tests {
     }
 
     #[test]
-    fn vertex_generate_url_uses_regional_host_when_not_global() {
+    fn vertex_generate_url_uses_regional_host_and_rejects_bad_locations() {
         assert_eq!(
-            vertex_generate_url("p1", "global", "gemini-4-hydrogen"),
+            vertex_generate_url("p1", "global", "gemini-4-hydrogen").unwrap(),
             "https://aiplatform.googleapis.com/v1/projects/p1/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent"
         );
         assert_eq!(
-            vertex_generate_url("p1", "us-central1", "gemini-4-hydrogen"),
+            vertex_generate_url("p1", "us-central1", "gemini-4-hydrogen").unwrap(),
             "https://us-central1-aiplatform.googleapis.com/v1/projects/p1/locations/us-central1/publishers/google/models/gemini-4-hydrogen:generateContent"
         );
+        assert!(vertex_generate_url("p1", "evil.com#", "gemini-4-hydrogen").is_err());
+        assert!(vertex_generate_url("p1", "us-central1.evil.com", "gemini-4-hydrogen").is_err());
+        assert!(vertex_generate_url("p1/evil", "global", "gemini-4-hydrogen").is_err());
     }
 
     #[test]
     fn validate_effort_and_empty_gemini_turn_reject_invalid_inputs() {
         assert!(validate_effort(Provider::Anthropic, "high").is_ok());
+        assert!(validate_effort(Provider::Anthropic, "xhigh").is_ok());
         assert!(validate_effort(Provider::Gemini, "xhigh").is_ok());
         assert!(validate_effort(Provider::Gemini, "med").is_err());
-        assert!(validate_effort(Provider::Anthropic, "xhigh").is_err());
+        assert!(validate_effort(Provider::Anthropic, "bogus").is_err());
         let empty = json!({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"role": "model", "parts": []}}]});
         assert!(parse_gemini_turn(&empty).is_err());
         let safety = json!({"candidates": [{"finishReason": "SAFETY"}]});
