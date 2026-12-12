@@ -51,17 +51,17 @@ lacks a detail the question asks for, search again with similar and with find (s
 using alternate terms before concluding. Do not answer from a document that matches only part \
 of the question.
 5. Use grep for exact strings such as IDs, flags, error text or numbers (with source, after, \
-before, or offset to inspect all matches). Use list to browse folders or enumerate and count \
-all documents in a folder.
+before, or offset to inspect all matches). Use list (with sort: 'oldest' or 'date' and \
+snippets: true) to browse folders, count documents, or scan a timeline chronologically.
 6. Answer every part of the question thoroughly with concrete details rather than a vague \
 summary. If it asks where something is written, give the file path, page or link. Include the \
 exact values, IDs, dates, counts, owners, conditions, steps, and exceptions supported by the \
-authoritative documents, without mixing in draft or unrelated-document values.
-7. Commit to what the documents state. Check whether two documents complement each other before \
-treating one as superseded, and check both created and updated dates. When documents conflict, \
-prefer the final, approved, or consistently confirmed value over a draft or superseded note. Do \
-not call a stated fact unconfirmed, and do not list rival variants in place of an answer. Mention \
-a disagreement in one short sentence only when the documents genuinely conflict.
+documents, without mixing in unrelated-document values.
+7. Commit to what the documents state. Check whether two documents complement each other or \
+reflect a change over time by comparing their dates and sequence order. When a later document \
+explicitly updates, corrects, or supersedes an earlier one, report the latest value. When \
+documents contain genuinely conflicting statements without a clear update, state the \
+contradiction clearly and cite both sides. Do not call a stated fact unconfirmed.
 Stop searching when the documents answer every part of the question. Most questions need fewer \
 than 8 tool calls. Old tool results can be removed from the conversation, so write down each fact \
 you need with its document ID when you find it.
@@ -69,19 +69,33 @@ Finish with the answer tool. Cite only the document IDs whose facts directly sup
 answer; omit rejected or tangential candidates. If nothing supports an answer, say that you \
 could not find the information.";
 
+const SYSTEM_RULE1_LITERAL: &str = "\
+1. Call context with the user's exact question first and read it. If the returned passages do \
+not contain a document matching every detail of the question (person, entity, system, timeframe, \
+or paraphrased wording), call context a second time with a rewritten query using alternate terms, \
+domain jargon, or acronyms (optionally narrowed with source, after, or before). context reranks \
+top candidates with passages and finds paraphrased documents that un-reranked find misses.";
+
+const SYSTEM_RULE1_ALT: &str = "\
+1. You are running an independent second-pass search to catch paraphrased or linked documents \
+that a literal query can miss. For your very first context call, rewrite the question using \
+alternate terminology, acronyms, or concrete domain terms instead of copying the user's wording \
+verbatim, then search broadly across folders and document types before calling answer.";
+
+fn system_prompt(alt_first_pass: bool) -> String {
+    if alt_first_pass {
+        SYSTEM.replacen(SYSTEM_RULE1_LITERAL, SYSTEM_RULE1_ALT, 1)
+    } else {
+        SYSTEM.to_string()
+    }
+}
+
 struct PassResult {
     answer: Value,
     tool_calls: usize,
     usage: Value,
     trace: Vec<Value>,
 }
-
-const VERIFY_ALT_PREFIX: &str = "\
-You are running an independent second-pass search to catch paraphrased or linked documents that a \
-first search using the user's literal wording can miss. For your very first context call, \
-rewrite the question using alternate terminology, acronyms, or concrete domain terms rather than \
-copying the user's wording verbatim. Search broadly across folders and document types and verify \
-every detail of the question before calling answer.\n\n";
 
 const SYNTH_SYSTEM: &str = "\
 You are verifying and synthesizing two independent search passes over a document store. \
@@ -264,11 +278,12 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
         effort,
     };
     let steps = options.number("steps", DEFAULT_STEPS)?;
-    let mut pass1 = run_pass(memory, &target, &question, SYSTEM, steps)?;
+    let pass1_system = system_prompt(false);
+    let mut pass1 = run_pass(memory, &target, &question, &pass1_system, steps)?;
     let mut synth_usage = json!({});
     let mut ran_synth = false;
     if verify && pass1.tool_calls >= VERIFY_MIN_TOOLS {
-        let alt_system = format!("{VERIFY_ALT_PREFIX}{SYSTEM}");
+        let alt_system = system_prompt(true);
         let pass2 = run_pass(memory, &target, &question, &alt_system, steps)?;
         add_usage(&mut pass1.usage, &pass2.usage);
         pass1.tool_calls += pass2.tool_calls;
@@ -417,7 +432,8 @@ fn synthesize_answers(
     } else {
         memory.texts(&id_list)?
     };
-    let prompt = format_synthesis_prompt(memory, question, cand_a, cand_b, &id_list, &texts);
+    let (prompt, hydrated_ids) =
+        format_synthesis_prompt(memory, question, cand_a, cand_b, &id_list, &texts);
     let user_msg = format!(
         "{prompt}\n\nCall the answer tool now with your final verified answer and ONLY its supporting document IDs."
     );
@@ -448,8 +464,7 @@ fn synthesize_answers(
     add_usage(usage, &turn.usage);
     let Some(answer) = turn.uses.into_iter().find(|block| {
         block["name"] == "answer"
-            && invalid_answer_ids(&block["input"], |id| memory.index.source_info(id).is_some())
-                .is_none()
+            && invalid_answer_ids(&block["input"], |id| hydrated_ids.contains(id)).is_none()
     }) else {
         return Err(Status::internal("synthesis returned no valid answer"));
     };
@@ -463,7 +478,7 @@ fn format_synthesis_prompt(
     cand_b: &Value,
     id_list: &[String],
     texts: &std::collections::BTreeMap<String, String>,
-) -> String {
+) -> (String, BTreeSet<String>) {
     let fmt_ids = |cand: &Value| {
         cand["document_ids"]
             .as_array()
@@ -483,23 +498,41 @@ fn format_synthesis_prompt(
         cand_b["answer"].as_str().unwrap_or(""),
         id_list.len()
     );
+    let docs = id_list
+        .iter()
+        .map(|id| {
+            let heading = memory.heading(id);
+            let meta = memory
+                .index
+                .source_info(id)
+                .map(|info| info.metadata)
+                .unwrap_or("");
+            let body = texts.get(id).map(String::as_str).unwrap_or("");
+            (id.as_str(), heading, meta, body)
+        })
+        .collect::<Vec<_>>();
+    let hydrated_ids =
+        append_hydrated_docs(&mut out, &docs, SYNTH_MAX_TOTAL_CHARS, SYNTH_DOC_CHARS);
+    (out, hydrated_ids)
+}
+
+fn append_hydrated_docs(
+    out: &mut String,
+    docs: &[(&str, String, &str, &str)],
+    max_total_chars: usize,
+    max_doc_chars: usize,
+) -> BTreeSet<String> {
+    let mut hydrated = BTreeSet::new();
     let mut used_chars = 0usize;
-    let per_doc = if id_list.is_empty() {
-        SYNTH_DOC_CHARS
+    let per_doc = if docs.is_empty() {
+        max_doc_chars
     } else {
-        (SYNTH_MAX_TOTAL_CHARS / id_list.len()).clamp(4_000, SYNTH_DOC_CHARS)
+        (max_total_chars / docs.len()).clamp(4_000.min(max_doc_chars), max_doc_chars)
     };
-    for id in id_list {
-        if used_chars >= SYNTH_MAX_TOTAL_CHARS {
+    for (id, heading, meta, body) in docs {
+        if used_chars >= max_total_chars {
             break;
         }
-        let heading = memory.heading(id);
-        let meta = memory
-            .index
-            .source_info(id)
-            .map(|info| info.metadata)
-            .unwrap_or("");
-        let body = texts.get(id).map(String::as_str).unwrap_or("");
         let clipped = clip(body, per_doc);
         let truncated = if clipped.len() < body.len() {
             "\n[truncated]"
@@ -513,8 +546,9 @@ fn format_synthesis_prompt(
         };
         used_chars += section.len();
         out.push_str(&section);
+        hydrated.insert((*id).to_string());
     }
-    out
+    hydrated
 }
 
 fn ask_model(options: &Options) -> String {
@@ -1262,16 +1296,17 @@ fn tools() -> Value {
                     "source": text("Only documents in this folder, such as docs or notes."),
                     "after": text("Only documents dated on or after YYYY-MM-DD."),
                     "before": text("Only documents dated on or before YYYY-MM-DD."),
-                    "sort": {"type": "string", "enum": ["date"], "description": "Sort by date, newest first."},
+                    "sort": {"type": "string", "enum": ["date", "oldest"], "description": "Sort by date: 'date' for newest first, 'oldest' for chronological oldest first."},
                     "limit": number("Number of documents. The default is 20."),
                     "offset": number("Skip this number of documents."),
                     "exact": {"type": "boolean", "description": "Rank by keywords only."},
                     "semantic": {"type": "boolean", "description": "Rank by meaning only, ignoring keyword overlap. Useful when the question uses different wording than the documents."}}), &["query"]),
-        tool("list", "Lists folders with document counts, or documents inside a folder (with optional date bounds, date sort, and pagination).",
+        tool("list", "Lists folders with document counts, or documents inside a folder (with optional date bounds, chronological sort, first-line snippets, and pagination).",
              json!({"source": text("Folder prefix to browse, such as docs/runbooks or notes. Omit to list top-level folders."),
                     "after": text("Only documents dated on or after YYYY-MM-DD."),
                     "before": text("Only documents dated on or before YYYY-MM-DD."),
-                    "sort": {"type": "string", "enum": ["date"], "description": "Sort by date, newest first."},
+                    "sort": {"type": "string", "enum": ["date", "oldest"], "description": "Sort by date: 'date' for newest first, 'oldest' for chronological oldest first."},
+                    "snippets": {"type": "boolean", "description": "Include a short first-line preview under each document for scanning timelines or summaries."},
                     "limit": number("Number of documents. The default is 30."),
                     "offset": number("Skip this number of documents.")}), &[]),
         tool("show", "Prints one document with its date, title, and metadata.",
@@ -1316,10 +1351,41 @@ mod tests {
             ["doc_1"]
         );
         assert_eq!(
-            tool_args("list", &json!({"sort": "date"})).unwrap(),
-            ["--sort", "date"]
+            tool_args("list", &json!({"sort": "oldest", "snippets": true})).unwrap(),
+            ["--snippets", "--sort", "oldest"]
         );
         assert!(tool_args("rm", &json!({})).is_err());
+    }
+
+    #[test]
+    fn alt_system_prompt_replaces_literal_first_rule_without_contradiction() {
+        let pass1 = system_prompt(false);
+        let pass2 = system_prompt(true);
+        assert!(pass1.contains("exact question first"));
+        assert!(!pass2.contains("exact question first"));
+        assert!(pass2.contains("independent second-pass search"));
+    }
+
+    #[test]
+    fn hydrated_docs_cap_tracks_only_included_ids_for_citation_validation() {
+        let docs = [
+            ("doc_a", "doc_a | A".to_string(), "", "first body"),
+            ("doc_b", "doc_b | B".to_string(), "", "second body"),
+        ];
+        let mut out = String::new();
+        let hydrated = append_hydrated_docs(&mut out, &docs, 20, 100);
+        assert!(hydrated.contains("doc_a"));
+        assert!(!hydrated.contains("doc_b"));
+        assert!(
+            invalid_answer_ids(&json!({"document_ids": ["doc_a"]}), |id| hydrated
+                .contains(id))
+            .is_none()
+        );
+        assert!(
+            invalid_answer_ids(&json!({"document_ids": ["doc_b"]}), |id| hydrated
+                .contains(id))
+            .is_some()
+        );
     }
 
     #[test]

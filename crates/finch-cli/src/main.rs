@@ -34,11 +34,12 @@ finch: search and read a store of documents.
       Prints the best passages of the documents that match QUESTION. Read it first.
       With a rerank command, it reranks the best N documents (default 80) first.
   finch find \"QUERY\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
-             [--sort date] [--limit N] [--offset N] [--exact | --semantic]
+             [--sort date|oldest] [--limit N] [--offset N] [--exact | --semantic]
       Lists the documents that match QUERY: id, date, folder, title, best line.
       It ranks by keywords and by meaning. --exact uses keywords only; --semantic uses meaning only.
-  finch list [DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--sort date] [--limit N] [--offset N]
-      Lists folders with document counts, or documents inside DIR.
+  finch list [DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--sort date|oldest]
+             [--snippets] [--limit N] [--offset N]
+      Lists folders with document counts, or documents inside DIR. --snippets adds a first-line preview.
   finch show ID [--grep TERM] [--lines A-B]
       Prints one document with its metadata. --grep prints only the paragraphs that contain TERM.
   finch links ID [--limit N]
@@ -89,7 +90,7 @@ const STORE_BATCH_DOCUMENTS: usize = 256;
 const TITLE_CHARS: usize = 120;
 
 static DATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|\D)((?:19|20)\d{2}-\d{2}-\d{2})(?:\D|$)")
+    Regex::new(r"(?:^|\D)((?:19|20)\d{2}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?)(?:\D|$)")
         .expect("fixed date pattern is valid")
 });
 
@@ -178,7 +179,9 @@ impl Options {
                 continue;
             };
             let value = match name {
-                "exact" | "semantic" | "index-only" | "json" | "verify" => String::new(),
+                "exact" | "semantic" | "index-only" | "json" | "verify" | "snippets" => {
+                    String::new()
+                }
                 _ => args
                     .next()
                     .cloned()
@@ -209,6 +212,16 @@ impl Options {
         self.flag(name)
             .map(|value| {
                 parse_date(value).ok_or_else(|| {
+                    Status::invalid_argument(format!("--{name} needs a date as YYYY-MM-DD"))
+                })
+            })
+            .transpose()
+    }
+
+    fn before_date(&self, name: &str) -> ZResult<Option<i64>> {
+        self.flag(name)
+            .map(|value| {
+                parse_date_upper_bound(value).ok_or_else(|| {
                     Status::invalid_argument(format!("--{name} needs a date as YYYY-MM-DD"))
                 })
             })
@@ -437,7 +450,7 @@ impl Memory {
         Ok(SourceFilter {
             directory_prefix: options.flag("source"),
             after_ms: options.date("after")?,
-            before_ms: options.date("before")?,
+            before_ms: options.before_date("before")?,
         })
     }
 
@@ -1059,12 +1072,9 @@ fn find(memory: &Memory, options: &Options) -> ZResult<String> {
     };
     let filter = memory.filter_from(options)?;
     let mut ids = memory.ranked(&query, k, mode, filter)?.0;
-    if options.flag("sort") == Some("date") {
-        // Newest documents first; undated documents go last.
-        sort_newest_first(&mut ids, |id| {
-            memory.index.source_info(id).and_then(|info| info.date_ms)
-        });
-    }
+    apply_sort_flag(&mut ids, options.flag("sort"), |id| {
+        memory.index.source_info(id).and_then(|info| info.date_ms)
+    })?;
     memory.list(&ids, &lexical_terms(&query), offset, limit)
 }
 
@@ -1082,9 +1092,9 @@ fn list(memory: &Memory, options: &Options) -> ZResult<String> {
     let filter = SourceFilter {
         directory_prefix: prefix,
         after_ms: options.date("after")?,
-        before_ms: options.date("before")?,
+        before_ms: options.before_date("before")?,
     };
-    let has_doc_flags = ["after", "before", "sort", "offset"]
+    let has_doc_flags = ["after", "before", "sort", "offset", "snippets"]
         .iter()
         .any(|name| options.flag(name).is_some());
     let dirs = memory.index.list_directories(prefix);
@@ -1120,12 +1130,14 @@ fn list(memory: &Memory, options: &Options) -> ZResult<String> {
         .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
-    if options.flag("sort") == Some("date") {
-        sort_newest_first(&mut ids, |id| {
-            memory.index.source_info(id).and_then(|info| info.date_ms)
-        });
-    }
+    apply_sort_flag(&mut ids, options.flag("sort"), |id| {
+        memory.index.source_info(id).and_then(|info| info.date_ms)
+    })?;
     let mut output = format!("{} documents\n", ids.len());
+    if options.flag("snippets").is_some() {
+        output.push_str(&memory.list(&ids, &[], offset, limit)?);
+        return Ok(output);
+    }
     for (n, id) in ids.iter().skip(offset).take(limit).enumerate() {
         output.push_str(&format!("{:>3}. {}\n", offset + n + 1, memory.heading(id)));
     }
@@ -1583,9 +1595,10 @@ fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
         .build()
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
     let filter = memory.filter_from(options)?;
-    let (candidates, scanned_label, folder_total) = grep_candidates(memory, &pattern, filter)?;
-    let texts = memory.texts(&candidates)?;
-    let mut matches = candidates
+    let scan = grep_candidates(memory, &pattern, filter)?;
+    let texts = memory.texts(&scan.candidates)?;
+    let mut matches = scan
+        .candidates
         .iter()
         .enumerate()
         .filter_map(|(rank, id)| {
@@ -1601,8 +1614,13 @@ fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
         options.number("offset", 0)?,
         options.number("limit", GREP_LIMIT)?,
     );
-    let mut output =
-        grep_count_header(matches.len(), candidates.len(), scanned_label, folder_total);
+    let mut output = grep_count_header(
+        matches.len(),
+        scan.candidates.len(),
+        scan.scanned_label,
+        scan.scope_total,
+        scan.full_scan,
+    );
     if matches.len() > 1 {
         let matched_ids = matches
             .iter()
@@ -1630,60 +1648,79 @@ fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
     Ok(output)
 }
 
-/// Reports whether a `grep` count is exhaustive or truncated at `GREP_CANDIDATES`.
+struct GrepScan {
+    candidates: Vec<String>,
+    scanned_label: &'static str,
+    scope_total: Option<usize>,
+    full_scan: bool,
+}
+
+/// Reports whether a `grep` count came from a full scan or keyword prefiltering.
 fn grep_count_header(
     matched: usize,
     candidates: usize,
     scanned_label: &str,
-    folder_total: Option<usize>,
+    scope_total: Option<usize>,
+    full_scan: bool,
 ) -> String {
-    match folder_total {
-        Some(total) if candidates >= GREP_CANDIDATES => format!(
-            "{matched} documents match, among {candidates} {scanned_label} (out of {total} in folder; narrow with --after/--before for an exhaustive count)\n"
-        ),
-        Some(total) => format!(
-            "{matched} documents match, among {candidates} {scanned_label} (exhaustive across all {total} documents in folder)\n"
-        ),
-        None if candidates >= GREP_CANDIDATES => format!(
-            "{matched} documents match, among {candidates} {scanned_label} (candidate cap reached; narrow with --source/--after/--before for an exhaustive count)\n"
-        ),
-        None => format!("{matched} documents match, among {candidates} {scanned_label} (exhaustive)\n"),
+    if full_scan {
+        return match scope_total {
+            Some(total) => format!(
+                "{matched} documents match, among {candidates} {scanned_label} (exhaustive across all {total} documents in scope)\n"
+            ),
+            None => {
+                format!("{matched} documents match, among {candidates} {scanned_label} (exhaustive)\n")
+            }
+        };
+    }
+    let scope_note =
+        scope_total.map_or_else(String::new, |total| format!("out of {total} in scope; "));
+    if candidates >= GREP_CANDIDATES {
+        format!(
+            "{matched} documents match, among {candidates} {scanned_label} ({scope_note}keyword-prefiltered cap reached; narrow with --source/--after/--before for an exhaustive scan)\n"
+        )
+    } else {
+        format!(
+            "{matched} documents match, among {candidates} {scanned_label} ({scope_note}keyword-prefiltered, not a full regex scan; narrow with --source/--after/--before for an exhaustive scan)\n"
+        )
     }
 }
 
-/// Selects candidate document IDs for `grep`: full folder scan when small, else BM25 prefilter.
-fn grep_candidates(
-    memory: &Memory,
-    pattern: &str,
-    filter: SourceFilter<'_>,
-) -> ZResult<(Vec<String>, &'static str, Option<usize>)> {
-    let folder_docs = filter
-        .directory_prefix
-        .map(|_| memory.index.sources_matching(filter));
-    match folder_docs {
-        // Small folders scan every document directly so complex regexes never miss a match.
-        Some(docs) if docs.len() <= GREP_CANDIDATES => Ok((
-            docs.into_iter().map(str::to_string).collect(),
-            "documents in folder",
-            None,
-        )),
-        other => {
-            let total = other.map(|docs| docs.len());
-            let words = grep_lexical_terms(pattern);
-            if words.is_empty() {
-                return Err(Status::invalid_argument(
-                    "finch grep needs a word in the pattern",
-                ));
-            }
-            let ids = memory
-                .index
-                .search(&words.join(" "), GREP_CANDIDATES, 1.0, filter)?
-                .into_iter()
-                .map(|hit| hit.source_id)
-                .collect();
-            Ok((ids, "best keyword matches", total))
-        }
+/// Selects candidate document IDs for `grep`: full filtered scan when small, else BM25 prefilter.
+fn grep_candidates(memory: &Memory, pattern: &str, filter: SourceFilter<'_>) -> ZResult<GrepScan> {
+    let matching = memory.index.sources_matching(filter);
+    let total = matching.len();
+    if total <= GREP_CANDIDATES {
+        let label = if filter.directory_prefix.is_some() {
+            "documents in folder"
+        } else {
+            "documents"
+        };
+        return Ok(GrepScan {
+            candidates: matching.into_iter().map(str::to_string).collect(),
+            scanned_label: label,
+            scope_total: Some(total),
+            full_scan: true,
+        });
     }
+    let words = grep_lexical_terms(pattern);
+    if words.is_empty() {
+        return Err(Status::invalid_argument(
+            "finch grep needs a word in the pattern (or narrow scope below 5000 documents)",
+        ));
+    }
+    let ids = memory
+        .index
+        .search(&words.join(" "), GREP_CANDIDATES, 1.0, filter)?
+        .into_iter()
+        .map(|hit| hit.source_id)
+        .collect();
+    Ok(GrepScan {
+        candidates: ids,
+        scanned_label: "best keyword matches",
+        scope_total: Some(total),
+        full_scan: false,
+    })
 }
 
 /// Formats the top 10 folder document counts when `ids` span multiple folders.
@@ -1712,11 +1749,50 @@ fn folder_breakdown(memory: &Memory, ids: &[&str]) -> Option<String> {
     Some(format!("By folder: {summary}\n"))
 }
 
-fn sort_newest_first(ids: &mut [String], date_of: impl Fn(&str) -> Option<i64>) {
-    ids.sort_by_key(|id| {
-        let date = date_of(id);
-        (date.is_none(), std::cmp::Reverse(date))
-    });
+fn apply_sort_flag(
+    ids: &mut [String],
+    sort: Option<&str>,
+    date_of: impl Fn(&str) -> Option<i64>,
+) -> ZResult<()> {
+    match sort {
+        None => Ok(()),
+        Some("date") => {
+            sort_by_date(ids, date_of, false);
+            Ok(())
+        }
+        Some("oldest") => {
+            sort_by_date(ids, date_of, true);
+            Ok(())
+        }
+        Some(other) => Err(Status::invalid_argument(format!(
+            "unsupported --sort '{other}' (expected 'date' or 'oldest')"
+        ))),
+    }
+}
+
+fn sort_by_date(ids: &mut [String], date_of: impl Fn(&str) -> Option<i64>, oldest_first: bool) {
+    if oldest_first {
+        ids.sort_by(|a, b| {
+            let da = date_of(a);
+            let db = date_of(b);
+            (da.is_none(), da, a.as_str()).cmp(&(db.is_none(), db, b.as_str()))
+        });
+    } else {
+        ids.sort_by(|a, b| {
+            let da = date_of(a);
+            let db = date_of(b);
+            (
+                da.is_none(),
+                std::cmp::Reverse(da),
+                std::cmp::Reverse(a.as_str()),
+            )
+                .cmp(&(
+                    db.is_none(),
+                    std::cmp::Reverse(db),
+                    std::cmp::Reverse(b.as_str()),
+                ))
+        });
+    }
 }
 
 /// Extracts lexical prefilter terms from a regex without turning escapes, flags, quantifiers, or
@@ -1867,21 +1943,60 @@ fn parse_range(range: &str) -> ZResult<(usize, usize)> {
     }
 }
 
-/// The first `YYYY-MM-DD` date in `text`, in Unix ms at midnight UTC.
+/// The first `YYYY-MM-DD` (with optional `HH:MM[:SS]`) in `text`, in Unix ms UTC.
 fn first_date(text: &str) -> Option<i64> {
     DATE.captures_iter(text)
         .find_map(|found| parse_date(&found[1]))
 }
 
 fn parse_date(text: &str) -> Option<i64> {
-    let mut parts = text.trim().splitn(3, '-');
+    let trimmed = text.trim();
+    let day_ms = parse_date_day_ms(trimmed.get(..10)?)?;
+    let rest = trimmed.get(10..).unwrap_or("");
+    let time_ms = match rest.as_bytes().first() {
+        Some(b'T' | b' ') => parse_time_ms(&rest[1..])?,
+        _ => 0,
+    };
+    Some(day_ms + time_ms)
+}
+
+fn parse_date_upper_bound(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    let ms = parse_date(trimmed)?;
+    let has_time = trimmed
+        .as_bytes()
+        .get(10)
+        .is_some_and(|b| matches!(b, b'T' | b' '));
+    // Bare YYYY-MM-DD bounds cover the whole day so timestamped records on that date match.
+    Some(if has_time { ms } else { ms + 86_399_999 })
+}
+
+fn parse_date_day_ms(date: &str) -> Option<i64> {
+    let mut parts = date.splitn(3, '-');
     let year = parts.next()?.parse::<i64>().ok()?;
     let month = parts.next()?.parse::<i64>().ok()?;
-    let day = parts.next()?.get(..2)?.parse::<i64>().ok()?;
+    let day = parts.next()?.parse::<i64>().ok()?;
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86_400_000)
+}
+
+fn parse_time_ms(text: &str) -> Option<i64> {
+    let hour = text.get(0..2)?.parse::<i64>().ok()?;
+    if text.as_bytes().get(2) != Some(&b':') {
+        return None;
+    }
+    let minute = text.get(3..5)?.parse::<i64>().ok()?;
+    let second = if text.as_bytes().get(5) == Some(&b':') {
+        text.get(6..8)?.parse::<i64>().ok()?
+    } else {
+        0
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some((hour * 3_600 + minute * 60 + second) * 1_000)
 }
 
 fn format_date(ms: i64) -> String {
@@ -1931,6 +2046,11 @@ mod tests {
             first_date("notes from 2025-03-04 and 2024-01-01"),
             parse_date("2025-03-04")
         );
+        let morning = parse_date("2026-05-01T10:00").unwrap();
+        let afternoon = parse_date("2026-05-01T14:30:15Z").unwrap();
+        assert!(morning < afternoon);
+        assert_eq!(format_date(morning), "2026-05-01");
+        assert!(afternoon <= parse_date_upper_bound("2026-05-01").unwrap());
     }
 
     #[test]
@@ -1943,7 +2063,7 @@ mod tests {
             (doc.id.as_str(), doc.title.as_str(), doc.directory.as_str()),
             ("T-1", "Disk full on db-3", "jira/ops")
         );
-        assert_eq!(doc.date_ms, parse_date("2026-05-01"));
+        assert_eq!(doc.date_ms, parse_date("2026-05-01T10:00"));
         assert_eq!(doc.text, "body");
 
         let doc = Document::read(
@@ -2009,17 +2129,21 @@ mod tests {
     }
 
     #[test]
-    fn sort_newest_first_orders_descending_with_undated_last() {
-        let mut ids = vec!["old", "none", "new"]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>();
-        sort_newest_first(&mut ids, |id| match id {
-            "old" => parse_date("2025-01-01"),
+    fn sort_by_date_orders_newest_or_oldest_with_deterministic_ties() {
+        let date_of = |id: &str| match id {
+            "t1" | "t2" => parse_date("2025-01-01"),
             "new" => parse_date("2026-03-01"),
             _ => None,
-        });
-        assert_eq!(ids, ["new", "old", "none"]);
+        };
+        let mut newest = ["t1", "none", "t2", "new"].map(String::from).to_vec();
+        sort_by_date(&mut newest, date_of, false);
+        assert_eq!(newest, ["new", "t2", "t1", "none"]);
+
+        let mut oldest = ["new", "t2", "none", "t1"].map(String::from).to_vec();
+        sort_by_date(&mut oldest, date_of, true);
+        assert_eq!(oldest, ["t1", "t2", "new", "none"]);
+
+        assert!(apply_sort_flag(&mut oldest, Some("bogus"), date_of).is_err());
     }
 
     #[test]
@@ -2113,10 +2237,19 @@ mod tests {
     }
 
     #[test]
-    fn grep_count_header_marks_exhaustive_below_candidate_cap() {
-        let exhaustive = grep_count_header(13, 180, "best keyword matches", Some(15_000));
-        assert!(exhaustive.contains("exhaustive across all 15000 documents in folder"));
-        let capped = grep_count_header(420, GREP_CANDIDATES, "best keyword matches", Some(15_000));
-        assert!(capped.contains("narrow with --after/--before"));
+    fn grep_count_header_marks_exhaustive_only_on_full_scan() {
+        let full = grep_count_header(13, 180, "documents in folder", Some(180), true);
+        assert!(full.contains("exhaustive across all 180 documents in scope"));
+        let prefiltered = grep_count_header(13, 180, "best keyword matches", Some(15_000), false);
+        assert!(!prefiltered.contains("exhaustive across"));
+        assert!(prefiltered.contains("keyword-prefiltered, not a full regex scan"));
+        let capped = grep_count_header(
+            420,
+            GREP_CANDIDATES,
+            "best keyword matches",
+            Some(15_000),
+            false,
+        );
+        assert!(capped.contains("keyword-prefiltered cap reached"));
     }
 }
