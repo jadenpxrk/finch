@@ -99,12 +99,11 @@ struct PassResult {
 
 const SYNTH_SYSTEM: &str = "\
 You are verifying and synthesizing two independent search passes over a document store. \
-You are given the user's question, two candidate answers (A and B), and the actual hydrated text \
-of every document cited by either candidate. Use ONLY the hydrated documents below; if a document \
-is marked [truncated], do not dismiss a candidate fact from that document as unconfirmed solely \
-because it fell after the truncation point.
+You are given the user's question, two candidate answers (A and B), and the hydrated text of \
+available cited documents. Use ONLY facts visible in the hydrated document text below; do not \
+carry over claims from omitted documents or text beyond a [truncated] marker.
 1. Check every detail of the question (who, what, where, timeframe, exact values, identifiers, \
-conditions, and approvers) against the actual document texts.
+conditions, and approvers) against the visible document texts.
 2. If one candidate found a document that directly matches every detail of the question while the \
 other relied on a near-duplicate, different event/entity, or gave up, commit decisively to the \
 exact-matching document, cite ONLY its supporting document IDs, and do not carry over conflicting \
@@ -116,7 +115,8 @@ thorough, concrete answer without omitting details.
 explicitly updates, corrects, or supersedes an earlier one, report the latest value; if \
 documents contain genuinely conflicting statements without a clear update, state the \
 contradiction clearly and cite both sides.
-Finish by calling the answer tool once with the final answer and ONLY the supporting document IDs.";
+Finish by calling the answer tool once with the final answer and ONLY the supporting document IDs \
+from the hydrated documents below.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Provider {
@@ -172,13 +172,13 @@ fn resolve_gemini_auth(
     project: Option<&str>,
     location: Option<&str>,
     api_key: Option<String>,
-    adc: Option<ProviderAuth>,
+    load_adc: impl FnOnce() -> ZResult<Option<ProviderAuth>>,
 ) -> ZResult<ProviderAuth> {
     let vertex = wants_vertex(vertex_flag, project, location);
     let pinned_routing = project.is_some_and(|v| !v.is_empty())
         || location.is_some_and(|v| !v.is_empty() && v != "global");
     if vertex {
-        if let Some(adc) = adc {
+        if let Some(adc) = load_adc()? {
             return Ok(adc);
         }
         if pinned_routing {
@@ -186,12 +186,16 @@ fn resolve_gemini_auth(
                 "Vertex ADC credentials are required when FINCH_VERTEX_PROJECT or a non-global FINCH_VERTEX_LOCATION is set",
             ));
         }
-    }
-    if let Some(key) = api_key {
-        return Ok(ProviderAuth::GeminiApiKey { key, vertex });
-    }
-    if let Some(adc) = adc {
-        return Ok(adc);
+        if let Some(key) = api_key {
+            return Ok(ProviderAuth::GeminiApiKey { key, vertex: true });
+        }
+    } else {
+        if let Some(key) = api_key {
+            return Ok(ProviderAuth::GeminiApiKey { key, vertex: false });
+        }
+        if let Some(adc) = load_adc()? {
+            return Ok(adc);
+        }
     }
     Err(Status::invalid_argument(
         "set GEMINI_API_KEY or configure Vertex ADC (gcloud auth application-default login)",
@@ -203,13 +207,12 @@ fn gemini_auth() -> ZResult<ProviderAuth> {
     let project = env_nonempty("FINCH_VERTEX_PROJECT");
     let location = env_nonempty("FINCH_VERTEX_LOCATION");
     let api_key = env_nonempty("GEMINI_API_KEY").or_else(|| env_nonempty("GOOGLE_API_KEY"));
-    let adc = load_vertex_adc()?;
     resolve_gemini_auth(
         vertex_flag.as_deref(),
         project.as_deref(),
         location.as_deref(),
         api_key,
-        adc,
+        load_vertex_adc,
     )
 }
 
@@ -534,6 +537,9 @@ fn synthesize_answers(
     );
     let turn = call_turn(provider, target.model, target.auth, &request)?;
     add_usage(usage, &turn.usage);
+    if turn.refusal {
+        return Err(Status::internal("synthesis declined the question"));
+    }
     let Some(answer) = turn.uses.into_iter().find(|block| {
         block["name"] == "answer"
             && invalid_answer_ids(&block["input"], |id| hydrated_ids.contains(id)).is_none()
@@ -562,14 +568,6 @@ fn format_synthesis_prompt(
             })
             .unwrap_or_default()
     };
-    let mut out = format!(
-        "Question:\n{question}\n\nCandidate A (cited: {}):\n{}\n\nCandidate B (cited: {}):\n{}\n\nHydrated cited documents ({}):\n",
-        fmt_ids(cand_a),
-        cand_a["answer"].as_str().unwrap_or(""),
-        fmt_ids(cand_b),
-        cand_b["answer"].as_str().unwrap_or(""),
-        id_list.len()
-    );
     let docs = id_list
         .iter()
         .map(|id| {
@@ -583,8 +581,35 @@ fn format_synthesis_prompt(
             (id.as_str(), heading, meta, body)
         })
         .collect::<Vec<_>>();
-    let hydrated_ids =
-        append_hydrated_docs(&mut out, &docs, SYNTH_MAX_TOTAL_CHARS, SYNTH_DOC_CHARS);
+    let mut hydrated_body = String::new();
+    let hydrated_ids = append_hydrated_docs(
+        &mut hydrated_body,
+        &docs,
+        SYNTH_MAX_TOTAL_CHARS,
+        SYNTH_DOC_CHARS,
+    );
+    let omitted = id_list
+        .iter()
+        .filter(|id| !hydrated_ids.contains(id.as_str()))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let omitted_note = if omitted.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Omitted (not hydrated; do NOT cite or rely on facts solely from these): {}\n",
+            omitted.join(", ")
+        )
+    };
+    let out = format!(
+        "Question:\n{question}\n\nCandidate A (cited: {}):\n{}\n\nCandidate B (cited: {}):\n{}\n\nHydrated cited documents ({} of {} cited):\n{omitted_note}{hydrated_body}",
+        fmt_ids(cand_a),
+        cand_a["answer"].as_str().unwrap_or(""),
+        fmt_ids(cand_b),
+        cand_b["answer"].as_str().unwrap_or(""),
+        hydrated_ids.len(),
+        id_list.len()
+    );
     (out, hydrated_ids)
 }
 
@@ -712,10 +737,13 @@ fn build_request(
 fn supports_xhigh(provider: Provider, model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     match provider {
-        Provider::Anthropic => lower.contains("opus-5-5") || lower.contains("opus-5.5"),
-        Provider::Gemini => {
-            !lower.contains("carbon") && !lower.contains("argon") && !lower.contains("flash")
+        Provider::Anthropic => {
+            lower.contains("-5-5")
+                || lower.contains("-5.5")
+                || lower.contains("-5-6")
+                || lower.contains("-6-")
         }
+        Provider::Gemini => lower.contains("hydrogen"),
     }
 }
 
@@ -1074,8 +1102,14 @@ fn answer_followup_nudge(input: &Value, trace: &[Value]) -> Option<String> {
     None
 }
 
-/// Rejects non-array or nonexistent cited document IDs so the agent can fix typos before returning.
+/// Rejects missing/empty answer text or invalid cited document IDs before returning.
 fn invalid_answer_ids(input: &Value, exists: impl Fn(&str) -> bool) -> Option<String> {
+    if input["answer"]
+        .as_str()
+        .is_none_or(|text| text.trim().is_empty())
+    {
+        return Some("error: give a non-empty string answer and call answer again".to_string());
+    }
     let Some(ids) = input["document_ids"].as_array() else {
         return Some("error: give document_ids as an array of the cited document IDs".to_string());
     };
@@ -1349,7 +1383,7 @@ fn run_tool(memory: &Memory, block: &Value) -> ZResult<String> {
     }
 }
 
-/// The command-line arguments of a tool call: positional fields first, then `--name value` flags.
+/// The command-line arguments of a tool call: `--name value` flags first, then `--` and positionals.
 fn tool_args(name: &str, input: &Value) -> ZResult<Vec<String>> {
     let positional: &[&str] = match name {
         "context" => &["question"],
@@ -1360,11 +1394,7 @@ fn tool_args(name: &str, input: &Value) -> ZResult<Vec<String>> {
         "check" => &["id", "text"],
         name => return Err(Status::invalid_argument(format!("no tool {name}"))),
     };
-    let mut args = positional
-        .iter()
-        .filter(|&&field| !input[field].is_null())
-        .map(|field| text_field(&input[field]))
-        .collect::<Vec<_>>();
+    let mut args = Vec::new();
     for (field, value) in input.as_object().into_iter().flatten() {
         if positional.contains(&field.as_str()) || value.is_null() || value == &json!(false) {
             continue;
@@ -1373,6 +1403,15 @@ fn tool_args(name: &str, input: &Value) -> ZResult<Vec<String>> {
         if value != &json!(true) {
             args.push(text_field(value));
         }
+    }
+    let pos_values = positional
+        .iter()
+        .filter(|&&field| !input[field].is_null())
+        .map(|field| text_field(&input[field]))
+        .collect::<Vec<_>>();
+    if !pos_values.is_empty() {
+        args.push("--".to_string());
+        args.extend(pos_values);
     }
     Ok(args)
 }
@@ -1443,22 +1482,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_args_put_positional_fields_first_then_flags() {
+    fn tool_args_put_flags_before_double_dash_and_positionals() {
         let input = json!({"limit": 5, "exact": true, "query": "retry limit", "source": "docs", "sort": null});
         assert_eq!(
             tool_args("find", &input).unwrap(),
-            ["retry limit", "--exact", "--limit", "5", "--source", "docs"]
+            [
+                "--exact",
+                "--limit",
+                "5",
+                "--source",
+                "docs",
+                "--",
+                "retry limit"
+            ]
         );
         let input = json!({"text": "PROJ-104", "id": "doc_1"});
-        assert_eq!(tool_args("check", &input).unwrap(), ["doc_1", "PROJ-104"]);
+        assert_eq!(
+            tool_args("check", &input).unwrap(),
+            ["--", "doc_1", "PROJ-104"]
+        );
         assert_eq!(
             tool_args("links", &json!({"id": "doc_1"})).unwrap(),
-            ["doc_1"]
+            ["--", "doc_1"]
         );
         assert_eq!(
             tool_args("list", &json!({"sort": "oldest", "snippets": true})).unwrap(),
             ["--snippets", "--sort", "oldest"]
         );
+        // Literal flag names inside regex or queries stay positional after `--`.
+        let grep_args = tool_args("grep", &json!({"regex": "--snippets"})).unwrap();
+        let parsed = Options::parse(&grep_args).unwrap();
+        assert_eq!(parsed.text(), "--snippets");
+        assert!(parsed.flag("snippets").is_none());
         assert!(tool_args("rm", &json!({})).is_err());
     }
 
@@ -1497,18 +1552,20 @@ mod tests {
         assert!(!out.contains("doc_missing"));
         assert!(out.chars().count() <= 32);
         assert!(
-            invalid_answer_ids(&json!({"document_ids": ["doc_a"]}), |id| hydrated
-                .contains(id))
+            invalid_answer_ids(&json!({"answer": "ok", "document_ids": ["doc_a"]}), |id| {
+                hydrated.contains(id)
+            })
             .is_none()
         );
+        assert!(invalid_answer_ids(
+            &json!({"answer": "ok", "document_ids": ["doc_missing"]}),
+            |id| hydrated.contains(id)
+        )
+        .is_some());
         assert!(
-            invalid_answer_ids(&json!({"document_ids": ["doc_missing"]}), |id| hydrated
-                .contains(id))
-            .is_some()
-        );
-        assert!(
-            invalid_answer_ids(&json!({"document_ids": ["doc_b"]}), |id| hydrated
-                .contains(id))
+            invalid_answer_ids(&json!({"answer": "ok", "document_ids": ["doc_b"]}), |id| {
+                hydrated.contains(id)
+            })
             .is_some()
         );
 
@@ -1534,16 +1591,26 @@ mod tests {
     }
 
     #[test]
-    fn invalid_answer_ids_rejects_unknown_citations() {
+    fn invalid_answer_ids_rejects_unknown_citations_and_empty_answers() {
         let valid = |id: &str| id == "doc_a" || id == "doc_b";
         assert_eq!(
-            invalid_answer_ids(&json!({"document_ids": ["doc_a", "doc_b"]}), valid),
+            invalid_answer_ids(
+                &json!({"answer": "verified", "document_ids": ["doc_a", "doc_b"]}),
+                valid
+            ),
             None
         );
-        let err = invalid_answer_ids(&json!({"document_ids": ["doc_a", "doc_typo"]}), valid)
-            .expect("unknown id should be rejected");
+        let err = invalid_answer_ids(
+            &json!({"answer": "verified", "document_ids": ["doc_a", "doc_typo"]}),
+            valid,
+        )
+        .expect("unknown id should be rejected");
         assert!(err.contains("doc_typo"));
-        assert!(invalid_answer_ids(&json!({"document_ids": "doc_a"}), valid).is_some());
+        assert!(
+            invalid_answer_ids(&json!({"answer": "ok", "document_ids": "doc_a"}), valid).is_some()
+        );
+        assert!(invalid_answer_ids(&json!({"document_ids": []}), valid).is_some());
+        assert!(invalid_answer_ids(&json!({"answer": "   ", "document_ids": []}), valid).is_some());
     }
 
     #[test]
@@ -1607,16 +1674,29 @@ mod tests {
         assert!(wants_vertex(None, Some("my-proj"), None));
         assert!(wants_vertex(None, None, Some("us-central1")));
         // Pinned project or regional location must not silently fall back to global API-key host.
-        assert!(resolve_gemini_auth(None, Some("my-proj"), None, Some("k".into()), None).is_err());
         assert!(
-            resolve_gemini_auth(None, None, Some("us-central1"), Some("k".into()), None).is_err()
+            resolve_gemini_auth(None, Some("my-proj"), None, Some("k".into()), || Ok(None))
+                .is_err()
+        );
+        assert!(
+            resolve_gemini_auth(None, None, Some("us-central1"), Some("k".into()), || Ok(
+                None
+            ))
+            .is_err()
         );
         assert!(matches!(
-            resolve_gemini_auth(Some("1"), None, Some("global"), Some("k".into()), None).unwrap(),
+            resolve_gemini_auth(Some("1"), None, Some("global"), Some("k".into()), || {
+                Ok(None)
+            })
+            .unwrap(),
             ProviderAuth::GeminiApiKey { vertex: true, .. }
         ));
+        // Ordinary Gemini API-key auth must not fail due to an unrelated invalid ADC file.
         assert!(matches!(
-            resolve_gemini_auth(None, None, None, Some("k".into()), None).unwrap(),
+            resolve_gemini_auth(None, None, None, Some("k".into()), || Err(
+                Status::invalid_argument("unsupported service_account")
+            ))
+            .unwrap(),
             ProviderAuth::GeminiApiKey { vertex: false, .. }
         ));
     }
@@ -1727,13 +1807,19 @@ mod tests {
 
     #[test]
     fn validate_effort_and_empty_gemini_turn_reject_invalid_inputs() {
-        assert!(validate_effort(Provider::Anthropic, "claude-opus-5-5", "high").is_ok());
         assert!(validate_effort(Provider::Anthropic, "claude-opus-5-5", "xhigh").is_ok());
-        assert!(validate_effort(Provider::Anthropic, "claude-haiku-5-5", "xhigh").is_err());
+        assert!(validate_effort(Provider::Anthropic, "claude-sonnet-5-5", "xhigh").is_ok());
+        assert!(validate_effort(Provider::Anthropic, "claude-haiku-5-5", "xhigh").is_ok());
+        assert!(validate_effort(Provider::Anthropic, "claude-3-5-sonnet", "xhigh").is_err());
         assert!(validate_effort(Provider::Gemini, "gemini-4-hydrogen", "xhigh").is_ok());
+        assert!(validate_effort(Provider::Gemini, "gemini-3.1-pro-preview", "xhigh").is_err());
         assert!(validate_effort(Provider::Gemini, "gemini-4-carbon", "xhigh").is_err());
         assert!(validate_effort(Provider::Gemini, "gemini-3-flash", "xhigh").is_err());
         assert_eq!(gemini_thinking_level("gemini-4-hydrogen", "max"), "XHIGH");
+        assert_eq!(
+            gemini_thinking_level("gemini-3.1-pro-preview", "max"),
+            "HIGH"
+        );
         assert_eq!(gemini_thinking_level("gemini-4-carbon", "max"), "HIGH");
         assert!(validate_effort(Provider::Gemini, "gemini-4-hydrogen", "med").is_err());
         assert!(validate_effort(Provider::Anthropic, "claude-opus-5-5", "bogus").is_err());

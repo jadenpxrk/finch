@@ -380,18 +380,26 @@ impl Memory {
     fn incomplete_sources(&self, ids: &[String]) -> ZResult<usize> {
         let mut incomplete = 0usize;
         for batch in ids.chunks(TEXT_BATCH) {
-            let mut expected = BTreeSet::new();
-            for id in batch {
-                if let Some(spans) = self.index.span_ids_for_source(id) {
-                    expected.extend(spans.iter().cloned());
-                }
-            }
-            let expected_vec = expected.into_iter().collect::<Vec<_>>();
+            let selections = batch
+                .iter()
+                .filter(|id| self.index.span_ids_for_source(id).is_some())
+                .map(|id| SourceSpanSelection {
+                    source_id: id.clone(),
+                    max_spans: usize::MAX,
+                })
+                .collect::<Vec<_>>();
+            // Use the same correction-aware span hydration path that `source_texts` uses.
             let loaded = self
                 .store
-                .fetch_spans_by_ids(&self.settings.scope, &expected_vec, None)?
+                .hydrate_selected_sources(
+                    &self.settings.scope,
+                    &selections,
+                    &[],
+                    &self.index,
+                    None,
+                )?
                 .into_iter()
-                .map(|span| span.id)
+                .map(|hit| hit.span.id)
                 .collect::<BTreeSet<_>>();
             incomplete +=
                 count_incomplete_sources(batch, |id| self.index.span_ids_for_source(id), &loaded);
@@ -405,14 +413,15 @@ impl Memory {
             .ok_or_else(|| Status::not_found(format!("no document {id}")))
     }
 
-    /// The `k` best documents for `query` matching `filter`, plus any dense span hits.
+    /// The `k` best documents for `query` matching `filter`, dense span hits, and whether any
+    /// underlying retrieval stage hit its candidate cap before deduplication/filtering.
     fn ranked(
         &self,
         query: &str,
         k: usize,
         mode: RankMode,
         filter: SourceFilter<'_>,
-    ) -> ZResult<(Vec<String>, Vec<SpanSearchHit>)> {
+    ) -> ZResult<(Vec<String>, Vec<SpanSearchHit>, bool)> {
         let scan_limit = k.max(1_000);
         let lexical_ids = if mode == RankMode::Semantic {
             Vec::new()
@@ -440,6 +449,10 @@ impl Memory {
             }
             _ => Vec::new(),
         };
+        // `query_spans` caps at 1,024 spans internally, so hitting either cap means truncation.
+        let truncated = lexical_ids.len() >= scan_limit
+            || dense_hits.len() >= 1_024
+            || dense_hits.len() >= scan_limit;
         let dense_ids = unique_source_ids(&dense_hits, None)
             .into_iter()
             .filter(|id| {
@@ -454,7 +467,7 @@ impl Memory {
             RankMode::Hybrid if dense_ids.is_empty() => lexical_ids.into_iter().take(k).collect(),
             RankMode::Hybrid => fuse_source_rankings(&dense_ids, &lexical_ids, k),
         };
-        Ok((ids, dense_hits))
+        Ok((ids, dense_hits, truncated))
     }
 
     /// The document line: id, date, folder, and title.
@@ -1095,22 +1108,22 @@ fn find(memory: &Memory, options: &Options) -> ZResult<String> {
         (false, false) => RankMode::Hybrid,
     };
     let filter = memory.filter_from(options)?;
-    let mut ids = memory.ranked(&query, k, mode, filter)?.0;
+    let (mut ids, _, truncated) = memory.ranked(&query, k, mode, filter)?;
     let sort = options.flag("sort");
     apply_sort_flag(&mut ids, sort, |id| {
         memory.index.source_info(id).and_then(|info| info.date_ms)
     })?;
     let body = memory.list(&ids, &lexical_terms(&query), offset, limit)?;
-    match sort_cap_note(sort, ids.len()) {
+    match sort_cap_note(sort, ids.len(), truncated) {
         Some(note) => Ok(format!("{note}{body}")),
         None => Ok(body),
     }
 }
 
-fn sort_cap_note(sort: Option<&str>, candidate_count: usize) -> Option<String> {
-    if sort.is_some() && candidate_count >= FILTERED_CANDIDATES {
+fn sort_cap_note(sort: Option<&str>, candidate_count: usize, truncated: bool) -> Option<String> {
+    if sort.is_some() && (truncated || candidate_count >= FILTERED_CANDIDATES) {
         Some(format!(
-            "Note: sorted only the top {candidate_count} relevance matches; narrow with --source/--after/--before to include other matches.\n"
+            "Note: sorted only the top {candidate_count} relevance matches (candidate cap reached); narrow with --source/--after/--before to include other matches.\n"
         ))
     } else {
         None
@@ -1629,6 +1642,9 @@ fn fuse_source_rankings(first: &[String], second: &[String], k: usize) -> Vec<St
 
 fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
     let pattern = options.text();
+    if pattern.is_empty() {
+        return Err(Status::invalid_argument("finch grep needs a pattern"));
+    }
     let regex = RegexBuilder::new(&pattern)
         .case_insensitive(true)
         .build()
@@ -2051,8 +2067,9 @@ fn parse_date(text: &str) -> Option<i64> {
     let day_ms = parse_date_day_ms(trimmed.get(..10)?)?;
     let rest = trimmed.get(10..).unwrap_or("");
     let time_ms = match rest.as_bytes().first() {
+        None => 0,
         Some(b'T' | b' ') => parse_time_ms(&rest[1..])?,
-        _ => 0,
+        Some(_) => return None,
     };
     Some(day_ms + time_ms)
 }
@@ -2068,11 +2085,20 @@ fn parse_date_upper_bound(text: &str) -> Option<i64> {
     Some(if has_time { ms } else { ms + 86_399_999 })
 }
 
+fn parse_ascii_uint(text: &str) -> Option<i64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<i64>().ok()
+}
+
 fn parse_date_day_ms(date: &str) -> Option<i64> {
-    let mut parts = date.splitn(3, '-');
-    let year = parts.next()?.parse::<i64>().ok()?;
-    let month = parts.next()?.parse::<i64>().ok()?;
-    let day = parts.next()?.parse::<i64>().ok()?;
+    if date.len() != 10 || date.as_bytes()[4] != b'-' || date.as_bytes()[7] != b'-' {
+        return None;
+    }
+    let year = parse_ascii_uint(&date[0..4])?;
+    let month = parse_ascii_uint(&date[5..7])?;
+    let day = parse_ascii_uint(&date[8..10])?;
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
@@ -2080,13 +2106,13 @@ fn parse_date_day_ms(date: &str) -> Option<i64> {
 }
 
 fn parse_time_ms(text: &str) -> Option<i64> {
-    let hour = text.get(0..2)?.parse::<i64>().ok()?;
+    let hour = parse_ascii_uint(text.get(0..2)?)?;
     if text.as_bytes().get(2) != Some(&b':') {
         return None;
     }
-    let minute = text.get(3..5)?.parse::<i64>().ok()?;
+    let minute = parse_ascii_uint(text.get(3..5)?)?;
     let (second, mut pos) = if text.as_bytes().get(5) == Some(&b':') {
-        (text.get(6..8)?.parse::<i64>().ok()?, 8)
+        (parse_ascii_uint(text.get(6..8)?)?, 8)
     } else {
         (0, 5)
     };
@@ -2115,17 +2141,27 @@ fn parse_time_ms(text: &str) -> Option<i64> {
 }
 
 fn parse_utc_offset_ms(text: &str) -> Option<i64> {
+    if text.is_empty() {
+        return Some(0);
+    }
+    if text == "Z" || text == "z" {
+        return Some(0);
+    }
     let sign = match text.as_bytes().first() {
-        None | Some(b'Z' | b'z') => return Some(0),
         Some(b'+') => 1,
         Some(b'-') => -1,
-        _ => return Some(0),
+        _ => return None,
     };
     let rest = &text[1..];
-    let hours = rest.get(0..2)?.parse::<i64>().ok()?;
-    let minutes = match rest.as_bytes().get(2) {
-        Some(b':') => rest.get(3..5)?.parse::<i64>().ok()?,
-        Some(b) if b.is_ascii_digit() => rest.get(2..4)?.parse::<i64>().ok()?,
+    let (hours, minutes) = match rest.len() {
+        5 if rest.as_bytes()[2] == b':' => (
+            parse_ascii_uint(&rest[0..2])?,
+            parse_ascii_uint(&rest[3..5])?,
+        ),
+        4 => (
+            parse_ascii_uint(&rest[0..2])?,
+            parse_ascii_uint(&rest[2..4])?,
+        ),
         _ => return None,
     };
     if hours > 23 || minutes > 59 {
@@ -2201,6 +2237,12 @@ mod tests {
         assert!(early_ms < half_sec && half_sec < late_ms);
         assert_eq!(half_sec - early_ms, 400);
         assert_eq!(late_ms - early_ms, 800);
+        // Reject trailing garbage, signed components, and out-of-range offsets.
+        assert_eq!(parse_date("2026-05-01T10:00junk"), None);
+        assert_eq!(parse_date("2026-05-01junk"), None);
+        assert_eq!(parse_date("2026-05-01T-1:00"), None);
+        assert_eq!(parse_date("2026-05-01T10:-5"), None);
+        assert_eq!(parse_date("2026-05-01T10:00+24:00"), None);
     }
 
     #[test]
@@ -2406,9 +2448,10 @@ mod tests {
             0,
         );
         assert!(capped.contains("keyword-prefiltered cap reached"));
-        assert!(sort_cap_note(Some("oldest"), FILTERED_CANDIDATES).is_some());
-        assert!(sort_cap_note(Some("oldest"), 10).is_none());
-        assert!(sort_cap_note(None, FILTERED_CANDIDATES).is_none());
+        assert!(sort_cap_note(Some("oldest"), FILTERED_CANDIDATES, false).is_some());
+        assert!(sort_cap_note(Some("oldest"), 10, true).is_some());
+        assert!(sort_cap_note(Some("oldest"), 10, false).is_none());
+        assert!(sort_cap_note(None, FILTERED_CANDIDATES, true).is_none());
 
         let spans_a = vec!["s1".to_string(), "s2".to_string()];
         let spans_b = vec!["s3".to_string()];
