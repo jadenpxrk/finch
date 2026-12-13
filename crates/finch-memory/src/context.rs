@@ -262,7 +262,13 @@ fn build_query_state_context_for_targets(
     };
     let repacked = pack_query_state_context(input, resolved_answer_slots, Some(rendered), &options);
     let admitted_after = admitted_supported_slots(resolved_answer_slots, &repacked);
-    if admitted_after.len() == admitted.len() {
+    // Compare exact slot IDs so swapping an evicted large slot for a smaller later slot still repacks.
+    let same_admitted = admitted_after.len() == admitted.len()
+        && admitted_after
+            .iter()
+            .zip(&admitted)
+            .all(|(a, b)| a.slot_id == b.slot_id);
+    if same_admitted {
         return repacked;
     }
     let final_values = render_answer_values(&admitted_after);

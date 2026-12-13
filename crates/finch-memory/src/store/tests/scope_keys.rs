@@ -790,15 +790,15 @@ fn tenant_selector_correction_leaves_another_tenants_span_visible() {
     drop(store);
     let store = crate::reopen_test_store(&path).unwrap();
     let a_hits = store
-        .query_spans(&a.scope, vec![1.0, 0.0, 0.0], 10, Some(30))
+        .query_spans(&a.scope, vec![1.0, 0.0, 0.0], 10, Some(30), None)
         .unwrap()
         .hits;
     let b_hits = store
-        .query_spans(&b.scope, vec![1.0, 0.0, 0.0], 10, Some(30))
+        .query_spans(&b.scope, vec![1.0, 0.0, 0.0], 10, Some(30), None)
         .unwrap()
         .hits;
     let all_hits = store
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30))
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30), None)
         .unwrap()
         .hits;
     drop(store);
@@ -929,7 +929,7 @@ fn apostrophe_in_tenant_id_keeps_stored_spans_searchable() {
     let fetched = reopened
         .fetch_spans_by_ids(&span.scope, std::slice::from_ref(&span.id), Some(20))
         .unwrap();
-    let searched = reopened.query_spans(&span.scope, vec![1.0, 0.0, 0.0], 1, Some(20));
+    let searched = reopened.query_spans(&span.scope, vec![1.0, 0.0, 0.0], 1, Some(20), None);
     drop(reopened);
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);
@@ -956,7 +956,7 @@ fn trailing_backslash_in_project_scope_keeps_stored_spans_searchable() {
     let fetched = reopened
         .fetch_spans_by_ids(&span.scope, std::slice::from_ref(&span.id), Some(20))
         .unwrap();
-    let searched = reopened.query_spans(&span.scope, vec![1.0, 0.0, 0.0], 1, Some(20));
+    let searched = reopened.query_spans(&span.scope, vec![1.0, 0.0, 0.0], 1, Some(20), None);
     drop(reopened);
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);

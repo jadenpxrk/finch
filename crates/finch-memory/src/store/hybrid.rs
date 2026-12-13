@@ -225,12 +225,14 @@ impl MemoryStore {
                 self.session.parallel_read_pair(
                     || self.keyword_search_spans(scope, query_text, k, scan_limit, at_ms),
                     || {
-                        self.query_spans(scope, query_embedding, k, at_ms)
+                        self.query_spans(scope, query_embedding, k, at_ms, None)
                             .map(|res| res.hits)
                     },
                 )?
             } else {
-                let vector_hits = self.query_spans(scope, query_embedding, k, at_ms)?.hits;
+                let vector_hits = self
+                    .query_spans(scope, query_embedding, k, at_ms, None)?
+                    .hits;
                 let keyword_hits =
                     self.keyword_search_spans(scope, query_text, k, scan_limit, at_ms)?;
                 (keyword_hits, vector_hits)

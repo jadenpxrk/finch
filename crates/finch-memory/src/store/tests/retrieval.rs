@@ -192,7 +192,7 @@ fn memory_store_appends_persistent_vector_only_spans() {
 
     let reopened = crate::reopen_test_store(&dir).unwrap();
     let vector_hits = reopened
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, None)
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, None, None)
         .unwrap()
         .hits;
     assert_eq!(vector_hits[0].span.source_id, "external_document");
@@ -1086,7 +1086,7 @@ fn memory_store_queries_persisted_spans_and_applies_corrections() {
 
     let reopened = crate::reopen_test_store(&dir).unwrap();
     let hits = reopened
-        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(10))
+        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(10), None)
         .unwrap()
         .hits;
     assert_eq!(hits.len(), 1);
@@ -1115,7 +1115,7 @@ fn memory_store_queries_persisted_spans_and_applies_corrections() {
     assert_eq!(hybrid_hits[0].span.id, "active");
 
     let recall_20_hits = reopened
-        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 20, Some(10))
+        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 20, Some(10), None)
         .unwrap()
         .hits;
     assert_eq!(recall_20_hits.len(), 1);
@@ -1170,13 +1170,13 @@ fn memory_store_queries_persisted_spans_and_applies_corrections() {
     }
     reopened.add_correction(&correction).unwrap();
     let historical_hits = reopened
-        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(10))
+        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(10), None)
         .unwrap()
         .hits;
     assert_eq!(historical_hits.len(), 1);
 
     let hits = reopened
-        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(12))
+        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(12), None)
         .unwrap()
         .hits;
     assert!(hits.is_empty());
@@ -1213,7 +1213,7 @@ fn memory_store_vector_span_limit_applies_after_scope_filtering() {
     store.append_span(&target, Some(&[1.0, 0.0, 0.0])).unwrap();
 
     let hits = store
-        .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 1, Some(2))
+        .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 1, Some(2), None)
         .unwrap()
         .hits;
     assert_eq!(hits.len(), 1);
@@ -1283,12 +1283,12 @@ fn memory_store_span_selector_tombstone_survives_future_correction_saturation() 
     store.add_correction(&tombstone).unwrap();
 
     let historical = store
-        .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 10, Some(10))
+        .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 10, Some(10), None)
         .unwrap()
         .hits;
     assert_eq!(historical.len(), 1);
     let current = store
-        .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 10, Some(12))
+        .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 10, Some(12), None)
         .unwrap()
         .hits;
     assert!(current.is_empty());
@@ -1424,7 +1424,7 @@ fn selected_source_hydration_skips_forgotten_span() {
     drop(store);
     let reopened = crate::reopen_test_store(&path).unwrap();
     let direct = reopened
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30))
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30), None)
         .unwrap()
         .hits;
     let index = crate::source_index::SourceLexicalIndex::open(&index_path).unwrap();
@@ -1583,15 +1583,97 @@ fn query_spans_reports_truncation_when_candidates_fill_fetch_window() {
 
     // Asking for k=20 exhausts all 10 spans.
     let all = store
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 20, Some(20))
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 20, Some(20), None)
         .unwrap();
     assert_eq!(all.hits.len(), 10);
     assert!(!all.truncated);
 
     // Asking for k=1 truncates the 10-span store.
     let one = store
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(20))
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(20), None)
         .unwrap();
     assert_eq!(one.hits.len(), 1);
     assert!(one.truncated);
+}
+
+#[test]
+fn query_spans_pushes_date_and_source_filters_before_topk_limit() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("query_spans_pushed_filters");
+    let store = crate::test_store(&dir, 3).unwrap();
+    let mut early = span_record("sp_early", MemoryStatus::Active, Some(100));
+    early.source_id = "doc_early".to_string();
+    let mut mid = span_record("sp_mid", MemoryStatus::Active, Some(500));
+    mid.source_id = "doc_mid".to_string();
+    let mut late = span_record("sp_late", MemoryStatus::Active, Some(900));
+    late.source_id = "doc_late".to_string();
+    // Out-of-window spans sit closer to [1, 0, 0] than sp_mid; pushing the filter must still find sp_mid at k=1.
+    store
+        .append_vector_spans(&[
+            (early, vec![1.0, 0.0, 0.0]),
+            (late, vec![0.99, 0.14, 0.0]),
+            (mid, vec![0.7, 0.7, 0.0]),
+        ])
+        .unwrap();
+
+    let by_date = store
+        .query_spans(
+            &scope(),
+            vec![1.0, 0.0, 0.0],
+            1,
+            None,
+            Some(crate::SpanQueryFilter {
+                source_ids: None,
+                after_ms: Some(400),
+                before_ms: Some(600),
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        by_date
+            .hits
+            .iter()
+            .map(|hit| hit.span.source_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["doc_mid"]
+    );
+
+    let allowed = vec!["doc_mid".to_string()];
+    let by_source = store
+        .query_spans(
+            &scope(),
+            vec![1.0, 0.0, 0.0],
+            1,
+            None,
+            Some(crate::SpanQueryFilter {
+                source_ids: Some(&allowed),
+                after_ms: None,
+                before_ms: None,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        by_source
+            .hits
+            .iter()
+            .map(|hit| hit.span.source_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["doc_mid"]
+    );
+
+    let empty_allowed: Vec<String> = Vec::new();
+    let empty = store
+        .query_spans(
+            &scope(),
+            vec![1.0, 0.0, 0.0],
+            1,
+            None,
+            Some(crate::SpanQueryFilter {
+                source_ids: Some(&empty_allowed),
+                after_ms: None,
+                before_ms: None,
+            }),
+        )
+        .unwrap();
+    assert!(empty.hits.is_empty());
 }

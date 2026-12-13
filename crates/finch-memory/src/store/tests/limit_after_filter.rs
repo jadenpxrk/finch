@@ -77,7 +77,7 @@ fn expired_spans_consume_vector_fetch_and_hide_active_span() {
     ));
     store.append_vector_spans(&records).unwrap();
     let hits = store
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(30))
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(30), None)
         .unwrap()
         .hits;
     drop(store);
@@ -123,7 +123,7 @@ fn tombstoned_spans_do_not_use_up_the_vector_fetch() {
             .unwrap();
     }
     let hits = store
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(30))
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(30), None)
         .unwrap()
         .hits;
     drop(store);
@@ -210,7 +210,7 @@ fn vector_search_reads_at_most_the_fetch_cap_past_corrected_spans() {
         ))
         .unwrap();
     let res = store
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(30))
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(30), None)
         .unwrap();
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
@@ -653,7 +653,7 @@ fn span_tombstone_after_1024_span_corrections_hides_span() {
     );
     store.add_correction(&tombstone).unwrap();
     let hits = store
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(22))
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(22), None)
         .unwrap()
         .hits;
     drop(store);
@@ -693,7 +693,7 @@ fn span_selector_tombstone_after_1024_selector_corrections_hides_span() {
     );
     store.add_correction(&tombstone).unwrap();
     let hits = store
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(22))
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(22), None)
         .unwrap()
         .hits;
     drop(store);

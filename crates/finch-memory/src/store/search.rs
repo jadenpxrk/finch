@@ -62,6 +62,57 @@ pub struct SourceTexts {
     pub incomplete_sources: usize,
 }
 
+/// Optional source-id and valid-time bounds pushed into span vector search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpanQueryFilter<'a> {
+    /// Only spans whose `source_id` is in this slice (an empty slice matches nothing).
+    pub source_ids: Option<&'a [String]>,
+    /// Only spans whose `valid_from_ms` is present and at least this Unix ms timestamp.
+    pub after_ms: Option<i64>,
+    /// Only spans whose `valid_from_ms` is present and at most this Unix ms timestamp.
+    pub before_ms: Option<i64>,
+}
+
+impl SpanQueryFilter<'_> {
+    fn is_empty_source_set(&self) -> bool {
+        self.source_ids.is_some_and(<[String]>::is_empty)
+    }
+
+    fn sql_clause(&self) -> String {
+        let mut clause = String::new();
+        if let Some(source_ids) = self.source_ids {
+            let list = sql_string_list(source_ids.iter().map(String::as_str));
+            clause.push_str(&format!(" AND source_id IN ({list})"));
+        }
+        if let Some(after) = self.after_ms {
+            clause.push_str(&format!(
+                " AND valid_from_ms IS NOT NULL AND valid_from_ms >= {after}"
+            ));
+        }
+        if let Some(before) = self.before_ms {
+            clause.push_str(&format!(
+                " AND valid_from_ms IS NOT NULL AND valid_from_ms <= {before}"
+            ));
+        }
+        clause
+    }
+
+    fn matches(&self, span: &SpanRecord) -> bool {
+        if let Some(source_ids) = self.source_ids {
+            if !source_ids.iter().any(|id| id == &span.source_id) {
+                return false;
+            }
+        }
+        if self.after_ms.is_none() && self.before_ms.is_none() {
+            return true;
+        }
+        span.valid_from_ms.is_some_and(|ts| {
+            self.after_ms.is_none_or(|after| ts >= after)
+                && self.before_ms.is_none_or(|before| ts <= before)
+        })
+    }
+}
+
 /// Span vector query results with whether the underlying fetch hit its candidate cap.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SpanQueryResult {
@@ -442,17 +493,18 @@ impl MemoryStore {
         Ok(ingested)
     }
 
-    /// Returns the `k` spans nearest to the embedding, after corrections, and whether the fetch
-    /// hit a candidate cap before exhausting the store.
+    /// Returns the `k` spans nearest to the embedding, after corrections and optional source/date
+    /// filters, and whether the fetch hit a candidate cap before exhausting the store.
     pub fn query_spans(
         &self,
         scope: &MemoryScope,
         query_embedding: Vec<f32>,
         k: usize,
         at_ms: Option<i64>,
+        filter: Option<SpanQueryFilter<'_>>,
     ) -> ZResult<SpanQueryResult> {
         let _state_guard = self.lock_state_read(scope)?;
-        if k == 0 {
+        if k == 0 || filter.is_some_and(|f| f.is_empty_source_set()) {
             return Ok(SpanQueryResult::default());
         }
         // A source search passes its scan limit as k, so the hits stop at the vector fetch cap.
@@ -465,6 +517,7 @@ impl MemoryStore {
                 window,
                 window,
                 at_ms,
+                filter,
                 &[],
             )?;
             let corrections = self.scan_span_corrections_for_hits(scope, &candidates, at_ms)?;
@@ -496,7 +549,7 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
         let candidates = self
-            .query_spans(scope, query_embedding, candidate_k, at_ms)?
+            .query_spans(scope, query_embedding, candidate_k, at_ms, None)?
             .hits;
         Ok(source_diverse_span_hits(
             candidates,
@@ -606,7 +659,7 @@ impl MemoryStore {
         )?;
         let dense_hits = match search.query_embedding {
             Some(embedding) => {
-                self.query_spans(scope, embedding, search.scan_limit, search.at_ms)?
+                self.query_spans(scope, embedding, search.scan_limit, search.at_ms, None)?
                     .hits
             }
             None => Vec::new(),
@@ -725,7 +778,7 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
         let dense_hits = self
-            .query_spans(scope, query_embedding, options.candidate_k, at_ms)?
+            .query_spans(scope, query_embedding, options.candidate_k, at_ms, None)?
             .hits;
         let lexical_hits = index.search(
             query_text,
@@ -811,6 +864,7 @@ impl MemoryStore {
                     embedding.clone(),
                     options.supplemental_candidate_k,
                     search.at_ms,
+                    None,
                 )?
                 .hits;
             fuse_supplemental_dense_hits(dense_hits, &mut fused, &mut dense_by_source);
@@ -1026,10 +1080,15 @@ impl MemoryStore {
             fetch_k,
             k,
             at_ms,
+            None,
             corrections,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal span candidate query combines scope, window, time, and filter bounds"
+    )]
     fn query_span_candidates_with_corrections(
         &self,
         scope: &MemoryScope,
@@ -1037,13 +1096,19 @@ impl MemoryStore {
         fetch_k: usize,
         output_k: usize,
         at_ms: Option<i64>,
+        span_filter: Option<SpanQueryFilter<'_>>,
         corrections: &[CorrectionRecord],
     ) -> ZResult<Vec<SpanSearchHit>> {
-        if query_embedding.is_empty() || fetch_k == 0 || output_k == 0 {
+        if query_embedding.is_empty()
+            || fetch_k == 0
+            || output_k == 0
+            || span_filter.is_some_and(|f| f.is_empty_source_set())
+        {
             return Ok(Vec::new());
         }
+        let extra_clause = span_filter.map_or_else(String::new, |f| f.sql_clause());
         let filter = format!(
-            "{} AND status = 'active'{}",
+            "{} AND status = 'active'{}{extra_clause}",
             scope_filter(scope),
             interval_filter_clause(at_ms)
         );
@@ -1062,7 +1127,11 @@ impl MemoryStore {
                 })
             })
             .collect::<ZResult<Vec<_>>>()?;
-        hits.retain(|hit| hit.span.scope.matches_filter(scope) && span_active_at(&hit.span, at_ms));
+        hits.retain(|hit| {
+            hit.span.scope.matches_filter(scope)
+                && span_active_at(&hit.span, at_ms)
+                && span_filter.is_none_or(|f| f.matches(&hit.span))
+        });
         hits = apply_corrections_to_span_hits_at(&hits, corrections, at_ms);
         hits.truncate(output_k);
         Ok(hits)

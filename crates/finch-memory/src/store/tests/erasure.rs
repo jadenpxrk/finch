@@ -2154,7 +2154,7 @@ fn forget_of_one_tenant_does_not_mask_the_span_of_another_tenant_in_a_space_read
         .unwrap();
     let texts = |read: &MemoryScope| {
         store
-            .query_spans(read, vec![1.0, 0.0, 0.0], 10, Some(30))
+            .query_spans(read, vec![1.0, 0.0, 0.0], 10, Some(30), None)
             .unwrap()
             .hits
             .into_iter()
@@ -2222,7 +2222,7 @@ fn forget_of_a_space_masks_the_value_in_a_tenant_read() {
     let index = crate::source_index::SourceLexicalIndex::open(&index_dir).unwrap();
     // A caller can hand a tenant read a hit of the space, such as a hit of an earlier space read.
     let space_hit = store
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30))
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30), None)
         .unwrap()
         .hits
         .into_iter()
@@ -2288,7 +2288,7 @@ fn spans_with_text(store: &EvidencedStore, spans: &[(&MemoryScope, &str, &str, &
 /// The text of each span that a vector read of `read` returns, by span id.
 fn read_texts(store: &EvidencedStore, read: &MemoryScope) -> BTreeMap<String, String> {
     store
-        .query_spans(read, vec![1.0, 0.0, 0.0], 10, Some(30))
+        .query_spans(read, vec![1.0, 0.0, 0.0], 10, Some(30), None)
         .unwrap()
         .hits
         .into_iter()
