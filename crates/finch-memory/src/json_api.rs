@@ -552,12 +552,15 @@ impl MemoryStore {
         scope: &MemoryScope,
         query_text: &str,
         search: AnswerContextSearchJson,
+        explicit_selections: Vec<StateReadSelection>,
         at_ms: Option<i64>,
     ) -> ZResult<(Vec<SpanSearchHit>, Vec<StateReadSelection>)> {
         let AnswerContextSearchJson {
             query_embedding,
             k,
             scan_limit,
+            default_view,
+            max_answer_targets,
         } = search;
         let slot_emb = query_embedding.clone();
         let (fused_hits, preferred_slot_ids) = self.session.parallel_read_pair(
@@ -578,12 +581,21 @@ impl MemoryStore {
         )?;
         let hits = self.complete_span_evidence(scope, &fused_hits, 2, 2, scan_limit, at_ms)?;
         let hits = self.complete_small_thread_updates(scope, hits, at_ms)?;
-        Ok((hits, searched_slot_selections(&preferred_slot_ids)))
+        let target_cap = max_answer_targets
+            .unwrap_or(MAX_SEARCHED_ANSWER_TARGETS)
+            .max(1);
+        let selections = merge_searched_selections(
+            explicit_selections,
+            &preferred_slot_ids,
+            default_view,
+            target_cap,
+        );
+        Ok((hits, selections))
     }
 
     /// Answer-ready context for one request. With `search` set, the evidence and the answer
-    /// target slots are retrieved for the query; otherwise `hits` and `selections` are used as
-    /// given.
+    /// target slots are retrieved for the query and merged after any explicit `selections`;
+    /// otherwise `hits` and `selections` are used as given.
     pub fn build_answer_ready_context_json(&self, request_json: &str) -> ZResult<String> {
         let request =
             serde_json::from_str::<AnswerContextJsonRequest>(request_json).map_err(json_status)?;
@@ -592,9 +604,13 @@ impl MemoryStore {
         let limits = &request.limits;
         let query_text = request.query_text.as_str();
         let (hits, selections) = match request.search {
-            Some(search) => {
-                self.searched_answer_evidence(scope, query_text, search, limits.at_ms)?
-            }
+            Some(search) => self.searched_answer_evidence(
+                scope,
+                query_text,
+                search,
+                request.selections,
+                limits.at_ms,
+            )?,
             None => (request.hits, request.selections),
         };
         let state_projection = self.project_answer_ready_state(
@@ -703,6 +719,10 @@ pub(crate) struct AnswerContextSearchJson {
     pub query_embedding: Vec<f32>,
     pub k: usize,
     pub scan_limit: usize,
+    #[serde(default)]
+    pub default_view: StateReadView,
+    #[serde(default)]
+    pub max_answer_targets: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -739,22 +759,41 @@ fn default_token_budget() -> usize {
 
 const MAX_SEARCHED_ANSWER_TARGETS: usize = 2;
 
-/// Keeps only the top searched slots as answer targets so lower-ranked tail slots stay in capped
-/// supporting coverage and cannot evict retrieved evidence spans.
-fn searched_slot_selections(slot_ids: &[MemoryId]) -> Vec<StateReadSelection> {
-    slot_ids
-        .iter()
-        .enumerate()
-        .map(|(index, slot_id)| StateReadSelection {
+/// Preserves caller selections with their views and roles, then appends searched slots up to
+/// `max_answer_targets` total targets so tail slots stay in capped supporting coverage.
+fn merge_searched_selections(
+    explicit: Vec<StateReadSelection>,
+    searched_slot_ids: &[MemoryId],
+    default_view: StateReadView,
+    max_answer_targets: usize,
+) -> Vec<StateReadSelection> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut target_count = 0usize;
+    let mut merged = Vec::with_capacity(explicit.len() + searched_slot_ids.len());
+    for selection in explicit {
+        if matches!(selection.role, StateReadRole::AnswerTarget) {
+            target_count += 1;
+        }
+        seen.insert(selection.slot_id.clone());
+        merged.push(selection);
+    }
+    for slot_id in searched_slot_ids {
+        if !seen.insert(slot_id.clone()) {
+            continue;
+        }
+        let role = if target_count < max_answer_targets {
+            target_count += 1;
+            StateReadRole::AnswerTarget
+        } else {
+            StateReadRole::Supporting
+        };
+        merged.push(StateReadSelection {
             slot_id: slot_id.clone(),
-            view: StateReadView::Current,
-            role: if index < MAX_SEARCHED_ANSWER_TARGETS {
-                StateReadRole::AnswerTarget
-            } else {
-                StateReadRole::Supporting
-            },
-        })
-        .collect()
+            view: default_view,
+            role,
+        });
+    }
+    merged
 }
 
 fn json_status(err: serde_json::Error) -> Status {
@@ -1333,5 +1372,49 @@ mod tests {
             .contains("corr_json_api"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_searched_selections_preserves_explicit_views_and_target_cap() {
+        let explicit = vec![StateReadSelection {
+            slot_id: "slot_books".to_string(),
+            view: StateReadView::Set,
+            role: StateReadRole::AnswerTarget,
+        }];
+        let searched = vec![
+            "slot_books".to_string(),
+            "slot_movies".to_string(),
+            "slot_games".to_string(),
+            "slot_extra".to_string(),
+        ];
+        let merged = merge_searched_selections(explicit, &searched, StateReadView::Set, 3);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].slot_id, "slot_books");
+        assert_eq!(merged[0].view, StateReadView::Set);
+        assert_eq!(merged[0].role, StateReadRole::AnswerTarget);
+        assert_eq!(merged[1].slot_id, "slot_movies");
+        assert_eq!(merged[1].view, StateReadView::Set);
+        assert_eq!(merged[1].role, StateReadRole::AnswerTarget);
+        assert_eq!(merged[2].slot_id, "slot_games");
+        assert_eq!(merged[2].role, StateReadRole::AnswerTarget);
+        assert_eq!(merged[3].slot_id, "slot_extra");
+        assert_eq!(merged[3].role, StateReadRole::Supporting);
+
+        // Existing JSON payloads without default_view or max_answer_targets remain valid.
+        let req = serde_json::from_value::<AnswerContextJsonRequest>(serde_json::json!({
+            "scope": {"space_id": "s"},
+            "query_text": "hobbies",
+            "search": {"query_embedding": [1.0, 0.0], "k": 4, "scan_limit": 20},
+            "selections": [{"slot_id": "slot_books", "view": "set", "role": "answer_target"}],
+            "profile_limit": 10,
+            "claim_limit": 10,
+            "artifact_limit": 10,
+            "include_provenance": true
+        }))
+        .unwrap();
+        let search = req.search.unwrap();
+        assert_eq!(search.default_view, StateReadView::Current);
+        assert_eq!(search.max_answer_targets, None);
+        assert_eq!(req.selections.len(), 1);
     }
 }

@@ -618,3 +618,98 @@ fn short_budget_admits_evidence_by_retrieval_rank_and_shows_it_in_time_order() {
     assert_eq!(ids, ["span_segundo", "span_mejor"]);
     assert!(compiled.truncated);
 }
+
+#[test]
+fn ranked_targets_admit_with_paired_proof_and_answer_values_matches_support() {
+    let make_slot = |slot_id: &str, claim_id: &str, pred: &str, val: &str, span_id: &str| {
+        let mut c = claim(claim_id, "user", pred, Some(val), val, 10);
+        c.slot_id = Some(slot_id.to_string());
+        c.source_span_ids = vec![span_id.to_string()];
+        let s = crate::state::AnswerSlotSupport {
+            slot_id: slot_id.to_string(),
+            subject: Some("user".to_string()),
+            predicate: Some(pred.to_string()),
+            view: crate::StateReadView::Current,
+            state: crate::AnswerSupportState::Supported,
+            source_claim_ids: vec![claim_id.to_string()],
+            source_span_ids: vec![span_id.to_string()],
+        };
+        (c, s)
+    };
+    let (cz, sz) = make_slot("slot_z_top", "c_z", "z_item", "Zebra", "span_z");
+    let (cm, sm) = make_slot("slot_m_mid", "c_m", "m_item", "Mango", "span_m");
+    let (ca, sa) = make_slot("slot_a_low", "c_a", "a_item", "Apple", "span_a");
+    let projection = AnswerReadyStateProjection {
+        claims: vec![cz, cm, ca],
+        support: crate::state::AnswerSupportContract {
+            state: crate::AnswerSupportState::Supported,
+            source_claim_ids: vec!["c_z".into(), "c_m".into(), "c_a".into()],
+            source_span_ids: vec!["span_z".into(), "span_m".into(), "span_a".into()],
+            // Retrieval rank order: z_top (best), m_mid (second), a_low (alphabetically first).
+            slots: vec![sz, sm, sa],
+        },
+        ..AnswerReadyStateProjection::default()
+    };
+    let filler = "evidence detail ".repeat(22);
+    let hits = vec![
+        hit_at("span_z", 0.95, &format!("User chose Zebra. {filler}"), 10),
+        hit_at("span_m", 0.90, &format!("User chose Mango. {filler}"), 20),
+        hit_at("span_a", 0.80, &format!("User chose Apple. {filler}"), 30),
+    ];
+    let full = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &hits,
+        ContextOptions {
+            token_budget: 10_000,
+            include_provenance: false,
+        },
+    );
+    // Size the budget so two targets + their proof + AnswerValues fit, while the third cannot.
+    let two_target_budget = full
+        .included
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.id.as_str(),
+                "answer_values"
+                    | "resolved_answer_slot_z_top"
+                    | "resolved_answer_slot_m_mid"
+                    | "span_z"
+                    | "span_m"
+            )
+        })
+        .map(|item| item.estimated_tokens)
+        .sum::<usize>()
+        + 4;
+
+    let packed = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &hits,
+        ContextOptions {
+            token_budget: two_target_budget,
+            include_provenance: false,
+        },
+    );
+    assert!(packed.estimated_tokens <= two_target_budget);
+    let supported_slots = packed
+        .support
+        .slots
+        .iter()
+        .filter(|slot| matches!(slot.state, crate::AnswerSupportState::Supported))
+        .map(|slot| slot.slot_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(supported_slots, ["slot_z_top", "slot_m_mid"]);
+    let answer_values = packed
+        .body
+        .split("\n\n")
+        .next()
+        .expect("AnswerValues header should appear first");
+    assert!(answer_values.starts_with("### AnswerValues\n"));
+    assert!(answer_values.contains("Zebra"));
+    assert!(answer_values.contains("Mango"));
+    assert!(!answer_values.contains("Apple"));
+}

@@ -33,6 +33,7 @@ struct SelectedReadStates {
 /// unselected read is explicitly empty rather than recomputed from raw claims by a second
 /// read-time engine.
 fn empty_read_projection(
+    request: &AnswerReadyStateRequest<'_>,
     plan: &StateReadPlan,
     selection_views: &BTreeMap<MemoryId, StateReadView>,
 ) -> AnswerReadyStateProjection {
@@ -43,6 +44,7 @@ fn empty_read_projection(
             &[],
             &plan.answer_target_slot_ids,
             &plan.canonical_slots,
+            request,
         );
         apply_read_views_to_support(&mut support, selection_views, &[]);
     }
@@ -157,7 +159,7 @@ impl MemoryStore {
         let plan = self.plan_state_read(scope, request, selection_views, answer_target_slot_ids)?;
         let persisted_states = self.load_candidate_states(scope, &plan, request.temporal)?;
         if persisted_states.is_empty() {
-            return Ok(empty_read_projection(&plan, selection_views));
+            return Ok(empty_read_projection(request, &plan, selection_views));
         }
         let states =
             self.select_read_states(scope, request, &plan, selection_views, persisted_states)?;
@@ -241,6 +243,7 @@ impl MemoryStore {
             &projection.set_states,
             support_target_slot_ids,
             &plan.canonical_slots,
+            request,
         );
         apply_read_views_to_support(
             &mut projection.support,
@@ -304,6 +307,7 @@ fn support_contract_for_target_slots(
     set_states: &[SetStateRecord],
     target_slot_ids: &BTreeSet<MemoryId>,
     canonical_slots: &[CanonicalSlotRecord],
+    request: &AnswerReadyStateRequest<'_>,
 ) -> AnswerSupportContract {
     if target_slot_ids.is_empty() {
         return support_contract_for_claims(claims, set_states);
@@ -359,7 +363,7 @@ fn support_contract_for_target_slots(
         })
         .collect::<Vec<_>>();
     support.slots.append(&mut missing_slots);
-    support.slots.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
+    sort_support_slots_by_selection_rank(&mut support.slots, request);
     support.state = aggregate_support_state(&support.slots);
     support.source_claim_ids = support
         .slots
@@ -376,6 +380,36 @@ fn support_contract_for_target_slots(
     support.source_span_ids.sort();
     support.source_span_ids.dedup();
     support
+}
+
+/// Orders support slots by caller/retrieval selection rank before deterministic slot_id tie-breaks.
+fn sort_support_slots_by_selection_rank(
+    slots: &mut [AnswerSlotSupport],
+    request: &AnswerReadyStateRequest<'_>,
+) {
+    let mut rank_by_slot = BTreeMap::new();
+    for (idx, selection) in request
+        .target_selections
+        .unwrap_or(&[])
+        .iter()
+        .chain(request.selections)
+        .enumerate()
+    {
+        rank_by_slot
+            .entry(selection.slot_id.as_str())
+            .or_insert(idx);
+    }
+    slots.sort_by(|a, b| {
+        let ra = rank_by_slot
+            .get(a.slot_id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX);
+        let rb = rank_by_slot
+            .get(b.slot_id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX);
+        (ra, &a.slot_id).cmp(&(rb, &b.slot_id))
+    });
 }
 
 /// Distinct supported values a slot has held, oldest first: the synthesized member list for a
