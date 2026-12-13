@@ -10,7 +10,7 @@
 //! statistics keyed by the term itself, and the registry holds span
 //! identifiers. Span text is hydrated from the memory store at query time.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -311,6 +311,7 @@ pub struct SourceLexicalIndex {
     ordinal_by_source: HashMap<String, u32>,
     ordinals_by_directory: BTreeMap<String, Vec<u32>>,
     terms: HashMap<String, TermEntry>,
+    vocab: Vec<String>,
     postings: Mutex<File>,
     total_doc_len: u64,
 }
@@ -388,6 +389,7 @@ impl SourceLexicalIndex {
         }
 
         let mut terms = HashMap::with_capacity(manifest.term_count);
+        let mut vocab = Vec::with_capacity(manifest.term_count);
         let mut terms_reader =
             BufReader::new(File::open(dir.join(TERMS_FILE)).map_err(Status::from)?);
         let mut header = [0u8; TERM_RECORD_HEADER_BYTES];
@@ -405,8 +407,10 @@ impl SourceLexicalIndex {
             terms_reader.read_exact(&mut term).map_err(Status::from)?;
             let term = String::from_utf8(term)
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            vocab.push(term.clone());
             terms.insert(term, TermEntry { offset, count });
         }
+        vocab.sort_unstable();
 
         let postings = File::open(dir.join(POSTINGS_FILE)).map_err(Status::from)?;
         Ok(Self {
@@ -414,6 +418,7 @@ impl SourceLexicalIndex {
             ordinal_by_source,
             ordinals_by_directory,
             terms,
+            vocab,
             postings: Mutex::new(postings),
             total_doc_len: manifest.total_doc_len,
         })
@@ -553,6 +558,131 @@ impl SourceLexicalIndex {
                 source_id: self.sources[ordinal as usize].id.clone(),
                 score,
             })
+            .collect())
+    }
+
+    /// Exact count of sources matching `filter` that contain every term in `terms`.
+    pub fn count_matching_all_terms(
+        &self,
+        terms: &[String],
+        filter: SourceFilter<'_>,
+    ) -> ZResult<usize> {
+        if terms.is_empty() || self.sources.is_empty() {
+            return Ok(0);
+        }
+        let mut entries = Vec::with_capacity(terms.len());
+        let mut seen = BTreeSet::new();
+        for term in terms {
+            if !seen.insert(term.as_str()) {
+                continue;
+            }
+            let Some(entry) = self.terms.get(term) else {
+                return Ok(0);
+            };
+            entries.push(entry);
+        }
+        // Start from the rarest term so intersection work stays bounded by the smallest list.
+        entries.sort_by_key(|entry| entry.count);
+        let mut common = self
+            .read_postings(entries[0])?
+            .into_iter()
+            .map(|(ordinal, _)| ordinal)
+            .filter(|&ordinal| {
+                self.sources
+                    .get(ordinal as usize)
+                    .is_some_and(|s| filter.matches(&s.directory, s.date_ms))
+            })
+            .collect::<Vec<_>>();
+        for entry in &entries[1..] {
+            if common.is_empty() {
+                return Ok(0);
+            }
+            let next = self.read_postings(entry)?;
+            let (mut i, mut j) = (0usize, 0usize);
+            let mut intersected = Vec::new();
+            while i < common.len() && j < next.len() {
+                match common[i].cmp(&next[j].0) {
+                    std::cmp::Ordering::Less => i += 1,
+                    std::cmp::Ordering::Greater => j += 1,
+                    std::cmp::Ordering::Equal => {
+                        intersected.push(common[i]);
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+            common = intersected;
+        }
+        Ok(common.len())
+    }
+
+    /// Prefilters up to `k` sources matching `filter` whose indexed vocabulary contains any
+    /// needle as a substring, prioritizing exact matches, prefix matches, and multi-needle hits.
+    pub fn sources_matching_term_substrings(
+        &self,
+        needles: &[String],
+        k: usize,
+        filter: SourceFilter<'_>,
+    ) -> ZResult<Vec<String>> {
+        const MAX_VOCAB_TERMS_PER_NEEDLE: usize = 512;
+        if k == 0 || needles.is_empty() || self.sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique_needles = needles
+            .iter()
+            .map(|w| w.to_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>();
+        unique_needles.sort_unstable();
+        unique_needles.dedup();
+        if unique_needles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stats = BTreeMap::<u32, (usize, usize)>::new();
+        for needle in &unique_needles {
+            let mut exact = Vec::new();
+            let mut prefix = Vec::new();
+            let mut substr = Vec::new();
+            for term in &self.vocab {
+                if term == needle {
+                    exact.push(term.as_str());
+                } else if term.starts_with(needle.as_str()) {
+                    prefix.push(term.as_str());
+                } else if term.contains(needle.as_str()) {
+                    substr.push(term.as_str());
+                }
+            }
+            let matched_terms = exact
+                .into_iter()
+                .chain(prefix)
+                .chain(substr)
+                .take(MAX_VOCAB_TERMS_PER_NEEDLE);
+            let mut needle_docs = BTreeSet::new();
+            for term in matched_terms {
+                let Some(entry) = self.terms.get(term) else {
+                    continue;
+                };
+                for (ordinal, _) in self.read_postings(entry)? {
+                    let Some(source) = self.sources.get(ordinal as usize) else {
+                        continue;
+                    };
+                    if filter.matches(&source.directory, source.date_ms) {
+                        needle_docs.insert(ordinal);
+                    }
+                }
+            }
+            for ordinal in needle_docs {
+                let entry = stats.entry(ordinal).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += 1;
+            }
+        }
+        let mut ranked = stats.into_iter().collect::<Vec<_>>();
+        ranked.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(k);
+        Ok(ranked
+            .into_iter()
+            .map(|(ordinal, _)| self.sources[ordinal as usize].id.clone())
             .collect())
     }
 
@@ -860,6 +990,84 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].source_id, "doc_beta");
         assert_eq!(index.sources_matching(filter), vec!["doc_beta"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn substring_prefilter_and_all_term_count_match_partial_and_intersected_terms() {
+        let dir =
+            std::env::temp_dir().join(format!("finch-source-index-sub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut builder = SourceLexicalIndexBuilder::new();
+        builder
+            .add_source(IndexedSource {
+                source_id: "doc_1",
+                title: "Rollout",
+                metadata: "",
+                directory: "ops",
+                body: "Deployment TX12345 finished for gateway",
+                date_ms: Some(1_000),
+                span_ids: vec!["s1".to_string()],
+            })
+            .unwrap();
+        builder
+            .add_source(IndexedSource {
+                source_id: "doc_2",
+                title: "Archive",
+                metadata: "",
+                directory: "ops",
+                body: "Redeployed gateway without ticket",
+                date_ms: Some(2_000),
+                span_ids: vec!["s2".to_string()],
+            })
+            .unwrap();
+        builder
+            .add_source(IndexedSource {
+                source_id: "doc_3",
+                title: "Notes",
+                metadata: "",
+                directory: "notes",
+                body: "Only gateway mentioned here",
+                date_ms: Some(3_000),
+                span_ids: vec!["s3".to_string()],
+            })
+            .unwrap();
+        builder.write(&dir).unwrap();
+        let index = SourceLexicalIndex::open(&dir).unwrap();
+
+        // Whole-word search misses "deploy" inside "deployment"/"redeployed" and "1234" inside "tx12345".
+        let sub_deploy = index
+            .sources_matching_term_substrings(&["deploy".to_string()], 10, SourceFilter::default())
+            .unwrap();
+        assert_eq!(sub_deploy, vec!["doc_1", "doc_2"]);
+        let sub_ticket = index
+            .sources_matching_term_substrings(&["1234".to_string()], 10, SourceFilter::default())
+            .unwrap();
+        assert_eq!(sub_ticket, vec!["doc_1"]);
+
+        // Exact intersection count counts only sources containing every term within filter.
+        assert_eq!(
+            index
+                .count_matching_all_terms(
+                    &["gateway".to_string(), "deployment".to_string()],
+                    SourceFilter::default(),
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            index
+                .count_matching_all_terms(
+                    &["gateway".to_string()],
+                    SourceFilter {
+                        directory_prefix: Some("ops"),
+                        after_ms: None,
+                        before_ms: None,
+                    },
+                )
+                .unwrap(),
+            2
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
