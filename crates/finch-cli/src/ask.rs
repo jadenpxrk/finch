@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::{check, clip, context, find, grep, links, list, show, similar, Memory, Options};
+use super::{
+    check, clip, context, find, grep, links, list, show, similar, sort_by_date, Memory, Options,
+};
+use finch_memory::{lexical_terms, SourceTexts};
 use finch_types::{Status, ZResult};
 
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
@@ -98,19 +101,22 @@ struct PassResult {
 }
 
 const SYNTH_SYSTEM: &str = "\
-You are verifying and synthesizing two independent search passes over a document store. \
-You are given the user's question, two candidate answers (A and B), and the hydrated text of \
-available cited documents. Use ONLY facts visible in the hydrated document text below; do not \
-carry over claims from omitted documents or text beyond a [truncated] marker.
+You are verifying and synthesizing candidate search answers over a document store. \
+You are given the user's question, one or two candidate answers, and the hydrated text of \
+available cited documents in chronological order. Use ONLY facts explicitly visible in the \
+hydrated document text below; do not carry over claims from omitted documents or text beyond \
+a [truncated] or [...] marker, and do not extrapolate details not explicitly stated.
 1. Check every detail of the question (who, what, where, timeframe, exact values, identifiers, \
-conditions, and approvers) against the visible document texts.
-2. If one candidate found a document that directly matches every detail of the question while the \
-other relied on a near-duplicate, different event/entity, or gave up, commit decisively to the \
-exact-matching document, cite ONLY its supporting document IDs, and do not carry over conflicting \
-details from the rejected candidate's text.
+conditions, speakers, and approvers) against the visible document texts. Distinguish facts \
+explicitly stated or decided by the asked-about person/entity from suggestions, hypotheticals, \
+or comments by other participants.
+2. Commit to a candidate's substantive answer ONLY when the hydrated documents explicitly support \
+every detail of the question; cite ONLY its supporting document IDs and drop conflicting details \
+from any rejected candidate. If the hydrated documents do not explicitly contain the requested \
+detail, state clearly that the documents do not contain that information rather than guessing.
 3. If the question requires combining multiple complementary documents, merge every unique \
 verified fact, value, condition, step, and exception supported by the documents into one \
-thorough, concrete answer without omitting details.
+thorough, concrete answer without omitting details or double-counting.
 4. Compare document dates and sequence order when documents conflict: if a later document \
 explicitly updates, corrects, or supersedes an earlier one, report the latest value; if \
 documents contain genuinely conflicting statements without a clear update, state the \
@@ -342,7 +348,8 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     let auth = auth_for(provider)?;
     let verify = options.flag("verify").is_some();
     let s_model = synth_model(options);
-    let synth_auth = if verify {
+    let distinct_synth = s_model != model;
+    let synth_auth = if verify || distinct_synth {
         let s_provider = provider_for(&s_model);
         validate_effort(s_provider, &s_model, &effort, explicit_effort)?;
         Some(auth_for(s_provider)?)
@@ -357,39 +364,54 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     let steps = options.number("steps", DEFAULT_STEPS)?;
     let pass1_system = system_prompt(false);
     let mut pass1 = run_pass(memory, &target, &question, &pass1_system, steps)?;
+    let pass1_answer = pass1.answer.clone();
+    let mut pass2_answer = None;
     let mut synth_usage = json!({});
+    let mut synth_meta = SynthMeta::default();
     let mut ran_synth = false;
-    if verify && pass1.tool_calls >= VERIFY_MIN_TOOLS {
+    let run_second_pass = verify && pass1.tool_calls >= VERIFY_MIN_TOOLS;
+    if run_second_pass {
         let alt_system = system_prompt(true);
-        let pass2 = run_pass(memory, &target, &question, &alt_system, steps)?;
-        add_usage(&mut pass1.usage, &pass2.usage);
-        pass1.tool_calls += pass2.tool_calls;
-        pass1.trace.extend(pass2.trace);
+        if let Ok(pass2) = run_pass(memory, &target, &question, &alt_system, steps) {
+            add_usage(&mut pass1.usage, &pass2.usage);
+            pass1.tool_calls += pass2.tool_calls;
+            pass1.trace.extend(pass2.trace);
+            pass2_answer = Some(pass2.answer);
+        }
+    }
+    let should_synth = pass2_answer.is_some() || distinct_synth;
+    if should_synth {
         if let Some(ref s_auth) = synth_auth {
             let synth_target = ApiTarget {
                 model: &s_model,
                 auth: s_auth,
                 effort: &effort,
             };
-            pass1.answer = synthesize_answers(
+            if let Ok((synthesized, meta)) = synthesize_answers(
                 memory,
                 &synth_target,
                 &question,
-                (&pass1.answer, &pass2.answer),
+                (&pass1_answer, pass2_answer.as_ref()),
                 &mut synth_usage,
-            )?;
-            ran_synth = true;
+            ) {
+                pass1.answer = synthesized;
+                synth_meta = meta;
+                ran_synth = true;
+            }
         }
     }
     let search_usage = pass1.usage.clone();
     add_usage(&mut pass1.usage, &synth_usage);
     let outcome = AskReport {
         answer: &pass1.answer,
+        pass1_answer: &pass1_answer,
+        pass2_answer: pass2_answer.as_ref(),
         tool_calls: pass1.tool_calls,
         usage: &pass1.usage,
         search_usage: &search_usage,
         synth_usage: &synth_usage,
         synth_model: ran_synth.then_some(s_model.as_str()),
+        synth_meta,
         trace: &pass1.trace,
     };
     Ok(report(options, &outcome))
@@ -482,17 +504,25 @@ fn skipped_answer_items(uses: &[Value], answer_idx: usize, message: &str) -> Vec
         .collect()
 }
 
-/// Hydrates documents cited by both passes and synthesizes a verified final answer in one call.
+#[derive(Clone, Copy, Default)]
+struct SynthMeta {
+    cited_docs: usize,
+    hydrated_docs: usize,
+    omitted_docs: usize,
+    incomplete_docs: usize,
+}
+
+/// Hydrates documents cited by one or two passes and synthesizes a verified final answer in one call.
 fn synthesize_answers(
     memory: &Memory,
     target: &ApiTarget<'_>,
     question: &str,
-    candidates: (&Value, &Value),
+    candidates: (&Value, Option<&Value>),
     usage: &mut Value,
-) -> ZResult<Value> {
+) -> ZResult<(Value, SynthMeta)> {
     let (cand_a, cand_b) = candidates;
     let mut ids = BTreeSet::new();
-    for cand in [cand_a, cand_b] {
+    for cand in std::iter::once(cand_a).chain(cand_b) {
         for id in cand["document_ids"]
             .as_array()
             .into_iter()
@@ -502,14 +532,35 @@ fn synthesize_answers(
             ids.insert(id.to_string());
         }
     }
-    let id_list = ids.into_iter().collect::<Vec<_>>();
-    let texts = if id_list.is_empty() {
-        std::collections::BTreeMap::new()
+    let mut id_list = ids.into_iter().collect::<Vec<_>>();
+    sort_by_date(
+        &mut id_list,
+        |id| memory.index.source_info(id).and_then(|info| info.date_ms),
+        true,
+    );
+    let SourceTexts {
+        texts,
+        incomplete_sources,
+    } = if id_list.is_empty() {
+        SourceTexts::default()
     } else {
-        memory.texts(&id_list)?
+        memory.source_texts(&id_list)?
     };
-    let (prompt, hydrated_ids) =
-        format_synthesis_prompt(memory, question, cand_a, cand_b, &id_list, &texts);
+    let (prompt, hydrated_ids) = format_synthesis_prompt(
+        memory,
+        question,
+        cand_a,
+        cand_b,
+        &id_list,
+        &texts,
+        incomplete_sources,
+    );
+    let meta = SynthMeta {
+        cited_docs: id_list.len(),
+        hydrated_docs: hydrated_ids.len(),
+        omitted_docs: id_list.len().saturating_sub(hydrated_ids.len()),
+        incomplete_docs: incomplete_sources,
+    };
     let user_msg = format!(
         "{prompt}\n\nCall the answer tool now with your final verified answer and ONLY its supporting document IDs."
     );
@@ -547,16 +598,17 @@ fn synthesize_answers(
     }) else {
         return Err(Status::internal("synthesis returned no valid answer"));
     };
-    Ok(answer["input"].clone())
+    Ok((answer["input"].clone(), meta))
 }
 
 fn format_synthesis_prompt(
     memory: &Memory,
     question: &str,
     cand_a: &Value,
-    cand_b: &Value,
+    cand_b: Option<&Value>,
     id_list: &[String],
     texts: &std::collections::BTreeMap<String, String>,
+    incomplete_sources: usize,
 ) -> (String, BTreeSet<String>) {
     let fmt_ids = |cand: &Value| {
         cand["document_ids"]
@@ -582,10 +634,12 @@ fn format_synthesis_prompt(
             (id.as_str(), heading, meta, body)
         })
         .collect::<Vec<_>>();
+    let query_terms = lexical_terms(question);
     let mut hydrated_body = String::new();
     let hydrated_ids = append_hydrated_docs(
         &mut hydrated_body,
         &docs,
+        &query_terms,
         SYNTH_MAX_TOTAL_CHARS,
         SYNTH_DOC_CHARS,
     );
@@ -594,20 +648,34 @@ fn format_synthesis_prompt(
         .filter(|id| !hydrated_ids.contains(id.as_str()))
         .map(String::as_str)
         .collect::<Vec<_>>();
-    let omitted_note = if omitted.is_empty() {
-        String::new()
-    } else {
-        format!(
+    let mut notes = String::new();
+    if !omitted.is_empty() {
+        notes.push_str(&format!(
             "Omitted (not hydrated; do NOT cite or rely on facts solely from these): {}\n",
             omitted.join(", ")
-        )
+        ));
+    }
+    if incomplete_sources > 0 {
+        notes.push_str(&format!(
+            "Note: {incomplete_sources} cited document(s) had incomplete span coverage in the store.\n"
+        ));
+    }
+    let candidates_section = match cand_b {
+        Some(cand_b) => format!(
+            "Candidate A (cited: {}):\n{}\n\nCandidate B (cited: {}):\n{}",
+            fmt_ids(cand_a),
+            cand_a["answer"].as_str().unwrap_or(""),
+            fmt_ids(cand_b),
+            cand_b["answer"].as_str().unwrap_or(""),
+        ),
+        None => format!(
+            "Candidate Answer (cited: {}):\n{}",
+            fmt_ids(cand_a),
+            cand_a["answer"].as_str().unwrap_or(""),
+        ),
     };
     let out = format!(
-        "Question:\n{question}\n\nCandidate A (cited: {}):\n{}\n\nCandidate B (cited: {}):\n{}\n\nHydrated cited documents ({} of {} cited):\n{omitted_note}{hydrated_body}",
-        fmt_ids(cand_a),
-        cand_a["answer"].as_str().unwrap_or(""),
-        fmt_ids(cand_b),
-        cand_b["answer"].as_str().unwrap_or(""),
+        "Question:\n{question}\n\n{candidates_section}\n\nHydrated cited documents ({} of {} cited, chronological):\n{notes}{hydrated_body}",
         hydrated_ids.len(),
         id_list.len()
     );
@@ -617,16 +685,16 @@ fn format_synthesis_prompt(
 fn append_hydrated_docs(
     out: &mut String,
     docs: &[(&str, String, &str, Option<&str>)],
+    query_terms: &[String],
     max_total_chars: usize,
     max_doc_chars: usize,
 ) -> BTreeSet<String> {
     let mut hydrated = BTreeSet::new();
-    let available = docs.iter().filter(|(_, _, _, body)| body.is_some()).count();
-    if available == 0 {
+    let mut remaining_available = docs.iter().filter(|(_, _, _, body)| body.is_some()).count();
+    if remaining_available == 0 {
         return hydrated;
     }
     let mut used_chars = 0usize;
-    let per_doc = (max_total_chars / available).clamp(4_000.min(max_doc_chars), max_doc_chars);
     let trunc_tag = "\n[truncated]";
     let trunc_chars = trunc_tag.chars().count();
     for (id, heading, meta, body) in docs {
@@ -634,6 +702,10 @@ fn append_hydrated_docs(
             continue;
         };
         let remaining = max_total_chars.saturating_sub(used_chars);
+        // Roll unused characters from shorter docs forward so large citation sets stay hydrated.
+        let per_doc =
+            (remaining / remaining_available).clamp(1_200.min(max_doc_chars), max_doc_chars);
+        remaining_available -= 1;
         let prefix = if meta.is_empty() {
             format!("\n## {heading}\n")
         } else {
@@ -653,14 +725,87 @@ fn append_hydrated_docs(
                 break;
             }
             let take_chars = per_doc.min(max_body_fit - trunc_chars);
-            let clipped = clip(body, take_chars);
-            format!("{prefix}{clipped}{trunc_tag}\n")
+            let excerpt = select_relevant_excerpts(body, query_terms, take_chars);
+            format!("{prefix}{excerpt}{trunc_tag}\n")
         };
         used_chars += section.chars().count();
         out.push_str(&section);
         hydrated.insert((*id).to_string());
     }
     hydrated
+}
+
+/// Keeps a long document's opening context plus question-matching interior passages in order.
+fn select_relevant_excerpts(body: &str, query_terms: &[String], take_chars: usize) -> String {
+    if query_terms.is_empty() || take_chars < 64 {
+        return clip(body, take_chars).to_string();
+    }
+    let mut chunks = body
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect::<Vec<_>>();
+    if chunks.len() < 3 {
+        chunks = body
+            .lines()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .collect::<Vec<_>>();
+    }
+    if chunks.len() <= 1 {
+        return clip(body, take_chars).to_string();
+    }
+    let mut scored = chunks
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(idx, chunk)| {
+            let lower = chunk.to_ascii_lowercase();
+            let mut distinct = 0usize;
+            let mut total = 0usize;
+            for term in query_terms {
+                let hits = lower.matches(term.as_str()).count();
+                if hits > 0 {
+                    distinct += 1;
+                    total += hits.min(4);
+                }
+            }
+            (distinct > 0).then_some((distinct * 4 + total, idx))
+        })
+        .collect::<Vec<_>>();
+    if scored.is_empty() {
+        return clip(body, take_chars).to_string();
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let head_budget = (take_chars / 3).max(40);
+    let head = clip(chunks[0], head_budget);
+    let mut chosen = BTreeSet::from([0usize]);
+    let mut used = head.chars().count();
+    let gap_cost = "\n[...]\n".chars().count();
+    for (_, idx) in scored {
+        if chosen.contains(&idx) {
+            continue;
+        }
+        let len = chunks[idx].chars().count();
+        if used + gap_cost + len <= take_chars {
+            chosen.insert(idx);
+            used += gap_cost + len;
+        }
+    }
+    let mut out = String::new();
+    let mut prev: Option<usize> = None;
+    for idx in chosen {
+        if let Some(p) = prev {
+            out.push_str(if idx == p + 1 { "\n\n" } else { "\n[...]\n" });
+        }
+        if idx == 0 {
+            out.push_str(head);
+        } else {
+            out.push_str(chunks[idx]);
+        }
+        prev = Some(idx);
+    }
+    clip(&out, take_chars).to_string()
 }
 
 fn ask_model(options: &Options) -> String {
@@ -1144,7 +1289,7 @@ fn answer_followup_nudge(input: &Value, trace: &[Value]) -> Option<String> {
     if ids.len() >= 2 {
         let shown = trace
             .iter()
-            .filter(|t| t["tool"] == "show")
+            .filter(|t| t["tool"] == "show" && t["error"].as_bool() != Some(true))
             .filter_map(|t| t["input"]["id"].as_str())
             .collect::<std::collections::BTreeSet<_>>();
         let unread = ids
@@ -1196,11 +1341,14 @@ fn invalid_answer_ids(input: &Value, exists: impl Fn(&str) -> bool) -> Option<St
 
 struct AskReport<'a> {
     answer: &'a Value,
+    pass1_answer: &'a Value,
+    pass2_answer: Option<&'a Value>,
     tool_calls: usize,
     usage: &'a Value,
     search_usage: &'a Value,
     synth_usage: &'a Value,
     synth_model: Option<&'a str>,
+    synth_meta: SynthMeta,
     trace: &'a [Value],
 }
 
@@ -1211,11 +1359,17 @@ fn report(options: &Options, outcome: &AskReport<'_>) -> String {
             json!({
                 "answer": outcome.answer["answer"],
                 "document_ids": outcome.answer["document_ids"],
+                "pass1_answer": outcome.pass1_answer,
+                "pass2_answer": outcome.pass2_answer,
                 "tool_calls": outcome.tool_calls,
                 "usage": outcome.usage,
                 "search_usage": outcome.search_usage,
                 "synth_usage": outcome.synth_usage,
                 "synth_model": outcome.synth_model,
+                "cited_doc_count": outcome.synth_meta.cited_docs,
+                "hydrated_doc_count": outcome.synth_meta.hydrated_docs,
+                "omitted_doc_count": outcome.synth_meta.omitted_docs,
+                "incomplete_doc_count": outcome.synth_meta.incomplete_docs,
                 "trace": outcome.trace,
             })
         );
@@ -1608,7 +1762,7 @@ mod tests {
             ("doc_b", "doc_b | B".to_string(), "", Some("second body")),
         ];
         let mut out = String::new();
-        let hydrated = append_hydrated_docs(&mut out, &docs, 32, 100);
+        let hydrated = append_hydrated_docs(&mut out, &docs, &[], 32, 100);
         assert!(hydrated.contains("doc_a"));
         assert!(!hydrated.contains("doc_missing"));
         assert!(!hydrated.contains("doc_b"));
@@ -1636,10 +1790,25 @@ mod tests {
         let utf8_body = "é".repeat(25);
         let utf8_docs = [("doc_u", "u".to_string(), "", Some(utf8_body.as_str()))];
         let mut utf8_out = String::new();
-        let utf8_hydrated = append_hydrated_docs(&mut utf8_out, &utf8_docs, 35, 100);
+        let utf8_hydrated = append_hydrated_docs(&mut utf8_out, &utf8_docs, &[], 35, 100);
         assert!(utf8_hydrated.contains("doc_u"));
         assert_eq!(utf8_out.chars().count(), 32);
         assert!(utf8_out.len() > 35);
+
+        // Long cited docs preserve question-matching interior passages instead of head-only clips.
+        let long_doc = format!(
+            "Intro paragraph about project setup.\n\n{}\n\nFinal decision: deadline moved to March 27.",
+            "Filler paragraph with unrelated chatter.\n\n".repeat(40)
+        );
+        let excerpt = select_relevant_excerpts(
+            &long_doc,
+            &["deadline".to_string(), "march".to_string()],
+            220,
+        );
+        assert!(excerpt.contains("Intro paragraph"));
+        assert!(excerpt.contains("deadline moved to March 27"));
+        assert!(excerpt.contains("[...]"));
+        assert!(excerpt.chars().count() <= 220);
     }
 
     #[test]
@@ -1707,6 +1876,16 @@ mod tests {
             &trace_one_show
         )
         .expect("unread second cited doc should trigger nudge")
+        .contains("doc_b"));
+        let trace_errored_show = vec![
+            json!({"tool": "show", "input": {"id": "doc_a"}}),
+            json!({"tool": "show", "input": {"id": "doc_b"}, "error": true}),
+        ];
+        assert!(answer_followup_nudge(
+            &json!({"answer": "Brief.", "document_ids": ["doc_a", "doc_b"]}),
+            &trace_errored_show
+        )
+        .expect("failed show must not count as read")
         .contains("doc_b"));
     }
 

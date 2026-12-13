@@ -76,6 +76,7 @@ const CONTEXT_SPANS_PER_SOURCE: usize = 3;
 const CONTEXT_CHARS: usize = 95_000;
 const RERANK_DOC_CHARS: usize = 1_100;
 const FIND_LIMIT: usize = 20;
+const FIND_SORT_POOL: usize = 100;
 const LIST_LIMIT: usize = 30;
 const LINKS_LIMIT: usize = 25;
 const SIBLING_FOLDER_MAX: usize = 25;
@@ -847,20 +848,62 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
             .map(|index| selections[index].clone())
             .collect();
     }
-    let mut output = String::new();
-    for selection in &selections {
-        output.push_str(&format!("## {}\n", memory.heading(&selection.source_id)));
-        for passage in passages_of(&selection.source_id) {
-            output.push_str(passage);
-            output.push_str("\n...\n");
-        }
-        output.push('\n');
-    }
+    let sections = selections
+        .iter()
+        .map(|selection| {
+            (
+                memory.heading(&selection.source_id),
+                passages_of(&selection.source_id),
+            )
+        })
+        .collect::<Vec<_>>();
     let max_chars = options.number("chars", CONTEXT_CHARS)?;
-    Ok(match output.char_indices().nth(max_chars) {
-        Some((end, _)) => format!("{}\n[cut at {max_chars} characters]\n", &output[..end]),
-        None => output,
-    })
+    Ok(format_context_sections(&sections, max_chars))
+}
+
+/// Renders context sections within `max_chars`, allocating fair per-source budgets when capped
+/// so later sources remain visible instead of being dropped by a tail cut.
+fn format_context_sections(sections: &[(String, Vec<&str>)], max_chars: usize) -> String {
+    let mut full = String::new();
+    for (heading, passages) in sections {
+        full.push_str(&format!("## {heading}\n"));
+        for passage in passages {
+            full.push_str(passage);
+            full.push_str("\n...\n");
+        }
+        full.push('\n');
+    }
+    if full.chars().count() <= max_chars || sections.is_empty() {
+        return full;
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let total = sections.len();
+    for (idx, (heading, passages)) in sections.iter().enumerate() {
+        let remaining_total = max_chars.saturating_sub(used);
+        let remaining_docs = total - idx;
+        let share = (remaining_total / remaining_docs).max(1);
+        let prefix = format!("## {heading}\n");
+        let prefix_chars = prefix.chars().count();
+        if prefix_chars + 2 >= remaining_total {
+            break;
+        }
+        let body = passages
+            .iter()
+            .map(|p| format!("{p}\n...\n"))
+            .collect::<String>();
+        let body_budget = share.min(remaining_total).saturating_sub(prefix_chars + 1);
+        let section = if body.chars().count() <= body_budget {
+            format!("{prefix}{body}\n")
+        } else {
+            let tag = "\n[clipped]\n\n";
+            let take = body_budget.saturating_sub(tag.chars().count());
+            format!("{prefix}{}{tag}", clip(&body, take))
+        };
+        used += section.chars().count();
+        out.push_str(&section);
+    }
+    out
 }
 
 /// Compact one-line metadata snippet for reranking so status, keys, and owners are visible.
@@ -925,7 +968,7 @@ fn context_candidates(
     } else {
         fuse_source_rankings(&primary_dense, &primary_lex, pool)
     };
-    let primary_pool = if use_rerank && mode == RankMode::Hybrid && !primary_dense.is_empty() {
+    let mut primary_pool = if use_rerank && mode == RankMode::Hybrid && !primary_dense.is_empty() {
         // Protect top pure-lexical hits without shrinking hybrid and pure-dense depth.
         let lex_cap = (pool / 5).max(1).min(primary_lex.len());
         interleave_unique_many(
@@ -947,14 +990,12 @@ fn context_candidates(
         filter,
         &mut all_dense_hits,
     )?;
-    // Keep 70% of the rerank pool for primary rankings and fill the remainder with new expansions.
-    let primary_quota = (pool * 7 / 10).max(1);
-    let mut combined = primary_pool
-        .into_iter()
-        .take(primary_quota)
-        .collect::<Vec<_>>();
+    // Keep 70% of the rerank pool for primary rankings, fill with expansions, then backfill primary.
+    let primary_quota = (pool * 7 / 10).max(1).min(primary_pool.len());
+    let primary_tail = primary_pool.split_off(primary_quota);
+    let mut combined = primary_pool;
     let mut seen = combined.iter().cloned().collect::<BTreeSet<_>>();
-    for id in exp_pool {
+    for id in exp_pool.into_iter().chain(primary_tail) {
         if combined.len() >= pool {
             break;
         }
@@ -1055,14 +1096,6 @@ fn find(memory: &Memory, options: &Options) -> ZResult<String> {
         options.number("offset", 0)?,
         options.number("limit", FIND_LIMIT)?,
     );
-    let filtered = ["source", "after", "before"]
-        .iter()
-        .any(|name| options.flag(name).is_some());
-    let k = if filtered || options.flag("sort").is_some() {
-        FILTERED_CANDIDATES
-    } else {
-        offset + limit
-    };
     let mode = match (
         options.flag("exact").is_some(),
         options.flag("semantic").is_some(),
@@ -1076,6 +1109,22 @@ fn find(memory: &Memory, options: &Options) -> ZResult<String> {
         (false, true) => RankMode::Semantic,
         (false, false) => RankMode::Hybrid,
     };
+    let filtered = ["source", "after", "before"]
+        .iter()
+        .any(|name| options.flag(name).is_some());
+    let sort = options.flag("sort");
+    // Bound relevance pool before date-sorting hybrid/semantic queries so loose hits do not drown top matches.
+    let k = if sort.is_some() {
+        if mode == RankMode::Exact {
+            FILTERED_CANDIDATES
+        } else {
+            (offset + limit).max(FIND_SORT_POOL)
+        }
+    } else if filtered {
+        FILTERED_CANDIDATES
+    } else {
+        offset + limit
+    };
     let filter = memory.filter_from(options)?;
     let RankedDocs {
         mut ids,
@@ -1083,7 +1132,7 @@ fn find(memory: &Memory, options: &Options) -> ZResult<String> {
         dense_truncated,
         rrf_truncated,
     } = memory.ranked(&query, k, mode, filter)?;
-    let sort = options.flag("sort");
+    let relevance_capped = sort.is_some() && mode != RankMode::Exact && ids.len() >= k;
     apply_sort_flag(&mut ids, sort, |id| {
         memory.index.source_info(id).and_then(|info| info.date_ms)
     })?;
@@ -1093,7 +1142,7 @@ fn find(memory: &Memory, options: &Options) -> ZResult<String> {
         ids.len(),
         lexical_truncated,
         dense_truncated,
-        rrf_truncated,
+        rrf_truncated || relevance_capped,
     ) {
         Some(note) => Ok(format!("{note}{body}")),
         None => Ok(body),
@@ -1868,27 +1917,53 @@ fn apply_sort_flag(
     }
 }
 
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let i_start = i;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            let j_start = j;
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let na = a[i_start..i].trim_start_matches('0');
+            let nb = b[j_start..j].trim_start_matches('0');
+            let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ord = ab[i].cmp(&bb[j]);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    (ab.len() - i).cmp(&(bb.len() - j)).then_with(|| a.cmp(b))
+}
+
 fn sort_by_date(ids: &mut [String], date_of: impl Fn(&str) -> Option<i64>, oldest_first: bool) {
     if oldest_first {
         ids.sort_by(|a, b| {
             let da = date_of(a);
             let db = date_of(b);
-            (da.is_none(), da, a.as_str()).cmp(&(db.is_none(), db, b.as_str()))
+            (da.is_none(), da)
+                .cmp(&(db.is_none(), db))
+                .then_with(|| natural_cmp(a, b))
         });
     } else {
         ids.sort_by(|a, b| {
             let da = date_of(a);
             let db = date_of(b);
-            (
-                da.is_none(),
-                std::cmp::Reverse(da),
-                std::cmp::Reverse(a.as_str()),
-            )
-                .cmp(&(
-                    db.is_none(),
-                    std::cmp::Reverse(db),
-                    std::cmp::Reverse(b.as_str()),
-                ))
+            (da.is_none(), std::cmp::Reverse(da))
+                .cmp(&(db.is_none(), std::cmp::Reverse(db)))
+                .then_with(|| natural_cmp(b, a))
         });
     }
 }
@@ -2172,7 +2247,16 @@ fn parse_utc_offset_ms(text: &str) -> Option<i64> {
 
 fn format_date(ms: i64) -> String {
     let (year, month, day) = civil_from_days(ms.div_euclid(86_400_000));
-    format!("{year:04}-{month:02}-{day:02}")
+    let day_ms = ms.rem_euclid(86_400_000);
+    if day_ms == 0 {
+        format!("{year:04}-{month:02}-{day:02}")
+    } else {
+        let secs = day_ms / 1_000;
+        let hour = secs / 3_600;
+        let min = (secs % 3_600) / 60;
+        let sec = secs % 60;
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
+    }
 }
 
 // Howard Hinnant's day-count algorithms for the proleptic Gregorian calendar.
@@ -2220,7 +2304,9 @@ mod tests {
         let morning = parse_date("2026-05-01T10:00").unwrap();
         let afternoon = parse_date("2026-05-01T14:30:15Z").unwrap();
         assert!(morning < afternoon);
-        assert_eq!(format_date(morning), "2026-05-01");
+        assert_eq!(format_date(morning), "2026-05-01 10:00:00");
+        assert_eq!(format_date(afternoon), "2026-05-01 14:30:15");
+        assert_eq!(format_date(parse_date("2026-05-01").unwrap()), "2026-05-01");
         assert!(afternoon <= parse_date_bound("2026-05-01", true).unwrap());
         let plus_two = parse_date("2026-05-01T10:00+02:00").unwrap();
         let nine_utc = parse_date("2026-05-01T09:00Z").unwrap();
@@ -2462,5 +2548,18 @@ mod tests {
         assert!(dense_note.contains("vector retrieval cap reached"));
         assert!(sort_cap_note(Some("oldest"), FILTERED_CANDIDATES, false, false, false).is_none());
         assert!(sort_cap_note(None, FILTERED_CANDIDATES, true, true, true).is_none());
+        let mut natural = ["turn_10", "turn_2", "turn_1"].map(String::from);
+        sort_by_date(&mut natural, |_| Some(1_000), true);
+        assert_eq!(natural, ["turn_1", "turn_2", "turn_10"]);
+        let long_a = "a".repeat(200);
+        let long_b = "b".repeat(200);
+        let rendered = format_context_sections(
+            &[
+                ("doc_1".to_string(), vec![long_a.as_str()]),
+                ("doc_2".to_string(), vec![long_b.as_str()]),
+            ],
+            120,
+        );
+        assert!(rendered.contains("## doc_1") && rendered.contains("## doc_2"));
     }
 }
