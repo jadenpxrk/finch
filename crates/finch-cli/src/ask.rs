@@ -1,6 +1,6 @@
 //! `finch ask`: an agent loop over Anthropic or Gemini that answers a question with the search commands.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -343,22 +343,18 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     if question.trim().is_empty() {
         return Err(Status::invalid_argument("finch ask needs a question"));
     }
-    let model = ask_model(options);
-    let provider = provider_for(&model);
+    let (model, verify, s_model) = (
+        ask_model(options),
+        options.flag("verify").is_some(),
+        synth_model(options),
+    );
     let explicit_effort = options.flag("effort").is_some();
     let effort = normalize_effort(options.flag("effort").unwrap_or(DEFAULT_EFFORT));
-    validate_effort(provider, &model, &effort, explicit_effort)?;
-    let auth = auth_for(provider)?;
-    let verify = options.flag("verify").is_some();
-    let s_model = synth_model(options);
+    let auth = validated_auth(&model, &effort, explicit_effort)?;
     let distinct_synth = s_model != model;
-    let synth_auth = if verify || distinct_synth {
-        let s_provider = provider_for(&s_model);
-        validate_effort(s_provider, &s_model, &effort, explicit_effort)?;
-        Some(auth_for(s_provider)?)
-    } else {
-        None
-    };
+    let synth_auth = (verify || distinct_synth)
+        .then(|| validated_auth(&s_model, &effort, explicit_effort))
+        .transpose()?;
     let target = ApiTarget {
         model: &model,
         auth: &auth,
@@ -370,7 +366,8 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     let mut pass2_answer = None;
     let (mut synth_usage, mut synth_meta, mut synth_error, mut ran_synth) =
         (json!({}), SynthMeta::default(), None, false);
-    if verify && pass1.tool_calls >= VERIFY_MIN_TOOLS {
+    let attempted_pass2 = verify && pass1.tool_calls >= VERIFY_MIN_TOOLS;
+    if attempted_pass2 {
         if let Ok(pass2) = run_pass(memory, &target, &question, &system_prompt(true), steps) {
             add_usage(&mut pass1.usage, &pass2.usage);
             pass1.tool_calls += pass2.tool_calls;
@@ -378,8 +375,13 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
             pass2_answer = Some(pass2.answer);
         }
     }
-    let run_synth = should_run_synthesis(verify, pass2_answer.is_some(), distinct_synth);
-    if let Some(ref s_auth) = synth_auth.filter(|_| run_synth) {
+    let do_synth = should_run_synthesis(
+        verify,
+        pass2_answer.is_some(),
+        attempted_pass2,
+        distinct_synth,
+    );
+    if let Some(ref s_auth) = synth_auth.filter(|_| do_synth) {
         let synth_target = ApiTarget {
             model: &s_model,
             auth: s_auth,
@@ -393,9 +395,7 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
             &mut synth_usage,
         ) {
             Ok((synthesized, meta)) => {
-                pass1.answer = synthesized;
-                synth_meta = meta;
-                ran_synth = true;
+                (pass1.answer, synth_meta, ran_synth) = (synthesized, meta, true)
             }
             Err(err) => synth_error = Some(err.to_string()),
         }
@@ -416,6 +416,12 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
         trace: &pass1.trace,
     };
     Ok(report(options, &outcome))
+}
+
+fn validated_auth(model: &str, effort: &str, explicit_effort: bool) -> ZResult<ProviderAuth> {
+    let provider = provider_for(model);
+    validate_effort(provider, model, effort, explicit_effort)?;
+    auth_for(provider)
 }
 
 fn run_pass(
@@ -795,16 +801,83 @@ fn append_hydrated_docs(
     hydrated
 }
 
+const EXCERPT_STOPWORDS: &[&str] = &[
+    "about", "after", "all", "also", "and", "any", "are", "been", "before", "being", "but", "can",
+    "could", "did", "does", "for", "from", "had", "has", "have", "how", "into", "just", "not",
+    "off", "our", "out", "over", "should", "than", "that", "the", "their", "them", "then", "there",
+    "they", "this", "too", "very", "was", "were", "what", "when", "where", "which", "who", "why",
+    "will", "with", "would", "you", "your",
+];
+
+fn excerpt_query_terms(query_terms: &[String]) -> BTreeSet<&str> {
+    let filtered = query_terms
+        .iter()
+        .map(String::as_str)
+        .filter(|term| term.chars().count() >= 2 && EXCERPT_STOPWORDS.binary_search(term).is_err())
+        .collect::<BTreeSet<_>>();
+    if filtered.is_empty() {
+        query_terms.iter().map(String::as_str).collect()
+    } else {
+        filtered
+    }
+}
+
+/// Extracts a char-safe window around the first whole-word query match in an oversized chunk.
+fn window_around_match<'a>(chunk: &'a str, terms: &BTreeSet<&str>, budget: usize) -> &'a str {
+    let mut match_byte = None;
+    let mut start_byte = None;
+    for (idx, ch) in chunk.char_indices() {
+        if ch.is_alphanumeric() {
+            start_byte.get_or_insert(idx);
+        } else if let Some(s) = start_byte.take() {
+            if terms.contains(chunk[s..idx].to_lowercase().as_str()) {
+                match_byte = Some(s);
+                break;
+            }
+        }
+    }
+    if match_byte.is_none() {
+        if let Some(s) = start_byte {
+            if terms.contains(chunk[s..].to_lowercase().as_str()) {
+                match_byte = Some(s);
+            }
+        }
+    }
+    let Some(anchor) = match_byte else {
+        return clip(chunk, budget);
+    };
+    let char_starts = chunk.char_indices().map(|(b, _)| b).collect::<Vec<_>>();
+    let total = char_starts.len();
+    if total <= budget {
+        return chunk;
+    }
+    let anchor_char = char_starts.partition_point(|&b| b < anchor);
+    let win_start = anchor_char
+        .saturating_sub(budget / 3)
+        .min(total.saturating_sub(budget));
+    let start = char_starts[win_start];
+    let end = char_starts
+        .get(win_start + budget)
+        .copied()
+        .unwrap_or(chunk.len());
+    chunk[start..end].trim()
+}
+
 /// Keeps a long document's opening context plus question-matching interior passages in order.
 fn select_relevant_excerpts(body: &str, query_terms: &[String], take_chars: usize) -> String {
     if query_terms.is_empty() || take_chars < 64 {
         return clip(body, take_chars).to_string();
     }
-    let mut chunks = body
-        .split("\n\n")
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .collect::<Vec<_>>();
+    let terms = excerpt_query_terms(query_terms);
+    let max_chunk = (take_chars / 2).max(200);
+    let mut chunks = Vec::new();
+    for para in body.split("\n\n").map(str::trim).filter(|c| !c.is_empty()) {
+        if para.chars().count() > max_chunk && para.contains('\n') {
+            chunks.extend(para.lines().map(str::trim).filter(|l| !l.is_empty()));
+        } else {
+            chunks.push(para);
+        }
+    }
     if chunks.len() < 3 {
         chunks = body
             .lines()
@@ -813,23 +886,21 @@ fn select_relevant_excerpts(body: &str, query_terms: &[String], take_chars: usiz
             .collect::<Vec<_>>();
     }
     if chunks.len() <= 1 {
-        return clip(body, take_chars).to_string();
+        return window_around_match(body, &terms, take_chars).to_string();
     }
     let mut scored = chunks
         .iter()
         .enumerate()
         .skip(1)
         .filter_map(|(idx, chunk)| {
-            let lower = chunk.to_ascii_lowercase();
-            let mut distinct = 0usize;
-            let mut total = 0usize;
-            for term in query_terms {
-                let hits = lower.matches(term.as_str()).count();
-                if hits > 0 {
-                    distinct += 1;
-                    total += hits.min(4);
+            let mut counts = BTreeMap::<String, usize>::new();
+            for token in lexical_terms(chunk) {
+                if terms.contains(token.as_str()) {
+                    *counts.entry(token).or_insert(0) += 1;
                 }
             }
+            let distinct = counts.len();
+            let total = counts.values().map(|&n| n.min(4)).sum::<usize>();
             (distinct > 0).then_some((distinct * 4 + total, idx))
         })
         .collect::<Vec<_>>();
@@ -839,30 +910,36 @@ fn select_relevant_excerpts(body: &str, query_terms: &[String], take_chars: usiz
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let head_budget = (take_chars / 3).max(40);
     let head = clip(chunks[0], head_budget);
-    let mut chosen = BTreeSet::from([0usize]);
+    let mut chosen = BTreeMap::from([(0usize, head)]);
     let mut used = head.chars().count();
     let gap_cost = "\n[...]\n".chars().count();
     for (_, idx) in scored {
-        if chosen.contains(&idx) {
+        if chosen.contains_key(&idx) {
             continue;
         }
-        let len = chunks[idx].chars().count();
-        if used + gap_cost + len <= take_chars {
-            chosen.insert(idx);
-            used += gap_cost + len;
+        let avail = take_chars.saturating_sub(used + gap_cost);
+        if avail < 64 {
+            break;
         }
+        let len = chunks[idx].chars().count();
+        let piece = if len <= avail {
+            chunks[idx]
+        } else {
+            window_around_match(chunks[idx], &terms, avail)
+        };
+        if piece.is_empty() {
+            continue;
+        }
+        used += gap_cost + piece.chars().count();
+        chosen.insert(idx, piece);
     }
     let mut out = String::new();
     let mut prev: Option<usize> = None;
-    for idx in chosen {
+    for (idx, piece) in chosen {
         if let Some(p) = prev {
             out.push_str(if idx == p + 1 { "\n\n" } else { "\n[...]\n" });
         }
-        if idx == 0 {
-            out.push_str(head);
-        } else {
-            out.push_str(chunks[idx]);
-        }
+        out.push_str(piece);
         prev = Some(idx);
     }
     clip(&out, take_chars).to_string()
@@ -883,9 +960,14 @@ fn resolve_synth_model(flag: Option<&str>, env_synth: Option<&str>, fallback: &s
         .to_string()
 }
 
-fn should_run_synthesis(verify: bool, has_pass2: bool, distinct_synth: bool) -> bool {
+fn should_run_synthesis(
+    verify: bool,
+    has_pass2: bool,
+    attempted_pass2: bool,
+    distinct_synth: bool,
+) -> bool {
     if verify {
-        has_pass2
+        has_pass2 || (attempted_pass2 && distinct_synth)
     } else {
         distinct_synth
     }
@@ -1357,7 +1439,7 @@ fn answer_followup_nudge(input: &Value, trace: &[Value]) -> Option<String> {
     if ids.len() >= 2 {
         let shown = trace
             .iter()
-            .filter(|t| t["tool"] == "show" && t["error"].as_bool() != Some(true))
+            .filter(|t| t["tool"] == "show" && t["is_error"].as_bool() != Some(true))
             .filter_map(|t| t["input"]["id"].as_str())
             .collect::<std::collections::BTreeSet<_>>();
         let unread = ids
@@ -1961,8 +2043,8 @@ mod tests {
         .expect("unread second cited doc should trigger nudge")
         .contains("doc_b"));
         let trace_errored_show = vec![
-            json!({"tool": "show", "input": {"id": "doc_a"}}),
-            json!({"tool": "show", "input": {"id": "doc_b"}, "error": true}),
+            json!({"tool": "show", "input": {"id": "doc_a"}, "is_error": false}),
+            json!({"tool": "show", "input": {"id": "doc_b"}, "is_error": true}),
         ];
         assert!(answer_followup_nudge(
             &json!({"answer": "Brief.", "document_ids": ["doc_a", "doc_b"]}),
@@ -1970,6 +2052,15 @@ mod tests {
         )
         .expect("failed show must not count as read")
         .contains("doc_b"));
+        let trace_both_ok = vec![
+            json!({"tool": "show", "input": {"id": "doc_a"}, "is_error": false}),
+            json!({"tool": "show", "input": {"id": "doc_b"}, "is_error": false}),
+        ];
+        assert!(answer_followup_nudge(
+            &json!({"answer": "Brief.", "document_ids": ["doc_a", "doc_b"]}),
+            &trace_both_ok
+        )
+        .is_none());
     }
 
     #[test]
@@ -1990,13 +2081,41 @@ mod tests {
             ),
             "claude-opus-5-5"
         );
-        // With --verify, keep simple single-pass answers on the search model; without --verify,
-        // an explicit distinct --synth-model still runs one synthesis pass.
-        assert!(!should_run_synthesis(true, false, true));
-        assert!(should_run_synthesis(true, true, true));
-        assert!(should_run_synthesis(true, true, false));
-        assert!(should_run_synthesis(false, false, true));
-        assert!(!should_run_synthesis(false, false, false));
+        // Single-pass --verify lookups stay on the search model; multi-pass attempts still run
+        // distinct --synth-model even when Pass 2 fails.
+        assert!(!should_run_synthesis(true, false, false, true));
+        assert!(should_run_synthesis(true, false, true, true));
+        assert!(!should_run_synthesis(true, false, true, false));
+        assert!(should_run_synthesis(true, true, true, true));
+        assert!(should_run_synthesis(true, true, true, false));
+        assert!(should_run_synthesis(false, false, false, true));
+        assert!(!should_run_synthesis(false, false, false, false));
+    }
+
+    #[test]
+    fn select_relevant_excerpts_uses_whole_words_unicode_and_windows_oversized_chunks() {
+        // Stopword substring noise ("in"/"is"/"a") must not beat a rare whole-word match.
+        let noise = "this thinking banana rain inside basin is a trivial chatter block. ".repeat(4);
+        let target = "Final decision: Café Zürich budget is 42,000 CHF.";
+        let doc = format!("Opening header.\n\n{noise}\n\n{noise}\n\n{target}");
+        let q_terms = lexical_terms("What is the café budget in a decision?");
+        let excerpt = select_relevant_excerpts(&doc, &q_terms, 180);
+        assert!(excerpt.contains("Café Zürich"), "got: {excerpt}");
+        assert!(excerpt.contains("42,000 CHF"), "got: {excerpt}");
+
+        // An oversized matching interior block must be windowed around the match, not dropped.
+        let oversized = format!(
+            "{} target_needle=9981 {}",
+            "filler ".repeat(120),
+            "tail ".repeat(120)
+        );
+        let big_doc = format!("Opening summary.\n\nMiddle chatter.\n\n{oversized}");
+        let big_terms = lexical_terms("target_needle");
+        let big_excerpt = select_relevant_excerpts(&big_doc, &big_terms, 240);
+        assert!(
+            big_excerpt.contains("target_needle=9981"),
+            "got: {big_excerpt}"
+        );
     }
 
     #[test]

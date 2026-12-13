@@ -11,7 +11,8 @@ use std::sync::LazyLock;
 use finch_memory::{
     ingest_episode, lexical_terms, ActorKind, ChunkOptions, EpisodeInput, IndexedSource,
     MemoryScope, MemoryStore, PostgresStore, SourceFilter, SourceKind, SourceLexicalIndex,
-    SourceLexicalIndexBuilder, SourceSpanSelection, SourceTexts, SpanSearchHit, Visibility,
+    SourceLexicalIndexBuilder, SourceSpanSelection, SourceTexts, SpanQueryFilter, SpanQueryResult,
+    SpanSearchHit, Visibility,
 };
 use finch_types::{HnswIndexParams, MetricType, Status, StatusCode, ZResult};
 use regex::{Regex, RegexBuilder};
@@ -370,6 +371,47 @@ impl Memory {
             .ok_or_else(|| Status::not_found(format!("no document {id}")))
     }
 
+    /// Runs dense span search with date and narrow directory filters pushed into Postgres.
+    fn query_dense_spans(
+        &self,
+        embedding: Vec<f32>,
+        limit: usize,
+        filter: SourceFilter<'_>,
+    ) -> ZResult<SpanQueryResult> {
+        let mut allowed_sources = None;
+        if filter.directory_prefix.is_some() {
+            let mut matched = Vec::new();
+            let mut overflow = false;
+            for id in self.index.source_ids() {
+                let Some(info) = self.index.source_info(id) else {
+                    continue;
+                };
+                if filter.matches(info.directory, info.date_ms) {
+                    if matched.len() >= FILTERED_CANDIDATES {
+                        overflow = true;
+                        break;
+                    }
+                    matched.push(id.to_string());
+                }
+            }
+            if !overflow {
+                if matched.is_empty() {
+                    return Ok(SpanQueryResult::default());
+                }
+                allowed_sources = Some(matched);
+            }
+        }
+        let span_filter =
+            (allowed_sources.is_some() || filter.after_ms.is_some() || filter.before_ms.is_some())
+                .then_some(SpanQueryFilter {
+                    source_ids: allowed_sources.as_deref(),
+                    after_ms: filter.after_ms,
+                    before_ms: filter.before_ms,
+                });
+        self.store
+            .query_spans(&self.settings.scope, embedding, limit, None, span_filter)
+    }
+
     /// The `k` best documents for `query` matching `filter` and whether retrieval hit a cap.
     fn ranked(
         &self,
@@ -397,9 +439,7 @@ impl Memory {
             (Some(_), RankMode::Hybrid | RankMode::Semantic) => {
                 match self.settings.embed(&[query.to_string()])?.pop() {
                     Some(vec) => {
-                        let res =
-                            self.store
-                                .query_spans(&self.settings.scope, vec, scan_limit, None)?;
+                        let res = self.query_dense_spans(vec, scan_limit, filter)?;
                         (res.hits, res.truncated)
                     }
                     None => (Vec::new(), false),
@@ -834,11 +874,11 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
             .map(|selection| {
                 let heading = memory.heading(&selection.source_id);
                 let meta = compact_metadata(memory, &selection.source_id, 180);
-                let body = passages_of(&selection.source_id).join("\n...\n");
+                let body = format_rerank_body(&passages_of(&selection.source_id), RERANK_DOC_CHARS);
                 if meta.is_empty() {
-                    format!("{heading}\n{}", clip(&body, RERANK_DOC_CHARS))
+                    format!("{heading}\n{body}")
                 } else {
-                    format!("{heading}\n{meta}\n{}", clip(&body, RERANK_DOC_CHARS))
+                    format!("{heading}\n{meta}\n{body}")
                 }
             })
             .collect::<Vec<_>>();
@@ -957,16 +997,15 @@ fn context_candidates(
     } else {
         Vec::new()
     };
-    let mut all_dense_hits = match vectors.first() {
+    let primary_dense_hits = match vectors.first() {
         Some(vec) => {
             memory
-                .store
-                .query_spans(&memory.settings.scope, vec.clone(), scan_limit, None)?
+                .query_dense_spans(vec.clone(), scan_limit, filter)?
                 .hits
         }
         None => Vec::new(),
     };
-    let primary_dense = filtered_dense_ids(memory, &all_dense_hits, filter);
+    let primary_dense = filtered_dense_ids(memory, &primary_dense_hits, filter);
     let primary_hybrid = if mode == RankMode::Exact || primary_dense.is_empty() {
         primary_lex.iter().take(pool).cloned().collect::<Vec<_>>()
     } else {
@@ -983,8 +1022,10 @@ fn context_candidates(
         primary_hybrid
     };
     if queries.len() == 1 {
-        return Ok((primary_pool, all_dense_hits));
+        return Ok((primary_pool, primary_dense_hits));
     }
+    let mut dense_lists = Vec::with_capacity(queries.len());
+    dense_lists.push(primary_dense_hits);
     let exp_pool = expand_candidate_pool(
         memory,
         &queries[1..],
@@ -992,8 +1033,10 @@ fn context_candidates(
         scan_limit,
         pool,
         filter,
-        &mut all_dense_hits,
+        &mut dense_lists,
     )?;
+    // Interleave dense hit lists by rank so expansion hits are not diluted behind 1,000 primary hits.
+    let all_dense_hits = interleave_dense_hits(dense_lists);
     // Keep 70% of the rerank pool for primary rankings, fill with expansions, then backfill primary.
     let primary_quota = (pool * 7 / 10).max(1).min(primary_pool.len());
     let primary_tail = primary_pool.split_off(primary_quota);
@@ -1026,6 +1069,54 @@ fn filtered_dense_ids(
         .collect()
 }
 
+/// Allocates the reranker char budget across all passages so passages #2 and #3 remain visible.
+fn format_rerank_body(passages: &[&str], budget: usize) -> String {
+    if passages.is_empty() || budget == 0 {
+        return String::new();
+    }
+    let sep = "\n...\n";
+    let sep_chars = sep.chars().count();
+    let total_sep = sep_chars.saturating_mul(passages.len().saturating_sub(1));
+    let mut remaining = budget.saturating_sub(total_sep);
+    let mut out = String::new();
+    for (idx, passage) in passages.iter().enumerate() {
+        let left = passages.len() - idx;
+        let share = (remaining / left).max(1);
+        let snippet = clip(passage, share);
+        if idx > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(snippet);
+        remaining = remaining.saturating_sub(snippet.chars().count());
+    }
+    out
+}
+
+/// Interleaves dense span rankings by position while deduplicating span IDs.
+fn interleave_dense_hits(lists: Vec<Vec<SpanSearchHit>>) -> Vec<SpanSearchHit> {
+    let mut iters = lists
+        .into_iter()
+        .map(IntoIterator::into_iter)
+        .collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
+    let mut merged = Vec::new();
+    loop {
+        let mut progressed = false;
+        for iter in &mut iters {
+            if let Some(hit) = iter.next() {
+                progressed = true;
+                if seen.insert(hit.span.id.clone()) {
+                    merged.push(hit);
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    merged
+}
+
 /// Searches expanded query phrasings and fuses their lexical and dense candidate rankings.
 fn expand_candidate_pool(
     memory: &Memory,
@@ -1034,7 +1125,7 @@ fn expand_candidate_pool(
     scan_limit: usize,
     pool: usize,
     filter: SourceFilter<'_>,
-    all_dense_hits: &mut Vec<SpanSearchHit>,
+    dense_lists: &mut Vec<Vec<SpanSearchHit>>,
 ) -> ZResult<Vec<String>> {
     let mut exp_rankings = Vec::new();
     let mut exp_dense = Vec::new();
@@ -1048,13 +1139,12 @@ fn expand_candidate_pool(
         exp_rankings.push((1.0, lex));
         if let Some(vec) = vectors.get(idx) {
             let hits = memory
-                .store
-                .query_spans(&memory.settings.scope, vec.clone(), scan_limit, None)?
+                .query_dense_spans(vec.clone(), scan_limit, filter)?
                 .hits;
             let ids = filtered_dense_ids(memory, &hits, filter);
             exp_rankings.push((1.0, ids.clone()));
             exp_dense.push((1.0, ids));
-            all_dense_hits.extend(hits);
+            dense_lists.push(hits);
         }
     }
     let exp_fused = fuse_weighted_rankings(&exp_rankings, pool);
@@ -1628,6 +1718,7 @@ fn similar_dense_ids(memory: &Memory, id: &str, limit: usize) -> ZResult<Vec<Str
             &memory.settings.scope,
             embedding,
             (limit * 4).max(200),
+            None,
             None,
         )?
         .hits;
@@ -2565,5 +2656,54 @@ mod tests {
             120,
         );
         assert!(rendered.contains("## doc_1") && rendered.contains("## doc_2"));
+    }
+
+    #[test]
+    fn rerank_body_preserves_all_passages_and_interleaves_expansion_dense_hits() {
+        let p1 = format!("FIRST_PASSAGE {}", "a".repeat(1_200));
+        let p2 = format!("SECOND_PASSAGE {}", "b".repeat(1_200));
+        let p3 = format!("THIRD_PASSAGE {}", "c".repeat(1_200));
+        let rerank_body = format_rerank_body(&[&p1, &p2, &p3], RERANK_DOC_CHARS);
+        assert!(rerank_body.chars().count() <= RERANK_DOC_CHARS);
+        assert!(rerank_body.contains("FIRST_PASSAGE"));
+        assert!(rerank_body.contains("SECOND_PASSAGE"));
+        assert!(rerank_body.contains("THIRD_PASSAGE"));
+        let dummy_hit = |id: &str| {
+            let mut span = ingest_episode(
+                EpisodeInput {
+                    id: Some(id.to_string()),
+                    scope: MemoryScope::new("test"),
+                    visibility: Visibility::Shared,
+                    policy_tags: Vec::new(),
+                    source_kind: SourceKind::Import,
+                    actor: ActorKind::External,
+                    sequence_no: 1,
+                    event_time_ms: None,
+                    valid_from_ms: None,
+                    valid_to_ms: None,
+                    raw_text: id.to_string(),
+                    blob_ref: None,
+                    mime_type: None,
+                    causal_parent_ids: Vec::new(),
+                    metadata_json: None,
+                },
+                1,
+                &ChunkOptions::default(),
+            )
+            .spans
+            .pop()
+            .unwrap();
+            span.id = id.to_string();
+            SpanSearchHit { span, score: 0.1 }
+        };
+        let merged = interleave_dense_hits(vec![
+            vec![dummy_hit("p0"), dummy_hit("p1"), dummy_hit("shared")],
+            vec![dummy_hit("e0"), dummy_hit("shared")],
+        ]);
+        let merged_ids = merged
+            .iter()
+            .map(|h| h.span.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(merged_ids, ["p0", "e0", "p1", "shared"]);
     }
 }

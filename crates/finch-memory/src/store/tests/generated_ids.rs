@@ -531,7 +531,7 @@ fn distinct_selector_corrections_created_together_get_distinct_ids() {
     let reopened = crate::reopen_test_store(&path).unwrap();
     let stored = reopened.scan_corrections(&scope(), 10).unwrap();
     let visible = reopened
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30))
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30), None)
         .unwrap()
         .hits;
     drop(reopened);

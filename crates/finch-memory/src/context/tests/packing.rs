@@ -713,3 +713,92 @@ fn ranked_targets_admit_with_paired_proof_and_answer_values_matches_support() {
     assert!(answer_values.contains("Mango"));
     assert!(!answer_values.contains("Apple"));
 }
+
+#[test]
+fn answer_values_repacks_when_admitted_slot_ids_change_at_same_count() {
+    let make_slot = |slot_id: &str, claim_id: &str, pred: &str, val: &str, span_id: &str| {
+        let mut c = claim(claim_id, "user", pred, Some(val), val, 10);
+        c.slot_id = Some(slot_id.to_string());
+        c.source_span_ids = vec![span_id.to_string()];
+        let s = crate::state::AnswerSlotSupport {
+            slot_id: slot_id.to_string(),
+            subject: Some("user".to_string()),
+            predicate: Some(pred.to_string()),
+            view: crate::StateReadView::Current,
+            state: crate::AnswerSupportState::Supported,
+            source_claim_ids: vec![claim_id.to_string()],
+            source_span_ids: vec![span_id.to_string()],
+        };
+        (c, s)
+    };
+    let (c1, s1) = make_slot("slot_1", "c_1", "item_one", "Alpha", "span_1");
+    let (c2, s2) = make_slot("slot_2", "c_2", "item_two", "BetaLarge", "span_2");
+    let (c3, s3) = make_slot("slot_3", "c_3", "item_three", "GammaTiny", "span_3");
+    let projection = AnswerReadyStateProjection {
+        claims: vec![c1, c2, c3],
+        support: crate::state::AnswerSupportContract {
+            state: crate::AnswerSupportState::Supported,
+            source_claim_ids: vec!["c_1".into(), "c_2".into(), "c_3".into()],
+            source_span_ids: vec!["span_1".into(), "span_2".into(), "span_3".into()],
+            slots: vec![s1, s2, s3],
+        },
+        ..AnswerReadyStateProjection::default()
+    };
+    let huge = "long detail ".repeat(55);
+    let hits = vec![
+        hit_at("span_1", 0.95, "User chose Alpha.", 10),
+        hit_at("span_2", 0.90, &format!("User chose BetaLarge. {huge}"), 20),
+        hit_at("span_3", 0.80, "User chose GammaTiny.", 30),
+    ];
+    let full = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &hits,
+        ContextOptions {
+            token_budget: 10_000,
+            include_provenance: false,
+        },
+    );
+    // Fit slot_1 + slot_2 without AnswerValues, so adding AnswerValues evicts huge span_2 and admits tiny span_3.
+    let tight_budget = full
+        .included
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.id.as_str(),
+                "resolved_answer_slot_1" | "resolved_answer_slot_2" | "span_1" | "span_2"
+            )
+        })
+        .map(|item| item.estimated_tokens)
+        .sum::<usize>()
+        + 2;
+
+    let packed = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &hits,
+        ContextOptions {
+            token_budget: tight_budget,
+            include_provenance: false,
+        },
+    );
+    let supported = packed
+        .support
+        .slots
+        .iter()
+        .filter(|slot| matches!(slot.state, crate::AnswerSupportState::Supported))
+        .map(|slot| slot.slot_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(supported, ["slot_1", "slot_3"]);
+    let answer_values = packed
+        .body
+        .split("\n\n")
+        .next()
+        .expect("AnswerValues header should appear first");
+    assert!(answer_values.starts_with("### AnswerValues\n"));
+    assert!(answer_values.contains("Alpha"));
+    assert!(answer_values.contains("GammaTiny"));
+    assert!(!answer_values.contains("BetaLarge"));
+}

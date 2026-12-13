@@ -71,7 +71,7 @@ pub use extraction_jobs::{
 };
 pub use search::{
     ExpansionQuery, HybridSourceDiverseOptions, HybridSourceDiverseQuery, SourceSearch,
-    SourceSpanSelection, SourceTexts, SpanQueryResult,
+    SourceSpanSelection, SourceTexts, SpanQueryFilter, SpanQueryResult,
 };
 
 use canonical::{
