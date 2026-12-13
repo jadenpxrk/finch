@@ -336,14 +336,15 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     }
     let model = ask_model(options);
     let provider = provider_for(&model);
+    let explicit_effort = options.flag("effort").is_some();
     let effort = normalize_effort(options.flag("effort").unwrap_or(DEFAULT_EFFORT));
-    validate_effort(provider, &model, &effort)?;
+    validate_effort(provider, &model, &effort, explicit_effort)?;
     let auth = auth_for(provider)?;
     let verify = options.flag("verify").is_some();
     let s_model = synth_model(options);
     let synth_auth = if verify {
         let s_provider = provider_for(&s_model);
-        validate_effort(s_provider, &s_model, &effort)?;
+        validate_effort(s_provider, &s_model, &effort, explicit_effort)?;
         Some(auth_for(s_provider)?)
     } else {
         None
@@ -706,10 +707,12 @@ fn build_request(
                 "max_tokens": MAX_TOKENS,
                 "system": system,
                 "tools": tool_defs,
-                "output_config": {"effort": effort},
                 "fallbacks": "default",
                 "messages": [{"role": "user", "content": user_text}],
             });
+            if anthropic_supports_effort(model) {
+                req["output_config"] = json!({"effort": effort});
+            }
             if with_context_mgmt {
                 req["cache_control"] = json!({"type": "ephemeral"});
                 req["context_management"] = json!({"edits": [{
@@ -770,6 +773,21 @@ fn supports_xhigh(provider: Provider, model: &str) -> bool {
     }
 }
 
+fn anthropic_supports_effort(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("opus-4-5")
+        || lower.contains("opus-4.5")
+        || lower.contains("opus-4-6")
+        || lower.contains("opus-4.6")
+        || lower.contains("sonnet-4-6")
+        || lower.contains("sonnet-4.6")
+        || lower.contains("sonnet-4-7")
+        || lower.contains("sonnet-4.7")
+        || lower.contains("sonnet-4-8")
+        || lower.contains("sonnet-4.8")
+        || supports_xhigh(Provider::Anthropic, model)
+}
+
 fn supports_max_effort(provider: Provider, model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     match provider {
@@ -778,7 +796,21 @@ fn supports_max_effort(provider: Provider, model: &str) -> bool {
     }
 }
 
-fn validate_effort(provider: Provider, model: &str, effort: &str) -> ZResult<()> {
+fn validate_effort(
+    provider: Provider,
+    model: &str,
+    effort: &str,
+    explicit_effort: bool,
+) -> ZResult<()> {
+    if provider == Provider::Anthropic && !anthropic_supports_effort(model) {
+        return if explicit_effort {
+            Err(Status::invalid_argument(format!(
+                "unsupported --effort '{effort}' for model '{model}'"
+            )))
+        } else {
+            Ok(())
+        };
+    }
     let valid = match effort {
         "low" | "medium" | "high" => true,
         "max" => supports_max_effort(provider, model),
@@ -1853,7 +1885,7 @@ mod tests {
             "claude-mythos-5-1",
             "claude-mythos-5-2",
         ] {
-            assert!(validate_effort(Provider::Anthropic, model, "xhigh").is_ok());
+            assert!(validate_effort(Provider::Anthropic, model, "xhigh", true).is_ok());
         }
         let norm = normalize_effort(" HIGH ");
         assert_eq!(norm, "high");
@@ -1867,14 +1899,16 @@ mod tests {
             false,
         );
         assert_eq!(anth_req["output_config"]["effort"], "high");
-        assert!(validate_effort(Provider::Anthropic, "claude-3-5-sonnet", "xhigh").is_err());
-        assert!(validate_effort(Provider::Anthropic, "claude-opus-4-5", "max").is_err());
-        assert!(validate_effort(Provider::Anthropic, "claude-opus-4-5", "high").is_ok());
-        assert!(validate_effort(Provider::Gemini, "gemini-4-hydrogen", "xhigh").is_ok());
-        assert!(validate_effort(Provider::Gemini, "gemini-4-neon", "xhigh").is_ok());
-        assert!(validate_effort(Provider::Gemini, "gemini-3.1-pro-preview", "xhigh").is_err());
-        assert!(validate_effort(Provider::Gemini, "gemini-4-carbon", "xhigh").is_err());
-        assert!(validate_effort(Provider::Gemini, "gemini-3-flash", "xhigh").is_err());
+        assert!(validate_effort(Provider::Anthropic, "claude-3-5-sonnet", "xhigh", true).is_err());
+        assert!(validate_effort(Provider::Anthropic, "claude-opus-4-5", "max", true).is_err());
+        assert!(validate_effort(Provider::Anthropic, "claude-opus-4-5", "high", true).is_ok());
+        assert!(validate_effort(Provider::Gemini, "gemini-4-hydrogen", "xhigh", true).is_ok());
+        assert!(validate_effort(Provider::Gemini, "gemini-4-neon", "xhigh", true).is_ok());
+        assert!(
+            validate_effort(Provider::Gemini, "gemini-3.1-pro-preview", "xhigh", true).is_err()
+        );
+        assert!(validate_effort(Provider::Gemini, "gemini-4-carbon", "xhigh", true).is_err());
+        assert!(validate_effort(Provider::Gemini, "gemini-3-flash", "xhigh", true).is_err());
         assert_eq!(gemini_thinking_level("gemini-4-hydrogen", "max"), "XHIGH");
         assert_eq!(gemini_thinking_level("gemini-4-neon", "max"), "XHIGH");
         assert_eq!(
@@ -1906,11 +1940,34 @@ mod tests {
             modern["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "XHIGH"
         );
-        assert!(validate_effort(Provider::Gemini, "gemini-4-hydrogen", "med").is_err());
-        assert!(validate_effort(Provider::Anthropic, "claude-opus-5-5", "bogus").is_err());
+        assert!(validate_effort(Provider::Gemini, "gemini-4-hydrogen", "med", true).is_err());
+        assert!(validate_effort(Provider::Anthropic, "claude-opus-5-5", "bogus", true).is_err());
         let empty = json!({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"role": "model", "parts": []}}]});
         assert!(parse_gemini_turn(&empty).is_err());
         let safety = json!({"candidates": [{"finishReason": "SAFETY"}]});
         assert!(parse_gemini_turn(&safety).expect("refusal ok").refusal);
+    }
+
+    #[test]
+    fn anthropic_effort_omits_and_rejects_unsupported_models() {
+        for model in [
+            "claude-haiku-4-5-20251001",
+            "claude-sonnet-4-5-20250929",
+            "claude-3-5-sonnet-20241022",
+        ] {
+            assert!(validate_effort(Provider::Anthropic, model, "medium", false).is_ok());
+            assert!(validate_effort(Provider::Anthropic, model, "medium", true).is_err());
+            assert!(validate_effort(Provider::Anthropic, model, "max", true).is_err());
+            let req = build_request(
+                Provider::Anthropic,
+                model,
+                "q",
+                "medium",
+                "sys",
+                &json!([]),
+                false,
+            );
+            assert!(req.get("output_config").is_none());
+        }
     }
 }

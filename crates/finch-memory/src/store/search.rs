@@ -286,23 +286,25 @@ fn fuse_primary_sources(
     Ok(fused)
 }
 
-/// Joins contiguous span runs and masks forgotten values using actual cut edges on gapped runs.
+/// Joins contiguous same-scope span runs and masks forgotten values using actual source cut edges.
 fn mask_source_span_runs(
     source_id: &str,
     spans: &[SpanRecord],
-    expected_span_count: usize,
-    complete: bool,
+    source_ends: &BTreeMap<(MemoryScope, MemoryId), i64>,
     forgotten: &super::erasure::ForgottenValues,
 ) -> String {
     let mut runs: Vec<&[SpanRecord]> = Vec::new();
     let mut start = 0usize;
+    let mut run_byte_end = spans.first().map_or(0, |span| span.byte_end);
     for idx in 1..spans.len() {
-        let contiguous = !complete
-            && spans[idx].span_index == spans[idx - 1].span_index + 1
-            && spans[idx].byte_start <= spans[idx - 1].byte_end;
-        if !complete && !contiguous {
+        let same_scope = spans[idx].scope == spans[idx - 1].scope;
+        let overlaps_or_touches = spans[idx].byte_start <= run_byte_end;
+        if same_scope && overlaps_or_touches {
+            run_byte_end = run_byte_end.max(spans[idx].byte_end);
+        } else {
             runs.push(&spans[start..idx]);
             start = idx;
+            run_byte_end = spans[idx].byte_end;
         }
     }
     if start < spans.len() {
@@ -313,20 +315,23 @@ fn mask_source_span_runs(
             let mut ids = vec![source_id];
             ids.extend(run.iter().map(|span| span.id.as_str()));
             let joined = join_overlapping_spans(run);
-            match (run.first(), run.last()) {
-                (Some(first), Some(last)) => {
-                    let cut = if complete {
-                        CutEdges::NONE
-                    } else {
-                        CutEdges {
-                            start: first.span_index > 0,
-                            end: usize::try_from(last.span_index)
-                                .is_ok_and(|idx| idx + 1 < expected_span_count),
-                        }
+            if forgotten.is_empty() {
+                return joined;
+            }
+            match run.first() {
+                Some(first) => {
+                    let run_char_start = run.iter().map(|span| span.char_start).min().unwrap_or(0);
+                    let run_char_end = run.iter().map(|span| span.char_end).max().unwrap_or(0);
+                    let source_end = source_ends
+                        .get(&(first.scope.clone(), first.source_id.clone()))
+                        .copied();
+                    let cut = CutEdges {
+                        start: run_char_start > 0,
+                        end: source_end.is_some_and(|end| run_char_end < end),
                     };
                     forgotten.mask(&first.scope, &ids, &joined, cut)
                 }
-                _ => joined,
+                None => joined,
             }
         })
         .collect::<Vec<_>>()
@@ -652,6 +657,11 @@ impl MemoryStore {
                 .into_iter()
                 .map(|span| (span.id.clone(), span))
                 .collect::<BTreeMap<_, _>>();
+            let source_ends = if forgotten.is_empty() {
+                BTreeMap::new()
+            } else {
+                self.source_ends(fetched_by_id.values())?
+            };
             for source_id in batch {
                 let Some(expected) = index
                     .span_ids_for_source(source_id)
@@ -674,9 +684,13 @@ impl MemoryStore {
                 if spans.is_empty() {
                     continue;
                 }
-                spans.sort_by_key(|span| span.span_index);
-                let text =
-                    mask_source_span_runs(source_id, &spans, expected.len(), complete, &forgotten);
+                spans.sort_by(|a, b| {
+                    a.scope
+                        .cmp(&b.scope)
+                        .then_with(|| a.span_index.cmp(&b.span_index))
+                        .then_with(|| a.byte_start.cmp(&b.byte_start))
+                });
+                let text = mask_source_span_runs(source_id, &spans, &source_ends, &forgotten);
                 texts.insert(source_id.clone(), text);
             }
         }

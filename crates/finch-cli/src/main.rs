@@ -415,16 +415,26 @@ impl Memory {
                     .is_some_and(|info| filter.matches(info.directory, info.date_ms))
             })
             .collect::<Vec<_>>();
+        let mut rrf_truncated = false;
         let ids = match mode {
             RankMode::Exact => lexical_ids.into_iter().take(k).collect(),
             RankMode::Semantic => dense_ids.into_iter().take(k).collect(),
             RankMode::Hybrid if dense_ids.is_empty() => lexical_ids.into_iter().take(k).collect(),
-            RankMode::Hybrid => fuse_source_rankings(&dense_ids, &lexical_ids, k),
+            RankMode::Hybrid => {
+                let unique_count = dense_ids
+                    .iter()
+                    .chain(&lexical_ids)
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                rrf_truncated = unique_count > k;
+                fuse_source_rankings(&dense_ids, &lexical_ids, k)
+            }
         };
         Ok(RankedDocs {
             ids,
             lexical_truncated,
             dense_truncated,
+            rrf_truncated,
         })
     }
 
@@ -1071,13 +1081,20 @@ fn find(memory: &Memory, options: &Options) -> ZResult<String> {
         mut ids,
         lexical_truncated,
         dense_truncated,
+        rrf_truncated,
     } = memory.ranked(&query, k, mode, filter)?;
     let sort = options.flag("sort");
     apply_sort_flag(&mut ids, sort, |id| {
         memory.index.source_info(id).and_then(|info| info.date_ms)
     })?;
     let body = memory.list(&ids, &lexical_terms(&query), offset, limit)?;
-    match sort_cap_note(sort, ids.len(), lexical_truncated, dense_truncated) {
+    match sort_cap_note(
+        sort,
+        ids.len(),
+        lexical_truncated,
+        dense_truncated,
+        rrf_truncated,
+    ) {
         Some(note) => Ok(format!("{note}{body}")),
         None => Ok(body),
     }
@@ -1087,6 +1104,7 @@ struct RankedDocs {
     ids: Vec<String>,
     lexical_truncated: bool,
     dense_truncated: bool,
+    rrf_truncated: bool,
 }
 
 fn sort_cap_note(
@@ -1094,15 +1112,20 @@ fn sort_cap_note(
     candidate_count: usize,
     lexical_truncated: bool,
     dense_truncated: bool,
+    rrf_truncated: bool,
 ) -> Option<String> {
     sort?;
     if dense_truncated {
         Some(format!(
             "Note: sorted only the top {candidate_count} relevance matches (vector retrieval cap reached before source/date filtering; use --exact with --source/--after/--before or finch list for complete chronological scans).\n"
         ))
-    } else if lexical_truncated || candidate_count >= FILTERED_CANDIDATES {
+    } else if lexical_truncated {
         Some(format!(
             "Note: sorted only the top {candidate_count} relevance matches (keyword cap reached); narrow with --source/--after/--before to include other matches.\n"
+        ))
+    } else if rrf_truncated {
+        Some(format!(
+            "Note: sorted only the top {candidate_count} relevance matches (hybrid fusion cap reached); narrow with --source/--after/--before to include other matches.\n"
         ))
     } else {
         None
@@ -2429,11 +2452,15 @@ mod tests {
             0,
         );
         assert!(capped.contains("keyword-prefiltered cap reached"));
-        let lex_note = sort_cap_note(Some("oldest"), FILTERED_CANDIDATES, false, false).unwrap();
+        let lex_note =
+            sort_cap_note(Some("oldest"), FILTERED_CANDIDATES, true, false, false).unwrap();
         assert!(lex_note.contains("keyword cap reached"));
-        let dense_note = sort_cap_note(Some("oldest"), 10, false, true).unwrap();
+        let rrf_note =
+            sort_cap_note(Some("oldest"), FILTERED_CANDIDATES, false, false, true).unwrap();
+        assert!(rrf_note.contains("hybrid fusion cap reached"));
+        let dense_note = sort_cap_note(Some("oldest"), 10, false, true, false).unwrap();
         assert!(dense_note.contains("vector retrieval cap reached"));
-        assert!(sort_cap_note(Some("oldest"), 10, false, false).is_none());
-        assert!(sort_cap_note(None, FILTERED_CANDIDATES, true, true).is_none());
+        assert!(sort_cap_note(Some("oldest"), FILTERED_CANDIDATES, false, false, false).is_none());
+        assert!(sort_cap_note(None, FILTERED_CANDIDATES, true, true, true).is_none());
     }
 }
