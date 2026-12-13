@@ -365,24 +365,21 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
         effort: &effort,
     };
     let steps = options.number("steps", DEFAULT_STEPS)?;
-    let pass1_system = system_prompt(false);
-    let mut pass1 = run_pass(memory, &target, &question, &pass1_system, steps)?;
+    let mut pass1 = run_pass(memory, &target, &question, &system_prompt(false), steps)?;
     let pass1_answer = pass1.answer.clone();
     let mut pass2_answer = None;
-    let mut synth_usage = json!({});
-    let mut synth_meta = SynthMeta::default();
-    let mut synth_error = None;
-    let mut ran_synth = false;
+    let (mut synth_usage, mut synth_meta, mut synth_error, mut ran_synth) =
+        (json!({}), SynthMeta::default(), None, false);
     if verify && pass1.tool_calls >= VERIFY_MIN_TOOLS {
-        let alt_system = system_prompt(true);
-        if let Ok(pass2) = run_pass(memory, &target, &question, &alt_system, steps) {
+        if let Ok(pass2) = run_pass(memory, &target, &question, &system_prompt(true), steps) {
             add_usage(&mut pass1.usage, &pass2.usage);
             pass1.tool_calls += pass2.tool_calls;
             pass1.trace.extend(pass2.trace);
             pass2_answer = Some(pass2.answer);
         }
     }
-    if let Some(ref s_auth) = synth_auth.filter(|_| pass2_answer.is_some() || distinct_synth) {
+    let run_synth = should_run_synthesis(verify, pass2_answer.is_some(), distinct_synth);
+    if let Some(ref s_auth) = synth_auth.filter(|_| run_synth) {
         let synth_target = ApiTarget {
             model: &s_model,
             auth: s_auth,
@@ -884,6 +881,14 @@ fn resolve_synth_model(flag: Option<&str>, env_synth: Option<&str>, fallback: &s
         .or_else(|| env_synth.filter(|v| !v.is_empty()))
         .unwrap_or(fallback)
         .to_string()
+}
+
+fn should_run_synthesis(verify: bool, has_pass2: bool, distinct_synth: bool) -> bool {
+    if verify {
+        has_pass2
+    } else {
+        distinct_synth
+    }
 }
 
 fn synth_model(options: &Options) -> String {
@@ -1985,6 +1990,13 @@ mod tests {
             ),
             "claude-opus-5-5"
         );
+        // With --verify, keep simple single-pass answers on the search model; without --verify,
+        // an explicit distinct --synth-model still runs one synthesis pass.
+        assert!(!should_run_synthesis(true, false, true));
+        assert!(should_run_synthesis(true, true, true));
+        assert!(should_run_synthesis(true, true, false));
+        assert!(should_run_synthesis(false, false, true));
+        assert!(!should_run_synthesis(false, false, false));
     }
 
     #[test]
