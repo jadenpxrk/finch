@@ -869,12 +869,17 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
     }
     let passages_of = |source_id: &str| passages_of.get(source_id).cloned().unwrap_or_default();
     if let Some(command) = rerank {
+        let query_terms = lexical_terms(&question);
         let documents = selections
             .iter()
             .map(|selection| {
                 let heading = memory.heading(&selection.source_id);
                 let meta = compact_metadata(memory, &selection.source_id, 180);
-                let body = format_rerank_body(&passages_of(&selection.source_id), RERANK_DOC_CHARS);
+                let body = format_rerank_body(
+                    &passages_of(&selection.source_id),
+                    &query_terms,
+                    RERANK_DOC_CHARS,
+                );
                 if meta.is_empty() {
                     format!("{heading}\n{body}")
                 } else {
@@ -1069,11 +1074,74 @@ fn filtered_dense_ids(
         .collect()
 }
 
-/// Allocates the reranker char budget across all passages so passages #2 and #3 remain visible.
-fn format_rerank_body(passages: &[&str], budget: usize) -> String {
+const EXCERPT_STOPWORDS: &[&str] = &[
+    "about", "after", "all", "also", "and", "any", "are", "been", "before", "being", "but", "can",
+    "could", "did", "does", "for", "from", "had", "has", "have", "how", "into", "just", "not",
+    "off", "our", "out", "over", "should", "than", "that", "the", "their", "them", "then", "there",
+    "they", "this", "too", "very", "was", "were", "what", "when", "where", "which", "who", "why",
+    "will", "with", "would", "you", "your",
+];
+
+fn excerpt_query_terms(query_terms: &[String]) -> BTreeSet<&str> {
+    let filtered = query_terms
+        .iter()
+        .map(String::as_str)
+        .filter(|term| term.chars().count() >= 2 && EXCERPT_STOPWORDS.binary_search(term).is_err())
+        .collect::<BTreeSet<_>>();
+    if filtered.is_empty() {
+        query_terms.iter().map(String::as_str).collect()
+    } else {
+        filtered
+    }
+}
+
+/// Extracts a char-safe window around the first whole-word query match in an oversized text block.
+fn window_around_match<'a>(chunk: &'a str, terms: &BTreeSet<&str>, budget: usize) -> &'a str {
+    let mut match_byte = None;
+    let mut start_byte = None;
+    for (idx, ch) in chunk.char_indices() {
+        if ch.is_alphanumeric() {
+            start_byte.get_or_insert(idx);
+        } else if let Some(s) = start_byte.take() {
+            if terms.contains(chunk[s..idx].to_lowercase().as_str()) {
+                match_byte = Some(s);
+                break;
+            }
+        }
+    }
+    if match_byte.is_none() {
+        if let Some(s) = start_byte {
+            if terms.contains(chunk[s..].to_lowercase().as_str()) {
+                match_byte = Some(s);
+            }
+        }
+    }
+    let Some(anchor) = match_byte else {
+        return clip(chunk, budget);
+    };
+    let char_starts = chunk.char_indices().map(|(b, _)| b).collect::<Vec<_>>();
+    let total = char_starts.len();
+    if total <= budget {
+        return chunk;
+    }
+    let anchor_char = char_starts.partition_point(|&b| b < anchor);
+    let win_start = anchor_char
+        .saturating_sub(budget / 3)
+        .min(total.saturating_sub(budget));
+    let start = char_starts[win_start];
+    let end = char_starts
+        .get(win_start + budget)
+        .copied()
+        .unwrap_or(chunk.len());
+    chunk[start..end].trim()
+}
+
+/// Allocates the reranker char budget across all passages, windowing each around query matches.
+fn format_rerank_body(passages: &[&str], query_terms: &[String], budget: usize) -> String {
     if passages.is_empty() || budget == 0 {
         return String::new();
     }
+    let terms = excerpt_query_terms(query_terms);
     let sep = "\n...\n";
     let sep_chars = sep.chars().count();
     let total_sep = sep_chars.saturating_mul(passages.len().saturating_sub(1));
@@ -1082,7 +1150,11 @@ fn format_rerank_body(passages: &[&str], budget: usize) -> String {
     for (idx, passage) in passages.iter().enumerate() {
         let left = passages.len() - idx;
         let share = (remaining / left).max(1);
-        let snippet = clip(passage, share);
+        let snippet = if terms.is_empty() {
+            clip(passage, share)
+        } else {
+            window_around_match(passage, &terms, share)
+        };
         if idx > 0 {
             out.push_str(sep);
         }
@@ -1230,17 +1302,54 @@ fn find(memory: &Memory, options: &Options) -> ZResult<String> {
     apply_sort_flag(&mut ids, sort, |id| {
         memory.index.source_info(id).and_then(|info| info.date_ms)
     })?;
-    let body = memory.list(&ids, &lexical_terms(&query), offset, limit)?;
-    match sort_cap_note(
+    let query_terms = lexical_terms(&query);
+    let body = memory.list(&ids, &query_terms, offset, limit)?;
+    let mut prefix = sort_cap_note(
         sort,
         ids.len(),
         lexical_truncated,
         dense_truncated,
         rrf_truncated || relevance_capped,
-    ) {
-        Some(note) => Ok(format!("{note}{body}")),
-        None => Ok(body),
+    )
+    .unwrap_or_default();
+    if let Some(count_note) = find_match_count_note(memory, &query_terms, filter, offset + limit)? {
+        prefix.push_str(&count_note);
     }
+    Ok(format!("{prefix}{body}"))
+}
+
+/// Reports the exact count of filtered documents containing all rare query terms when more exist
+/// than the current page showed.
+fn find_match_count_note(
+    memory: &Memory,
+    query_terms: &[String],
+    filter: SourceFilter<'_>,
+    shown_end: usize,
+) -> ZResult<Option<String>> {
+    let mut rare = excerpt_query_terms(query_terms)
+        .into_iter()
+        .filter_map(|term| {
+            let df = memory.index.document_frequency(term);
+            (df > 0).then_some((df, term))
+        })
+        .collect::<Vec<_>>();
+    if rare.is_empty() {
+        return Ok(None);
+    }
+    rare.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    rare.truncate(4);
+    let terms = rare
+        .iter()
+        .map(|(_, term)| (*term).to_string())
+        .collect::<Vec<_>>();
+    let total = memory.index.count_matching_all_terms(&terms, filter)?;
+    if total <= shown_end {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "Note: {total} documents in scope contain all query terms ({}); use --offset/--limit or --after/--before to inspect more.\n",
+        terms.join(", ")
+    )))
 }
 
 struct RankedDocs {
@@ -1953,10 +2062,7 @@ fn grep_candidates(memory: &Memory, pattern: &str, filter: SourceFilter<'_>) -> 
     }
     let ids = memory
         .index
-        .search(&words.join(" "), GREP_CANDIDATES, 1.0, filter)?
-        .into_iter()
-        .map(|hit| hit.source_id)
-        .collect();
+        .sources_matching_term_substrings(&words, GREP_CANDIDATES, filter)?;
     Ok(GrepScan {
         candidates: ids,
         scanned_label: "best keyword matches",
@@ -2660,14 +2766,15 @@ mod tests {
 
     #[test]
     fn rerank_body_preserves_all_passages_and_interleaves_expansion_dense_hits() {
-        let p1 = format!("FIRST_PASSAGE {}", "a".repeat(1_200));
-        let p2 = format!("SECOND_PASSAGE {}", "b".repeat(1_200));
-        let p3 = format!("THIRD_PASSAGE {}", "c".repeat(1_200));
-        let rerank_body = format_rerank_body(&[&p1, &p2, &p3], RERANK_DOC_CHARS);
+        let p1 = format!("{} FIRST_NEEDLE {}", "a ".repeat(450), "tail ".repeat(40));
+        let p2 = format!("{} SECOND_NEEDLE {}", "b ".repeat(450), "tail ".repeat(40));
+        let p3 = format!("{} THIRD_NEEDLE {}", "c ".repeat(450), "tail ".repeat(40));
+        let q_terms = lexical_terms("first_needle second_needle third_needle");
+        let rerank_body = format_rerank_body(&[&p1, &p2, &p3], &q_terms, RERANK_DOC_CHARS);
         assert!(rerank_body.chars().count() <= RERANK_DOC_CHARS);
-        assert!(rerank_body.contains("FIRST_PASSAGE"));
-        assert!(rerank_body.contains("SECOND_PASSAGE"));
-        assert!(rerank_body.contains("THIRD_PASSAGE"));
+        assert!(rerank_body.contains("FIRST_NEEDLE"), "got: {rerank_body}");
+        assert!(rerank_body.contains("SECOND_NEEDLE"), "got: {rerank_body}");
+        assert!(rerank_body.contains("THIRD_NEEDLE"), "got: {rerank_body}");
         let dummy_hit = |id: &str| {
             let mut span = ingest_episode(
                 EpisodeInput {

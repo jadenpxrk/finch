@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::{
-    check, clip, context, find, grep, links, list, show, similar, sort_by_date, Memory, Options,
+    check, clip, context, excerpt_query_terms, find, grep, links, list, show, similar,
+    sort_by_date, window_around_match, Memory, Options,
 };
 use finch_memory::{lexical_terms, SourceTexts};
 use finch_types::{Status, ZResult};
@@ -366,7 +367,7 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     let mut pass2_answer = None;
     let (mut synth_usage, mut synth_meta, mut synth_error, mut ran_synth) =
         (json!({}), SynthMeta::default(), None, false);
-    let attempted_pass2 = verify && pass1.tool_calls >= VERIFY_MIN_TOOLS;
+    let attempted_pass2 = verify && needs_verification_pass(memory, &question, &pass1);
     if attempted_pass2 {
         if let Ok(pass2) = run_pass(memory, &target, &question, &system_prompt(true), steps) {
             add_usage(&mut pass1.usage, &pass2.usage);
@@ -701,11 +702,12 @@ fn format_synthesis_prompt(
         })
         .collect::<Vec<_>>();
     let query_terms = lexical_terms(question);
+    let answer_terms = candidate_answer_terms(cand_a, cand_b);
     let mut hydrated_body = String::new();
     let hydrated_ids = append_hydrated_docs(
         &mut hydrated_body,
         &docs,
-        &query_terms,
+        (&query_terms, &answer_terms),
         SYNTH_MAX_TOTAL_CHARS,
         SYNTH_DOC_CHARS,
     );
@@ -748,10 +750,32 @@ fn format_synthesis_prompt(
     (out, hydrated_ids)
 }
 
+fn candidate_answer_terms(cand_a: &Value, cand_b: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for text in [
+        cand_a["answer"].as_str(),
+        cand_b.and_then(|c| c["answer"].as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for term in lexical_terms(text) {
+            if seen.insert(term.clone()) {
+                out.push(term);
+            }
+            if out.len() >= 64 {
+                return out;
+            }
+        }
+    }
+    out
+}
+
 fn append_hydrated_docs(
     out: &mut String,
     docs: &[(&str, String, &str, Option<&str>)],
-    query_terms: &[String],
+    terms: (&[String], &[String]),
     max_total_chars: usize,
     max_doc_chars: usize,
 ) -> BTreeSet<String> {
@@ -791,7 +815,7 @@ fn append_hydrated_docs(
                 break;
             }
             let take_chars = per_doc.min(max_body_fit - trunc_chars);
-            let excerpt = select_relevant_excerpts(body, query_terms, take_chars);
+            let excerpt = select_relevant_excerpts(body, terms.0, terms.1, take_chars);
             format!("{prefix}{excerpt}{trunc_tag}\n")
         };
         used_chars += section.chars().count();
@@ -801,75 +825,70 @@ fn append_hydrated_docs(
     hydrated
 }
 
-const EXCERPT_STOPWORDS: &[&str] = &[
-    "about", "after", "all", "also", "and", "any", "are", "been", "before", "being", "but", "can",
-    "could", "did", "does", "for", "from", "had", "has", "have", "how", "into", "just", "not",
-    "off", "our", "out", "over", "should", "than", "that", "the", "their", "them", "then", "there",
-    "they", "this", "too", "very", "was", "were", "what", "when", "where", "which", "who", "why",
-    "will", "with", "would", "you", "your",
-];
-
-fn excerpt_query_terms(query_terms: &[String]) -> BTreeSet<&str> {
-    let filtered = query_terms
-        .iter()
-        .map(String::as_str)
-        .filter(|term| term.chars().count() >= 2 && EXCERPT_STOPWORDS.binary_search(term).is_err())
-        .collect::<BTreeSet<_>>();
-    if filtered.is_empty() {
-        query_terms.iter().map(String::as_str).collect()
-    } else {
-        filtered
+/// Triggers Pass 2 when Pass 1 worked hard, cited nothing, or missed rare question terms.
+fn needs_verification_pass(memory: &Memory, question: &str, pass1: &PassResult) -> bool {
+    if pass1.tool_calls >= VERIFY_MIN_TOOLS {
+        return true;
     }
-}
-
-/// Extracts a char-safe window around the first whole-word query match in an oversized chunk.
-fn window_around_match<'a>(chunk: &'a str, terms: &BTreeSet<&str>, budget: usize) -> &'a str {
-    let mut match_byte = None;
-    let mut start_byte = None;
-    for (idx, ch) in chunk.char_indices() {
-        if ch.is_alphanumeric() {
-            start_byte.get_or_insert(idx);
-        } else if let Some(s) = start_byte.take() {
-            if terms.contains(chunk[s..idx].to_lowercase().as_str()) {
-                match_byte = Some(s);
-                break;
-            }
-        }
+    let cited = pass1.answer["document_ids"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if cited.is_empty() {
+        return true;
     }
-    if match_byte.is_none() {
-        if let Some(s) = start_byte {
-            if terms.contains(chunk[s..].to_lowercase().as_str()) {
-                match_byte = Some(s);
-            }
-        }
+    let source_count = memory.index.source_count().max(1);
+    let q_terms = lexical_terms(question);
+    let rare_terms = excerpt_query_terms(&q_terms)
+        .into_iter()
+        .filter(|term| {
+            let df = memory.index.document_frequency(term);
+            term.chars().count() >= 3 && df > 0 && df.saturating_mul(4) <= source_count
+        })
+        .collect::<Vec<_>>();
+    if rare_terms.is_empty() {
+        return false;
     }
-    let Some(anchor) = match_byte else {
-        return clip(chunk, budget);
+    let Ok(hydrated) = memory.source_texts(&cited) else {
+        return true;
     };
-    let char_starts = chunk.char_indices().map(|(b, _)| b).collect::<Vec<_>>();
-    let total = char_starts.len();
-    if total <= budget {
-        return chunk;
+    let mut combined = String::new();
+    for id in &cited {
+        combined.push_str(&memory.heading(id));
+        combined.push(' ');
+        if let Some(info) = memory.index.source_info(id) {
+            combined.push_str(info.metadata);
+            combined.push(' ');
+        }
+        if let Some(text) = hydrated.texts.get(id) {
+            combined.push_str(text);
+            combined.push(' ');
+        }
     }
-    let anchor_char = char_starts.partition_point(|&b| b < anchor);
-    let win_start = anchor_char
-        .saturating_sub(budget / 3)
-        .min(total.saturating_sub(budget));
-    let start = char_starts[win_start];
-    let end = char_starts
-        .get(win_start + budget)
-        .copied()
-        .unwrap_or(chunk.len());
-    chunk[start..end].trim()
+    rare_terms_undercovered(&rare_terms, &combined)
 }
 
-/// Keeps a long document's opening context plus question-matching interior passages in order.
-fn select_relevant_excerpts(body: &str, query_terms: &[String], take_chars: usize) -> String {
-    if query_terms.is_empty() || take_chars < 64 {
-        return clip(body, take_chars).to_string();
+/// Returns true when cited evidence covers fewer than half of the question's rare indexed terms.
+fn rare_terms_undercovered(rare_terms: &[&str], cited_corpus: &str) -> bool {
+    if rare_terms.is_empty() {
+        return false;
     }
-    let terms = excerpt_query_terms(query_terms);
-    let max_chunk = (take_chars / 2).max(200);
+    let present = lexical_terms(cited_corpus)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    let covered = rare_terms
+        .iter()
+        .filter(|term| present.contains(**term))
+        .count();
+    covered.saturating_mul(2) < rare_terms.len()
+}
+
+fn split_excerpt_chunks(body: &str, max_chunk: usize) -> Vec<&str> {
     let mut chunks = Vec::new();
     for para in body.split("\n\n").map(str::trim).filter(|c| !c.is_empty()) {
         if para.chars().count() > max_chunk && para.contains('\n') {
@@ -879,29 +898,51 @@ fn select_relevant_excerpts(body: &str, query_terms: &[String], take_chars: usiz
         }
     }
     if chunks.len() < 3 {
-        chunks = body
+        return body
             .lines()
             .map(str::trim)
             .filter(|c| !c.is_empty())
-            .collect::<Vec<_>>();
+            .collect();
     }
+    chunks
+}
+
+/// Keeps a long document's opening context plus question- and candidate-matching interior passages.
+fn select_relevant_excerpts(
+    body: &str,
+    query_terms: &[String],
+    answer_terms: &[String],
+    take_chars: usize,
+) -> String {
+    if (query_terms.is_empty() && answer_terms.is_empty()) || take_chars < 64 {
+        return clip(body, take_chars).to_string();
+    }
+    let q_set = excerpt_query_terms(query_terms);
+    let a_set = excerpt_query_terms(answer_terms);
+    let all_terms = q_set.union(&a_set).copied().collect::<BTreeSet<_>>();
+    let chunks = split_excerpt_chunks(body, (take_chars / 2).max(200));
     if chunks.len() <= 1 {
-        return window_around_match(body, &terms, take_chars).to_string();
+        return window_around_match(body, &all_terms, take_chars).to_string();
     }
     let mut scored = chunks
         .iter()
         .enumerate()
         .skip(1)
         .filter_map(|(idx, chunk)| {
-            let mut counts = BTreeMap::<String, usize>::new();
+            let mut q_counts = BTreeMap::<String, usize>::new();
+            let mut a_counts = BTreeMap::<String, usize>::new();
             for token in lexical_terms(chunk) {
-                if terms.contains(token.as_str()) {
-                    *counts.entry(token).or_insert(0) += 1;
+                if q_set.contains(token.as_str()) {
+                    *q_counts.entry(token).or_insert(0) += 1;
+                } else if a_set.contains(token.as_str()) {
+                    *a_counts.entry(token).or_insert(0) += 1;
                 }
             }
-            let distinct = counts.len();
-            let total = counts.values().map(|&n| n.min(4)).sum::<usize>();
-            (distinct > 0).then_some((distinct * 4 + total, idx))
+            let score = q_counts.len() * 4
+                + q_counts.values().map(|&n| n.min(4)).sum::<usize>()
+                + a_counts.len() * 2
+                + a_counts.values().map(|&n| n.min(2)).sum::<usize>();
+            (score > 0).then_some((score, idx))
         })
         .collect::<Vec<_>>();
     if scored.is_empty() {
@@ -925,7 +966,7 @@ fn select_relevant_excerpts(body: &str, query_terms: &[String], take_chars: usiz
         let piece = if len <= avail {
             chunks[idx]
         } else {
-            window_around_match(chunks[idx], &terms, avail)
+            window_around_match(chunks[idx], &all_terms, avail)
         };
         if piece.is_empty() {
             continue;
@@ -1914,7 +1955,7 @@ mod tests {
             ("doc_b", "doc_b | B".to_string(), "", Some("second body")),
         ];
         let mut out = String::new();
-        let hydrated = append_hydrated_docs(&mut out, &docs, &[], 32, 100);
+        let hydrated = append_hydrated_docs(&mut out, &docs, (&[], &[]), 32, 100);
         assert!(hydrated.contains("doc_a"));
         assert!(!hydrated.contains("doc_missing"));
         assert!(!hydrated.contains("doc_b"));
@@ -1942,7 +1983,7 @@ mod tests {
         let utf8_body = "é".repeat(25);
         let utf8_docs = [("doc_u", "u".to_string(), "", Some(utf8_body.as_str()))];
         let mut utf8_out = String::new();
-        let utf8_hydrated = append_hydrated_docs(&mut utf8_out, &utf8_docs, &[], 35, 100);
+        let utf8_hydrated = append_hydrated_docs(&mut utf8_out, &utf8_docs, (&[], &[]), 35, 100);
         assert!(utf8_hydrated.contains("doc_u"));
         assert_eq!(utf8_out.chars().count(), 32);
         assert!(utf8_out.len() > 35);
@@ -1955,6 +1996,7 @@ mod tests {
         let excerpt = select_relevant_excerpts(
             &long_doc,
             &["deadline".to_string(), "march".to_string()],
+            &[],
             220,
         );
         assert!(excerpt.contains("Intro paragraph"));
@@ -2099,9 +2141,19 @@ mod tests {
         let target = "Final decision: Café Zürich budget is 42,000 CHF.";
         let doc = format!("Opening header.\n\n{noise}\n\n{noise}\n\n{target}");
         let q_terms = lexical_terms("What is the café budget in a decision?");
-        let excerpt = select_relevant_excerpts(&doc, &q_terms, 180);
+        let excerpt = select_relevant_excerpts(&doc, &q_terms, &[], 180);
         assert!(excerpt.contains("Café Zürich"), "got: {excerpt}");
         assert!(excerpt.contains("42,000 CHF"), "got: {excerpt}");
+
+        // Candidate-answer terms retain paraphrased evidence passages that lack question words.
+        let paraphrased = format!(
+            "Opening header.\n\n{}\n\nSettled on Redis cluster with 300ms failover.",
+            "Routine status update.\n\n".repeat(12)
+        );
+        let p_q = lexical_terms("What caching architecture was chosen?");
+        let p_a = lexical_terms("Redis cluster with 300ms failover");
+        let p_excerpt = select_relevant_excerpts(&paraphrased, &p_q, &p_a, 180);
+        assert!(p_excerpt.contains("Redis cluster"), "got: {p_excerpt}");
 
         // An oversized matching interior block must be windowed around the match, not dropped.
         let oversized = format!(
@@ -2111,11 +2163,22 @@ mod tests {
         );
         let big_doc = format!("Opening summary.\n\nMiddle chatter.\n\n{oversized}");
         let big_terms = lexical_terms("target_needle");
-        let big_excerpt = select_relevant_excerpts(&big_doc, &big_terms, 240);
+        let big_excerpt = select_relevant_excerpts(&big_doc, &big_terms, &[], 240);
         assert!(
             big_excerpt.contains("target_needle=9981"),
             "got: {big_excerpt}"
         );
+
+        // Evidence-based Pass-2 gating flags cited evidence that misses most rare question terms.
+        assert!(rare_terms_undercovered(
+            &["kestrel", "failover", "redis"],
+            "Unrelated memo about billing policy."
+        ));
+        assert!(!rare_terms_undercovered(
+            &["kestrel", "failover", "redis"],
+            "Kestrel failover uses a Redis sentinel."
+        ));
+        assert!(!rare_terms_undercovered(&[], "Any body"));
     }
 
     #[test]
