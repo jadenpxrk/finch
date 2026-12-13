@@ -2,6 +2,7 @@
 
 mod ask;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -44,7 +45,7 @@ finch: search and read a store of documents.
   finch show ID [--grep TERM] [--lines A-B]
       Prints one document with its metadata. --grep prints only the paragraphs that contain TERM.
   finch links ID [--limit N]
-      Lists documents referenced by ID's metadata/text (related pages, tickets, PRs) and small-folder siblings.
+      Lists outbound references, incoming backlinks and shared metadata/entity links, and small-folder siblings.
   finch similar ID [--limit N]
       Lists documents similar by rare words and by meaning: other versions, events or customers.
   finch grep REGEX [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--limit N] [--offset N]
@@ -1469,6 +1470,10 @@ fn links(memory: &Memory, options: &Options) -> ZResult<String> {
     for (target, _) in &linked {
         seen.insert(target.clone());
     }
+    let backlinks = resolve_backlinks_and_shared(&memory.index, &id, limit, &seen, false)?;
+    for (target, _) in &backlinks {
+        seen.insert(target.clone());
+    }
     let siblings = info
         .map(|info| info.directory)
         .filter(|dir| !dir.is_empty())
@@ -1480,13 +1485,23 @@ fn links(memory: &Memory, options: &Options) -> ZResult<String> {
         .take(limit)
         .collect::<Vec<_>>();
     let mut output = format!("links for {}:\n", memory.heading(&id));
-    if linked.is_empty() && siblings.is_empty() {
-        output.push_str("no referenced documents or small-folder siblings found\n");
+    if linked.is_empty() && backlinks.is_empty() && siblings.is_empty() {
+        output.push_str("no referenced documents, backlinks, or small-folder siblings found\n");
         return Ok(output);
     }
     if !linked.is_empty() {
         output.push_str("Referenced documents:\n");
         for (n, (target, via)) in linked.iter().enumerate() {
+            output.push_str(&format!(
+                "{:>3}. {}  (via {via})\n",
+                n + 1,
+                memory.heading(target)
+            ));
+        }
+    }
+    if !backlinks.is_empty() {
+        output.push_str("Backlinks and related documents:\n");
+        for (n, (target, via)) in backlinks.iter().enumerate() {
             output.push_str(&format!(
                 "{:>3}. {}  (via {via})\n",
                 n + 1,
@@ -1524,9 +1539,22 @@ fn resolve_references(
             continue;
         }
         let is_ticket = TICKET_REF.is_match(&reference);
+        let exact_ticket_ids = if is_ticket {
+            let (_, ids) = memory.index.sources_matching_all_terms(
+                &ref_terms,
+                200,
+                SourceFilter::default(),
+            )?;
+            Some(ids.into_iter().collect::<BTreeSet<_>>())
+        } else {
+            None
+        };
         let mut hits = memory
             .index
             .search(&query, 20, 1.0, SourceFilter::default())?;
+        if let Some(exact_ids) = &exact_ticket_ids {
+            hits.retain(|hit| exact_ids.contains(&hit.source_id));
+        }
         let title_match = |id: &str| {
             let info = memory.index.source_info(id);
             let title = info.map_or("", |info| info.title);
@@ -1577,6 +1605,203 @@ fn resolve_references(
         }
     }
     Ok(linked)
+}
+
+const SKIP_LINK_METADATA_KEYS: &[&str] = &[
+    "channel_type",
+    "count",
+    "created",
+    "created_at",
+    "date",
+    "format",
+    "kind",
+    "last_modified",
+    "last_updated",
+    "message_count",
+    "priority",
+    "role",
+    "sent",
+    "source",
+    "state",
+    "status",
+    "timestamp",
+    "type",
+    "updated",
+    "updated_at",
+    "visibility",
+];
+
+struct BacklinkKey {
+    priority: u8,
+    max_df: usize,
+    label: String,
+    terms: Vec<String>,
+}
+
+/// Resolves deterministic incoming backlinks (by document id, ticket/PR key, or slug) and,
+/// when `strict_only` is false, shared rare metadata values and rare title-term co-occurrences.
+fn resolve_backlinks_and_shared(
+    index: &SourceLexicalIndex,
+    self_id: &str,
+    limit: usize,
+    exclude: &BTreeSet<String>,
+    strict_only: bool,
+) -> ZResult<Vec<(String, String)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(info) = index.source_info(self_id) else {
+        return Ok(Vec::new());
+    };
+    let keys = collect_backlink_keys(index, self_id, info.title, info.metadata, strict_only)?;
+    let mut best = BTreeMap::<String, (u8, usize, String)>::new();
+    for key in keys {
+        let (total, ids) = index.sources_matching_all_terms(
+            &key.terms,
+            key.max_df + 1,
+            SourceFilter::default(),
+        )?;
+        if total == 0 || total > key.max_df {
+            continue;
+        }
+        for target in ids {
+            if target == self_id || exclude.contains(&target) {
+                continue;
+            }
+            let replace = best
+                .get(&target)
+                .is_none_or(|(p, df, _)| (key.priority, total) < (*p, *df));
+            if replace {
+                best.insert(target, (key.priority, total, key.label.clone()));
+            }
+        }
+    }
+    let mut ranked = best.into_iter().collect::<Vec<_>>();
+    ranked.sort_by(|(id_a, (pa, dfa, _)), (id_b, (pb, dfb, _))| {
+        let info_a = index.source_info(id_a);
+        let info_b = index.source_info(id_b);
+        let same_dir_a = info_a.is_some_and(|i| i.directory == info.directory);
+        let same_dir_b = info_b.is_some_and(|i| i.directory == info.directory);
+        let date_a = info_a.and_then(|i| i.date_ms).unwrap_or(i64::MIN);
+        let date_b = info_b.and_then(|i| i.date_ms).unwrap_or(i64::MIN);
+        pa.cmp(pb)
+            .then_with(|| dfa.cmp(dfb))
+            .then_with(|| same_dir_a.cmp(&same_dir_b))
+            .then_with(|| Reverse(date_a).cmp(&Reverse(date_b)))
+            .then_with(|| id_a.cmp(id_b))
+    });
+    Ok(ranked
+        .into_iter()
+        .take(limit)
+        .map(|(target, (_, _, label))| (target, label))
+        .collect())
+}
+
+fn collect_backlink_keys(
+    index: &SourceLexicalIndex,
+    self_id: &str,
+    title: &str,
+    metadata: &str,
+    strict_only: bool,
+) -> ZResult<Vec<BacklinkKey>> {
+    let id_max_df = if strict_only { 25 } else { 80 };
+    let mut keys = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push = |priority: u8, max_df: usize, label: String, terms: Vec<String>| {
+        if !terms.is_empty() && seen.insert(terms.clone()) {
+            keys.push(BacklinkKey {
+                priority,
+                max_df,
+                label,
+                terms,
+            });
+        }
+    };
+    let looks_like_id = self_id.len() >= 4
+        && self_id
+            .bytes()
+            .any(|b| b.is_ascii_digit() || b == b'-' || b == b'_');
+    if looks_like_id {
+        let terms = lexical_terms(&self_id.replace(['-', '_', '/', '.'], " "));
+        if !terms.is_empty() {
+            push(0, id_max_df, format!("backlink {self_id}"), terms);
+        }
+    }
+    for reference in extract_cross_references(title, metadata) {
+        let terms = lexical_terms(&reference.replace(['-', '_'], " "));
+        push(0, id_max_df, format!("backlink {reference}"), terms);
+    }
+    if strict_only {
+        return Ok(keys);
+    }
+    for line in metadata.lines() {
+        let Some((raw_key, raw_value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim().to_lowercase();
+        if SKIP_LINK_METADATA_KEYS.binary_search(&key.as_str()).is_ok() {
+            continue;
+        }
+        for part in raw_value.split([',', ';']) {
+            let item = part.trim();
+            if item.len() < 3
+                || DATE.is_match(item)
+                || item
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c.is_whitespace() || c == '-' || c == ':')
+            {
+                continue;
+            }
+            let raw_terms = lexical_terms(&item.replace(['-', '_', '/', '.'], " "));
+            let usable = excerpt_query_terms(&raw_terms)
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            if usable.is_empty()
+                || usable.len() > 6
+                || (usable.len() == 1 && usable[0].chars().count() < 4)
+            {
+                continue;
+            }
+            push(1, 60, format!("{key}: {}", clip(item, 60)), usable);
+        }
+    }
+    if let Some((label, terms)) = rare_title_link_key(index, title)? {
+        push(2, 30, label, terms);
+    }
+    Ok(keys)
+}
+
+/// Picks the rarest 2 or 3 content terms from `title` when their corpus intersection stays narrow.
+fn rare_title_link_key(
+    index: &SourceLexicalIndex,
+    title: &str,
+) -> ZResult<Option<(String, Vec<String>)>> {
+    let raw_terms = lexical_terms(title);
+    let mut rare = excerpt_query_terms(&raw_terms)
+        .into_iter()
+        .filter_map(|term| {
+            let df = index.document_frequency(term);
+            (2..=500).contains(&df).then_some((df, term.to_string()))
+        })
+        .collect::<Vec<_>>();
+    rare.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if rare.len() < 2 {
+        return Ok(None);
+    }
+    let pair = vec![rare[0].1.clone(), rare[1].1.clone()];
+    let pair_count = index.count_matching_all_terms(&pair, SourceFilter::default())?;
+    if (2..=30).contains(&pair_count) {
+        return Ok(Some((format!("title: {}", pair.join(" ")), pair)));
+    }
+    if rare.len() >= 3 {
+        let triple = vec![rare[0].1.clone(), rare[1].1.clone(), rare[2].1.clone()];
+        let triple_count = index.count_matching_all_terms(&triple, SourceFilter::default())?;
+        if (2..=30).contains(&triple_count) {
+            return Ok(Some((format!("title: {}", triple.join(" ")), triple)));
+        }
+    }
+    Ok(None)
 }
 
 /// Extracts ticket/ADR/PR keys and hyphenated/underscored document slugs from metadata and body.
@@ -1686,7 +1911,18 @@ fn show(memory: &Memory, options: &Options) -> ZResult<String> {
         ));
     }
     if options.flag("lines").is_none() {
-        let inline_links = resolve_references(memory, &id, meta, &text, 8, true)?;
+        let mut inline_links = resolve_references(memory, &id, meta, &text, 8, true)?;
+        if inline_links.len() < 8 {
+            let mut exclude = inline_links
+                .iter()
+                .map(|(target, _)| target.clone())
+                .collect::<BTreeSet<_>>();
+            exclude.insert(id.clone());
+            let remaining = (8 - inline_links.len()).min(4);
+            let strict_backlinks =
+                resolve_backlinks_and_shared(&memory.index, &id, remaining, &exclude, true)?;
+            inline_links.extend(strict_backlinks);
+        }
         if !inline_links.is_empty() {
             output.push_str("\nReferenced documents (run links for all):\n");
             for (target, via) in inline_links {
@@ -2812,5 +3048,92 @@ mod tests {
             .map(|h| h.span.id.as_str())
             .collect::<Vec<_>>();
         assert_eq!(merged_ids, ["p0", "e0", "p1", "shared"]);
+    }
+
+    #[test]
+    fn backlinks_and_shared_metadata_link_docs_across_sources_deterministically() {
+        let dir =
+            std::env::temp_dir().join(format!("finch_cli_backlinks_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut builder = SourceLexicalIndexBuilder::new();
+        builder
+            .add_source(IndexedSource {
+                source_id: "spec-eng-205",
+                title: "ENG-205 Streaming Protocol Rollout",
+                metadata: "project: Aurora Core\nstatus: active\nupdated_at: 2026-03-01",
+                directory: "confluence",
+                body: "Initial protocol specification.",
+                date_ms: Some(1_000),
+                span_ids: vec!["s1".to_string()],
+            })
+            .unwrap();
+        // Incoming backlink citing ENG-205 from another folder (spec-eng-205 does not cite it).
+        builder
+            .add_source(IndexedSource {
+                source_id: "slack-eng-update",
+                title: "Rollout update",
+                metadata: "status: active",
+                directory: "slack",
+                body: "We shipped the fix for ENG-205 in canary.",
+                date_ms: Some(3_000),
+                span_ids: vec!["s2".to_string()],
+            })
+            .unwrap();
+        // Same-folder doc also citing ENG-205 (should rank after cross-source slack doc).
+        builder
+            .add_source(IndexedSource {
+                source_id: "spec-followup",
+                title: "Followup",
+                metadata: "status: active",
+                directory: "confluence",
+                body: "Notes on ENG-205.",
+                date_ms: Some(2_000),
+                span_ids: vec!["s3".to_string()],
+            })
+            .unwrap();
+        // Cross-source doc sharing rare metadata project: Aurora Core (no ticket mention).
+        builder
+            .add_source(IndexedSource {
+                source_id: "gmail-aurora-budget",
+                title: "Q2 Budget",
+                metadata: "project: Aurora Core\nstatus: active",
+                directory: "gmail",
+                body: "Budget approval for next quarter.",
+                date_ms: Some(4_000),
+                span_ids: vec!["s4".to_string()],
+            })
+            .unwrap();
+        // Unrelated doc sharing only noisy status: active.
+        builder
+            .add_source(IndexedSource {
+                source_id: "jira-unrelated",
+                title: "Office snacks",
+                metadata: "status: active",
+                directory: "jira",
+                body: "Restock espresso beans.",
+                date_ms: Some(5_000),
+                span_ids: vec!["s5".to_string()],
+            })
+            .unwrap();
+        builder.write(&dir).unwrap();
+        let index = SourceLexicalIndex::open(&dir).unwrap();
+
+        let all = resolve_backlinks_and_shared(&index, "spec-eng-205", 10, &BTreeSet::new(), false)
+            .unwrap();
+        let ids = all.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            ["slack-eng-update", "spec-followup", "gmail-aurora-budget"]
+        );
+        assert!(all[0].1.contains("ENG-205"));
+        assert!(all[2].1.contains("project: Aurora Core"));
+
+        // Strict mode keeps only direct identity/ticket/slug backlinks (for inline show).
+        let strict =
+            resolve_backlinks_and_shared(&index, "spec-eng-205", 10, &BTreeSet::new(), true)
+                .unwrap();
+        let strict_ids = strict.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
+        assert_eq!(strict_ids, ["slack-eng-update", "spec-followup"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

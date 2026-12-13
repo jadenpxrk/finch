@@ -1867,7 +1867,7 @@ fn tools() -> Value {
              json!({"id": text("Document ID."),
                     "grep": text("Print only the paragraphs that contain this term."),
                     "lines": text("Print only lines A-B, such as 40-120.")}), &["id"]),
-        tool("links", "Lists documents referenced by a document's metadata or text (related pages, tickets, PRs) plus siblings in small folders.",
+        tool("links", "Lists outbound references, incoming backlinks and shared metadata/entity links across sources, plus siblings in small folders.",
              json!({"id": text("Document ID."), "limit": number("Number of documents.")}), &["id"]),
         tool("similar", "Lists documents similar by rare words and by meaning: other versions, events, customers, or notes on the same topic.",
              json!({"id": text("Document ID."), "limit": number("Number of documents.")}), &["id"]),
