@@ -103,16 +103,19 @@ struct PassResult {
 const SYNTH_SYSTEM: &str = "\
 You are verifying and synthesizing candidate search answers over a document store. \
 You are given the user's question, one or two candidate answers, and the hydrated text of \
-available cited documents in chronological order. Use ONLY facts explicitly visible in the \
-hydrated document text below; do not carry over claims from omitted documents or text beyond \
-a [truncated] or [...] marker, and do not extrapolate details not explicitly stated.
+available cited documents in chronological order. Use ONLY facts visible in the hydrated \
+document text below when stating what happened, was decided, or was mentioned; do not carry \
+over factual claims from omitted documents or text beyond a [truncated] or [...] marker. If \
+the question asks for recommendations, advice, or next steps tailored to stated preferences \
+or constraints, apply those preferences faithfully without contradicting them or inventing \
+past facts.
 1. Check every detail of the question (who, what, where, timeframe, exact values, identifiers, \
 conditions, speakers, and approvers) against the visible document texts. Distinguish facts \
 explicitly stated or decided by the asked-about person/entity from suggestions, hypotheticals, \
 or comments by other participants.
-2. Commit to a candidate's substantive answer ONLY when the hydrated documents explicitly support \
-every detail of the question; cite ONLY its supporting document IDs and drop conflicting details \
-from any rejected candidate. If the hydrated documents do not explicitly contain the requested \
+2. Commit to a candidate's factual answer ONLY when the hydrated documents support every detail \
+of the question; cite ONLY its supporting document IDs and drop conflicting details from any \
+rejected candidate. If the hydrated documents do not contain a requested past fact or specific \
 detail, state clearly that the documents do not contain that information rather than guessing.
 3. If the question requires combining multiple complementary documents, merge every unique \
 verified fact, value, condition, step, and exception supported by the documents into one \
@@ -368,9 +371,9 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     let mut pass2_answer = None;
     let mut synth_usage = json!({});
     let mut synth_meta = SynthMeta::default();
+    let mut synth_error = None;
     let mut ran_synth = false;
-    let run_second_pass = verify && pass1.tool_calls >= VERIFY_MIN_TOOLS;
-    if run_second_pass {
+    if verify && pass1.tool_calls >= VERIFY_MIN_TOOLS {
         let alt_system = system_prompt(true);
         if let Ok(pass2) = run_pass(memory, &target, &question, &alt_system, steps) {
             add_usage(&mut pass1.usage, &pass2.usage);
@@ -379,25 +382,25 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
             pass2_answer = Some(pass2.answer);
         }
     }
-    let should_synth = pass2_answer.is_some() || distinct_synth;
-    if should_synth {
-        if let Some(ref s_auth) = synth_auth {
-            let synth_target = ApiTarget {
-                model: &s_model,
-                auth: s_auth,
-                effort: &effort,
-            };
-            if let Ok((synthesized, meta)) = synthesize_answers(
-                memory,
-                &synth_target,
-                &question,
-                (&pass1_answer, pass2_answer.as_ref()),
-                &mut synth_usage,
-            ) {
+    if let Some(ref s_auth) = synth_auth.filter(|_| pass2_answer.is_some() || distinct_synth) {
+        let synth_target = ApiTarget {
+            model: &s_model,
+            auth: s_auth,
+            effort: &effort,
+        };
+        match synthesize_answers(
+            memory,
+            &synth_target,
+            &question,
+            (&pass1_answer, pass2_answer.as_ref()),
+            &mut synth_usage,
+        ) {
+            Ok((synthesized, meta)) => {
                 pass1.answer = synthesized;
                 synth_meta = meta;
                 ran_synth = true;
             }
+            Err(err) => synth_error = Some(err.to_string()),
         }
     }
     let search_usage = pass1.usage.clone();
@@ -411,6 +414,7 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
         search_usage: &search_usage,
         synth_usage: &synth_usage,
         synth_model: ran_synth.then_some(s_model.as_str()),
+        synth_error: synth_error.as_deref(),
         synth_meta,
         trace: &pass1.trace,
     };
@@ -578,7 +582,7 @@ fn synthesize_answers(
         }
     }]);
     let provider = provider_for(target.model);
-    let request = build_request(
+    let mut request = build_request(
         provider,
         target.model,
         &user_msg,
@@ -587,18 +591,77 @@ fn synthesize_answers(
         &answer_tool,
         false,
     );
-    let turn = call_turn(provider, target.model, target.auth, &request)?;
-    add_usage(usage, &turn.usage);
-    if turn.refusal {
-        return Err(Status::internal("synthesis declined the question"));
+    let answer = run_synthesis_loop(provider, target, &mut request, &hydrated_ids, usage)?;
+    Ok((answer, meta))
+}
+
+fn run_synthesis_loop(
+    provider: Provider,
+    target: &ApiTarget<'_>,
+    request: &mut Value,
+    hydrated_ids: &BTreeSet<String>,
+    usage: &mut Value,
+) -> ZResult<Value> {
+    let mut last_reason = "synthesis returned no valid answer".to_string();
+    for attempt in 0..2 {
+        let turn = call_turn(provider, target.model, target.auth, request)?;
+        add_usage(usage, &turn.usage);
+        if turn.refusal {
+            return Err(Status::internal("synthesis declined the question"));
+        }
+        if let Some(answer) = turn.uses.iter().find(|block| {
+            block["name"] == "answer"
+                && invalid_answer_ids(&block["input"], |id| hydrated_ids.contains(id)).is_none()
+        }) {
+            return Ok(answer["input"].clone());
+        }
+        let (items, trailing) = synthesis_retry_feedback(&turn.uses, hydrated_ids);
+        last_reason = items
+            .first()
+            .map(|item| item.content.clone())
+            .or_else(|| trailing.map(str::to_string))
+            .unwrap_or(last_reason);
+        if attempt == 1 {
+            break;
+        }
+        push_assistant_turn(provider, request, turn.assistant_payload)?;
+        push_tool_turn(provider, request, &items, trailing)?;
     }
-    let Some(answer) = turn.uses.into_iter().find(|block| {
-        block["name"] == "answer"
-            && invalid_answer_ids(&block["input"], |id| hydrated_ids.contains(id)).is_none()
-    }) else {
-        return Err(Status::internal("synthesis returned no valid answer"));
-    };
-    Ok((answer["input"].clone(), meta))
+    Err(Status::internal(last_reason))
+}
+
+fn synthesis_retry_feedback(
+    uses: &[Value],
+    hydrated_ids: &BTreeSet<String>,
+) -> (Vec<ToolResultItem>, Option<&'static str>) {
+    if uses.is_empty() {
+        return (
+            Vec::new(),
+            Some(
+                "Call the answer tool now with your final verified answer and ONLY document_ids \
+                 from the hydrated documents above.",
+            ),
+        );
+    }
+    let items = uses
+        .iter()
+        .map(|block| {
+            let name = block["name"].as_str().unwrap_or("unknown");
+            let content = if name == "answer" {
+                invalid_answer_ids(&block["input"], |id| hydrated_ids.contains(id))
+                    .unwrap_or_else(|| "error: call answer with valid hydrated document_ids".into())
+            } else {
+                format!("error: tool '{name}' is unavailable during synthesis; call answer now")
+            };
+            ToolResultItem {
+                id: block["id"].clone(),
+                name: name.to_string(),
+                content,
+                is_error: true,
+            }
+        })
+        .collect();
+    (items, None)
 }
 
 fn format_synthesis_prompt(
@@ -1348,6 +1411,7 @@ struct AskReport<'a> {
     search_usage: &'a Value,
     synth_usage: &'a Value,
     synth_model: Option<&'a str>,
+    synth_error: Option<&'a str>,
     synth_meta: SynthMeta,
     trace: &'a [Value],
 }
@@ -1366,6 +1430,7 @@ fn report(options: &Options, outcome: &AskReport<'_>) -> String {
                 "search_usage": outcome.search_usage,
                 "synth_usage": outcome.synth_usage,
                 "synth_model": outcome.synth_model,
+                "synth_error": outcome.synth_error,
                 "cited_doc_count": outcome.synth_meta.cited_docs,
                 "hydrated_doc_count": outcome.synth_meta.hydrated_docs,
                 "omitted_doc_count": outcome.synth_meta.omitted_docs,
@@ -1820,6 +1885,19 @@ mod tests {
         let items = skipped_answer_items(&uses, 1, "verify first");
         assert!(items[0].content.starts_with("skipped:"));
         assert_eq!(items[1].content, "verify first");
+        let hydrated = BTreeSet::from(["doc_a".to_string()]);
+        let (empty_items, trailing) = synthesis_retry_feedback(&[], &hydrated);
+        assert!(empty_items.is_empty());
+        assert!(trailing.unwrap().contains("Call the answer tool"));
+        let bad_uses = [json!({
+            "id": "call_1",
+            "name": "answer",
+            "input": {"answer": "ok", "document_ids": ["doc_bad"]}
+        })];
+        let (retry_items, retry_trailing) = synthesis_retry_feedback(&bad_uses, &hydrated);
+        assert!(retry_trailing.is_none());
+        assert_eq!(retry_items.len(), 1);
+        assert!(retry_items[0].is_error && retry_items[0].content.contains("doc_bad"));
     }
 
     #[test]

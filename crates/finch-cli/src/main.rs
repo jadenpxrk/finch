@@ -888,18 +888,22 @@ fn format_context_sections(sections: &[(String, Vec<&str>)], max_chars: usize) -
         if prefix_chars + 2 >= remaining_total {
             break;
         }
-        let body = passages
-            .iter()
-            .map(|p| format!("{p}\n...\n"))
-            .collect::<String>();
         let body_budget = share.min(remaining_total).saturating_sub(prefix_chars + 1);
-        let section = if body.chars().count() <= body_budget {
-            format!("{prefix}{body}\n")
-        } else {
-            let tag = "\n[clipped]\n\n";
-            let take = body_budget.saturating_sub(tag.chars().count());
-            format!("{prefix}{}{tag}", clip(&body, take))
-        };
+        let mut body = String::new();
+        for passage in passages {
+            let entry = format!("{passage}\n...\n");
+            if body.chars().count() + entry.chars().count() <= body_budget {
+                body.push_str(&entry);
+            } else {
+                if body.is_empty() {
+                    let take = body_budget.saturating_sub("\n...\n".chars().count());
+                    body.push_str(clip(passage, take));
+                    body.push_str("\n...\n");
+                }
+                break;
+            }
+        }
+        let section = format!("{prefix}{body}\n");
         used += section.chars().count();
         out.push_str(&section);
     }
