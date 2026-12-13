@@ -998,7 +998,10 @@ impl MemoryStore {
             query_embedding,
             expanded_claim_slot_vector_fetch_k(k),
         )
-        .with_filter(format!("{}{valid_from_clause}", scope_filter(scope)))
+        .with_filter(format!(
+            "{} AND status = 'active'{valid_from_clause}",
+            scope_filter(scope)
+        ))
         .with_output_fields(output_fields(CLAIM_OUTPUT_FIELDS));
         let hits = self
             .claims
@@ -1007,7 +1010,9 @@ impl MemoryStore {
             .map(|doc| claim_from_doc(&doc))
             .collect::<ZResult<Vec<_>>>()?
             .into_iter()
-            .filter(|claim| claim.scope.matches_filter(scope))
+            .filter(|claim| {
+                matches!(claim.status, MemoryStatus::Active) && claim.scope.matches_filter(scope)
+            })
             .filter(|claim| {
                 at_ms.is_none_or(|at| claim.valid_from_ms.is_none_or(|from| from <= at))
             })
