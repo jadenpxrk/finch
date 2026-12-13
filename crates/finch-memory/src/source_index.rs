@@ -567,8 +567,30 @@ impl SourceLexicalIndex {
         terms: &[String],
         filter: SourceFilter<'_>,
     ) -> ZResult<usize> {
+        Ok(self.intersect_all_terms(terms, filter)?.len())
+    }
+
+    /// Exact total match count and up to `limit` source ids matching `filter` that contain every
+    /// term in `terms`, in deterministic index order.
+    pub fn sources_matching_all_terms(
+        &self,
+        terms: &[String],
+        limit: usize,
+        filter: SourceFilter<'_>,
+    ) -> ZResult<(usize, Vec<String>)> {
+        let ordinals = self.intersect_all_terms(terms, filter)?;
+        let total = ordinals.len();
+        let ids = ordinals
+            .into_iter()
+            .take(limit)
+            .filter_map(|ordinal| self.sources.get(ordinal as usize).map(|s| s.id.clone()))
+            .collect();
+        Ok((total, ids))
+    }
+
+    fn intersect_all_terms(&self, terms: &[String], filter: SourceFilter<'_>) -> ZResult<Vec<u32>> {
         if terms.is_empty() || self.sources.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let mut entries = Vec::with_capacity(terms.len());
         let mut seen = BTreeSet::new();
@@ -577,7 +599,7 @@ impl SourceLexicalIndex {
                 continue;
             }
             let Some(entry) = self.terms.get(term) else {
-                return Ok(0);
+                return Ok(Vec::new());
             };
             entries.push(entry);
         }
@@ -595,7 +617,7 @@ impl SourceLexicalIndex {
             .collect::<Vec<_>>();
         for entry in &entries[1..] {
             if common.is_empty() {
-                return Ok(0);
+                return Ok(Vec::new());
             }
             let next = self.read_postings(entry)?;
             let (mut i, mut j) = (0usize, 0usize);
@@ -613,7 +635,7 @@ impl SourceLexicalIndex {
             }
             common = intersected;
         }
-        Ok(common.len())
+        Ok(common)
     }
 
     /// Prefilters up to `k` sources matching `filter` whose indexed vocabulary contains any
@@ -1055,18 +1077,22 @@ mod tests {
                 .unwrap(),
             1
         );
+        let ops_filter = SourceFilter {
+            directory_prefix: Some("ops"),
+            after_ms: None,
+            before_ms: None,
+        };
         assert_eq!(
             index
-                .count_matching_all_terms(
-                    &["gateway".to_string()],
-                    SourceFilter {
-                        directory_prefix: Some("ops"),
-                        after_ms: None,
-                        before_ms: None,
-                    },
-                )
+                .count_matching_all_terms(&["gateway".to_string()], ops_filter)
                 .unwrap(),
             2
+        );
+        assert_eq!(
+            index
+                .sources_matching_all_terms(&["gateway".to_string()], 1, ops_filter)
+                .unwrap(),
+            (2, vec!["doc_1".to_string()])
         );
         let _ = fs::remove_dir_all(&dir);
     }
