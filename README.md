@@ -86,14 +86,14 @@ the answers with `gpt-4o`.
 ### EnterpriseRAG-Bench
 
 Finch retrieved and packed the context for each question. `gpt-5.6-luna` expanded the
-queries, reranked the results, and wrote the answers.
+queries and wrote the answers. Cohere Rerank 3.5 reranked the results.
 
 | Metric | Score |
 |---|---|
-| Combined (headline) | 69.05 |
-| Correct | 76.8% |
-| Completeness | 76.0% |
-| Recall | 69.9% |
+| Combined (headline) | 73.43 |
+| Correct | 80.2% |
+| Completeness | 79.6% |
+| Recall | 72.6% |
 
 ## Related
 
