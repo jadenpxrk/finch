@@ -287,7 +287,8 @@ fn retrieval_metrics_measure_hybrid_baseline() {
 
     let vector_hits = store
         .query_spans(&user, vec![1.0, 0.0, 0.0], 10, Some(200))
-        .unwrap();
+        .unwrap()
+        .hits;
     let keyword_hits = store
         .keyword_search_spans(&user, "VECTOR-77 owner", 10, 100, Some(200))
         .unwrap();

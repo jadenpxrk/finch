@@ -602,7 +602,7 @@ impl MemoryStore {
     }
 
     /// The end of the last span of the source of each of `spans`, by span scope and source id.
-    fn source_ends<'s>(
+    pub(crate) fn source_ends<'s>(
         &self,
         spans: impl Iterator<Item = &'s SpanRecord>,
     ) -> ZResult<BTreeMap<(MemoryScope, MemoryId), i64>> {
@@ -1578,7 +1578,7 @@ impl ForgottenValues {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.anywhere.is_empty() && self.in_source.is_empty()
     }
 

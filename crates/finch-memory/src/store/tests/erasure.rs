@@ -1409,7 +1409,8 @@ fn source_text_masks_a_forgotten_value_after_it_joins_overlapping_spans() {
     let index = crate::source_index::SourceLexicalIndex::open(&index_dir).unwrap();
     let texts = store
         .source_texts(&scope, &index, &["ep_doc".to_string()], None)
-        .unwrap();
+        .unwrap()
+        .texts;
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
     std::fs::remove_dir_all(index_dir).unwrap();
@@ -1417,6 +1418,318 @@ fn source_text_masks_a_forgotten_value_after_it_joins_overlapping_spans() {
 
     assert!(span_ids.len() > 1, "the text must span several chunks");
     assert_eq!(texts["ep_doc"], text.replace("Quixadaville", "[forgotten]"));
+}
+
+#[test]
+fn source_texts_masks_short_overlap_value_and_counts_retracted_spans() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("forget_short_overlap");
+    let index_dir = temp_dir("forget_short_overlap_index");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_short");
+    // A 2-byte forgotten value ("NY") expands to "[forgotten]" (11 bytes) inside every overlap.
+    let text = (0..400)
+        .map(|n| format!("Line {n} office NY stop {n}."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ingested = ingest(&store, &scope, "ep_short", &text, 10);
+    let span_ids = ingested
+        .spans
+        .iter()
+        .map(|span| span.id.clone())
+        .collect::<Vec<_>>();
+    assert!(span_ids.len() > 1, "the text must span several chunks");
+    let mut claim = make_claim(
+        &scope,
+        "claim_ny",
+        "user",
+        "office",
+        Some("NY"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    claim.source_span_ids = span_ids.clone();
+    claim.source_episode_ids = vec![ingested.episode.id.clone()];
+    store.append_claim(&claim, None).unwrap();
+    store
+        .add_correction(&forget(&scope, "forget_ny", "NY", 20))
+        .unwrap();
+    let mut builder = crate::source_index::SourceLexicalIndexBuilder::new();
+    builder
+        .add_source(crate::source_index::IndexedSource {
+            source_id: "ep_short",
+            title: "Offices",
+            metadata: "",
+            directory: "docs",
+            body: &text,
+            date_ms: None,
+            span_ids: span_ids.clone(),
+        })
+        .unwrap();
+    builder.write(&index_dir).unwrap();
+    let index = crate::source_index::SourceLexicalIndex::open(&index_dir).unwrap();
+
+    let complete = store
+        .source_texts(&scope, &index, &["ep_short".to_string()], None)
+        .unwrap();
+    assert_eq!(complete.incomplete_sources, 0);
+    assert_eq!(
+        complete.texts["ep_short"],
+        text.replace("NY", "[forgotten]")
+    );
+    let mut retract = claim_correction(&scope, CorrectionOperation::Tombstone, &span_ids[1], 30);
+    retract.target_type = "span".to_string();
+    retract.source_span_ids.clear();
+    retract.source_episode_ids.clear();
+    store.add_correction(&retract).unwrap();
+    let partial = store
+        .source_texts(&scope, &index, &["ep_short".to_string()], None)
+        .unwrap();
+    assert_eq!(partial.incomplete_sources, 1);
+    drop(store);
+    let _ = std::fs::remove_dir_all(path);
+    let _ = std::fs::remove_dir_all(index_dir);
+    drop(guard);
+}
+
+#[test]
+fn source_texts_masks_cut_edge_fragment_when_neighbor_span_is_retracted() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("forget_cut_edge_retract");
+    let index_dir = temp_dir("forget_cut_edge_retract_index");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_cut_retract");
+    // 199 words of 6 chars split "Quixadaville" across the end of span 0 ("Quixad").
+    let text = format!("{}Quixadaville is where I live.", "lorem ".repeat(199));
+    let said = ingest(&store, &scope, "ep_cut", &text, 10);
+    assert_eq!(said.spans.len(), 2, "setup: the text makes two spans");
+    assert!(said.spans[0].text.ends_with("lorem Quixad"), "setup");
+    let span_ids = said
+        .spans
+        .iter()
+        .map(|span| span.id.clone())
+        .collect::<Vec<_>>();
+    let mut claim = make_claim(
+        &scope,
+        "claim_city_cut",
+        "user",
+        "city",
+        Some("Quixadaville"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    claim.source_span_ids = span_ids.clone();
+    claim.source_episode_ids = vec![said.episode.id.clone()];
+    store.append_claim(&claim, None).unwrap();
+    store
+        .add_correction(&forget(&scope, "forget_city_cut", "Quixadaville", 20))
+        .unwrap();
+    let mut retract = claim_correction(&scope, CorrectionOperation::Tombstone, &span_ids[1], 30);
+    retract.target_type = "span".to_string();
+    retract.source_span_ids.clear();
+    retract.source_episode_ids.clear();
+    store.add_correction(&retract).unwrap();
+
+    let mut builder = crate::source_index::SourceLexicalIndexBuilder::new();
+    builder
+        .add_source(crate::source_index::IndexedSource {
+            source_id: "ep_cut",
+            title: "City",
+            metadata: "",
+            directory: "docs",
+            body: &text,
+            date_ms: None,
+            span_ids,
+        })
+        .unwrap();
+    builder.write(&index_dir).unwrap();
+    let index = crate::source_index::SourceLexicalIndex::open(&index_dir).unwrap();
+    let res = store
+        .source_texts(&scope, &index, &["ep_cut".to_string()], None)
+        .unwrap();
+    drop(store);
+    let _ = std::fs::remove_dir_all(path);
+    let _ = std::fs::remove_dir_all(index_dir);
+    drop(guard);
+
+    assert_eq!(res.incomplete_sources, 1);
+    assert!(
+        !res.texts["ep_cut"].contains("Quixad"),
+        "surviving cut-edge fragment must be masked: {:?}",
+        res.texts["ep_cut"]
+    );
+}
+
+#[test]
+fn source_texts_masks_cut_edge_fragment_when_index_is_partial() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("forget_partial_index");
+    let index_dir = temp_dir("forget_partial_index_idx");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_partial_idx");
+    let text = format!("{}Quixadaville is where I live.", "lorem ".repeat(199));
+    let said = ingest(&store, &scope, "ep_partial", &text, 10);
+    assert_eq!(said.spans.len(), 2, "setup: the text makes two spans");
+    let span_ids = said.spans.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+    let claim = cited_claim(
+        &scope,
+        "claim_p",
+        ("user", "city", "Quixadaville"),
+        10,
+        &said,
+    );
+    store.append_claim(&claim, None).unwrap();
+    store
+        .add_correction(&forget(&scope, "forget_p", "Quixadaville", 20))
+        .unwrap();
+
+    let mut builder = crate::source_index::SourceLexicalIndexBuilder::new();
+    builder
+        .add_source(crate::source_index::IndexedSource {
+            source_id: "ep_partial",
+            title: "City",
+            metadata: "",
+            directory: "docs",
+            body: &text,
+            date_ms: None,
+            span_ids: vec![span_ids[0].clone()],
+        })
+        .unwrap();
+    builder.write(&index_dir).unwrap();
+    let index = crate::source_index::SourceLexicalIndex::open(&index_dir).unwrap();
+    let res = store
+        .source_texts(&scope, &index, &["ep_partial".to_string()], None)
+        .unwrap();
+    drop(store);
+    let _ = std::fs::remove_dir_all(path);
+    let _ = std::fs::remove_dir_all(index_dir);
+    drop(guard);
+
+    assert!(
+        !res.texts["ep_partial"].contains("Quixad"),
+        "partial index must not bypass cut-edge masking: {:?}",
+        res.texts["ep_partial"]
+    );
+}
+
+#[test]
+fn source_texts_masks_mixed_scope_spans_using_each_spans_own_scope() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("forget_mixed_scope");
+    let index_dir = temp_dir("forget_mixed_scope_idx");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope_a = user_scope("user_a");
+    let scope_b = user_scope("user_b");
+    let broad = scope();
+    let said_b = ingest(
+        &store,
+        &scope_b,
+        "shared_doc",
+        "User B SecretToken note.",
+        10,
+    );
+    let mut span_a = span_record("span_a", MemoryStatus::Active, Some(10));
+    span_a.scope = scope_a;
+    span_a.source_id = "shared_doc".to_string();
+    span_a.text = "User A public note.".to_string();
+    span_a.lexical_text = span_a.text.clone();
+    span_a.byte_end = span_a.text.len() as i64;
+    span_a.char_end = span_a.text.chars().count() as i64;
+    store.append_span(&span_a, None).unwrap();
+    let claim_b = cited_claim(
+        &scope_b,
+        "claim_b",
+        ("user", "token", "SecretToken"),
+        10,
+        &said_b,
+    );
+    store.append_claim(&claim_b, None).unwrap();
+    store
+        .add_correction(&forget(&scope_b, "forget_b", "SecretToken", 20))
+        .unwrap();
+
+    let mut builder = crate::source_index::SourceLexicalIndexBuilder::new();
+    builder
+        .add_source(crate::source_index::IndexedSource {
+            source_id: "shared_doc",
+            title: "Shared",
+            metadata: "",
+            directory: "docs",
+            body: "shared",
+            date_ms: None,
+            span_ids: vec![span_a.id.clone(), said_b.spans[0].id.clone()],
+        })
+        .unwrap();
+    builder.write(&index_dir).unwrap();
+    let index = crate::source_index::SourceLexicalIndex::open(&index_dir).unwrap();
+    let res = store
+        .source_texts(&broad, &index, &["shared_doc".to_string()], None)
+        .unwrap();
+    drop(store);
+    let _ = std::fs::remove_dir_all(path);
+    let _ = std::fs::remove_dir_all(index_dir);
+    drop(guard);
+
+    assert!(
+        !res.texts["shared_doc"].contains("SecretToken"),
+        "second user's forget must mask second user's span: {:?}",
+        res.texts["shared_doc"]
+    );
+    assert!(res.texts["shared_doc"].contains("User A public note."));
+}
+
+#[test]
+fn source_texts_retracted_middle_span_with_overlapping_neighbors_does_not_duplicate_text() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("forget_overlap_retract");
+    let index_dir = temp_dir("forget_overlap_retract_idx");
+    let store = crate::test_store(&path, 3).unwrap();
+    let scope = user_scope("user_overlap");
+    let opts = ChunkOptions {
+        max_chars: 10,
+        overlap_chars: 8,
+        ..ChunkOptions::default()
+    };
+    let text = "abcdefghijklmn";
+    let said = store
+        .ingest_episode(ingest_input(&scope, "ep_overlap", text, 10), 10, &opts)
+        .unwrap();
+    assert_eq!(
+        said.spans.len(),
+        3,
+        "setup: expected three overlapping spans"
+    );
+    let span_ids = said.spans.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+    let mut retract = claim_correction(&scope, CorrectionOperation::Tombstone, &span_ids[1], 20);
+    retract.target_type = "span".to_string();
+    retract.source_span_ids.clear();
+    retract.source_episode_ids.clear();
+    store.add_correction(&retract).unwrap();
+
+    let mut builder = crate::source_index::SourceLexicalIndexBuilder::new();
+    builder
+        .add_source(crate::source_index::IndexedSource {
+            source_id: "ep_overlap",
+            title: "Overlap",
+            metadata: "",
+            directory: "docs",
+            body: text,
+            date_ms: None,
+            span_ids,
+        })
+        .unwrap();
+    builder.write(&index_dir).unwrap();
+    let index = crate::source_index::SourceLexicalIndex::open(&index_dir).unwrap();
+    let res = store
+        .source_texts(&scope, &index, &["ep_overlap".to_string()], None)
+        .unwrap();
+    drop(store);
+    let _ = std::fs::remove_dir_all(path);
+    let _ = std::fs::remove_dir_all(index_dir);
+    drop(guard);
+
+    assert_eq!(res.incomplete_sources, 1);
+    assert_eq!(res.texts["ep_overlap"], text);
 }
 
 #[test]
@@ -1717,7 +2030,8 @@ fn source_text_joins_overlapping_spans_that_a_purge_made_shorter() {
     let index = crate::source_index::SourceLexicalIndex::open(&index_dir).unwrap();
     let texts = store
         .source_texts(&scope, &index, &["ep_doc".to_string()], None)
-        .unwrap();
+        .unwrap()
+        .texts;
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
     std::fs::remove_dir_all(index_dir).unwrap();
@@ -1842,6 +2156,7 @@ fn forget_of_one_tenant_does_not_mask_the_span_of_another_tenant_in_a_space_read
         store
             .query_spans(read, vec![1.0, 0.0, 0.0], 10, Some(30))
             .unwrap()
+            .hits
             .into_iter()
             .map(|hit| hit.span.text)
             .collect::<Vec<_>>()
@@ -1909,6 +2224,7 @@ fn forget_of_a_space_masks_the_value_in_a_tenant_read() {
     let space_hit = store
         .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30))
         .unwrap()
+        .hits
         .into_iter()
         .find(|hit| hit.span.id == "span_space")
         .unwrap();
@@ -1974,6 +2290,7 @@ fn read_texts(store: &EvidencedStore, read: &MemoryScope) -> BTreeMap<String, St
     store
         .query_spans(read, vec![1.0, 0.0, 0.0], 10, Some(30))
         .unwrap()
+        .hits
         .into_iter()
         .map(|hit| (hit.span.id, hit.span.text))
         .collect()

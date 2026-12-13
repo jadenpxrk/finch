@@ -11,5 +11,6 @@ the agent system instructions used by `finch ask` (one source of truth in `crate
   followed by a blank line, set document metadata and are excluded from body text. Without headers,
   the id is the relative path, the title is the first line, and the date is the first `YYYY-MM-DD`
   in the file name or first 20 lines.
-- `finch ask "QUESTION"` runs the built-in Claude agent loop over the search commands in the same
-  process (default 20 steps; pass `--model`, `--effort`, `--steps`, and `--json` to customize).
+- `finch ask "QUESTION"` runs the built-in agent loop (Anthropic or Gemini/Vertex) over the search
+  commands in the same process (default 20 steps; pass `--model`, `--synth-model`, `--effort`,
+  `--steps`, `--verify`, and `--json` to customize).

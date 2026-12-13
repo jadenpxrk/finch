@@ -532,7 +532,8 @@ fn distinct_selector_corrections_created_together_get_distinct_ids() {
     let stored = reopened.scan_corrections(&scope(), 10).unwrap();
     let visible = reopened
         .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30))
-        .unwrap();
+        .unwrap()
+        .hits;
     drop(reopened);
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);
