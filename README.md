@@ -69,19 +69,18 @@ name, question id, label, or gold answer.
 
 MEME tests whether an agent's memory keeps up with facts that change. Each of its 100 episodes
 is a conversation with 32k tokens of filler text, followed by questions in six task types.
-Finch extracted and selected memories with `gpt-6-luna`. Two models answered the questions with
-the official answer prompt: `gpt-4.1-mini` and `gpt-6-luna`. The official MEME evaluator judged
-the answers with `gpt-4o`.
+Finch extracted, selected, and answered with `gpt-6-luna` using the official answer prompt.
+The official MEME evaluator judged the answers with `gpt-4o`.
 
-| Task | `gpt-4.1-mini` answers | `gpt-6-luna` answers | What the task checks |
-|---|---:|---:|---|
-| All | 543 / 694 (78.2%) | 586 / 694 (84.4%) | |
-| Exact recall | 99 / 100 | 100 / 100 | The agent recalls a stated entity fact verbatim. |
-| Deletion | 95 / 100 | 94 / 100 | The agent drops a fact the user retracted. |
-| Absence | 104 / 130 | 109 / 130 | The agent says a fact was never stated. |
-| Tracking | 87 / 100 | 90 / 100 | The agent reports the current value after many updates. |
-| Cascade | 137 / 164 | 141 / 164 | A changed fact updates the facts that depend on it. |
-| Aggregation | 21 / 100 | 52 / 100 | The agent combines several remembered items into one answer. |
+| Task | Score | What the task checks |
+|---|---:|---|
+| All | 586 / 694 (84.4%) | |
+| Exact recall | 100 / 100 | The agent recalls a stated entity fact verbatim. |
+| Deletion | 94 / 100 | The agent drops a fact the user retracted. |
+| Absence | 109 / 130 | The agent says a fact was never stated. |
+| Tracking | 90 / 100 | The agent reports the current value after many updates. |
+| Cascade | 141 / 164 | A changed fact updates the facts that depend on it. |
+| Aggregation | 52 / 100 | The agent combines several remembered items into one answer. |
 
 ### EnterpriseRAG-Bench
 
