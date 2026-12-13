@@ -575,8 +575,6 @@ fn space_read_expands_a_tenants_derived_target_that_another_tenant_marked_unsupp
         )
         .unwrap();
     close_store(store);
-    let mut expected = vec![trigger_slot_id, target_slot_id];
-    expected.sort();
     assert_eq!(
         projection
             .support
@@ -584,7 +582,7 @@ fn space_read_expands_a_tenants_derived_target_that_another_tenant_marked_unsupp
             .iter()
             .map(|slot| slot.slot_id.clone())
             .collect::<Vec<_>>(),
-        expected
+        vec![trigger_slot_id, target_slot_id]
     );
 }
 

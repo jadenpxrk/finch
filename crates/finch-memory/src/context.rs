@@ -13,10 +13,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 mod render;
 
-/// Admission order of the items that follow the answer targets and their proof: the hits that
-/// support the packed state, the other hits by retrieval rank, the coverage state, then the rest.
-const ADMIT_SUPPORTING: u32 = 1;
-const ADMIT_RANKED: u32 = 2;
+/// Admission order: AnswerValues (0), paired target state + primary proof in rank order,
+/// secondary target proof, supporting hits, other hits by retrieval rank, coverage state, trailing.
+const ADMIT_TARGET_BASE: u32 = 1;
+const ADMIT_TARGET_EXTRA_PROOF: u32 = 1_000_000;
+const ADMIT_SUPPORTING: u32 = 1_000_001;
+const ADMIT_RANKED: u32 = 1_000_002;
 const ADMIT_COVERAGE: u32 = u32::MAX - 1;
 const ADMIT_TRAILING: u32 = u32::MAX;
 
@@ -247,11 +249,66 @@ fn build_query_state_context_for_targets(
     resolved_answer_slots: &[ResolvedAnswerSlot],
     options: ContextOptions,
 ) -> CompiledMemoryContext {
+    let base = pack_query_state_context(input, resolved_answer_slots, None, &options);
+    let any_timeline = resolved_answer_slots
+        .iter()
+        .any(|slot| matches!(slot.read_view, crate::StateReadView::Timeline));
+    if any_timeline || resolved_answer_slots.is_empty() {
+        return base;
+    }
+    let admitted = admitted_supported_slots(resolved_answer_slots, &base);
+    let Some(rendered) = render_answer_values(&admitted) else {
+        return base;
+    };
+    let repacked = pack_query_state_context(input, resolved_answer_slots, Some(rendered), &options);
+    let admitted_after = admitted_supported_slots(resolved_answer_slots, &repacked);
+    if admitted_after.len() == admitted.len() {
+        return repacked;
+    }
+    let final_values = render_answer_values(&admitted_after);
+    pack_query_state_context(input, resolved_answer_slots, final_values, &options)
+}
+
+fn admitted_supported_slots(
+    resolved_answer_slots: &[ResolvedAnswerSlot],
+    context: &CompiledMemoryContext,
+) -> Vec<ResolvedAnswerSlot> {
+    let included_slots = context
+        .included
+        .iter()
+        .filter(|item| item.kind == "state_resolved")
+        .flat_map(|item| item.slot_ids.iter().map(String::as_str))
+        .collect::<BTreeSet<_>>();
+    let included_spans = context.included_span_ids();
+    resolved_answer_slots
+        .iter()
+        .filter(|slot| {
+            included_slots.contains(slot.slot_id.as_str())
+                && (slot.source_span_ids.is_empty()
+                    || slot
+                        .source_span_ids
+                        .iter()
+                        .any(|span_id| included_spans.contains(span_id)))
+        })
+        .cloned()
+        .collect()
+}
+
+fn pack_query_state_context(
+    input: &ContextInput<'_>,
+    resolved_answer_slots: &[ResolvedAnswerSlot],
+    answer_values: Option<String>,
+    options: &ContextOptions,
+) -> CompiledMemoryContext {
     let include_provenance = options.include_provenance;
     let targets = AnswerTargets::new(resolved_answer_slots);
     let state_items = collect_state_items(input, &targets, include_provenance);
     let (mut items, mut coverage_items) = order_state_items(state_items, &targets);
-    if let Some(rendered) = render_answer_values(resolved_answer_slots) {
+    // Pair each target's state item with its primary proof span so higher-ranked targets keep proof.
+    for (rank, item) in items.iter_mut().enumerate() {
+        item.admit = target_state_admit(rank);
+    }
+    if let Some(rendered) = answer_values {
         items.insert(
             0,
             RenderedContextItem::from((
@@ -280,13 +337,18 @@ fn build_query_state_context_for_targets(
         .iter()
         .map(|hit| (hit.span.id.as_str(), hit))
         .collect::<BTreeMap<_, _>>();
-    items.extend(
-        targets
-            .proof_span_ids
-            .iter()
-            .filter_map(|span_id| hits_by_id.get(span_id.as_str()))
-            .map(|hit| span_item(hit, include_provenance)),
-    );
+    items.extend(targets.proof_span_ids.iter().filter_map(|span_id| {
+        let hit = hits_by_id.get(span_id.as_str())?;
+        let admit = targets
+            .primary_proof_admit
+            .get(span_id.as_str())
+            .copied()
+            .unwrap_or(ADMIT_TARGET_EXTRA_PROOF);
+        Some(RenderedContextItem {
+            admit,
+            ..span_item(hit, include_provenance)
+        })
+    }));
     if has_resolved_targets {
         push_capped_coverage(&mut items, coverage_items, options.token_budget);
     }
@@ -310,6 +372,12 @@ fn build_query_state_context_for_targets(
     )
 }
 
+fn target_state_admit(rank: usize) -> u32 {
+    ADMIT_TARGET_BASE
+        .saturating_add(u32::try_from(rank).unwrap_or(u32::MAX).saturating_mul(2))
+        .min(ADMIT_TARGET_EXTRA_PROOF - 2)
+}
+
 /// What the answer targets of one read decide about packing.
 struct AnswerTargets<'a> {
     slots: &'a [ResolvedAnswerSlot],
@@ -324,11 +392,24 @@ struct AnswerTargets<'a> {
     /// Proof spans of the targets that do not withhold raw evidence: each target's first span
     /// (the first `required_proof_count`, which are required), then the rest.
     proof_span_ids: Vec<MemoryId>,
+    /// Paired admission priority for each proving target's primary proof span.
+    primary_proof_admit: BTreeMap<&'a str, u32>,
     required_proof_count: usize,
 }
 
 impl<'a> AnswerTargets<'a> {
     fn new(slots: &'a [ResolvedAnswerSlot]) -> Self {
+        let mut primary_proof_admit = BTreeMap::new();
+        for (rank, slot) in slots.iter().enumerate() {
+            if current_target_withholds_competing_raw(slot) {
+                continue;
+            }
+            if let Some(first_span) = slot.source_span_ids.first() {
+                primary_proof_admit
+                    .entry(first_span.as_str())
+                    .or_insert(target_state_admit(rank) + 1);
+            }
+        }
         let proving_slots = slots
             .iter()
             .filter(|slot| !current_target_withholds_competing_raw(slot))
@@ -367,6 +448,7 @@ impl<'a> AnswerTargets<'a> {
                 .flat_map(|slot| slot.source_span_ids.iter().map(String::as_str))
                 .collect(),
             proof_span_ids,
+            primary_proof_admit,
             required_proof_count,
         }
     }

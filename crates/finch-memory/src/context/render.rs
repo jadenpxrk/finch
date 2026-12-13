@@ -39,6 +39,7 @@ pub(super) fn build_rendered_context_with_raw_reserve(
     let mut subjects_with_specific_state = HashSet::new();
     let mut admitted_tokens = vec![None; items.len()];
     let mut used = 0usize;
+    let mut raw_used = 0usize;
     let mut truncated = false;
     for idx in admission_order {
         let item = &items[idx];
@@ -51,8 +52,9 @@ pub(super) fn build_rendered_context_with_raw_reserve(
             continue;
         }
         let tokens = estimate_tokens(&item.rendered);
+        let remaining_raw_reserve = raw_reserve.saturating_sub(raw_used);
         let limit = if idx < raw_start {
-            token_budget.saturating_sub(raw_reserve)
+            token_budget.saturating_sub(remaining_raw_reserve)
         } else {
             token_budget
         };
@@ -64,6 +66,9 @@ pub(super) fn build_rendered_context_with_raw_reserve(
             subjects_with_specific_state.extend(item.subject_key.clone());
         }
         used += tokens;
+        if idx >= raw_start {
+            raw_used += tokens;
+        }
         admitted_tokens[idx] = Some(tokens);
     }
     let mut packet = Packet {
@@ -110,7 +115,7 @@ fn raw_evidence_reserve(
     let target_tokens = items
         .iter()
         .take(raw_start)
-        .filter(|item| item.kind == "state_resolved")
+        .filter(|item| matches!(item.kind, "state_resolved" | "state_answer_values"))
         .map(tokens)
         .sum::<usize>();
     let raw_available = items.iter().skip(raw_start).map(tokens).sum::<usize>();

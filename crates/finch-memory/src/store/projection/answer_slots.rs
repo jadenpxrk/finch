@@ -1,16 +1,13 @@
 use super::*;
 
 impl AnswerReadyStateProjection {
-    /// Returns the answer-ready view of each answer slot.
+    /// Returns the answer-ready view of each answer slot, preserving support slot rank order.
     pub fn resolved_answer_slots(&self) -> Vec<ResolvedAnswerSlot> {
-        let mut resolved = self
-            .support
+        self.support
             .slots
             .iter()
             .map(|support| self.resolve_answer_slot(support))
-            .collect::<Vec<_>>();
-        resolved.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
-        resolved
+            .collect()
     }
 
     fn resolve_answer_slot(&self, support: &AnswerSlotSupport) -> ResolvedAnswerSlot {
