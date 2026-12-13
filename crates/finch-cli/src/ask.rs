@@ -27,7 +27,7 @@ const RETRIES: u32 = 8;
 const MAX_PARALLEL_TOOLS: usize = 8;
 const VERIFY_MIN_TOOLS: usize = 7;
 const SYNTH_DOC_CHARS: usize = 24_000;
-const SYNTH_MAX_TOTAL_CHARS: usize = 160_000;
+const SYNTH_MAX_TOTAL_CHARS: usize = 240_000;
 
 pub(super) const SYSTEM: &str = "\
 You answer questions from the memory store of documents with the tools. Use only what the tools \
@@ -907,6 +907,56 @@ fn split_excerpt_chunks(body: &str, max_chunk: usize) -> Vec<&str> {
     chunks
 }
 
+fn speaker_flags(chunks: &[&str]) -> (bool, Vec<bool>) {
+    let mut has_markers = false;
+    let mut in_user = false;
+    let mut flags = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let trimmed = chunk.trim_start();
+        let prefix = trimmed.split_once(':').map(|(role, _)| role.trim());
+        if let Some(role) = prefix {
+            if role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("human") {
+                has_markers = true;
+                in_user = true;
+            } else if role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("ai") {
+                has_markers = true;
+                in_user = false;
+            }
+        }
+        flags.push(in_user);
+    }
+    (has_markers, flags)
+}
+
+fn score_excerpt_chunk(
+    chunk: &str,
+    q_set: &BTreeSet<&str>,
+    a_set: &BTreeSet<&str>,
+    has_speakers: bool,
+    is_user: bool,
+) -> usize {
+    let mut q_counts = BTreeMap::<String, usize>::new();
+    let mut a_counts = BTreeMap::<String, usize>::new();
+    for token in lexical_terms(chunk) {
+        if q_set.contains(token.as_str()) {
+            *q_counts.entry(token).or_insert(0) += 1;
+        } else if a_set.contains(token.as_str()) {
+            *a_counts.entry(token).or_insert(0) += 1;
+        }
+    }
+    let base = q_counts.len() * 6
+        + q_counts.values().map(|&n| n.min(3)).sum::<usize>()
+        + a_counts.len() * 3
+        + a_counts.values().map(|&n| n.min(2)).sum::<usize>();
+    if base == 0 {
+        return usize::from(has_speakers && is_user) * 3;
+    }
+    // Prefer denser matches over verbose boilerplate that repeats terms across thousands of chars.
+    let density = (base * 200) / chunk.chars().count().max(200);
+    let speaker_boost = if has_speakers && is_user { 12 } else { 0 };
+    base + density + speaker_boost
+}
+
 /// Keeps a long document's opening context plus question- and candidate-matching interior passages.
 fn select_relevant_excerpts(
     body: &str,
@@ -924,24 +974,13 @@ fn select_relevant_excerpts(
     if chunks.len() <= 1 {
         return window_around_match(body, &all_terms, take_chars).to_string();
     }
+    let (has_speakers, is_user) = speaker_flags(&chunks);
     let mut scored = chunks
         .iter()
         .enumerate()
         .skip(1)
         .filter_map(|(idx, chunk)| {
-            let mut q_counts = BTreeMap::<String, usize>::new();
-            let mut a_counts = BTreeMap::<String, usize>::new();
-            for token in lexical_terms(chunk) {
-                if q_set.contains(token.as_str()) {
-                    *q_counts.entry(token).or_insert(0) += 1;
-                } else if a_set.contains(token.as_str()) {
-                    *a_counts.entry(token).or_insert(0) += 1;
-                }
-            }
-            let score = q_counts.len() * 4
-                + q_counts.values().map(|&n| n.min(4)).sum::<usize>()
-                + a_counts.len() * 2
-                + a_counts.values().map(|&n| n.min(2)).sum::<usize>();
+            let score = score_excerpt_chunk(chunk, &q_set, &a_set, has_speakers, is_user[idx]);
             (score > 0).then_some((score, idx))
         })
         .collect::<Vec<_>>();
@@ -949,7 +988,11 @@ fn select_relevant_excerpts(
         return clip(body, take_chars).to_string();
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let head_budget = (take_chars / 3).max(40);
+    let head_budget = if has_speakers && is_user[0] {
+        (take_chars * 3 / 5).max(40)
+    } else {
+        (take_chars / 3).max(40)
+    };
     let head = clip(chunks[0], head_budget);
     let mut chosen = BTreeMap::from([(0usize, head)]);
     let mut used = head.chars().count();
@@ -2179,6 +2222,31 @@ mod tests {
             "Kestrel failover uses a Redis sentinel."
         ));
         assert!(!rare_terms_undercovered(&[], "Any body"));
+    }
+
+    #[test]
+    fn select_relevant_excerpts_preserves_user_turns_over_verbose_assistant_boilerplate() {
+        // Opening USER turn past take_chars/3 must stay intact instead of being clipped at 1/3.
+        let user_open = format!(
+            "USER: {} Final detail: meet at Coral Street diner.",
+            "We planned the route details carefully. ".repeat(6)
+        );
+        let assistant_long = format!(
+            "ASSISTANT: Here are general route tips. {}",
+            "Always check route traffic, route fuel, and route stops along the way. ".repeat(14)
+        );
+        let user_followup = "USER: Also confirm the Coral Street booking for 10 stops.";
+        let doc = format!("{user_open}\n\n{assistant_long}\n\n{user_followup}");
+        let q_terms = lexical_terms("route stops Coral Street booking");
+        let excerpt = select_relevant_excerpts(&doc, &q_terms, &[], 540);
+        assert!(
+            excerpt.contains("Final detail: meet at Coral Street diner."),
+            "opening USER turn was clipped: {excerpt}"
+        );
+        assert!(
+            excerpt.contains("confirm the Coral Street booking for 10 stops"),
+            "follow-up USER turn lost to verbose ASSISTANT block: {excerpt}"
+        );
     }
 
     #[test]
