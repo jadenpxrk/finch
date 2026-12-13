@@ -1152,10 +1152,13 @@ impl PgTable {
             let docs = self.fetch(chunk.to_vec())?;
             let mut keys = Vec::with_capacity(docs.len());
             let mut values = Vec::with_capacity(docs.len());
-            for (pk, doc) in docs {
-                let terms = serde_json::to_string(&terms(&doc)?)
+            for pk in chunk {
+                let Some(doc) = docs.get(pk) else {
+                    continue;
+                };
+                let terms = serde_json::to_string(&terms(doc)?)
                     .map_err(|e| Status::internal(e.to_string()))?;
-                keys.push(pk);
+                keys.push(pk.clone());
                 values.push(terms);
             }
             self.session

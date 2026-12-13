@@ -183,7 +183,7 @@ impl SourceLexicalIndexBuilder {
         let ordinal = u32::try_from(self.sources.len()).map_err(|_| {
             Status::invalid_argument("source lexical index supports at most 2^32 sources")
         })?;
-        let mut term_freq = HashMap::<String, u32>::new();
+        let mut term_freq = BTreeMap::<String, u32>::new();
         let mut doc_len = 0u32;
         for term in lexical_terms(title)
             .into_iter()
@@ -309,7 +309,7 @@ fn staging_dir(dir: &Path) -> ZResult<PathBuf> {
 pub struct SourceLexicalIndex {
     sources: Vec<SourceEntry>,
     ordinal_by_source: HashMap<String, u32>,
-    ordinals_by_directory: HashMap<String, Vec<u32>>,
+    ordinals_by_directory: BTreeMap<String, Vec<u32>>,
     terms: HashMap<String, TermEntry>,
     postings: Mutex<File>,
     total_doc_len: u64,
@@ -353,7 +353,7 @@ impl SourceLexicalIndex {
 
         let mut sources = Vec::with_capacity(manifest.source_count);
         let mut ordinal_by_source = HashMap::with_capacity(manifest.source_count);
-        let mut ordinals_by_directory = HashMap::<String, Vec<u32>>::new();
+        let mut ordinals_by_directory = BTreeMap::<String, Vec<u32>>::new();
         let reader = BufReader::new(File::open(dir.join(SOURCES_FILE)).map_err(Status::from)?);
         for line in reader.lines() {
             let line = line.map_err(Status::from)?;

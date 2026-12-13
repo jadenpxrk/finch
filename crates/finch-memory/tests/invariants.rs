@@ -16,6 +16,7 @@ const BENCHMARK_IDENTIFIERS: &[&str] = &[
     "longmemeval",
     "locomo",
     "gold_answer",
+    "gold_label",
     "question_id",
 ];
 
@@ -45,10 +46,41 @@ fn collect_product_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn product_code_before_tests(content: &str) -> &str {
-    match content.find("#[cfg(test)]") {
-        Some(offset) => &content[..offset],
-        None => content,
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let mut offset = 0;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim_end() == "#[cfg(test)]" {
+            let mut next = idx + 1;
+            let mut in_attr = false;
+            while let Some(following) = lines.get(next) {
+                let trimmed = following.trim();
+                if in_attr {
+                    if trimmed.ends_with(']') {
+                        in_attr = false;
+                    }
+                    next += 1;
+                    continue;
+                }
+                if trimmed.is_empty() || trimmed.starts_with("//") {
+                    next += 1;
+                    continue;
+                }
+                if trimmed.starts_with("#[") {
+                    if !trimmed.ends_with(']') {
+                        in_attr = true;
+                    }
+                    next += 1;
+                    continue;
+                }
+                if trimmed.starts_with("mod ") && trimmed.ends_with('{') {
+                    return &content[..offset];
+                }
+                break;
+            }
+        }
+        offset += line.len();
     }
+    content
 }
 
 #[test]
@@ -84,6 +116,27 @@ fn no_benchmark_identifiers_in_product_code() {
         "benchmark identifiers found in product code:\n{}",
         violations.join("\n")
     );
+}
+
+#[test]
+fn product_code_scan_only_stops_at_inline_test_module() {
+    let sample = "\
+#[cfg(test)]
+fn helper() {}
+
+fn real_product_code() {
+    let _ = \"gold_answer\";
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_lines, reason = \"fixture\")]
+mod tests {
+    const IGNORED: &str = \"locomo\";
+}
+";
+    let product = product_code_before_tests(sample);
+    assert!(product.contains("gold_answer"));
+    assert!(!product.contains("locomo"));
 }
 
 fn sample_hit(id: &str, score: f32, text: &str, valid_from_ms: i64) -> SpanSearchHit {
@@ -433,5 +486,72 @@ fn generated_record_ids_are_deterministic_and_scope_isolated() {
     assert_ne!(
         add_correction(sample_correction_input(scope_a), 200).id,
         add_correction(sample_correction_input(scope_b), 200).id
+    );
+}
+
+fn collect_all_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_all_rs_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn agents_md_budget_and_test_quality_hold() {
+    let root = workspace_root();
+    let agents_size = fs::metadata(root.join("AGENTS.md"))
+        .expect("AGENTS.md must exist")
+        .len();
+    assert!(
+        agents_size <= 1200,
+        "AGENTS.md grew to {agents_size} bytes (budget 1200); move rules into clippy or invariants.rs"
+    );
+
+    let tautologies = [
+        concat!("assert!", "(true)"),
+        concat!("assert_eq!", "(true, true)"),
+        concat!("assert_eq!", "(false, false)"),
+    ];
+    let bare_ignore = concat!("#[", "ignore]");
+
+    let mut files = Vec::new();
+    collect_all_rs_files(&root.join("crates"), &mut files);
+    let mut offenders = Vec::new();
+    for path in files {
+        if path.file_name().and_then(|n| n.to_str()) == Some("invariants.rs") {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if tautologies.iter().any(|pat| trimmed.contains(pat)) {
+                offenders.push(format!("{rel}:{}: tautological assertion", idx + 1));
+            }
+            if trimmed == bare_ignore {
+                offenders.push(format!(
+                    "{rel}:{}: unreasoned #[ignore]; require #[ignore = \"reason\"]",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "test-quality guardrail violations:\n{}",
+        offenders.join("\n")
     );
 }

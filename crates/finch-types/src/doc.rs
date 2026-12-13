@@ -425,7 +425,9 @@ impl Doc {
         }
 
         // Unknown fields not allowed.
-        for name in self.fields.keys() {
+        let mut field_names = self.fields.keys().collect::<Vec<_>>();
+        field_names.sort_unstable();
+        for name in field_names {
             if !schema.has_field(name) {
                 return Err(Status::invalid_argument(format!(
                     "doc validate failed: field[{}] does not exist in collection's schema",

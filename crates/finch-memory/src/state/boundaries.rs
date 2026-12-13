@@ -334,10 +334,14 @@ impl MemoryStore {
             .map(|claim| claim.id.clone())
             .collect::<Vec<_>>();
         if !unembedded.is_empty() {
-            for (id, doc) in self.claims.fetch(unembedded)? {
+            let fetched = self.claims.fetch(unembedded.clone())?;
+            for id in unembedded {
+                let Some(doc) = fetched.get(&id) else {
+                    continue;
+                };
                 if let Some(embedding) = doc
                     .get_vec_f32("embedding")
-                    .filter(|embedding| doc_matches_scope(&doc, scope) && !embedding.is_empty())
+                    .filter(|embedding| doc_matches_scope(doc, scope) && !embedding.is_empty())
                 {
                     claim_embeddings.insert(id, embedding.to_vec());
                 }

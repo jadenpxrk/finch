@@ -25,8 +25,13 @@ fn temp_dir(name: &str) -> PathBuf {
 
 /// A new, empty store named after `dir` on the server in FINCH_MEMORY_TEST_POSTGRES_URL.
 fn new_store(dir: &std::path::Path, embedding_dim: usize) -> finch_types::ZResult<MemoryStore> {
-    let url = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL")
-        .expect("set FINCH_MEMORY_TEST_POSTGRES_URL to a Postgres server with pgvector");
+    let url = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL").unwrap_or_else(|_| {
+        panic!(
+            "FINCH_MEMORY_TEST_POSTGRES_URL is not set. Start Postgres with pgvector:\n\
+             docker run -d --name finch-pg --shm-size=1g -p 55432:5432 -e POSTGRES_USER=finch -e POSTGRES_PASSWORD=finch -e POSTGRES_DB=finch pgvector/pgvector:pg17\n\
+             Then export FINCH_MEMORY_TEST_POSTGRES_URL=postgres://finch:finch@localhost:55432/finch"
+        )
+    });
     let name = format!(
         "t_{}",
         finch_memory::stable_hash_hex(&[&dir.to_string_lossy()])

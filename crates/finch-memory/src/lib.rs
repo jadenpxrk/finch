@@ -38,8 +38,13 @@ pub(crate) static TEST_STORE_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new
 /// The Postgres server with pgvector that the tests use.
 #[cfg(test)]
 pub(crate) fn test_postgres_url() -> String {
-    std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL")
-        .expect("set FINCH_MEMORY_TEST_POSTGRES_URL to a Postgres server with pgvector")
+    std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL").unwrap_or_else(|_| {
+        panic!(
+            "FINCH_MEMORY_TEST_POSTGRES_URL is not set. Start Postgres with pgvector:\n\
+             docker run -d --name finch-pg --shm-size=1g -p 55432:5432 -e POSTGRES_USER=finch -e POSTGRES_PASSWORD=finch -e POSTGRES_DB=finch pgvector/pgvector:pg17\n\
+             Then export FINCH_MEMORY_TEST_POSTGRES_URL=postgres://finch:finch@localhost:55432/finch"
+        )
+    })
 }
 
 /// A new, empty store named after `dir`; the directory exists so the test can delete it.
