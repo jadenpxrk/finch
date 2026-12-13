@@ -352,6 +352,31 @@ fn future_claims_consume_vector_fetch_and_hide_valid_slot() {
 }
 
 #[test]
+fn inactive_claims_do_not_consume_vector_fetch_and_hide_active_slot() {
+    // Inactive claims must not fill the claim vector fetch ahead of an active claim.
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_inactive_claim_vector");
+    let store = EvidencedStore::create(&path, 3).unwrap();
+    for i in 0..VECTOR_FETCH_K {
+        let mut inactive = owner_claim(&format!("inactive_{i}"), &format!("inactive_{i}"), 10);
+        inactive.status = MemoryStatus::Superseded;
+        store
+            .append_claim(&inactive, Some(&[1.0, 0.0, 0.0]))
+            .unwrap();
+    }
+    let active = owner_claim("active", "project", 10);
+    store.append_claim(&active, Some(&[0.8, 0.6, 0.0])).unwrap();
+    let rankings = store
+        .query_current_state_slot_rankings(&scope(), vec![1.0, 0.0, 0.0], "", 1, Some(50))
+        .unwrap();
+    let active_slot_id = stored_slot_id(&store, &active.id);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(rankings.vector, vec![active_slot_id]);
+}
+
+#[test]
 fn a_term_in_more_than_fifty_state_records_does_not_rank_slots() {
     // A common term would make lexical ranking read every record that holds it.
     let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
