@@ -75,13 +75,13 @@ the answers with `gpt-4o`.
 
 | Task | `gpt-4.1-mini` answers | `gpt-6-luna` answers | What the task checks |
 |---|---:|---:|---|
-| All | 543 / 694 (78.2%) | 570 / 694 (82.1%) | |
-| Exact recall | 99 / 100 | 97 / 100 | The agent recalls a stated entity fact verbatim. |
-| Deletion | 95 / 100 | 93 / 100 | The agent drops a fact the user retracted. |
-| Absence | 104 / 130 | 110 / 130 | The agent says a fact was never stated. |
-| Tracking | 87 / 100 | 85 / 100 | The agent reports the current value after many updates. |
-| Cascade | 137 / 164 | 137 / 164 | A changed fact updates the facts that depend on it. |
-| Aggregation | 21 / 100 | 48 / 100 | The agent combines several remembered items into one answer. |
+| All | 543 / 694 (78.2%) | 586 / 694 (84.4%) | |
+| Exact recall | 99 / 100 | 100 / 100 | The agent recalls a stated entity fact verbatim. |
+| Deletion | 95 / 100 | 94 / 100 | The agent drops a fact the user retracted. |
+| Absence | 104 / 130 | 109 / 130 | The agent says a fact was never stated. |
+| Tracking | 87 / 100 | 90 / 100 | The agent reports the current value after many updates. |
+| Cascade | 137 / 164 | 141 / 164 | A changed fact updates the facts that depend on it. |
+| Aggregation | 21 / 100 | 52 / 100 | The agent combines several remembered items into one answer. |
 
 ### EnterpriseRAG-Bench
 
