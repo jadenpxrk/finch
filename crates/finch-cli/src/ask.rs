@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::{
-    check, clip, context, evidence_fingerprint, excerpt_query_terms, find, grep,
-    jaccard_similarity, links, list, resolve_backlinks_and_shared, show, similar, sort_by_date,
-    window_around_match, Memory, Options,
+    check, clip, context, day_word_anchor_for_source, excerpt_query_terms, find, grep, links, list,
+    resolve_backlinks_and_shared, show, similar, sort_by_date, source_heading, window_around_match,
+    Memory, Options,
 };
-use finch_memory::{date_day_words_in_text, lexical_terms, SourceTexts};
+use finch_memory::{date_day_words_in_text, lexical_terms, SourceLexicalIndex, SourceTexts};
 use finch_types::{Status, ZResult};
 
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
@@ -369,9 +369,10 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
     let mut pass2_answer = None;
     let (mut synth_usage, mut synth_meta, mut synth_error, mut ran_synth) =
         (json!({}), SynthMeta::default(), None, false);
-    let attempted_pass2 = verify && needs_verification_pass(memory, &question, &pass1);
-    if attempted_pass2 {
-        let pass2_q = pass2_handoff_question(memory, &question, &pass1);
+    let pass2_prompt = verify
+        .then(|| verification_handoff_prompt(memory, &question, &pass1))
+        .flatten();
+    if let Some(pass2_q) = pass2_prompt {
         if let Ok(pass2) = run_pass(memory, &target, &pass2_q, &system_prompt(true), steps) {
             add_usage(&mut pass1.usage, &pass2.usage);
             pass1.tool_calls += pass2.tool_calls;
@@ -529,19 +530,75 @@ struct SynthMeta {
     incomplete_docs: usize,
 }
 
-fn pass2_handoff_question(memory: &Memory, question: &str, pass1: &PassResult) -> String {
+fn verification_handoff_prompt(
+    memory: &Memory,
+    question: &str,
+    pass1: &PassResult,
+) -> Option<String> {
+    let cited_set = cited_id_set(&pass1.answer);
+    let cited = cited_set.iter().cloned().collect::<Vec<_>>();
+    let source_count = memory.index.source_count().max(1);
+    let q_terms = lexical_terms(question);
+    let rare_terms = excerpt_query_terms(&q_terms)
+        .into_iter()
+        .filter(|term| {
+            let df = memory.index.document_frequency(term);
+            term.chars().count() >= 3 && df > 0 && df.saturating_mul(4) <= source_count
+        })
+        .collect::<Vec<_>>();
+    let critical_terms = rare_terms
+        .iter()
+        .copied()
+        .filter(|term| memory.index.document_frequency(term).saturating_mul(20) <= source_count)
+        .collect::<Vec<_>>();
+    let force_pass2 = pass1.tool_calls >= VERIFY_MIN_TOOLS || cited.is_empty();
+    let (needs_pass2, missing_terms) = if rare_terms.is_empty() || cited.is_empty() {
+        (
+            force_pass2,
+            rare_terms.into_iter().map(str::to_string).collect(),
+        )
+    } else if let Ok(hydrated) = memory.source_texts(&cited) {
+        let mut combined = String::new();
+        for id in &cited {
+            combined.push_str(&memory.heading(id));
+            combined.push(' ');
+            if let Some(info) = memory.index.source_info(id) {
+                combined.push_str(info.metadata);
+                combined.push(' ');
+            }
+            if let Some(text) = hydrated.texts.get(id) {
+                combined.push_str(text);
+                combined.push(' ');
+            }
+        }
+        let present = lexical_terms(&combined)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let undercovered = rare_terms_undercovered(&rare_terms, &critical_terms, &combined);
+        let missing: Vec<String> = rare_terms
+            .into_iter()
+            .filter(|term| !present.contains(*term))
+            .map(str::to_string)
+            .collect();
+        (force_pass2 || undercovered, missing)
+    } else {
+        (true, rare_terms.into_iter().map(str::to_string).collect())
+    };
+    if !needs_pass2 {
+        return None;
+    }
     let inspected = pass1
         .inspected_ids
-        .iter()
+        .union(&cited_set)
         .take(30)
         .cloned()
         .collect::<Vec<_>>();
-    let missing_terms = uncovered_rare_terms(memory, question, &pass1.answer);
     if inspected.is_empty() && missing_terms.is_empty() {
-        return question.to_string();
+        return Some(question.to_string());
     }
-    let mut prompt = question.to_string();
-    prompt.push_str("\n\nVerification search notes (explore unvisited sources and backlinks):");
+    let mut prompt = format!(
+        "{question}\n\nVerification search notes (explore unvisited sources and backlinks):"
+    );
     if !inspected.is_empty() {
         prompt.push_str(&format!(
             "\n- Already inspected IDs: {}",
@@ -554,48 +611,7 @@ fn pass2_handoff_question(memory: &Memory, question: &str, pass1: &PassResult) -
             missing_terms.join(", ")
         ));
     }
-    prompt
-}
-
-fn uncovered_rare_terms(memory: &Memory, question: &str, answer: &Value) -> Vec<String> {
-    let cited = answer["document_ids"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let source_count = memory.index.source_count().max(1);
-    let q_terms = lexical_terms(question);
-    let rare = excerpt_query_terms(&q_terms)
-        .into_iter()
-        .filter(|term| {
-            let df = memory.index.document_frequency(term);
-            term.chars().count() >= 3 && df > 0 && df.saturating_mul(4) <= source_count
-        })
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    if rare.is_empty() || cited.is_empty() {
-        return rare;
-    }
-    let Ok(hydrated) = memory.source_texts(&cited) else {
-        return rare;
-    };
-    let mut present = BTreeSet::new();
-    for id in &cited {
-        present.extend(lexical_terms(&memory.heading(id)));
-        if let Some(info) = memory.index.source_info(id) {
-            present.extend(lexical_terms(info.metadata));
-        }
-        if let Some(text) = hydrated.texts.get(id) {
-            present.extend(lexical_terms(text));
-        }
-    }
-    rare.into_iter()
-        .filter(|term| !present.contains(term))
-        .collect()
+    Some(prompt)
 }
 
 fn collect_auto_backlinks(memory: &Memory, id_list: &mut Vec<String>) -> BTreeMap<String, String> {
@@ -624,6 +640,7 @@ fn collect_auto_backlinks(memory: &Memory, id_list: &mut Vec<String>) -> BTreeMa
 }
 
 struct SynthesisContext<'a> {
+    all_cited_ids: &'a BTreeSet<String>,
     id_list: &'a [String],
     texts: &'a BTreeMap<String, String>,
     inspected_ids: &'a BTreeSet<String>,
@@ -644,7 +661,8 @@ fn synthesize_answers(
     let ids_a = cited_id_set(cand_a);
     let ids_b = cand_b.map(cited_id_set).unwrap_or_default();
     let shared_ids = ids_a.intersection(&ids_b).cloned().collect::<BTreeSet<_>>();
-    let mut id_list = ids_a.union(&ids_b).cloned().collect::<Vec<_>>();
+    let all_cited_ids = ids_a.union(&ids_b).cloned().collect::<BTreeSet<_>>();
+    let mut id_list = all_cited_ids.iter().cloned().collect::<Vec<_>>();
     let auto_linked = collect_auto_backlinks(memory, &mut id_list);
     let SourceTexts {
         texts,
@@ -670,19 +688,25 @@ fn synthesize_answers(
         true,
     );
     let ctx = SynthesisContext {
+        all_cited_ids: &all_cited_ids,
         id_list: &ordered_ids,
         texts: &texts,
         inspected_ids,
         shared_ids: &shared_ids,
         auto_linked: &auto_linked,
-        incomplete_sources,
+        incomplete_sources: incomplete_sources.min(ordered_ids.len()),
     };
-    let (prompt, hydrated_ids) = format_synthesis_prompt(memory, question, cand_a, cand_b, &ctx);
+    let (prompt, hydrated_ids) =
+        format_synthesis_prompt(&memory.index, question, cand_a, cand_b, &ctx);
+    let hydrated_cited = all_cited_ids
+        .iter()
+        .filter(|id| hydrated_ids.contains(id.as_str()))
+        .count();
     let meta = SynthMeta {
-        cited_docs: ordered_ids.len(),
+        cited_docs: all_cited_ids.len(),
         hydrated_docs: hydrated_ids.len(),
-        omitted_docs: ordered_ids.len().saturating_sub(hydrated_ids.len()),
-        incomplete_docs: incomplete_sources,
+        omitted_docs: all_cited_ids.len().saturating_sub(hydrated_cited),
+        incomplete_docs: ctx.incomplete_sources,
     };
     let user_msg = format!(
         "{prompt}\n\nCall the answer tool now with your final verified answer and ONLY its supporting document IDs."
@@ -857,7 +881,10 @@ fn synthesis_retry_feedback(
     (items, None)
 }
 
-fn priority_ordered_doc_indices(memory: &Memory, ctx: &SynthesisContext<'_>) -> Vec<usize> {
+fn priority_ordered_doc_indices(
+    index: &SourceLexicalIndex,
+    ctx: &SynthesisContext<'_>,
+) -> Vec<usize> {
     let mut order = (0..ctx.id_list.len()).collect::<Vec<_>>();
     order.sort_by_key(|&idx| {
         let id = &ctx.id_list[idx];
@@ -865,13 +892,12 @@ fn priority_ordered_doc_indices(memory: &Memory, ctx: &SynthesisContext<'_>) -> 
             0u8
         } else if ctx.inspected_ids.contains(id) {
             1u8
-        } else if ctx.auto_linked.contains_key(id) {
+        } else if !ctx.auto_linked.contains_key(id) {
             2u8
         } else {
             3u8
         };
-        let date_ms = memory
-            .index
+        let date_ms = index
             .source_info(id)
             .and_then(|i| i.date_ms)
             .unwrap_or(i64::MIN);
@@ -909,34 +935,34 @@ fn format_candidates_section(cand_a: &Value, cand_b: Option<&Value>) -> String {
 }
 
 fn format_synthesis_prompt(
-    memory: &Memory,
+    index: &SourceLexicalIndex,
     question: &str,
     cand_a: &Value,
     cand_b: Option<&Value>,
     ctx: &SynthesisContext<'_>,
 ) -> (String, BTreeSet<String>) {
-    let dated_bodies = ctx
-        .id_list
-        .iter()
-        .map(|id| {
-            let date_ms = memory.index.source_info(id).and_then(|info| info.date_ms);
-            let dated = ctx.texts.get(id).map(|raw| match date_ms {
-                Some(ms) => date_day_words_in_text(raw, ms, 0),
-                None => raw.clone(),
-            });
-            (id.clone(), dated)
-        })
-        .collect::<BTreeMap<_, _>>();
-    let prioritized_docs = priority_ordered_doc_indices(memory, ctx)
+    let dated_bodies =
+        ctx.id_list
+            .iter()
+            .map(|id| {
+                let dated = ctx.texts.get(id).map(|raw| {
+                    match day_word_anchor_for_source(index, id, None) {
+                        Some((ms, offset_min)) => date_day_words_in_text(raw, ms, offset_min),
+                        None => raw.clone(),
+                    }
+                });
+                (id.clone(), dated)
+            })
+            .collect::<BTreeMap<_, _>>();
+    let prioritized_docs = priority_ordered_doc_indices(index, ctx)
         .into_iter()
         .map(|idx| {
             let id = &ctx.id_list[idx];
-            let mut heading = memory.heading(id);
+            let mut heading = source_heading(index, id);
             if let Some(via) = ctx.auto_linked.get(id) {
                 heading.push_str(&format!("  [Linked reference via {via}]"));
             }
-            let meta = memory
-                .index
+            let meta = index
                 .source_info(id)
                 .map(|info| info.metadata)
                 .unwrap_or("");
@@ -953,7 +979,7 @@ fn format_synthesis_prompt(
         SYNTH_DOC_CHARS,
     );
     let omitted = ctx
-        .id_list
+        .all_cited_ids
         .iter()
         .filter(|id| !hydrated_ids.contains(id.as_str()))
         .map(String::as_str)
@@ -971,11 +997,15 @@ fn format_synthesis_prompt(
             ctx.incomplete_sources
         ));
     }
+    let hydrated_cited = ctx
+        .all_cited_ids
+        .iter()
+        .filter(|id| hydrated_ids.contains(id.as_str()))
+        .count();
     let candidates_section = format_candidates_section(cand_a, cand_b);
     let out = format!(
-        "Question:\n{question}\n\n{candidates_section}\n\nHydrated cited documents ({} of {} cited, chronological):\n{notes}{hydrated_body}",
-        hydrated_ids.len(),
-        ctx.id_list.len()
+        "Question:\n{question}\n\n{candidates_section}\n\nHydrated cited documents ({hydrated_cited} of {} cited, chronological):\n{notes}{hydrated_body}",
+        ctx.all_cited_ids.len()
     );
     (out, hydrated_ids)
 }
@@ -997,7 +1027,8 @@ fn hydrate_and_collapse_docs(
     let mut used_chars = 0usize;
     let trunc_tag = "\n[truncated]";
     let trunc_chars = trunc_tag.chars().count();
-    let mut rendered = Vec::<(usize, String, String, String, BTreeSet<String>)>::new();
+    let mut rendered = Vec::<(usize, String)>::new();
+    let mut kept_lines = Vec::<(String, BTreeSet<String>)>::new();
     for (id, heading, meta, body, chrono_idx) in prioritized_docs {
         let Some(body) = body else {
             continue;
@@ -1017,96 +1048,110 @@ fn hydrate_and_collapse_docs(
         }
         let max_body_fit = remaining - prefix_chars - 1;
         let body_chars = body.chars().count();
-        let (excerpt, section) = if body_chars <= per_doc && body_chars <= max_body_fit {
-            ((*body).to_string(), format!("{prefix}{body}\n"))
+        let (excerpt, truncated) = if body_chars <= per_doc && body_chars <= max_body_fit {
+            ((*body).to_string(), false)
         } else {
             if max_body_fit <= trunc_chars {
                 break;
             }
             let take_chars = per_doc.min(max_body_fit - trunc_chars);
-            let ex = select_relevant_excerpts(body, terms.0, terms.1, take_chars);
-            let sec = format!("{prefix}{ex}{trunc_tag}\n");
-            (ex, sec)
+            (
+                select_relevant_excerpts(body, terms.0, terms.1, take_chars),
+                true,
+            )
         };
+        let section = deduplicated_doc_section(id, &prefix, &excerpt, truncated, &mut kept_lines);
+        if section.chars().count() > remaining {
+            break;
+        }
         used_chars += section.chars().count();
-        let fp = evidence_fingerprint(&excerpt);
-        rendered.push((*chrono_idx, (*id).to_string(), section, excerpt, fp));
+        rendered.push((*chrono_idx, section));
         hydrated.insert((*id).to_string());
     }
-    rendered.sort_by_key(|(chrono_idx, _, _, _, _)| *chrono_idx);
-    (collapse_near_duplicate_sections(rendered), hydrated)
+    rendered.sort_by_key(|(chrono_idx, _)| *chrono_idx);
+    let body = rendered.into_iter().map(|(_, s)| s).collect::<String>();
+    (body, hydrated)
 }
 
-fn collapse_near_duplicate_sections(
-    rendered: Vec<(usize, String, String, String, BTreeSet<String>)>,
+fn normalized_doc_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && *line != "[...]" && *line != "[truncated]")
+        .collect()
+}
+
+fn deduplicated_doc_section(
+    id: &str,
+    prefix: &str,
+    excerpt: &str,
+    truncated: bool,
+    kept_lines: &mut Vec<(String, BTreeSet<String>)>,
 ) -> String {
-    let mut out = String::new();
-    let mut kept = Vec::<(String, BTreeSet<String>)>::new();
-    for (_, id, section, excerpt, fp) in rendered {
-        let dup_canon = (fp.len() >= 6)
-            .then(|| {
-                kept.iter()
-                    .find(|(_, kfp)| kfp.len() >= 6 && jaccard_similarity(&fp, kfp) > 0.55)
-                    .map(|(cid, kfp)| (cid.clone(), kfp.clone()))
-            })
-            .flatten();
-        if let Some((canon_id, canon_fp)) = dup_canon {
-            let novel = novel_delta_lines(&excerpt, &canon_fp);
-            if novel.is_empty() {
-                out.push_str(&format!(
-                    "\n[Overlapping/repeated session with {canon_id}: {id} (no novel lines)]\n"
-                ));
-            } else {
-                out.push_str(&format!(
-                    "\n[Overlapping/repeated session with {canon_id}: {id}; novel lines only]\n{novel}\n"
-                ));
-            }
+    let lines = normalized_doc_lines(excerpt);
+    let dup = (lines.len() >= 4)
+        .then(|| {
+            kept_lines
+                .iter()
+                .find(|(_, canon)| {
+                    let matched = lines.iter().filter(|l| canon.contains(**l)).count();
+                    matched.saturating_mul(5) >= lines.len().saturating_mul(4)
+                })
+                .map(|(cid, canon)| (cid.as_str(), canon))
+        })
+        .flatten();
+    if let Some((canon_id, canon_lines)) = dup {
+        let diff = lines
+            .iter()
+            .copied()
+            .filter(|line| !canon_lines.contains(*line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let suffix = if truncated { "\n[truncated]" } else { "" };
+        if diff.is_empty() {
+            format!("{prefix}[Identical body to {canon_id}]{suffix}\n")
         } else {
-            out.push_str(&section);
-            kept.push((id, fp));
+            format!(
+                "{prefix}[Repeated lines from {canon_id} omitted; differing lines below]\n{diff}{suffix}\n"
+            )
+        }
+    } else {
+        let line_set = lines.into_iter().map(str::to_string).collect();
+        kept_lines.push((id.to_string(), line_set));
+        if truncated {
+            format!("{prefix}{excerpt}\n[truncated]\n")
+        } else {
+            format!("{prefix}{excerpt}\n")
         }
     }
-    out
-}
-
-fn novel_delta_lines(excerpt: &str, canon_fp: &BTreeSet<String>) -> String {
-    let mut novel = Vec::new();
-    for line in excerpt.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed == "[...]" || trimmed == "[truncated]" {
-            continue;
-        }
-        let rare = lexical_terms(trimmed)
-            .into_iter()
-            .filter(|t| t.chars().count() >= 3)
-            .collect::<Vec<_>>();
-        let has_novel = rare.iter().any(|t| !canon_fp.contains(t));
-        if has_novel {
-            novel.push(trimmed);
-            if novel.len() >= 8 {
-                break;
-            }
-        }
-    }
-    novel.join("\n")
 }
 
 fn candidate_answer_terms(cand_a: &Value, cand_b: Option<&Value>) -> Vec<String> {
+    let filtered = |cand: &Value| {
+        let raw = lexical_terms(cand["answer"].as_str().unwrap_or(""));
+        let keep = excerpt_query_terms(&raw);
+        let mut seen = BTreeSet::new();
+        let mut ordered = Vec::new();
+        for term in &raw {
+            if keep.contains(term.as_str()) && seen.insert(term.clone()) {
+                ordered.push(term.clone());
+            }
+        }
+        ordered
+    };
+    let terms_a = filtered(cand_a);
+    let terms_b = cand_b.map(filtered).unwrap_or_default();
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    for text in [
-        cand_a["answer"].as_str(),
-        cand_b.and_then(|c| c["answer"].as_str()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for term in lexical_terms(text) {
-            if seen.insert(term.clone()) {
-                out.push(term);
-            }
-            if out.len() >= 64 {
-                return out;
+    let max_len = terms_a.len().max(terms_b.len());
+    for idx in 0..max_len {
+        for list in [&terms_a, &terms_b] {
+            if let Some(term) = list.get(idx) {
+                if seen.insert(term.clone()) {
+                    out.push(term.clone());
+                    if out.len() >= 64 {
+                        return out;
+                    }
+                }
             }
         }
     }
@@ -1132,58 +1177,6 @@ fn append_hydrated_docs(
     hydrated
 }
 
-fn needs_verification_pass(memory: &Memory, question: &str, pass1: &PassResult) -> bool {
-    if pass1.tool_calls >= VERIFY_MIN_TOOLS {
-        return true;
-    }
-    let cited = pass1.answer["document_ids"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if cited.is_empty() {
-        return true;
-    }
-    let source_count = memory.index.source_count().max(1);
-    let q_terms = lexical_terms(question);
-    let rare_terms = excerpt_query_terms(&q_terms)
-        .into_iter()
-        .filter(|term| {
-            let df = memory.index.document_frequency(term);
-            term.chars().count() >= 3 && df > 0 && df.saturating_mul(4) <= source_count
-        })
-        .collect::<Vec<_>>();
-    let critical_terms = rare_terms
-        .iter()
-        .copied()
-        .filter(|term| memory.index.document_frequency(term).saturating_mul(20) <= source_count)
-        .collect::<Vec<_>>();
-    if rare_terms.is_empty() {
-        return false;
-    }
-    let Ok(hydrated) = memory.source_texts(&cited) else {
-        return true;
-    };
-    let mut combined = String::new();
-    for id in &cited {
-        combined.push_str(&memory.heading(id));
-        combined.push(' ');
-        if let Some(info) = memory.index.source_info(id) {
-            combined.push_str(info.metadata);
-            combined.push(' ');
-        }
-        if let Some(text) = hydrated.texts.get(id) {
-            combined.push_str(text);
-            combined.push(' ');
-        }
-    }
-    rare_terms_undercovered(&rare_terms, &critical_terms, &combined)
-}
-
 fn rare_terms_undercovered(
     rare_terms: &[&str],
     critical_terms: &[&str],
@@ -1205,10 +1198,21 @@ fn rare_terms_undercovered(
     covered.saturating_mul(2) < rare_terms.len()
 }
 
+fn is_speaker_turn_line(line: &str) -> bool {
+    line.trim_start().split_once(':').is_some_and(|(role, _)| {
+        let role = role.trim();
+        role.eq_ignore_ascii_case("user")
+            || role.eq_ignore_ascii_case("human")
+            || role.eq_ignore_ascii_case("assistant")
+            || role.eq_ignore_ascii_case("ai")
+    })
+}
+
 fn split_excerpt_chunks(body: &str, max_chunk: usize) -> Vec<&str> {
     let mut chunks = Vec::new();
     for para in body.split("\n\n").map(str::trim).filter(|c| !c.is_empty()) {
-        if para.chars().count() > max_chunk && para.contains('\n') {
+        let has_inner_turn = para.lines().skip(1).any(is_speaker_turn_line);
+        if (para.chars().count() > max_chunk && para.contains('\n')) || has_inner_turn {
             chunks.extend(para.lines().map(str::trim).filter(|l| !l.is_empty()));
         } else {
             chunks.push(para);
@@ -1225,7 +1229,8 @@ fn split_excerpt_chunks(body: &str, max_chunk: usize) -> Vec<&str> {
 }
 
 fn speaker_flags(chunks: &[&str]) -> (bool, Vec<bool>) {
-    let mut has_markers = false;
+    let mut has_user = false;
+    let mut has_assistant = false;
     let mut in_user = false;
     let mut flags = Vec::with_capacity(chunks.len());
     for chunk in chunks {
@@ -1233,16 +1238,16 @@ fn speaker_flags(chunks: &[&str]) -> (bool, Vec<bool>) {
         let prefix = trimmed.split_once(':').map(|(role, _)| role.trim());
         if let Some(role) = prefix {
             if role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("human") {
-                has_markers = true;
+                has_user = true;
                 in_user = true;
             } else if role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("ai") {
-                has_markers = true;
+                has_assistant = true;
                 in_user = false;
             }
         }
         flags.push(in_user);
     }
-    (has_markers, flags)
+    (has_user && has_assistant, flags)
 }
 
 fn score_excerpt_chunk(
@@ -1763,7 +1768,7 @@ struct ToolOutcome {
     inspected_ids: Vec<String>,
 }
 
-fn extract_inspected_ids(tool: &str, input: &Value, output: &str, is_error: bool) -> Vec<String> {
+fn extract_inspected_ids(tool: &str, input: &Value, _output: &str, is_error: bool) -> Vec<String> {
     if is_error {
         return Vec::new();
     }
@@ -1773,12 +1778,6 @@ fn extract_inspected_ids(tool: &str, input: &Value, output: &str, is_error: bool
             .filter(|id| !id.is_empty())
             .map(|id| vec![id.to_string()])
             .unwrap_or_default(),
-        "context" => output
-            .lines()
-            .filter_map(|line| line.strip_prefix("## "))
-            .filter_map(|rest| rest.split_whitespace().next())
-            .map(str::to_string)
-            .collect(),
         _ => Vec::new(),
     }
 }
@@ -1818,7 +1817,8 @@ fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize)
         Ok(text) => (text, false),
         Err(error) => (format!("error: {}", error.message()), true),
     };
-    let inspected_ids = extract_inspected_ids(&name, &block["input"], &text, is_error);
+    let mut inspected_ids = extract_inspected_ids(&name, &block["input"], &text, is_error);
+    inspected_ids.retain(|id| memory.index.source_info(id).is_some());
     ToolOutcome {
         trace_entry: Some(json!({
             "step": step + 1,
@@ -2610,10 +2610,7 @@ mod tests {
     #[test]
     fn citation_pruning_inspected_extraction_and_duplicate_collapsing_work_deterministically() {
         let ctx_out = "## doc_1  2025-01-01  slack | A\nbody\n## doc_2  2025-01-02  jira | B\n";
-        assert_eq!(
-            extract_inspected_ids("context", &json!({}), ctx_out, false),
-            vec!["doc_1", "doc_2"]
-        );
+        assert!(extract_inspected_ids("context", &json!({}), ctx_out, false).is_empty());
         assert_eq!(
             extract_inspected_ids("show", &json!({"id": "doc_9"}), "body", false),
             vec!["doc_9"]
@@ -2641,25 +2638,26 @@ mod tests {
         assert!(pruned.contains(&"doc_00".to_string()));
         assert!(pruned.contains(&"doc_24".to_string()));
 
-        let base = "USER: Deployed aurora gateway cluster east with canary rollback threshold 250ms.\nLine common.";
-        let dup = "USER: Deployed aurora gateway cluster east with canary rollback threshold 250ms.\nExtra novel note: approved by Elena.";
-        let rendered = collapse_near_duplicate_sections(vec![
-            (
-                0,
-                "d1".to_string(),
-                format!("\n## d1\n{base}\n"),
-                base.to_string(),
-                evidence_fingerprint(base),
-            ),
-            (
-                1,
-                "d2".to_string(),
-                format!("\n## d2\n{dup}\n"),
-                dup.to_string(),
-                evidence_fingerprint(dup),
-            ),
-        ]);
-        assert!(rendered.contains("Overlapping/repeated session with d1: d2"));
+        let base = "Line one common.\nLine two common.\nLine three common.\nLine four common.";
+        let dup = "Line one common.\nLine two common.\nLine three common.\nLine four common.\nExtra novel note: approved by Elena.";
+        let mut rendered = String::new();
+        append_hydrated_docs(
+            &mut rendered,
+            &[
+                (
+                    "d1",
+                    "d1  2025-01-01  ops | Base".to_string(),
+                    "",
+                    Some(base),
+                ),
+                ("d2", "d2  2025-01-02  ops | Dup".to_string(), "", Some(dup)),
+            ],
+            (&[], &[]),
+            20_000,
+            10_000,
+        );
+        assert!(rendered.contains("## d2  2025-01-02"));
+        assert!(rendered.contains("Repeated lines from d1 omitted"));
         assert!(rendered.contains("approved by Elena"));
     }
 
@@ -2901,5 +2899,130 @@ mod tests {
             );
             assert!(req.get("output_config").is_none());
         }
+    }
+
+    #[test]
+    fn near_duplicate_hydration_keeps_headings_metadata_and_short_edits() {
+        let old_body = "Service aurora gateway cluster east canary rollback policy:\nRetention window: 30 days\nProtocol version: v1\nFailover enabled: yes";
+        let new_body = "Service aurora gateway cluster east canary rollback policy:\nRetention window: 90 days\nProtocol version: v2\nFailover enabled: no";
+        let mut out = String::new();
+        append_hydrated_docs(
+            &mut out,
+            &[
+                (
+                    "doc_1",
+                    "doc_1  2025-01-10  ops  | Policy".to_string(),
+                    "status: active",
+                    Some(old_body),
+                ),
+                (
+                    "doc_2",
+                    "doc_2  2025-04-01  ops  | Policy".to_string(),
+                    "status: superseded",
+                    Some(new_body),
+                ),
+            ],
+            (&[], &[]),
+            40_000,
+            12_000,
+        );
+        assert!(
+            out.contains("## doc_2  2025-04-01"),
+            "missing heading: {out}"
+        );
+        assert!(out.contains("status: superseded"), "missing meta: {out}");
+        assert!(out.contains("90 days"), "missing short edit 90: {out}");
+        assert!(out.contains("v2"), "missing short edit v2: {out}");
+        assert!(out.contains("Failover enabled: no"), "missing no: {out}");
+    }
+
+    #[test]
+    fn inspected_ids_ignore_context_markdown_headings() {
+        let ctx_out = "## doc_1  2025-01-01  docs  | Title\n## Overview\n## 1. Scope\nbody text\n";
+        assert!(extract_inspected_ids("context", &json!({}), ctx_out, false).is_empty());
+    }
+
+    #[test]
+    fn candidate_answer_terms_filters_stopwords_and_includes_pass2_terms() {
+        let mut long_a = String::from("the and with for from that this are was were ");
+        for idx in 0..70 {
+            long_a.push_str(&format!("alpha{idx:02} "));
+        }
+        let cand_a = json!({"answer": long_a});
+        let cand_b = json!({"answer": "Verified sentinelquorum failoverepoch protocol."});
+        let terms = candidate_answer_terms(&cand_a, Some(&cand_b));
+        assert!(terms.contains(&"sentinelquorum".to_string()), "{terms:?}");
+        assert!(terms.contains(&"failoverepoch".to_string()), "{terms:?}");
+        assert!(!terms.contains(&"the".to_string()), "{terms:?}");
+    }
+
+    #[test]
+    fn speaker_flags_require_both_roles_and_split_turn_boundaries() {
+        let (has_speakers, _) = speaker_flags(&["service: db", "user: postgres", "port: 5432"]);
+        assert!(!has_speakers);
+        let chunks = split_excerpt_chunks(
+            "USER: open\n\nUSER: hi\nASSISTANT: reply\n\nASSISTANT: end",
+            12_000,
+        );
+        assert!(chunks.contains(&"ASSISTANT: reply"), "chunks={chunks:?}");
+    }
+
+    #[test]
+    fn priority_orders_cited_docs_above_uncited_auto_linked_backlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "finch_cli_priority_tier_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut builder = finch_memory::SourceLexicalIndexBuilder::new();
+        for (id, date_ms) in [("doc_cited", 1_000), ("doc_backlink", 5_000)] {
+            builder
+                .add_source(finch_memory::IndexedSource {
+                    source_id: id,
+                    title: id,
+                    metadata: "",
+                    directory: "docs",
+                    body: "body",
+                    date_ms: Some(date_ms),
+                    span_ids: vec![format!("s_{id}")],
+                })
+                .unwrap();
+        }
+        builder.write(&dir).unwrap();
+        let index = SourceLexicalIndex::open(&dir).unwrap();
+        let all_cited = BTreeSet::from(["doc_cited".to_string()]);
+        let id_list = vec!["doc_backlink".to_string(), "doc_cited".to_string()];
+        let auto_linked = BTreeMap::from([("doc_backlink".to_string(), "ENG-1".to_string())]);
+        let ctx = SynthesisContext {
+            all_cited_ids: &all_cited,
+            id_list: &id_list,
+            texts: &BTreeMap::new(),
+            inspected_ids: &BTreeSet::new(),
+            shared_ids: &BTreeSet::new(),
+            auto_linked: &auto_linked,
+            incomplete_sources: 0,
+        };
+        let order = priority_ordered_doc_indices(&index, &ctx);
+        assert_eq!(order, vec![1, 0]);
+        let texts = BTreeMap::from([("doc_cited".to_string(), "Primary body.".to_string())]);
+        let all_cited_with_pruned =
+            BTreeSet::from(["doc_cited".to_string(), "doc_pruned".to_string()]);
+        let prompt_ctx = SynthesisContext {
+            all_cited_ids: &all_cited_with_pruned,
+            id_list: &["doc_cited".to_string()],
+            texts: &texts,
+            inspected_ids: &BTreeSet::new(),
+            shared_ids: &BTreeSet::new(),
+            auto_linked: &BTreeMap::new(),
+            incomplete_sources: 0,
+        };
+        let cand_a = json!({"answer": "Answer", "document_ids": ["doc_cited", "doc_pruned"]});
+        let (prompt, hydrated) =
+            format_synthesis_prompt(&index, "question", &cand_a, None, &prompt_ctx);
+        assert_eq!(hydrated, BTreeSet::from(["doc_cited".to_string()]));
+        assert!(prompt.contains("Omitted (not hydrated"), "{prompt}");
+        assert!(prompt.contains("doc_pruned"), "{prompt}");
+        assert!(prompt.contains("(1 of 2 cited, chronological)"), "{prompt}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
