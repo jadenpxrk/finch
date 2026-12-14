@@ -34,7 +34,7 @@ finch: search and read a store of documents.
   finch context \"QUESTION\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
                 [--sources N] [--pool N] [--chars N]
       Prints the best passages of the documents that match QUESTION. Read it first.
-      With a rerank command, it reranks the best N documents (default 80) first.
+      With a rerank command, it reranks the best N documents (default 120) first.
   finch find \"QUERY\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
              [--sort date|oldest] [--limit N] [--offset N] [--exact | --semantic]
       Lists the documents that match QUERY: id, date, folder, title, best line.
@@ -73,10 +73,10 @@ Settings:
 ";
 
 const CONTEXT_SOURCES: usize = 20;
-const CONTEXT_POOL: usize = 80;
+const CONTEXT_POOL: usize = 120;
 const CONTEXT_SPANS_PER_SOURCE: usize = 3;
 const CONTEXT_CHARS: usize = 95_000;
-const RERANK_DOC_CHARS: usize = 1_100;
+const RERANK_DOC_CHARS: usize = 1_500;
 const FIND_LIMIT: usize = 20;
 const FIND_SORT_POOL: usize = 100;
 const LIST_LIMIT: usize = 30;
@@ -844,7 +844,7 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
         RankMode::Hybrid
     };
     let filter = memory.filter_from(options)?;
-    let (candidate_ids, dense_hits) =
+    let (candidate_ids, dense_hits, passage_query) =
         context_candidates(memory, &question, pool, mode, rerank.is_some(), filter)?;
     let mut selections = candidate_ids
         .into_iter()
@@ -855,7 +855,7 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
         .collect::<Vec<_>>();
     let passages = memory.store.search_selected_sources(
         &memory.settings.scope,
-        &question,
+        &passage_query,
         &selections,
         &dense_hits,
         &memory.index,
@@ -870,7 +870,8 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
     }
     let passages_of = |source_id: &str| passages_of.get(source_id).cloned().unwrap_or_default();
     if let Some(command) = rerank {
-        let query_terms = lexical_terms(&question);
+        let query_terms = lexical_terms(&passage_query);
+        let rare_terms = rarest_query_terms(&memory.index, &query_terms);
         let documents = selections
             .iter()
             .map(|selection| {
@@ -879,6 +880,7 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
                 let body = format_rerank_body(
                     &passages_of(&selection.source_id),
                     &query_terms,
+                    Some(&rare_terms),
                     RERANK_DOC_CHARS,
                 );
                 if meta.is_empty() {
@@ -889,7 +891,7 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
             })
             .collect::<Vec<_>>();
         let scores = memory.settings.rerank(command, &question, &documents)?;
-        selections = best_first(&scores, sources)
+        selections = fuse_rerank_order(&scores, sources)
             .into_iter()
             .map(|index| selections[index].clone())
             .collect();
@@ -979,7 +981,7 @@ fn context_candidates(
     mode: RankMode,
     use_rerank: bool,
     filter: SourceFilter<'_>,
-) -> ZResult<(Vec<String>, Vec<SpanSearchHit>)> {
+) -> ZResult<(Vec<String>, Vec<SpanSearchHit>, String)> {
     let scan_limit = pool.max(1_000);
     let primary_lex = if mode == RankMode::Semantic {
         Vec::new()
@@ -998,6 +1000,7 @@ fn context_candidates(
     let mut queries = Vec::with_capacity(1 + expansions.len());
     queries.push(question.to_string());
     queries.extend(expansions);
+    let passage_query = queries.join(" ");
     let vectors = if memory.settings.embed_command.is_some() && mode != RankMode::Exact {
         memory.settings.embed(&queries)?
     } else {
@@ -1018,17 +1021,12 @@ fn context_candidates(
         fuse_source_rankings(&primary_dense, &primary_lex, pool)
     };
     let mut primary_pool = if use_rerank && mode == RankMode::Hybrid && !primary_dense.is_empty() {
-        // Protect top pure-lexical hits without shrinking hybrid and pure-dense depth.
-        let lex_cap = (pool / 5).max(1).min(primary_lex.len());
-        interleave_unique_many(
-            &[&primary_hybrid, &primary_dense, &primary_lex[..lex_cap]],
-            pool,
-        )
+        interleave_unique_many(&[&primary_hybrid, &primary_dense, &primary_lex], pool)
     } else {
         primary_hybrid
     };
     if queries.len() == 1 {
-        return Ok((primary_pool, primary_dense_hits));
+        return Ok((primary_pool, primary_dense_hits, passage_query));
     }
     let mut dense_lists = Vec::with_capacity(queries.len());
     dense_lists.push(primary_dense_hits);
@@ -1056,7 +1054,7 @@ fn context_candidates(
             combined.push(id);
         }
     }
-    Ok((combined, all_dense_hits))
+    Ok((combined, all_dense_hits, passage_query))
 }
 
 fn filtered_dense_ids(
@@ -1096,37 +1094,78 @@ fn excerpt_query_terms(query_terms: &[String]) -> BTreeSet<&str> {
     }
 }
 
-/// Extracts a char-safe window around the first whole-word query match in an oversized text block.
-fn window_around_match<'a>(chunk: &'a str, terms: &BTreeSet<&str>, budget: usize) -> &'a str {
-    let mut match_byte = None;
-    let mut start_byte = None;
-    for (idx, ch) in chunk.char_indices() {
-        if ch.is_alphanumeric() {
-            start_byte.get_or_insert(idx);
-        } else if let Some(s) = start_byte.take() {
-            if terms.contains(chunk[s..idx].to_lowercase().as_str()) {
-                match_byte = Some(s);
-                break;
-            }
-        }
+fn rarest_query_terms(index: &SourceLexicalIndex, query_terms: &[String]) -> BTreeSet<String> {
+    let mut scored = excerpt_query_terms(query_terms)
+        .into_iter()
+        .filter_map(|term| {
+            let df = index.document_frequency(term);
+            (df > 0).then_some((df, term.to_string()))
+        })
+        .collect::<Vec<_>>();
+    if scored.is_empty() {
+        return BTreeSet::new();
     }
-    if match_byte.is_none() {
-        if let Some(s) = start_byte {
-            if terms.contains(chunk[s..].to_lowercase().as_str()) {
-                match_byte = Some(s);
-            }
-        }
-    }
-    let Some(anchor) = match_byte else {
-        return clip(chunk, budget);
-    };
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let take = scored.len().div_ceil(2).clamp(1, 4);
+    scored.into_iter().take(take).map(|(_, t)| t).collect()
+}
+
+fn window_around_match<'a>(
+    chunk: &'a str,
+    terms: &BTreeSet<&str>,
+    rare_terms: Option<&BTreeSet<String>>,
+    budget: usize,
+) -> &'a str {
     let char_starts = chunk.char_indices().map(|(b, _)| b).collect::<Vec<_>>();
     let total = char_starts.len();
     if total <= budget {
         return chunk;
     }
-    let anchor_char = char_starts.partition_point(|&b| b < anchor);
-    let win_start = anchor_char
+    let mut matches = Vec::<(usize, String)>::new();
+    let mut start_byte = None;
+    for (idx, ch) in chunk.char_indices() {
+        if ch.is_alphanumeric() {
+            start_byte.get_or_insert(idx);
+        } else if let Some(s) = start_byte.take() {
+            let lowered = chunk[s..idx].to_lowercase();
+            if terms.contains(lowered.as_str()) {
+                matches.push((char_starts.partition_point(|&b| b < s), lowered));
+            }
+        }
+    }
+    if let Some(s) = start_byte {
+        let lowered = chunk[s..].to_lowercase();
+        if terms.contains(lowered.as_str()) {
+            matches.push((char_starts.partition_point(|&b| b < s), lowered));
+        }
+    }
+    if matches.is_empty() {
+        return clip(chunk, budget);
+    }
+    let mut best_anchor = matches[0].0;
+    let mut best_key = (0usize, 0usize, Reverse(matches[0].0));
+    for &(anchor_char, _) in &matches {
+        let win_start = anchor_char
+            .saturating_sub(budget / 3)
+            .min(total.saturating_sub(budget));
+        let win_end = win_start + budget;
+        let mut distinct = BTreeSet::new();
+        let mut rare_distinct = BTreeSet::new();
+        for (pos, tok) in &matches {
+            if *pos >= win_start && *pos < win_end {
+                distinct.insert(tok.as_str());
+                if rare_terms.is_some_and(|r| r.contains(tok.as_str())) {
+                    rare_distinct.insert(tok.as_str());
+                }
+            }
+        }
+        let key = (rare_distinct.len(), distinct.len(), Reverse(anchor_char));
+        if key > best_key {
+            best_key = key;
+            best_anchor = anchor_char;
+        }
+    }
+    let win_start = best_anchor
         .saturating_sub(budget / 3)
         .min(total.saturating_sub(budget));
     let start = char_starts[win_start];
@@ -1137,8 +1176,12 @@ fn window_around_match<'a>(chunk: &'a str, terms: &BTreeSet<&str>, budget: usize
     chunk[start..end].trim()
 }
 
-/// Allocates the reranker char budget across all passages, windowing each around query matches.
-fn format_rerank_body(passages: &[&str], query_terms: &[String], budget: usize) -> String {
+fn format_rerank_body(
+    passages: &[&str],
+    query_terms: &[String],
+    rare_terms: Option<&BTreeSet<String>>,
+    budget: usize,
+) -> String {
     if passages.is_empty() || budget == 0 {
         return String::new();
     }
@@ -1146,15 +1189,20 @@ fn format_rerank_body(passages: &[&str], query_terms: &[String], budget: usize) 
     let sep = "\n...\n";
     let sep_chars = sep.chars().count();
     let total_sep = sep_chars.saturating_mul(passages.len().saturating_sub(1));
-    let mut remaining = budget.saturating_sub(total_sep);
+    let usable = budget.saturating_sub(total_sep);
+    let mut remaining = usable;
     let mut out = String::new();
     for (idx, passage) in passages.iter().enumerate() {
         let left = passages.len() - idx;
-        let share = (remaining / left).max(1);
+        let share = if idx == 0 && passages.len() > 1 {
+            (usable * 11 / 20).max(remaining / left).min(remaining)
+        } else {
+            (remaining / left).max(1)
+        };
         let snippet = if terms.is_empty() {
             clip(passage, share)
         } else {
-            window_around_match(passage, &terms, share)
+            window_around_match(passage, &terms, rare_terms, share)
         };
         if idx > 0 {
             out.push_str(sep);
@@ -1202,6 +1250,7 @@ fn expand_candidate_pool(
 ) -> ZResult<Vec<String>> {
     let mut exp_rankings = Vec::new();
     let mut exp_dense = Vec::new();
+    let mut exp_lex = Vec::new();
     for (idx, q) in expansions.iter().enumerate() {
         let lex = memory
             .index
@@ -1209,7 +1258,8 @@ fn expand_candidate_pool(
             .into_iter()
             .map(|hit| hit.source_id)
             .collect::<Vec<_>>();
-        exp_rankings.push((1.0, lex));
+        exp_rankings.push((1.0, lex.clone()));
+        exp_lex.push((1.0, lex));
         if let Some(vec) = vectors.get(idx) {
             let hits = memory
                 .query_dense_spans(vec.clone(), scan_limit, filter)?
@@ -1223,7 +1273,8 @@ fn expand_candidate_pool(
     let exp_fused = fuse_weighted_rankings(&exp_rankings, pool);
     Ok(if !exp_dense.is_empty() {
         let dense_fused = fuse_weighted_rankings(&exp_dense, pool);
-        interleave_unique_many(&[&exp_fused, &dense_fused], pool)
+        let lex_fused = fuse_weighted_rankings(&exp_lex, pool);
+        interleave_unique_many(&[&exp_fused, &dense_fused, &lex_fused], pool)
     } else {
         exp_fused
     })
@@ -1252,6 +1303,15 @@ fn best_first(scores: &[f32], n: usize) -> Vec<usize> {
     order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
     order.truncate(n);
     order
+}
+
+fn fuse_rerank_order(scores: &[f32], n: usize) -> Vec<usize> {
+    let rerank_order = best_first(scores, scores.len());
+    let mut fused = vec![0.0_f32; scores.len()];
+    for (rerank_rank, &idx) in rerank_order.iter().enumerate() {
+        fused[idx] = 0.75 / (60.0 + rerank_rank as f32 + 1.0) + 0.25 / (60.0 + idx as f32 + 1.0);
+    }
+    best_first(&fused, n)
 }
 
 fn find(memory: &Memory, options: &Options) -> ZResult<String> {
@@ -3011,7 +3071,7 @@ mod tests {
         let p2 = format!("{} SECOND_NEEDLE {}", "b ".repeat(450), "tail ".repeat(40));
         let p3 = format!("{} THIRD_NEEDLE {}", "c ".repeat(450), "tail ".repeat(40));
         let q_terms = lexical_terms("first_needle second_needle third_needle");
-        let rerank_body = format_rerank_body(&[&p1, &p2, &p3], &q_terms, RERANK_DOC_CHARS);
+        let rerank_body = format_rerank_body(&[&p1, &p2, &p3], &q_terms, None, RERANK_DOC_CHARS);
         assert!(rerank_body.chars().count() <= RERANK_DOC_CHARS);
         assert!(rerank_body.contains("FIRST_NEEDLE"), "got: {rerank_body}");
         assert!(rerank_body.contains("SECOND_NEEDLE"), "got: {rerank_body}");
@@ -3154,5 +3214,23 @@ Longer verbose note about Coral Street diner on day 3 with lots of extra filler 
             best_line(doc, &terms),
             "Target stop: Coral Street diner on day 3."
         );
+    }
+
+    #[test]
+    fn rerank_window_anchors_on_rare_term_and_fuse_rerank_order_blends_ranks() {
+        let text = format!(
+            "Our policy overview covers general rules. {} Specific requirement ENG205 uses 300ms timeout. {}",
+            "filler text ".repeat(55),
+            "tail ".repeat(40)
+        );
+        let q_terms = lexical_terms("policy ENG205 timeout");
+        let terms = excerpt_query_terms(&q_terms);
+        let rare = BTreeSet::from(["eng205".to_string()]);
+        let win = window_around_match(&text, &terms, Some(&rare), 160);
+        assert!(win.contains("ENG205 uses 300ms"), "got: {win}");
+
+        let fused = fuse_rerank_order(&[0.50, 0.10, 0.99, 0.51, 0.52], 3);
+        assert_eq!(fused[0], 2);
+        assert!(fused.contains(&0), "got: {fused:?}");
     }
 }

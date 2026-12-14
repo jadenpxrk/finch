@@ -376,12 +376,7 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
             pass2_answer = Some(pass2.answer);
         }
     }
-    let do_synth = should_run_synthesis(
-        verify,
-        pass2_answer.is_some(),
-        attempted_pass2,
-        distinct_synth,
-    );
+    let do_synth = should_run_synthesis(verify, pass2_answer.is_some(), distinct_synth);
     if let Some(ref s_auth) = synth_auth.filter(|_| do_synth) {
         let synth_target = ApiTarget {
             model: &s_model,
@@ -851,6 +846,11 @@ fn needs_verification_pass(memory: &Memory, question: &str, pass1: &PassResult) 
             term.chars().count() >= 3 && df > 0 && df.saturating_mul(4) <= source_count
         })
         .collect::<Vec<_>>();
+    let critical_terms = rare_terms
+        .iter()
+        .copied()
+        .filter(|term| memory.index.document_frequency(term).saturating_mul(20) <= source_count)
+        .collect::<Vec<_>>();
     if rare_terms.is_empty() {
         return false;
     }
@@ -870,17 +870,23 @@ fn needs_verification_pass(memory: &Memory, question: &str, pass1: &PassResult) 
             combined.push(' ');
         }
     }
-    rare_terms_undercovered(&rare_terms, &combined)
+    rare_terms_undercovered(&rare_terms, &critical_terms, &combined)
 }
 
-/// Returns true when cited evidence covers fewer than half of the question's rare indexed terms.
-fn rare_terms_undercovered(rare_terms: &[&str], cited_corpus: &str) -> bool {
-    if rare_terms.is_empty() {
+fn rare_terms_undercovered(
+    rare_terms: &[&str],
+    critical_terms: &[&str],
+    cited_corpus: &str,
+) -> bool {
+    if rare_terms.is_empty() && critical_terms.is_empty() {
         return false;
     }
     let present = lexical_terms(cited_corpus)
         .into_iter()
         .collect::<BTreeSet<_>>();
+    if critical_terms.iter().any(|term| !present.contains(*term)) {
+        return true;
+    }
     let covered = rare_terms
         .iter()
         .filter(|term| present.contains(**term))
@@ -972,7 +978,7 @@ fn select_relevant_excerpts(
     let all_terms = q_set.union(&a_set).copied().collect::<BTreeSet<_>>();
     let chunks = split_excerpt_chunks(body, (take_chars / 2).max(200));
     if chunks.len() <= 1 {
-        return window_around_match(body, &all_terms, take_chars).to_string();
+        return window_around_match(body, &all_terms, None, take_chars).to_string();
     }
     let (has_speakers, is_user) = speaker_flags(&chunks);
     let mut scored = chunks
@@ -988,10 +994,13 @@ fn select_relevant_excerpts(
         return clip(body, take_chars).to_string();
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let head_budget = if has_speakers && is_user[0] {
+    let head_matches = score_excerpt_chunk(chunks[0], &q_set, &a_set, false, false) > 0;
+    let head_budget = if has_speakers && is_user[0] && head_matches {
         (take_chars * 3 / 5).max(40)
-    } else {
+    } else if head_matches {
         (take_chars / 3).max(40)
+    } else {
+        (take_chars / 5).clamp(40, 450)
     };
     let head = clip(chunks[0], head_budget);
     let mut chosen = BTreeMap::from([(0usize, head)]);
@@ -1009,7 +1018,7 @@ fn select_relevant_excerpts(
         let piece = if len <= avail {
             chunks[idx]
         } else {
-            window_around_match(chunks[idx], &all_terms, avail)
+            window_around_match(chunks[idx], &all_terms, None, avail)
         };
         if piece.is_empty() {
             continue;
@@ -1044,17 +1053,8 @@ fn resolve_synth_model(flag: Option<&str>, env_synth: Option<&str>, fallback: &s
         .to_string()
 }
 
-fn should_run_synthesis(
-    verify: bool,
-    has_pass2: bool,
-    attempted_pass2: bool,
-    distinct_synth: bool,
-) -> bool {
-    if verify {
-        has_pass2 || (attempted_pass2 && distinct_synth)
-    } else {
-        distinct_synth
-    }
+fn should_run_synthesis(verify: bool, has_pass2: bool, distinct_synth: bool) -> bool {
+    distinct_synth || (verify && has_pass2)
 }
 
 fn synth_model(options: &Options) -> String {
@@ -2168,13 +2168,12 @@ mod tests {
         );
         // Single-pass --verify lookups stay on the search model; multi-pass attempts still run
         // distinct --synth-model even when Pass 2 fails.
-        assert!(!should_run_synthesis(true, false, false, true));
-        assert!(should_run_synthesis(true, false, true, true));
-        assert!(!should_run_synthesis(true, false, true, false));
-        assert!(should_run_synthesis(true, true, true, true));
-        assert!(should_run_synthesis(true, true, true, false));
-        assert!(should_run_synthesis(false, false, false, true));
-        assert!(!should_run_synthesis(false, false, false, false));
+        assert!(should_run_synthesis(true, false, true));
+        assert!(!should_run_synthesis(true, false, false));
+        assert!(should_run_synthesis(true, true, true));
+        assert!(should_run_synthesis(true, true, false));
+        assert!(should_run_synthesis(false, false, true));
+        assert!(!should_run_synthesis(false, false, false));
     }
 
     #[test]
@@ -2212,16 +2211,22 @@ mod tests {
             "got: {big_excerpt}"
         );
 
-        // Evidence-based Pass-2 gating flags cited evidence that misses most rare question terms.
         assert!(rare_terms_undercovered(
             &["kestrel", "failover", "redis"],
+            &[],
             "Unrelated memo about billing policy."
+        ));
+        assert!(rare_terms_undercovered(
+            &["kestrel", "failover", "redis"],
+            &["eng205"],
+            "Kestrel failover uses a Redis sentinel."
         ));
         assert!(!rare_terms_undercovered(
             &["kestrel", "failover", "redis"],
+            &["kestrel"],
             "Kestrel failover uses a Redis sentinel."
         ));
-        assert!(!rare_terms_undercovered(&[], "Any body"));
+        assert!(!rare_terms_undercovered(&[], &[], "Any body"));
     }
 
     #[test]
@@ -2246,6 +2251,20 @@ mod tests {
         assert!(
             excerpt.contains("confirm the Coral Street booking for 10 stops"),
             "follow-up USER turn lost to verbose ASSISTANT block: {excerpt}"
+        );
+
+        let unrelated_open = format!(
+            "USER: {}",
+            "Unrelated greeting and weather chat. ".repeat(14)
+        );
+        let target_turn =
+            "USER: Key decision: rotate TLS certificates every 30 days on cluster-east.";
+        let doc2 = format!("{unrelated_open}\n\nASSISTANT: Sure, happy to chat.\n\n{target_turn}");
+        let q2 = lexical_terms("rotate TLS certificates cluster-east");
+        let excerpt2 = select_relevant_excerpts(&doc2, &q2, &[], 360);
+        assert!(
+            excerpt2.contains("rotate TLS certificates every 30 days on cluster-east"),
+            "unrelated opening turn starved matching interior turn: {excerpt2}"
         );
     }
 
