@@ -46,7 +46,7 @@ fn empty_read_projection(
             &plan.canonical_slots,
             request,
         );
-        apply_read_views_to_support(&mut support, selection_views, &[]);
+        apply_read_views_to_support(&mut support, selection_views, &[], &[]);
     }
     AnswerReadyStateProjection {
         support,
@@ -249,6 +249,7 @@ impl MemoryStore {
             &mut projection.support,
             selection_views,
             &projection.slot_histories,
+            &projection.claims,
         );
         projection.entities = self.load_projection_entities(
             scope,
@@ -441,11 +442,17 @@ fn apply_read_views_to_support(
     support: &mut AnswerSupportContract,
     selection_views: &BTreeMap<MemoryId, StateReadView>,
     histories: &[SlotHistoryRecord],
+    claims: &[ClaimRecord],
 ) {
     let histories_by_slot = histories
         .iter()
         .map(|history| (history.slot_id.as_str(), history))
         .collect::<BTreeMap<_, _>>();
+    let derived_slots = claims
+        .iter()
+        .filter(|claim| matches!(claim_state_record_kind(claim), StateRecordKind::Derived))
+        .map(claim_slot_lifecycle_key)
+        .collect::<BTreeSet<_>>();
 
     for slot in &mut support.slots {
         slot.view = selection_views
@@ -453,6 +460,9 @@ fn apply_read_views_to_support(
             .copied()
             .unwrap_or(StateReadView::Current);
         if !matches!(slot.view, StateReadView::Timeline | StateReadView::Set) {
+            continue;
+        }
+        if matches!(slot.view, StateReadView::Set) && derived_slots.contains(&slot.slot_id) {
             continue;
         }
         let Some(history) = histories_by_slot.get(slot.slot_id.as_str()) else {

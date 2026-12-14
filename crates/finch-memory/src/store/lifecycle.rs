@@ -185,7 +185,22 @@ fn record_correction_effects<'c>(
                 .filter(|claim| correction.target_ids.contains(&claim.id))
                 .collect()
         };
-        targets.retain(|claim| !claim.is_set_valued() || hidden.iter().any(|h| h.id == claim.id));
+        let active_claims = claims
+            .iter()
+            .filter(|claim| {
+                effects
+                    .get(&claim.id)
+                    .and_then(|effect| effect.status)
+                    .unwrap_or(claim.status)
+                    == MemoryStatus::Active
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let multi_slots = multi_valued_slot_keys(&active_claims);
+        targets.retain(|claim| {
+            !(claim.is_set_valued() || can_promote_to_multi_slot(claim, &multi_slots))
+                || hidden.iter().any(|h| h.id == claim.id)
+        });
     }
     // Every target is judged against the effects before this correction, so target order is moot.
     let targets = targets

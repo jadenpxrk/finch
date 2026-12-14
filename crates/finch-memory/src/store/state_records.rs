@@ -16,6 +16,26 @@ pub(super) fn multi_valued_slot_keys(claims: &[ClaimRecord]) -> MultiValuedSlotK
         .collect()
 }
 
+pub(super) fn can_promote_to_multi_slot(
+    claim: &ClaimRecord,
+    multi_slots: &MultiValuedSlotKeys,
+) -> bool {
+    claim.cardinality.is_none()
+        && matches!(
+            claim.status,
+            MemoryStatus::Active
+                | MemoryStatus::Retracted
+                | MemoryStatus::Tombstoned
+                | MemoryStatus::Redacted
+                | MemoryStatus::Superseded
+        )
+        && matches!(claim.polarity, ClaimPolarity::Affirmative)
+        && crate::is_direct_state_claim(claim)
+        && !matches!(claim.claim_kind, ClaimKind::Constraint)
+        && claim.object_value.is_some()
+        && multi_slots.contains(&(claim_slot_lifecycle_key(claim), claim.scope.clone()))
+}
+
 pub(super) fn apply_slot_cardinality(
     claims: &mut [ClaimRecord],
     multi_slots: &MultiValuedSlotKeys,
@@ -24,14 +44,7 @@ pub(super) fn apply_slot_cardinality(
         return;
     }
     for claim in claims {
-        if claim.cardinality.is_none()
-            && matches!(claim.status, MemoryStatus::Active)
-            && matches!(claim.polarity, ClaimPolarity::Affirmative)
-            && crate::is_direct_state_claim(claim)
-            && !matches!(claim.claim_kind, ClaimKind::Constraint)
-            && claim.object_value.is_some()
-            && multi_slots.contains(&(claim_slot_lifecycle_key(claim), claim.scope.clone()))
-        {
+        if can_promote_to_multi_slot(claim, multi_slots) {
             claim.cardinality = Some(SlotCardinality::Multi);
         }
     }
@@ -71,9 +84,13 @@ pub(super) fn same_instant_predecessors<'a>(
 ) -> impl Iterator<Item = ClaimRecord> + 'a {
     let start = |claim: &ClaimRecord| claim.valid_from_ms.unwrap_or(claim.observed_at_ms);
     // A value a later message replaced held until then; a retracted or deleted one never did.
-    let as_held = move |claim: &ClaimRecord| {
+    let as_held = move |claim: &ClaimRecord, winner_seq: Option<i64>| {
         let mut claim = claim.clone();
-        if matches!(claim.status, MemoryStatus::Superseded) {
+        let strictly_earlier = matches!(
+            (claim.source_sequence_no, winner_seq),
+            (Some(claim_seq), Some(winner_seq)) if claim_seq < winner_seq
+        );
+        if strictly_earlier && matches!(claim.status, MemoryStatus::Superseded) {
             claim.status = MemoryStatus::Active;
         }
         claim.valid_to_ms = Some(start(&claim));
@@ -86,19 +103,22 @@ pub(super) fn same_instant_predecessors<'a>(
                 && matches!(claim_state_record_kind(winner), StateRecordKind::Current)
         })
         .flat_map(move |winner| {
-            versions.iter().map(as_held).filter(move |claim| {
-                claim.id != winner.id
-                    && !is_projectable_set_member(claim)
-                    && claim_facet_lifecycle_key(claim) == claim_facet_lifecycle_key(winner)
-                    && matches!(claim_state_record_kind(claim), StateRecordKind::Current)
-                    && start(claim) == start(winner)
-                    && matches!(
-                        (claim.source_sequence_no, winner.source_sequence_no),
-                        (Some(claim_sequence), Some(winner_sequence)) if claim_sequence <= winner_sequence
-                    )
-                    && claim.object_value.as_deref().map(canonical_slot_part)
-                        != winner.object_value.as_deref().map(canonical_slot_part)
-            })
+            versions
+                .iter()
+                .map(move |claim| as_held(claim, winner.source_sequence_no))
+                .filter(move |claim| {
+                    claim.id != winner.id
+                        && !is_projectable_set_member(claim)
+                        && claim_facet_lifecycle_key(claim) == claim_facet_lifecycle_key(winner)
+                        && matches!(claim_state_record_kind(claim), StateRecordKind::Current)
+                        && start(claim) == start(winner)
+                        && matches!(
+                            (claim.source_sequence_no, winner.source_sequence_no),
+                            (Some(claim_sequence), Some(winner_sequence)) if claim_sequence <= winner_sequence
+                        )
+                        && claim.object_value.as_deref().map(canonical_slot_part)
+                            != winner.object_value.as_deref().map(canonical_slot_part)
+                })
         })
 }
 
@@ -111,6 +131,9 @@ pub(super) fn sorted_unique_ids<'a>(ids: impl IntoIterator<Item = &'a MemoryId>)
 }
 
 pub(super) fn current_scalar_lifecycle_claims(claims: &[ClaimRecord]) -> Vec<ClaimRecord> {
+    let is_inactive_set = |claim: &ClaimRecord| {
+        claim.is_set_valued() && !matches!(claim.status, MemoryStatus::Active)
+    };
     let mut by_slot = BTreeMap::<String, &ClaimRecord>::new();
     for claim in claims {
         if is_projectable_set_member(claim) {
@@ -119,7 +142,12 @@ pub(super) fn current_scalar_lifecycle_claims(claims: &[ClaimRecord]) -> Vec<Cla
         by_slot
             .entry(claim_facet_lifecycle_key(claim))
             .and_modify(|current| {
-                if claim_is_newer(claim, current) {
+                let replaces = match (is_inactive_set(current), is_inactive_set(claim)) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => claim_is_newer(claim, current),
+                };
+                if replaces {
                     *current = claim;
                 }
             })
@@ -142,9 +170,10 @@ pub(super) fn slot_records_from_projection(
     projected_at_ms: i64,
     _valid_at_ms: Option<i64>,
 ) -> Vec<CanonicalSlotRecord> {
+    let removals = SetMemberRemovals::from_claims(claims);
     let mut by_id = BTreeMap::<MemoryId, CanonicalSlotRecord>::new();
     for claim in claims {
-        add_claim_slot_source(&mut by_id, scope, claim, projected_at_ms);
+        add_claim_slot_source(&mut by_id, scope, claim, &removals, projected_at_ms);
     }
     for rule in rules {
         add_rule_slot_sources(&mut by_id, scope, rule, projected_at_ms);
@@ -180,6 +209,7 @@ fn add_claim_slot_source(
     by_id: &mut BTreeMap<MemoryId, CanonicalSlotRecord>,
     scope: &MemoryScope,
     claim: &ClaimRecord,
+    removals: &SetMemberRemovals,
     projected_at_ms: i64,
 ) {
     let Some((slot_id, slot)) = claim_slot_identity(claim) else {
@@ -200,7 +230,10 @@ fn add_claim_slot_source(
         .or_insert_with(|| new_slot_identity(scope, slot_id, &endpoint, projected_at_ms));
     record.source_claim_ids.push(claim.id.clone());
     record.observed_at_ms = record.observed_at_ms.min(claim.observed_at_ms);
-    if claim.is_set_valued() {
+    let active_set_member = claim.is_set_valued()
+        && matches!(claim.status, MemoryStatus::Active)
+        && !removals.removes(&claim_slot_lifecycle_key(claim), claim);
+    if active_set_member {
         record.cardinality = Some(SlotCardinality::Multi);
     } else if record.cardinality.is_none() {
         record.cardinality = Some(SlotCardinality::Single);
@@ -308,11 +341,29 @@ pub(super) fn merge_slot_identity_records(
         .drain(..)
         .map(|record| (record.slot_key.clone(), record))
         .collect::<BTreeMap<_, _>>();
-    for prior in existing {
-        match by_slot.get_mut(&prior.slot_key) {
+    let mut existing_by_slot = BTreeMap::<MemoryId, CanonicalSlotRecord>::new();
+    for record in existing {
+        match existing_by_slot.entry(record.slot_key.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(record);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let incoming_newer = (record.projected_at_ms, record.recorded_at_ms)
+                    >= (entry.get().projected_at_ms, entry.get().recorded_at_ms);
+                if incoming_newer {
+                    let prior = entry.insert(record);
+                    absorb_prior_slot_identity(entry.get_mut(), prior);
+                } else {
+                    absorb_prior_slot_identity(entry.get_mut(), record);
+                }
+            }
+        }
+    }
+    for (slot_key, prior) in existing_by_slot {
+        match by_slot.get_mut(&slot_key) {
             Some(current) => absorb_prior_slot_identity(current, prior),
             None => {
-                by_slot.insert(prior.slot_key.clone(), prior);
+                by_slot.insert(slot_key, prior);
             }
         }
     }
@@ -361,6 +412,11 @@ pub(super) fn prepare_slot_identity_revisions(
                 &record.source_claim_ids.join("\u{0}"),
                 &record.source_rule_ids.join("\u{0}"),
                 &record.source_entity_ids.join("\u{0}"),
+                match record.cardinality {
+                    Some(SlotCardinality::Single) => "single",
+                    Some(SlotCardinality::Multi) => "multi",
+                    None => "",
+                },
             ],
         );
         record.projected_at_ms = write.time_ms;
@@ -1659,7 +1715,7 @@ fn claim_invalidates_entire_set_slot(claim: &ClaimRecord) -> bool {
     !claim.is_set_valued()
         && matches!(
             claim_state_record_kind(claim),
-            StateRecordKind::Tombstone | StateRecordKind::Unsupported
+            StateRecordKind::Tombstone | StateRecordKind::Unsupported | StateRecordKind::Derived
         )
 }
 

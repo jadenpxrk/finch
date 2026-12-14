@@ -4938,3 +4938,325 @@ fn same_episode_scalar_collisions_are_preserved_for_set_and_timeline_reads() {
     assert!(cur_resolved.current_value.is_some());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn retract_claim_at(
+    store: &EvidencedStore,
+    scope: &MemoryScope,
+    id: &str,
+    claim_id: MemoryId,
+    effective_at_ms: i64,
+    tx_ms: i64,
+) {
+    let mut retract = crate::ingest::add_correction(
+        CorrectionInput {
+            id: Some(id.to_string()),
+            scope: scope.clone(),
+            visibility: Visibility::Private,
+            policy_tags: Vec::new(),
+            operation: CorrectionOperation::Retract,
+            target_type: "claim".to_string(),
+            target_ids: vec![claim_id],
+            target_selector: None,
+            new_value: None,
+            reason: None,
+            actor: ActorKind::User,
+            authority: CorrectionAuthority::User,
+            effective_at_ms: Some(effective_at_ms),
+            applies_valid_from_ms: None,
+            applies_valid_to_ms: None,
+            cascade_policy: None,
+            metadata_json: None,
+        },
+        effective_at_ms,
+    );
+    retract.source_span_ids = vec![format!("span_{id}")];
+    retract.source_episode_ids = vec![format!("ep_{id}")];
+    store
+        .apply_state_mutation_batch(mutation(
+            scope,
+            tx_ms,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![retract],
+        ))
+        .unwrap();
+}
+
+fn project_slot_view(
+    store: &EvidencedStore,
+    scope: &MemoryScope,
+    slot_id: &str,
+    view: StateReadView,
+    valid_at_ms: i64,
+) -> ResolvedAnswerSlot {
+    store
+        .project_answer_ready_state(
+            scope,
+            &AnswerReadyStateRequest {
+                selections: &[StateReadSelection {
+                    slot_id: slot_id.to_string(),
+                    view,
+                    role: StateReadRole::AnswerTarget,
+                }],
+                ..answer_request("slot_view", "slot", &[], 10, 0, Some(valid_at_ms))
+            },
+        )
+        .unwrap()
+        .resolved_answer_slots()
+        .remove(0)
+}
+
+#[test]
+fn derived_claim_supersedes_prior_set_state_across_current_and_set_views() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("derived_supersedes_set");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    let prior = make_claim(
+        &scope,
+        "claim_contact_bea",
+        "servicio",
+        "contactos",
+        Some("Bea"),
+        10,
+        (ClaimKind::Relationship, ClaimPolarity::Affirmative),
+    );
+    write_pets(&store, &scope, 100, vec![prior]);
+    let trigger = make_claim(
+        &scope,
+        "claim_resp_carla",
+        "servicio",
+        "responsable",
+        Some("Carla"),
+        20,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    let mut rule = exact_rule(
+        &scope,
+        "rule_resp_contact",
+        "servicio",
+        "responsable",
+        "contactos",
+        RuleAction::DeriveValue,
+    );
+    rule.valid_from_ms = Some(20);
+    store
+        .apply_state_mutation_batch(mutation(
+            &scope,
+            200,
+            vec![trigger],
+            Vec::new(),
+            vec![rule],
+            Vec::new(),
+        ))
+        .unwrap();
+    let slot = store
+        .scan_slots(&scope, 10, Some(25))
+        .unwrap()
+        .into_iter()
+        .find(|slot| slot.predicate.as_deref() == Some("contactos"))
+        .unwrap();
+    assert_eq!(slot.cardinality, Some(SlotCardinality::Single));
+    let set_resolved = project_slot_view(&store, &scope, &slot.slot_key, StateReadView::Set, 25);
+    assert_eq!(set_resolved.support_state, AnswerSupportState::Supported);
+    assert_eq!(set_resolved.state_kind, Some(StateRecordKind::Derived));
+    assert_eq!(set_resolved.current_value, None);
+    assert_eq!(set_resolved.members, vec!["Carla"]);
+    let cur_resolved =
+        project_slot_view(&store, &scope, &slot.slot_key, StateReadView::Current, 25);
+    assert_eq!(cur_resolved.state_kind, Some(StateRecordKind::Derived));
+    assert_eq!(cur_resolved.current_value.as_deref(), Some("Carla"));
+    assert!(cur_resolved.members.is_empty());
+    let past_resolved = project_slot_view(&store, &scope, &slot.slot_key, StateReadView::Set, 15);
+    assert_eq!(past_resolved.members, vec!["Bea"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn slot_cardinality_is_write_order_independent() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let scope = scope();
+    let claims = [
+        ("guitar", 10, ClaimKind::Fact),
+        ("pickleball", 20, ClaimKind::Preference),
+    ];
+    for order in [[0, 1], [1, 0]] {
+        let dir = temp_dir(&format!("slot_card_order_{order:?}"));
+        let store = EvidencedStore::create(&dir, 3).unwrap();
+        for (step, idx) in order.into_iter().enumerate() {
+            let (value, from_ms, kind) = claims[idx];
+            let claim = hobby(&scope, "user", value, from_ms, kind);
+            write_pets(&store, &scope, 100 * (step as i64 + 1), vec![claim]);
+        }
+        let slot = store
+            .scan_slots(&scope, 10, Some(30))
+            .unwrap()
+            .into_iter()
+            .find(|slot| slot.predicate.as_deref() == Some("hobby"))
+            .unwrap();
+        assert_eq!(slot.cardinality, Some(SlotCardinality::Multi), "{order:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn retracted_preference_does_not_promote_later_facts_to_multi() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("retracted_pref_no_promote");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    let pref = make_claim(
+        &scope,
+        "claim_ed_vim",
+        "user",
+        "editor",
+        Some("Vim"),
+        10,
+        (ClaimKind::Preference, ClaimPolarity::Affirmative),
+    );
+    write_pets(&store, &scope, 100, vec![pref.clone()]);
+    retract_claim_at(&store, &scope, "corr_retract_vim", pref.id, 15, 200);
+    let helix = make_claim(
+        &scope,
+        "claim_ed_helix",
+        "user",
+        "editor",
+        Some("Helix"),
+        20,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    let zed = make_claim(
+        &scope,
+        "claim_ed_zed",
+        "user",
+        "editor",
+        Some("Zed"),
+        30,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    write_pets(&store, &scope, 300, vec![helix, zed]);
+    let slot_id = store
+        .scan_slots(&scope, 10, Some(40))
+        .unwrap()
+        .into_iter()
+        .find(|slot| slot.predicate.as_deref() == Some("editor"))
+        .unwrap()
+        .slot_key;
+    let resolved = project_slot_view(&store, &scope, &slot_id, StateReadView::Current, 40);
+    assert_eq!(resolved.state_kind, Some(StateRecordKind::Current));
+    assert_eq!(resolved.current_value.as_deref(), Some("Zed"));
+    assert!(resolved.members.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn retracting_one_promoted_fact_member_keeps_other_set_members() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("retract_one_promoted_fact");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    let guitar = hobby(&scope, "user", "guitar", 10, ClaimKind::Fact);
+    let pickleball = hobby(&scope, "user", "pickleball", 20, ClaimKind::Preference);
+    let chess = hobby(&scope, "user", "chess", 30, ClaimKind::Fact);
+    write_pets(&store, &scope, 100, vec![guitar, pickleball, chess.clone()]);
+    retract_claim_at(&store, &scope, "corr_retract_chess", chess.id, 35, 200);
+    let slot_id = store
+        .scan_slots(&scope, 10, Some(40))
+        .unwrap()
+        .into_iter()
+        .find(|slot| slot.predicate.as_deref() == Some("hobby"))
+        .unwrap()
+        .slot_key;
+    let resolved = project_slot_view(&store, &scope, &slot_id, StateReadView::Set, 40);
+    let mut members = resolved.members;
+    members.sort();
+    assert_eq!(resolved.support_state, AnswerSupportState::Supported);
+    assert_eq!(members, vec!["guitar", "pickleball"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn same_episode_replace_does_not_leak_superseded_value_to_set_view() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("same_episode_replace_set");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    store
+        .ingest_episode(
+            crate::ingest::EpisodeInput {
+                id: Some("ep_replace_city".to_string()),
+                scope: scope.clone(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                source_kind: SourceKind::UserMessage,
+                actor: ActorKind::User,
+                sequence_no: 5,
+                event_time_ms: Some(10),
+                valid_from_ms: None,
+                valid_to_ms: None,
+                raw_text: "Alice visited Rome, not Paris.".to_string(),
+                blob_ref: None,
+                mime_type: None,
+                causal_parent_ids: Vec::new(),
+                metadata_json: None,
+            },
+            10,
+            &crate::ChunkOptions::default(),
+        )
+        .unwrap();
+    let mut paris = make_claim(
+        &scope,
+        "claim_replace_paris",
+        "Alice",
+        "visited",
+        Some("Paris"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    paris.source_episode_ids = vec!["ep_replace_city".to_string()];
+    paris.source_sequence_no = Some(5);
+    let mut replace = crate::ingest::add_correction(
+        CorrectionInput {
+            id: Some("corr_replace_paris".to_string()),
+            scope: scope.clone(),
+            visibility: Visibility::Private,
+            policy_tags: Vec::new(),
+            operation: CorrectionOperation::Replace,
+            target_type: "claim".to_string(),
+            target_ids: vec![paris.id.clone()],
+            target_selector: None,
+            new_value: Some("Rome".to_string()),
+            reason: None,
+            actor: ActorKind::User,
+            authority: CorrectionAuthority::User,
+            effective_at_ms: Some(10),
+            applies_valid_from_ms: None,
+            applies_valid_to_ms: None,
+            cascade_policy: None,
+            metadata_json: None,
+        },
+        10,
+    );
+    replace.source_span_ids = vec!["span_replace_paris".to_string()];
+    replace.source_episode_ids = vec!["ep_replace_city".to_string()];
+    store
+        .apply_state_mutation_batch(mutation(
+            &scope,
+            100,
+            vec![paris],
+            Vec::new(),
+            Vec::new(),
+            vec![replace],
+        ))
+        .unwrap();
+    let slot_id = store
+        .claims_by_ids(&scope, &["claim_replace_paris".to_string()])
+        .unwrap()[0]
+        .slot_id
+        .clone()
+        .unwrap();
+    let resolved = project_slot_view(&store, &scope, &slot_id, StateReadView::Set, 20);
+    assert_eq!(resolved.members, vec!["Rome"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
