@@ -77,6 +77,7 @@ const CONTEXT_POOL: usize = 120;
 const CONTEXT_SPANS_PER_SOURCE: usize = 3;
 const CONTEXT_CHARS: usize = 95_000;
 const RERANK_DOC_CHARS: usize = 1_500;
+const RERANK_BATCH_SIZE: usize = 60;
 const FIND_LIMIT: usize = 20;
 const FIND_SORT_POOL: usize = 100;
 const LIST_LIMIT: usize = 30;
@@ -955,7 +956,9 @@ fn rank_and_diversify_context(
                 }
             })
             .collect::<Vec<_>>();
-        let scores = memory.settings.rerank(command, question, &documents)?;
+        let scores = rerank_strided_batches(&documents, RERANK_BATCH_SIZE, |batch| {
+            memory.settings.rerank(command, question, batch)
+        })?;
         fuse_rerank_order(&scores, selections.len())
     } else {
         (0..selections.len()).collect()
@@ -1362,11 +1365,52 @@ fn best_first(scores: &[f32], n: usize) -> Vec<usize> {
     order
 }
 
+fn rerank_strided_batches<F>(
+    documents: &[String],
+    batch_size: usize,
+    score_batch: F,
+) -> ZResult<Vec<f32>>
+where
+    F: Fn(&[String]) -> ZResult<Vec<f32>> + Sync,
+{
+    if documents.len() <= batch_size || batch_size == 0 {
+        return score_batch(documents);
+    }
+    let batch_count = documents.len().div_ceil(batch_size);
+    let mut batches: Vec<(Vec<usize>, Vec<String>)> =
+        (0..batch_count).map(|_| (Vec::new(), Vec::new())).collect();
+    for (idx, doc) in documents.iter().enumerate() {
+        let bucket = idx % batch_count;
+        batches[bucket].0.push(idx);
+        batches[bucket].1.push(doc.clone());
+    }
+    let results = std::thread::scope(|scope| {
+        let handles = batches
+            .iter()
+            .map(|(_, docs)| scope.spawn(|| score_batch(docs)))
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(Status::internal("rerank worker thread panicked")))
+            })
+            .collect::<ZResult<Vec<_>>>()
+    })?;
+    let mut scores = vec![0.0_f32; documents.len()];
+    for ((indices, _), batch_scores) in batches.into_iter().zip(results) {
+        for (orig_idx, score) in indices.into_iter().zip(batch_scores) {
+            scores[orig_idx] = score;
+        }
+    }
+    Ok(scores)
+}
+
 fn fuse_rerank_order(scores: &[f32], n: usize) -> Vec<usize> {
     let rerank_order = best_first(scores, scores.len());
     let mut fused = vec![0.0_f32; scores.len()];
     for (rerank_rank, &idx) in rerank_order.iter().enumerate() {
-        fused[idx] = 0.75 / (60.0 + rerank_rank as f32 + 1.0) + 0.25 / (60.0 + idx as f32 + 1.0);
+        fused[idx] = 0.92 / (20.0 + rerank_rank as f32 + 1.0) + 0.08 / (60.0 + idx as f32 + 1.0);
     }
     best_first(&fused, n)
 }
@@ -3423,9 +3467,39 @@ Longer verbose note about Coral Street diner on day 3 with lots of extra filler 
         let win = window_around_match(&text, &terms, Some(&rare), 160);
         assert!(win.contains("ENG205 uses 300ms"), "got: {win}");
 
-        let fused = fuse_rerank_order(&[0.50, 0.10, 0.99, 0.51, 0.52], 3);
-        assert_eq!(fused[0], 2);
-        assert!(fused.contains(&0), "got: {fused:?}");
+        let mut scores = vec![0.0_f32; 100];
+        for (i, s) in scores.iter_mut().enumerate() {
+            *s = 0.01 * (100 - i) as f32 / 100.0;
+        }
+        scores[90] = 0.95;
+        scores[0] = 0.20;
+        for idx in [10, 20, 30, 40, 50, 60, 70, 80] {
+            scores[idx] = 0.50;
+        }
+        let fused = fuse_rerank_order(&scores, 10);
+        assert_eq!(fused[0], 90);
+        let pos_90 = fused.iter().position(|&i| i == 90).unwrap();
+        let pos_0 = fused.iter().position(|&i| i == 0).unwrap();
+        assert!(pos_90 < pos_0, "got: {fused:?}");
+
+        let flat = fuse_rerank_order(&[0.5, 0.5, 0.5, 0.5], 4);
+        assert_eq!(flat, vec![0, 1, 2, 3]);
+
+        let docs = (0..120).map(|i| format!("doc_{i:03}")).collect::<Vec<_>>();
+        let batch_sizes = std::sync::Mutex::new(Vec::new());
+        let batched = rerank_strided_batches(&docs, 60, |batch| {
+            batch_sizes.lock().unwrap().push(batch.len());
+            Ok(batch
+                .iter()
+                .map(|d| d.strip_prefix("doc_").unwrap().parse::<f32>().unwrap())
+                .collect())
+        })
+        .unwrap();
+        assert_eq!(*batch_sizes.lock().unwrap(), vec![60, 60]);
+        assert_eq!(batched.len(), 120);
+        assert_eq!(batched[0], 0.0);
+        assert_eq!(batched[1], 1.0);
+        assert_eq!(batched[119], 119.0);
     }
 
     #[test]
