@@ -2517,19 +2517,24 @@ fn check(memory: &Memory, options: &Options) -> ZResult<String> {
     Ok(output)
 }
 
-/// The line of `text` that holds the most distinct words of `terms`, else its first line.
+/// The line of `text` that holds the most distinct rare words of `terms`, else its first line.
 fn best_line<'a>(text: &'a str, terms: &[String]) -> &'a str {
-    let wanted = terms.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let wanted = excerpt_query_terms(terms);
     let first = text.lines().map(str::trim).find(|line| !line.is_empty());
-    let mut best = (first.unwrap_or(""), 0);
+    let mut best = (first.unwrap_or(""), 0usize, usize::MAX);
     for line in text.lines() {
-        let shared = lexical_terms(line)
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let shared = lexical_terms(trimmed)
             .iter()
             .filter(|term| wanted.contains(term.as_str()))
             .collect::<BTreeSet<_>>()
             .len();
-        if shared > best.1 {
-            best = (line.trim(), shared);
+        let len = trimmed.chars().count();
+        if shared > best.1 || (shared == best.1 && shared > 0 && len < best.2) {
+            best = (trimmed, shared, len);
         }
     }
     best.0
@@ -3135,5 +3140,19 @@ mod tests {
         let strict_ids = strict.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
         assert_eq!(strict_ids, ["slack-eng-update", "spec-followup"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn best_line_ignores_stopwords_and_prefers_denser_rare_term_matches() {
+        let doc = "\
+Opening boilerplate line with nothing relevant.
+This is the answer for what you can do with all of your plans and ideas.
+Target stop: Coral Street diner on day 3.
+Longer verbose note about Coral Street diner on day 3 with lots of extra filler words that add no value.";
+        let terms = lexical_terms("What is the Coral Street plan for your trip?");
+        assert_eq!(
+            best_line(doc, &terms),
+            "Target stop: Coral Street diner on day 3."
+        );
     }
 }
