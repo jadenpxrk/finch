@@ -65,6 +65,8 @@ fn state_record_visible_for_read_view(kind: StateRecordKind, view: StateReadView
         StateReadView::Set => matches!(
             kind,
             StateRecordKind::Set
+                | StateRecordKind::Current
+                | StateRecordKind::Derived
                 | StateRecordKind::Tombstone
                 | StateRecordKind::Unsupported
                 | StateRecordKind::Rule

@@ -2406,6 +2406,7 @@ mod tests {
                     predicate: Some("status".to_string()),
                     object_value: Some("green".to_string()),
                     claim_kind: ClaimKind::Fact,
+                    cardinality: None,
                     polarity: ClaimPolarity::Affirmative,
                     source_span_ids: vec![ingested.spans[0].id.clone()],
                     source_episode_ids: vec!["ep1".to_string()],

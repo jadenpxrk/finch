@@ -2,8 +2,8 @@ pub use crate::types::EntityInput;
 use crate::types::{
     ActorKind, ArtifactRecord, ClaimKind, ClaimPolarity, ClaimRecord, CorrectionAuthority,
     CorrectionOperation, CorrectionRecord, EdgeRecord, EntityRecord, EpisodeRecord, MemoryId,
-    MemoryScope, MemoryStatus, ProfileRecord, ProvenanceRef, SourceKind, SourceType, SpanRecord,
-    TemporalFields, Visibility,
+    MemoryScope, MemoryStatus, ProfileRecord, ProvenanceRef, SlotCardinality, SourceKind,
+    SourceType, SpanRecord, TemporalFields, Visibility,
 };
 pub(crate) use crate::types::{EdgeInput, ProfileInput};
 use serde::{Deserialize, Serialize};
@@ -153,7 +153,10 @@ pub struct ManualClaimInput {
     pub object_value: Option<String>,
     /// Category of the claim.
     pub claim_kind: ClaimKind,
-    /// Whether the claim asserts, denies, or is not certain.
+    #[doc = "Explicit slot cardinality override. None defaults to claim_kind."]
+    #[serde(default)]
+    pub cardinality: Option<SlotCardinality>,
+    #[doc = "Whether the claim asserts, denies, or is not certain."]
     pub polarity: ClaimPolarity,
     /// Ids of the evidence spans that support the record.
     pub source_span_ids: Vec<MemoryId>,
@@ -368,6 +371,7 @@ pub fn create_manual_claim(input: ManualClaimInput) -> ClaimRecord {
         slot_id: None,
         slot_facet: None,
         claim_kind: input.claim_kind,
+        cardinality: input.cardinality,
         polarity: input.polarity,
         source_span_ids: input.source_span_ids,
         source_episode_ids: input.source_episode_ids,
@@ -729,6 +733,7 @@ mod tests {
             predicate: Some("likes".to_string()),
             object_value: Some("compact output".to_string()),
             claim_kind: ClaimKind::Preference,
+            cardinality: None,
             polarity: ClaimPolarity::Affirmative,
             source_span_ids: Vec::new(),
             source_episode_ids: Vec::new(),

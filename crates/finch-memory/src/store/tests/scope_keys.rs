@@ -732,6 +732,7 @@ fn add_owner_claim(store: &MemoryStore, scope: &MemoryScope, value: &str) -> Cla
                 predicate: Some("owner".to_string()),
                 object_value: Some(value.to_string()),
                 claim_kind: ClaimKind::Fact,
+                cardinality: None,
                 polarity: ClaimPolarity::Affirmative,
                 source_span_ids: Vec::new(),
                 source_episode_ids: Vec::new(),

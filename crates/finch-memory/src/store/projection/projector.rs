@@ -1,5 +1,11 @@
 use super::*;
 
+struct CorrectedSlotVersions {
+    versions: Vec<ClaimRecord>,
+    ended_members: Vec<ClaimRecord>,
+    multi_slots: MultiValuedSlotKeys,
+}
+
 impl MemoryStore {
     /// Maintenance rebuild of a whole scope as one state mutation.
     pub fn refresh_state_projection(
@@ -240,11 +246,14 @@ impl MemoryStore {
         if slot_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let (versions, ended_set_members) =
+        let corrected =
             self.corrected_slot_versions_and_ended_members(scope, slot_ids, valid_at_ms)?;
         let mut claims = match claims {
-            Some(claims) => claims,
-            None => resolve_current_claims(versions.clone(), usize::MAX),
+            Some(mut claims) => {
+                apply_slot_cardinality(&mut claims, &corrected.multi_slots);
+                claims
+            }
+            None => resolve_current_claims(corrected.versions.clone(), usize::MAX),
         };
         claims.retain(|claim| claim.scope == *scope);
         let rules = self.rules_touching_slots(scope, slot_ids, valid_at_ms)?;
@@ -252,12 +261,12 @@ impl MemoryStore {
         let mut records = versioned_state_records(
             scope,
             &claims,
-            &ended_set_members,
+            &corrected.ended_members,
             &rule_ids_by_claim,
             write,
         );
         records.extend(
-            same_instant_predecessors(&versions, &claims)
+            same_instant_predecessors(&corrected.versions, &claims)
                 .map(|claim| state_record_from_claim(claim, &rule_ids_by_claim, write.time_ms))
                 .map(|record| versioned_state_record(record, write)),
         );
@@ -276,7 +285,7 @@ impl MemoryStore {
             scope,
             slot_ids,
             &active_records,
-            &rule_ids_by_claim,
+            (&rule_ids_by_claim, &corrected.multi_slots),
             (valid_at_ms, &records),
             write,
         )?;
@@ -308,13 +317,23 @@ impl MemoryStore {
         scope: &MemoryScope,
         slot_ids: &BTreeSet<MemoryId>,
         valid_at_ms: Option<i64>,
-    ) -> ZResult<(Vec<ClaimRecord>, Vec<ClaimRecord>)> {
+    ) -> ZResult<CorrectedSlotVersions> {
         let all_versions =
             self.scan_claim_versions_for_slot_ids(scope, slot_ids, usize::MAX, None)?;
+        let multi_slots = multi_valued_slot_keys(&all_versions);
         let ended = all_versions
             .iter()
             .filter(|claim| {
-                claim.claim_kind.is_set_valued()
+                let is_set = claim.is_set_valued()
+                    || (claim.cardinality.is_none()
+                        && matches!(claim.status, MemoryStatus::Active)
+                        && matches!(claim.polarity, ClaimPolarity::Affirmative)
+                        && crate::is_direct_state_claim(claim)
+                        && !matches!(claim.claim_kind, ClaimKind::Constraint)
+                        && claim.object_value.is_some()
+                        && multi_slots
+                            .contains(&(claim_slot_lifecycle_key(claim), claim.scope.clone())));
+                is_set
                     && claim
                         .valid_to_ms
                         .zip(valid_at_ms)
@@ -324,8 +343,6 @@ impl MemoryStore {
             .collect::<Vec<_>>();
         let corrections =
             self.scan_claim_corrections_for_claims(scope, &all_versions, valid_at_ms)?;
-        // A member, or the value that replaced it, left its set at its end unless a correction
-        // removed it before then. The other versions decide which members a slot forget names.
         let mut ended = ended
             .into_iter()
             .flat_map(|claim| {
@@ -338,11 +355,16 @@ impl MemoryStore {
                 apply_corrections_to_claims(vec![claim], &context, &corrections, before_end)
             })
             .collect::<Vec<_>>();
+        apply_slot_cardinality(&mut ended, &multi_slots);
         let mut versions = corrected_versions_at(all_versions, &corrections, valid_at_ms);
-        // The read filter also returns narrower scopes' claims; this write projects only its own.
+        apply_slot_cardinality(&mut versions, &multi_slots);
         versions.retain(|claim| claim.scope == *scope);
         ended.retain(|claim| claim.scope == *scope);
-        Ok((versions, ended))
+        Ok(CorrectedSlotVersions {
+            versions,
+            ended_members: ended,
+            multi_slots,
+        })
     }
 
     fn rule_ids_for_projected_claims(

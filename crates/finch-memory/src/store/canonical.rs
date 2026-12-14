@@ -282,6 +282,7 @@ impl SlotBindingSources<'_> {
             subject: slot.subject.unwrap_or(slot.subject_key),
             predicate: slot.predicate.unwrap_or(slot.predicate_key),
             subject_entity_id: slot.subject_entity_id,
+            cardinality: slot.cardinality,
         }
     }
 

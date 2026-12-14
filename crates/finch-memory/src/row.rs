@@ -3,8 +3,8 @@ use crate::types::{
     ClaimPolarity, ClaimRecord, CorrectionAuthority, CorrectionOperation, CorrectionRecord,
     CorrectionTargetMatch, DependencyTraceRecord, EdgeRecord, EntityAliasRecord, EntityRecord,
     EpisodeRecord, MemoryScope, MemoryStatus, ProfileRecord, ProvenanceRef, RuleAction,
-    RuleActivation, RuleBindingStatus, RuleRecord, RuleTargetMatch, SlotAliasRecord, SourceType,
-    SpanRecord, StateRecord, StateRecordKind, Visibility,
+    RuleActivation, RuleBindingStatus, RuleRecord, RuleTargetMatch, SlotAliasRecord,
+    SlotCardinality, SourceType, SpanRecord, StateRecord, StateRecordKind, Visibility,
 };
 use finch_types::{Doc, Status, Value, ZResult};
 use serde::Serialize;
@@ -27,6 +27,7 @@ pub(crate) fn state_record_doc(record: &StateRecord) -> Result<Doc, serde_json::
             Value::String(record.state_kind.as_str().to_string()),
         )
         .set("claim_kind", Value::String(enum_name(record.claim_kind)?))
+        .set("cardinality", opt_enum(record.cardinality)?)
         .set("subject", opt_string(&record.subject))
         .set("predicate", opt_string(&record.predicate))
         .set("object_value", opt_string(&record.object_value))
@@ -74,6 +75,7 @@ pub(crate) fn state_record_from_doc(doc: &Doc) -> ZResult<StateRecord> {
         policy_tags: json_vec(doc, "policy_tags_json")?,
         state_kind: parse_state_record_kind(&required_string(doc, "state_kind")?)?,
         claim_kind: parse_enum::<ClaimKind>("claim_kind", &claim_kind)?,
+        cardinality: optional_enum::<SlotCardinality>(doc, "cardinality")?,
         subject: optional_string(doc, "subject")?,
         predicate: optional_string(doc, "predicate")?,
         object_value: optional_string(doc, "object_value")?,
@@ -215,6 +217,7 @@ pub(crate) fn slot_doc(record: &CanonicalSlotRecord) -> Result<Doc, serde_json::
         .set("subject_entity_id", opt_string(&record.subject_entity_id))
         .set("subject", opt_string(&record.subject))
         .set("predicate", opt_string(&record.predicate))
+        .set("cardinality", opt_enum(record.cardinality)?)
         .set(
             "source_claim_ids_json",
             json_string(&record.source_claim_ids)?,
@@ -258,6 +261,7 @@ pub(crate) fn slot_from_doc(doc: &Doc) -> ZResult<CanonicalSlotRecord> {
         subject_entity_id: optional_string(doc, "subject_entity_id")?,
         subject: optional_string(doc, "subject")?,
         predicate: optional_string(doc, "predicate")?,
+        cardinality: optional_enum::<SlotCardinality>(doc, "cardinality")?,
         source_claim_ids: json_vec(doc, "source_claim_ids_json")?,
         source_rule_ids: json_vec(doc, "source_rule_ids_json")?,
         source_entity_ids: json_vec(doc, "source_entity_ids_json")?,
@@ -549,6 +553,7 @@ pub(crate) fn claim_doc(
         .set("slot_id", opt_string(&record.slot_id))
         .set("slot_facet", opt_string(&record.slot_facet))
         .set("claim_kind", Value::String(enum_name(record.claim_kind)?))
+        .set("cardinality", opt_enum(record.cardinality)?)
         .set("polarity", Value::String(enum_name(record.polarity)?))
         .set("source_spans_json", json_string(&record.source_span_ids)?)
         .set("source_eps_json", json_string(&record.source_episode_ids)?)
@@ -609,6 +614,7 @@ pub(crate) fn claim_from_doc(doc: &Doc) -> ZResult<ClaimRecord> {
         slot_id: optional_string(doc, "slot_id")?,
         slot_facet: optional_string(doc, "slot_facet")?,
         claim_kind: parse_enum::<ClaimKind>("claim_kind", &claim_kind)?,
+        cardinality: optional_enum::<SlotCardinality>(doc, "cardinality")?,
         polarity: parse_enum::<ClaimPolarity>("polarity", &polarity)?,
         source_span_ids: json_vec(doc, "source_spans_json")?,
         source_episode_ids: json_vec(doc, "source_eps_json")?,

@@ -817,11 +817,19 @@ pub enum ClaimKind {
 }
 
 impl ClaimKind {
-    /// Whether the claims of a slot are members of a set, one lifecycle per value. A correction
-    /// of one member then leaves the other members as they are.
     pub(crate) fn is_set_valued(self) -> bool {
         matches!(self, Self::Relationship | Self::Event | Self::Preference)
     }
+}
+
+#[doc = "Whether a slot holds one current value or a set of co-current member values."]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotCardinality {
+    #[doc = "The slot holds one active value per surface facet."]
+    Single,
+    #[doc = "The slot holds a set of active values with independent lifecycles."]
+    Multi,
 }
 
 /// Whether a claim asserts, denies, or is not certain.
@@ -869,7 +877,10 @@ pub struct ClaimRecord {
     pub slot_facet: Option<MemoryId>,
     /// Category of the claim.
     pub claim_kind: ClaimKind,
-    /// Whether the claim asserts, denies, or is not certain.
+    #[doc = "Explicit slot cardinality override. None defaults to claim_kind."]
+    #[serde(default)]
+    pub cardinality: Option<SlotCardinality>,
+    #[doc = "Whether the claim asserts, denies, or is not certain."]
     pub polarity: ClaimPolarity,
     /// Ids of the evidence spans that support the record.
     pub source_span_ids: Vec<MemoryId>,
@@ -894,6 +905,16 @@ pub struct ClaimRecord {
     pub correction_ids: Vec<MemoryId>,
 }
 
+impl ClaimRecord {
+    pub(crate) fn is_set_valued(&self) -> bool {
+        match self.cardinality {
+            Some(SlotCardinality::Multi) => true,
+            Some(SlotCardinality::Single) => false,
+            None => self.claim_kind.is_set_valued(),
+        }
+    }
+}
+
 /// Members of a set-valued slot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetStateRecord {
@@ -905,7 +926,7 @@ pub struct SetStateRecord {
     pub status: MemoryStatus,
     /// Category of the member claims.
     pub claim_kind: ClaimKind,
-    /// Subject text as the evidence states it.
+    #[doc = "Subject text as the evidence states it."]
     pub subject: Option<String>,
     /// Predicate text as the evidence states it.
     pub predicate: Option<String>,
@@ -1136,7 +1157,10 @@ pub struct StateRecord {
     pub state_kind: StateRecordKind,
     /// Category of the claim.
     pub claim_kind: ClaimKind,
-    /// Subject text as the evidence states it.
+    #[doc = "Explicit slot cardinality override. None defaults to state_kind and claim_kind."]
+    #[serde(default)]
+    pub cardinality: Option<SlotCardinality>,
+    #[doc = "Subject text as the evidence states it."]
     pub subject: Option<String>,
     /// Predicate text as the evidence states it.
     pub predicate: Option<String>,
@@ -1179,6 +1203,18 @@ pub struct StateRecord {
     /// Transaction time a newer version replaced the record, in Unix ms. `None` means the record is
     /// current.
     pub superseded_at_ms: Option<i64>,
+}
+
+impl StateRecord {
+    pub(crate) fn is_set_valued(&self) -> bool {
+        match self.cardinality {
+            Some(SlotCardinality::Multi) => true,
+            Some(SlotCardinality::Single) => false,
+            None => {
+                matches!(self.state_kind, StateRecordKind::Set) || self.claim_kind.is_set_valued()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1238,7 +1274,10 @@ pub struct CanonicalSlotRecord {
     pub subject: Option<String>,
     /// Predicate text as the evidence states it.
     pub predicate: Option<String>,
-    /// Ids of the claims that support the record.
+    #[doc = "Resolved cardinality of the slot from its claims. None when no claims exist."]
+    #[serde(default)]
+    pub cardinality: Option<SlotCardinality>,
+    #[doc = "Ids of the claims that support the record."]
     pub source_claim_ids: Vec<MemoryId>,
     /// Ids of the rules that name the slot.
     pub source_rule_ids: Vec<MemoryId>,
@@ -1338,6 +1377,9 @@ pub struct CanonicalSlotBindingContext {
     pub dependency_trigger_slot_ids: Vec<MemoryId>,
     /// Ids of the slots that rules on this slot can change.
     pub dependency_target_slot_ids: Vec<MemoryId>,
+    #[doc = "Resolved cardinality of the slot when known."]
+    #[serde(default)]
+    pub cardinality: Option<SlotCardinality>,
 }
 
 /// Input for one slot alias.

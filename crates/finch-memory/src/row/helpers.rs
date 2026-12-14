@@ -5,6 +5,13 @@ pub(super) fn enum_name<T: Serialize>(value: T) -> Result<String, serde_json::Er
     Ok(value.as_str().unwrap_or_default().to_string())
 }
 
+pub(super) fn opt_enum<T: Serialize>(value: Option<T>) -> Result<Value, serde_json::Error> {
+    match value {
+        Some(v) => Ok(Value::String(enum_name(v)?)),
+        None => Ok(Value::Null),
+    }
+}
+
 pub(super) fn json_string<T: Serialize>(value: &T) -> Result<Value, serde_json::Error> {
     Ok(Value::String(serde_json::to_string(value)?))
 }
@@ -161,6 +168,15 @@ pub(super) fn parse_source_type(value: &str) -> ZResult<SourceType> {
 pub(super) fn parse_enum<T: serde::de::DeserializeOwned>(field: &str, value: &str) -> ZResult<T> {
     serde_json::from_value(serde_json::Value::String(value.to_string()))
         .map_err(|err| row_error(format!("`{field}` enum: {err}")))
+}
+
+pub(super) fn optional_enum<T: serde::de::DeserializeOwned>(
+    doc: &Doc,
+    field: &str,
+) -> ZResult<Option<T>> {
+    optional_string(doc, field)?
+        .map(|value| parse_enum(field, &value))
+        .transpose()
 }
 
 pub(super) fn set_scope(

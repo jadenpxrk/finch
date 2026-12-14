@@ -47,7 +47,7 @@ impl AnswerReadyStateProjection {
             state_kind: sources.state_kind(support.state),
             subject: support.subject.clone().or_else(|| sources.subject()),
             predicate: support.predicate.clone().or_else(|| sources.predicate()),
-            current_value: sources.current_value(support.state, &facets),
+            current_value: sources.current_value(support, &facets),
             members: sources.members(support),
             facets,
             source_claim_ids: support.source_claim_ids.clone(),
@@ -149,10 +149,12 @@ impl SlotStateSources<'_> {
 
     fn current_value(
         &self,
-        support_state: AnswerSupportState,
+        support: &AnswerSlotSupport,
         facets: &[ResolvedSlotFacet],
     ) -> Option<String> {
-        if !matches!(support_state, AnswerSupportState::Supported) {
+        if !matches!(support.state, AnswerSupportState::Supported)
+            || matches!(support.view, StateReadView::Set)
+        {
             return None;
         }
         let distinct_supported_values = facets
@@ -160,8 +162,6 @@ impl SlotStateSources<'_> {
             .filter(|facet| matches!(facet.support_state, AnswerSupportState::Supported))
             .filter_map(|facet| facet.value.as_deref().map(canonical_slot_part))
             .collect::<BTreeSet<_>>();
-        // Several co-current supported facets with different values mean the store has no
-        // evidence that one replaced the others; expose the facets, not a guess.
         if distinct_supported_values.len() > 1 {
             return None;
         }
@@ -174,23 +174,39 @@ impl SlotStateSources<'_> {
             return Vec::new();
         }
         let mut seen = BTreeSet::new();
-        let explicit = self
+        let mut out = self
             .set_states
             .iter()
             .flat_map(|state| state.members.iter())
             .filter(|member| seen.insert(canonical_slot_part(member)))
             .cloned()
             .collect::<Vec<_>>();
-        // A set read over a slot with no explicit set state is a question about every value the
-        // slot has held: its versioned history is that set. Values whose only record is a
-        // tombstone or unsupported state stay excluded.
-        if explicit.is_empty() && matches!(support.view, StateReadView::Set) {
-            return self
-                .history
-                .map(|history| distinct_history_values(&history.versions))
-                .unwrap_or_default();
+        if matches!(support.view, StateReadView::Set) {
+            if out.is_empty() {
+                if let Some(history) = self.history {
+                    for value in distinct_history_values(&history.versions) {
+                        if seen.insert(canonical_slot_part(&value)) {
+                            out.push(value);
+                        }
+                    }
+                }
+            }
+            if let Some(value) = self
+                .current_claim
+                .filter(|claim| {
+                    matches!(
+                        claim_state_record_kind(claim),
+                        StateRecordKind::Current | StateRecordKind::Derived
+                    )
+                })
+                .and_then(|claim| claim.object_value.as_ref())
+            {
+                if seen.insert(canonical_slot_part(value)) {
+                    out.push(value.clone());
+                }
+            }
         }
-        explicit
+        out
     }
 
     fn validity(&self) -> (Option<i64>, Option<i64>) {

@@ -698,7 +698,7 @@ fn independently_supports_slot_after(
     boundary_ms: i64,
     boundary_sequence_no: Option<i64>,
 ) -> bool {
-    !claim.claim_kind.is_set_valued()
+    !claim.is_set_valued()
         && matches!(claim.status, MemoryStatus::Active)
         && matches!(claim.polarity, ClaimPolarity::Affirmative)
         && claim.object_value.is_some()
@@ -799,6 +799,7 @@ fn materialize_missing_trigger_state(
         claim_kind: current_target
             .map(|claim| claim.claim_kind)
             .unwrap_or(ClaimKind::Fact),
+        cardinality: current_target.and_then(|claim| claim.cardinality),
         polarity: ClaimPolarity::Uncertain,
         source_span_ids,
         source_episode_ids,
@@ -968,6 +969,7 @@ mod tests {
                 predicate: Some("diet".to_string()),
                 object_value: Some("vegan".to_string()),
                 claim_kind,
+                cardinality: None,
                 polarity: ClaimPolarity::Affirmative,
                 source_span_ids: vec!["span_after".to_string()],
                 source_episode_ids: vec!["ep_after".to_string()],

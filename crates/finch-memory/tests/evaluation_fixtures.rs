@@ -101,6 +101,7 @@ fn production_writes_reject_fabricated_evidence_references() {
         predicate: Some("estado".to_string()),
         object_value: Some("activa".to_string()),
         claim_kind: ClaimKind::Fact,
+        cardinality: None,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: vec!["missing_span".to_string()],
         source_episode_ids: vec!["missing_episode".to_string()],
