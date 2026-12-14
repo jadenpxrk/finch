@@ -68,6 +68,7 @@ Settings:
                        gcloud auth application-default login, falling back to GEMINI_API_KEY).
   FINCH_RERANK_COMMAND Shell command that scores documents for context. It reads
                        {\"query\": Q, \"documents\": [...]} and writes a JSON array of scores.
+                       Large pools may run concurrently in batches of up to 60 documents.
   FINCH_EXPAND_COMMAND Optional shell command that expands a query into alternate phrasings for
                        context. It reads {\"query\": Q} and writes a JSON array of strings.
 ";
@@ -483,14 +484,7 @@ impl Memory {
 
     /// The document line: id, date, folder, and title.
     fn heading(&self, id: &str) -> String {
-        let info = self.index.source_info(id);
-        format!(
-            "{id}  {}  {}  | {}",
-            info.and_then(|info| info.date_ms)
-                .map_or_else(|| "----------".to_string(), format_date),
-            info.map_or("", |info| info.directory),
-            info.map_or("", |info| info.title)
-        )
+        source_heading(&self.index, id)
     }
 
     /// Whether `id` passes the --source, --after, and --before filters.
@@ -891,21 +885,30 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
     Ok(format_context_sections(&sections, max_chars))
 }
 
+fn source_heading(index: &SourceLexicalIndex, id: &str) -> String {
+    let info = index.source_info(id);
+    format!(
+        "{id}  {}  {}  | {}",
+        info.and_then(|info| info.date_ms)
+            .map_or_else(|| "----------".to_string(), format_date),
+        info.map_or("", |info| info.directory),
+        info.map_or("", |info| info.title)
+    )
+}
+
 fn dated_passages_by_source(
     memory: &Memory,
     passages: &[SpanSearchHit],
 ) -> BTreeMap<String, Vec<String>> {
     let mut passages_of = BTreeMap::<String, Vec<String>>::new();
     for hit in passages {
-        let anchor_ms = hit.span.valid_from_ms.or_else(|| {
-            memory
-                .index
-                .source_info(&hit.span.source_id)
-                .and_then(|info| info.date_ms)
-        });
         let raw = hit.span.text.trim();
-        let dated = match anchor_ms {
-            Some(ms) => date_day_words_in_text(raw, ms, 0),
+        let dated = match day_word_anchor_for_source(
+            &memory.index,
+            &hit.span.source_id,
+            hit.span.valid_from_ms,
+        ) {
+            Some((ms, offset_min)) => date_day_words_in_text(raw, ms, offset_min),
             None => raw.to_string(),
         };
         passages_of
@@ -914,6 +917,71 @@ fn dated_passages_by_source(
             .push(dated);
     }
     passages_of
+}
+
+fn day_word_anchor_for_source(
+    index: &SourceLexicalIndex,
+    source_id: &str,
+    fallback_ms: Option<i64>,
+) -> Option<(i64, i32)> {
+    let info = index.source_info(source_id);
+    let meta = info.as_ref().map_or("", |info| info.metadata);
+    let mut created_ms = None;
+    let mut updated_ms = None;
+    let mut first_offset = None;
+    for line in meta.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if matches!(key.as_str(), "created" | "created_at") && created_ms.is_none() {
+            created_ms = first_date(value);
+        } else if matches!(
+            key.as_str(),
+            "updated" | "updated_at" | "last_updated" | "last_modified"
+        ) && updated_ms.is_none()
+        {
+            updated_ms = first_date(value);
+        }
+        if first_offset.is_none() && DATE_FIELDS.contains(&key.as_str()) {
+            first_offset = first_utc_offset_minutes(value);
+        }
+    }
+    if let (Some(created), Some(updated)) = (created_ms, updated_ms) {
+        if created != updated {
+            return None;
+        }
+    }
+    let anchor_ms = fallback_ms.or_else(|| info.and_then(|info| info.date_ms))?;
+    Some((anchor_ms, first_offset.unwrap_or(0)))
+}
+
+fn first_utc_offset_minutes(text: &str) -> Option<i32> {
+    let found = DATE.captures(text)?;
+    let raw = found.get(1)?.as_str().trim();
+    let rest = raw.get(10..)?;
+    if !matches!(rest.as_bytes().first(), Some(b'T' | b' ')) {
+        return None;
+    }
+    let time_part = &rest[1..];
+    let mut pos = if time_part.as_bytes().get(5) == Some(&b':') {
+        8
+    } else {
+        5
+    };
+    if time_part.as_bytes().get(pos) == Some(&b'.') {
+        pos += 1;
+        while time_part
+            .as_bytes()
+            .get(pos)
+            .is_some_and(u8::is_ascii_digit)
+        {
+            pos += 1;
+        }
+    }
+    let offset_ms = parse_utc_offset_ms(time_part.get(pos..)?)?;
+    i32::try_from(offset_ms / 60_000).ok()
 }
 
 fn rank_and_diversify_context(
@@ -1373,16 +1441,37 @@ fn rerank_strided_batches<F>(
 where
     F: Fn(&[String]) -> ZResult<Vec<f32>> + Sync,
 {
+    if documents.is_empty() {
+        return Ok(Vec::new());
+    }
     if documents.len() <= batch_size || batch_size == 0 {
         return score_batch(documents);
     }
-    let batch_count = documents.len().div_ceil(batch_size);
-    let mut batches: Vec<(Vec<usize>, Vec<String>)> =
-        (0..batch_count).map(|_| (Vec::new(), Vec::new())).collect();
-    for (idx, doc) in documents.iter().enumerate() {
-        let bucket = idx % batch_count;
-        batches[bucket].0.push(idx);
-        batches[bucket].1.push(doc.clone());
+    let anchors = if batch_size > 4 {
+        let len = documents.len();
+        let mut pts = vec![0, len / 6, len / 2, (5 * len) / 6];
+        pts.sort_unstable();
+        pts.dedup();
+        pts
+    } else {
+        Vec::new()
+    };
+    let anchor_set = anchors.iter().copied().collect::<BTreeSet<_>>();
+    let non_anchors = (0..documents.len())
+        .filter(|i| !anchor_set.contains(i))
+        .collect::<Vec<_>>();
+    let unique_cap = batch_size.saturating_sub(anchors.len()).max(1);
+    let batch_count = non_anchors.len().div_ceil(unique_cap).max(2);
+    let mut batches: Vec<(Vec<usize>, Vec<String>)> = (0..batch_count)
+        .map(|_| {
+            let docs = anchors.iter().map(|&i| documents[i].clone()).collect();
+            (anchors.clone(), docs)
+        })
+        .collect();
+    for (pos, orig_idx) in non_anchors.into_iter().enumerate() {
+        let bucket = pos % batch_count;
+        batches[bucket].0.push(orig_idx);
+        batches[bucket].1.push(documents[orig_idx].clone());
     }
     let results = std::thread::scope(|scope| {
         let handles = batches
@@ -1397,13 +1486,110 @@ where
             })
             .collect::<ZResult<Vec<_>>>()
     })?;
-    let mut scores = vec![0.0_f32; documents.len()];
-    for ((indices, _), batch_scores) in batches.into_iter().zip(results) {
-        for (orig_idx, score) in indices.into_iter().zip(batch_scores) {
+    Ok(merge_calibrated_batches(
+        documents.len(),
+        anchors.len(),
+        batches,
+        results,
+    ))
+}
+
+fn is_flat_score_batch(scores: &[f32]) -> bool {
+    if scores.is_empty() || !scores.iter().all(|s| s.is_finite()) {
+        return true;
+    }
+    let min = scores.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    (max - min) <= 1e-6
+}
+
+fn median_f32(values: &[f32]) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        0.5 * (sorted[mid - 1] + sorted[mid])
+    }
+}
+
+fn calibrate_batch_scores(
+    batch_scores: &[f32],
+    ref_anchors: &[f32],
+    anchor_count: usize,
+) -> Vec<f32> {
+    if anchor_count == 0 || batch_scores.len() < anchor_count || ref_anchors.len() < anchor_count {
+        return batch_scores.to_vec();
+    }
+    let cur = &batch_scores[..anchor_count];
+    let max_diff = cur
+        .iter()
+        .zip(ref_anchors)
+        .map(|(a, b)| (b - a).abs())
+        .fold(0.0_f32, f32::max);
+    if max_diff <= 1e-5 {
+        return batch_scores.to_vec();
+    }
+    let med_cur = median_f32(cur);
+    let med_ref = median_f32(ref_anchors);
+    let span_cur = cur.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+        - cur.iter().copied().fold(f32::INFINITY, f32::min);
+    let span_ref = ref_anchors
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max)
+        - ref_anchors.iter().copied().fold(f32::INFINITY, f32::min);
+    let scale = if span_cur > 1e-3 && span_ref > 1e-3 {
+        (span_ref / span_cur).clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    batch_scores
+        .iter()
+        .map(|&s| med_ref + (s - med_cur) * scale)
+        .collect()
+}
+
+fn merge_calibrated_batches(
+    total_docs: usize,
+    anchor_count: usize,
+    batches: Vec<(Vec<usize>, Vec<String>)>,
+    results: Vec<Vec<f32>>,
+) -> Vec<f32> {
+    let flat_flags = results
+        .iter()
+        .map(|s| is_flat_score_batch(s))
+        .collect::<Vec<_>>();
+    let Some(ref_idx) = flat_flags.iter().position(|&flat| !flat) else {
+        return vec![0.0_f32; total_docs];
+    };
+    let ref_anchors = results[ref_idx].get(..anchor_count).unwrap_or(&[]).to_vec();
+    let mut scores = vec![0.0_f32; total_docs];
+    let mut calibrated_pool = Vec::new();
+    let mut flat_indices = Vec::new();
+    for (b_idx, ((indices, _), batch_scores)) in batches.into_iter().zip(results).enumerate() {
+        if flat_flags[b_idx] {
+            flat_indices.extend(indices.into_iter().skip(anchor_count));
+            continue;
+        }
+        let calibrated = calibrate_batch_scores(&batch_scores, &ref_anchors, anchor_count);
+        for (pos, (orig_idx, score)) in indices.into_iter().zip(calibrated).enumerate() {
+            if pos < anchor_count && b_idx != ref_idx {
+                continue;
+            }
             scores[orig_idx] = score;
+            calibrated_pool.push(score);
         }
     }
-    Ok(scores)
+    let fallback = median_f32(&calibrated_pool);
+    for orig_idx in flat_indices {
+        scores[orig_idx] = fallback;
+    }
+    scores
 }
 
 fn fuse_rerank_order(scores: &[f32], n: usize) -> Vec<usize> {
@@ -1416,32 +1602,7 @@ fn fuse_rerank_order(scores: &[f32], n: usize) -> Vec<usize> {
 }
 
 fn evidence_fingerprint(text: &str) -> BTreeSet<String> {
-    let mut has_speakers = false;
-    let mut in_user = false;
-    let mut user_text = String::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some((role, _)) = trimmed.split_once(':') {
-            let r = role.trim();
-            if r.eq_ignore_ascii_case("user") || r.eq_ignore_ascii_case("human") {
-                has_speakers = true;
-                in_user = true;
-            } else if r.eq_ignore_ascii_case("assistant") || r.eq_ignore_ascii_case("ai") {
-                has_speakers = true;
-                in_user = false;
-            }
-        }
-        if in_user {
-            user_text.push_str(trimmed);
-            user_text.push(' ');
-        }
-    }
-    let source = if has_speakers && !user_text.trim().is_empty() {
-        user_text.as_str()
-    } else {
-        text
-    };
-    let tokens = lexical_terms(source)
+    let tokens = lexical_terms(text)
         .into_iter()
         .filter(|t| t.chars().count() >= 3 && EXCERPT_STOPWORDS.binary_search(&t.as_str()).is_err())
         .collect::<Vec<_>>();
@@ -1705,7 +1866,7 @@ fn links(memory: &Memory, options: &Options) -> ZResult<String> {
     let text = memory.text(&id)?;
     let info = memory.index.source_info(&id);
     let meta = info.map_or("", |info| info.metadata);
-    let linked = resolve_references(memory, &id, meta, &text, limit, false)?;
+    let linked = resolve_references(&memory.index, &id, meta, &text, limit, false)?;
     let mut seen = BTreeSet::new();
     seen.insert(id.clone());
     for (target, _) in &linked {
@@ -1762,7 +1923,7 @@ fn links(memory: &Memory, options: &Options) -> ZResult<String> {
 /// Resolves cross-references extracted from `metadata` and `body` against the lexical index.
 /// When `strict` is true, only high-confidence title/key matches are returned (for inline summaries).
 fn resolve_references(
-    memory: &Memory,
+    index: &SourceLexicalIndex,
     self_id: &str,
     metadata: &str,
     body: &str,
@@ -1781,23 +1942,21 @@ fn resolve_references(
         }
         let is_ticket = TICKET_REF.is_match(&reference);
         let exact_ticket_ids = if is_ticket {
-            let (_, ids) = memory.index.sources_matching_all_terms(
+            let (_, ids) = index.sources_matching_all_terms(
                 &ref_terms,
-                200,
+                usize::MAX,
                 SourceFilter::default(),
             )?;
             Some(ids.into_iter().collect::<BTreeSet<_>>())
         } else {
             None
         };
-        let mut hits = memory
-            .index
-            .search(&query, 20, 1.0, SourceFilter::default())?;
+        let mut hits = index.search(&query, 20, 1.0, SourceFilter::default())?;
         if let Some(exact_ids) = &exact_ticket_ids {
             hits.retain(|hit| exact_ids.contains(&hit.source_id));
         }
         let title_match = |id: &str| {
-            let info = memory.index.source_info(id);
+            let info = index.source_info(id);
             let title = info.map_or("", |info| info.title);
             let meta = info.map_or("", |info| info.metadata);
             let title_terms = lexical_terms(title).into_iter().collect::<BTreeSet<_>>();
@@ -2152,7 +2311,7 @@ fn show(memory: &Memory, options: &Options) -> ZResult<String> {
         ));
     }
     if options.flag("lines").is_none() {
-        let mut inline_links = resolve_references(memory, &id, meta, &text, 8, true)?;
+        let mut inline_links = resolve_references(&memory.index, &id, meta, &text, 8, true)?;
         if inline_links.len() < 8 {
             let mut exclude = inline_links
                 .iter()
@@ -2188,11 +2347,29 @@ fn matching_paragraphs(lines: &[&str], term: &str) -> ZResult<String> {
         .build()
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
     let matched = collect_matching_paragraphs(lines, &literal);
-    if matched.is_empty() {
-        Ok(format!("no paragraph contains \"{term}\"\n"))
-    } else {
-        Ok(matched)
+    if !matched.is_empty() {
+        return Ok(matched);
     }
+    let stripped = strip_day_word_date_tags(term);
+    if stripped != term && !stripped.trim().is_empty() {
+        let stripped_lit = RegexBuilder::new(&regex::escape(stripped.trim()))
+            .case_insensitive(true)
+            .build()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let fallback = collect_matching_paragraphs(lines, &stripped_lit);
+        if !fallback.is_empty() {
+            return Ok(fallback);
+        }
+    }
+    Ok(format!("no paragraph contains \"{term}\"\n"))
+}
+
+static DAY_WORD_DATE_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\s*\[\d{4}-\d{2}-\d{2}\]").expect("fixed day-word date tag regex is valid")
+});
+
+fn strip_day_word_date_tags(text: &str) -> String {
+    DAY_WORD_DATE_TAG.replace_all(text, "").into_owned()
 }
 
 fn collect_matching_paragraphs(lines: &[&str], pattern: &Regex) -> String {
@@ -2724,11 +2901,22 @@ fn check(memory: &Memory, options: &Options) -> ZResult<String> {
     }
     let text = memory.text(id)?;
     let lower = wanted.to_lowercase();
-    let hits = text
+    let mut hits = text
         .lines()
         .enumerate()
         .filter(|(_, line)| line.to_lowercase().contains(&lower))
         .collect::<Vec<_>>();
+    if hits.is_empty() {
+        let stripped = strip_day_word_date_tags(wanted);
+        let stripped_lower = stripped.trim().to_lowercase();
+        if !stripped_lower.is_empty() && stripped_lower != lower {
+            hits = text
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| line.to_lowercase().contains(&stripped_lower))
+                .collect::<Vec<_>>();
+        }
+    }
     if !hits.is_empty() {
         let mut output = format!("FOUND in {id} ({} lines):\n", hits.len());
         for (n, line) in hits.iter().take(5) {
@@ -2800,7 +2988,7 @@ fn parse_range(range: &str) -> ZResult<(usize, usize)> {
 }
 
 static MONTH_DATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[.\s-]+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+|\-)((?:19|20)\d{2})|(\d{1,2})(?:st|nd|rd|th)?[\s-]+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[.,]?\s+((?:19|20)\d{2}))\b")
+    Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(?:(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[.\s_-]+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+|[-_])((?:19|20)\d{2})|(\d{1,2})(?:st|nd|rd|th)?[\s_-]+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[.,]?(?:\s+|[-_])+((?:19|20)\d{2}))(?:$|[^A-Za-z0-9])")
         .expect("fixed month date pattern is valid")
 });
 
@@ -2850,9 +3038,10 @@ fn first_date(text: &str) -> Option<i64> {
     let iso = DATE
         .captures_iter(text)
         .find_map(|found| Some((found.get(1)?.start(), parse_date(&found[1])?)));
-    let named = MONTH_DATE
-        .captures_iter(text)
-        .find_map(|cap| Some((cap.get(0)?.start(), parse_month_date_capture(&cap)?)));
+    let named = MONTH_DATE.captures_iter(text).find_map(|cap| {
+        let start = cap.get(1).or_else(|| cap.get(4))?.start();
+        Some((start, parse_month_date_capture(&cap)?))
+    });
     match (iso, named) {
         (Some((pos_a, ms_a)), Some((pos_b, ms_b))) => {
             Some(if pos_a <= pos_b { ms_a } else { ms_b })
@@ -3495,7 +3684,11 @@ Longer verbose note about Coral Street diner on day 3 with lots of extra filler 
                 .collect())
         })
         .unwrap();
-        assert_eq!(*batch_sizes.lock().unwrap(), vec![60, 60]);
+        let sizes = batch_sizes.lock().unwrap().clone();
+        assert!(
+            sizes.len() >= 2 && sizes.iter().all(|&s| s <= 60),
+            "{sizes:?}"
+        );
         assert_eq!(batched.len(), 120);
         assert_eq!(batched[0], 0.0);
         assert_eq!(batched[1], 1.0);
@@ -3526,5 +3719,177 @@ Longer verbose note about Coral Street diner on day 3 with lots of extra filler 
             first_date("Anchor March-31-2025 logged."),
             parse_date("2025-03-31")
         );
+    }
+
+    #[test]
+    fn rerank_strided_batches_handles_empty_calibrates_drift_and_isolates_flat_batch() {
+        let empty = rerank_strided_batches(&[], 60, |_| {
+            Err(Status::invalid_argument("empty documents"))
+        });
+        assert_eq!(empty.unwrap(), Vec::<f32>::new());
+
+        let docs = (0..120).map(|i| format!("doc_{i:03}")).collect::<Vec<_>>();
+        let drift = rerank_strided_batches(&docs, 60, |batch| {
+            let has_doc_1 = batch.iter().any(|d| d == "doc_001");
+            let bias = if has_doc_1 { 0.40_f32 } else { 0.0 };
+            Ok(batch
+                .iter()
+                .map(|d| {
+                    let idx = d.strip_prefix("doc_").unwrap().parse::<usize>().unwrap();
+                    let base = match idx {
+                        2 => 0.70,
+                        3 => 0.50,
+                        _ => (120 - idx) as f32 * 0.002,
+                    };
+                    base + bias
+                })
+                .collect())
+        })
+        .unwrap();
+        assert!(
+            drift[2] > drift[3],
+            "drift[2]={} should beat drift[3]={}",
+            drift[2],
+            drift[3]
+        );
+
+        let partial_flat = rerank_strided_batches(&docs, 60, |batch| {
+            let has_doc_1 = batch.iter().any(|d| d == "doc_001");
+            if !has_doc_1 {
+                return Ok(vec![0.0_f32; batch.len()]);
+            }
+            Ok(batch
+                .iter()
+                .map(|d| if d == "doc_001" { -0.3_f32 } else { -8.5_f32 })
+                .collect())
+        })
+        .unwrap();
+        assert!(
+            partial_flat[1] > partial_flat[2],
+            "real negative logit {} must beat failed flat batch {}",
+            partial_flat[1],
+            partial_flat[2]
+        );
+    }
+
+    #[test]
+    fn evidence_fingerprint_keeps_yaml_preface_and_assistant_updates() {
+        let yaml = "service: aurora_gateway\ncluster: east_primary\nuser: postgres\nport: 5432\n";
+        let fp = evidence_fingerprint(yaml);
+        assert!(
+            fp.contains("aurora_gateway") || fp.contains("aurora"),
+            "{fp:?}"
+        );
+
+        let jan = "USER: What is our current failover SLA and primary owner?\nASSISTANT: 300ms latency budget owned by Alice Martinez in Boston.";
+        let jun = "USER: What is our current failover SLA and primary owner?\nASSISTANT: 50ms latency budget owned by Robert Chen in Seattle.";
+        let sim = jaccard_similarity(&evidence_fingerprint(jan), &evidence_fingerprint(jun));
+        assert!(sim < 0.55, "assistant update collapsed with sim={sim}");
+    }
+
+    #[test]
+    fn first_date_parses_hyphenated_day_month_year_and_underscored_stems() {
+        assert_eq!(first_date("date: 31-Mar-2025"), parse_date("2025-03-31"));
+        assert_eq!(first_date("audit_31_Mar_2025"), parse_date("2025-03-31"));
+        assert_eq!(first_date("v1-may-2025"), None);
+    }
+
+    #[test]
+    fn matching_paragraphs_strips_day_word_date_annotations_on_fallback() {
+        let lines = ["We will ship by Thursday morning."];
+        let matched = matching_paragraphs(&lines, "ship by Thursday [2025-07-17]").unwrap();
+        assert!(matched.contains("ship by Thursday morning"), "{matched}");
+    }
+
+    #[test]
+    fn resolve_references_finds_ticket_beyond_200_alphabetical_docs() {
+        let dir =
+            std::env::temp_dir().join(format!("finch_cli_ticket_200_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut builder = SourceLexicalIndexBuilder::new();
+        for i in 0..210 {
+            let id = format!("aaa_doc_{i:03}");
+            builder
+                .add_source(IndexedSource {
+                    source_id: &id,
+                    title: "General notes",
+                    metadata: "",
+                    directory: "docs",
+                    body: "The eng team tracked 100 metrics across services.",
+                    date_ms: Some(1_000),
+                    span_ids: vec![format!("s_{i}")],
+                })
+                .unwrap();
+        }
+        builder
+            .add_source(IndexedSource {
+                source_id: "zzz_jira/ENG-100",
+                title: "ENG-100 Auth Token Rotation",
+                metadata: "ticket: ENG-100",
+                directory: "jira",
+                body: "Auth token rotation ticket ENG-100 details.",
+                date_ms: Some(2_000),
+                span_ids: vec!["s_ticket".to_string()],
+            })
+            .unwrap();
+        builder.write(&dir).unwrap();
+        let index = SourceLexicalIndex::open(&dir).unwrap();
+        let linked = resolve_references(
+            &index,
+            "zzz_note",
+            "",
+            "Follow up on ENG-100 before launch.",
+            5,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            linked,
+            vec![("zzz_jira/ENG-100".to_string(), "ENG-100".to_string())]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn day_word_anchor_respects_timezone_offset_and_skips_updated_mismatch() {
+        let dir =
+            std::env::temp_dir().join(format!("finch_cli_anchor_tz_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut builder = SourceLexicalIndexBuilder::new();
+        let sent_ms = parse_date("2025-07-16T21:30:00-05:00").unwrap();
+        builder
+            .add_source(IndexedSource {
+                source_id: "email_tz",
+                title: "Deploy",
+                metadata: "sent: 2025-07-16T21:30:00-05:00",
+                directory: "mail",
+                body: "deployed today",
+                date_ms: Some(sent_ms),
+                span_ids: vec!["s_tz".to_string()],
+            })
+            .unwrap();
+        let updated_ms = parse_date("2025-03-01").unwrap();
+        builder
+            .add_source(IndexedSource {
+                source_id: "doc_edited",
+                title: "Incident",
+                metadata: "created_at: 2025-02-05\nlast_updated: 2025-03-01",
+                directory: "docs",
+                body: "incident started today",
+                date_ms: Some(updated_ms),
+                span_ids: vec!["s_ed".to_string()],
+            })
+            .unwrap();
+        builder.write(&dir).unwrap();
+        let index = SourceLexicalIndex::open(&dir).unwrap();
+
+        let (ms, offset) = day_word_anchor_for_source(&index, "email_tz", None).unwrap();
+        assert_eq!(offset, -300);
+        assert_eq!(
+            date_day_words_in_text("deployed today", ms, offset),
+            "deployed today [2025-07-16]"
+        );
+        assert_eq!(day_word_anchor_for_source(&index, "doc_edited", None), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
