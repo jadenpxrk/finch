@@ -1003,7 +1003,10 @@ impl MemoryStore {
     pub fn append_vector_spans(&self, records: &[(SpanRecord, Vec<f32>)]) -> ZResult<()> {
         let docs = records
             .iter()
-            .map(|(span, embedding)| span_doc(span, Some(embedding), false).map_err(json_error))
+            .map(|(span, embedding)| {
+                let vector = (!embedding.is_empty()).then_some(embedding.as_slice());
+                span_doc(span, vector, false).map_err(json_error)
+            })
             .collect::<ZResult<Vec<_>>>()?;
         if records.is_empty() {
             return Ok(());
