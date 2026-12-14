@@ -44,11 +44,14 @@ impl MemoryStore {
             )?;
             claims.retain(|claim| claim.scope == *scope);
             apply_slot_cardinality(&mut claims, multi_slots);
-            let set_states =
-                state_records_from_claims(scope, &claims, rule_ids_by_claim, write.time_ms)
-                    .into_iter()
-                    .filter(|record| matches!(record.state_kind, StateRecordKind::Set))
-                    .collect::<Vec<_>>();
+            let projected =
+                state_records_from_claims(scope, &claims, rule_ids_by_claim, write.time_ms);
+            let set_states = projected
+                .iter()
+                .filter(|record| matches!(record.state_kind, StateRecordKind::Set))
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut emptied_at_boundary = Vec::new();
             for emptied in active_records
                 .iter()
                 .chain(incoming_records)
@@ -62,12 +65,30 @@ impl MemoryStore {
                 })
             {
                 future.emptied.entry(emptied.id.clone()).or_insert(boundary);
+                emptied_at_boundary.push(emptied);
             }
+            let demoted_scalars = projected.into_iter().filter(|record| {
+                matches!(record.state_kind, StateRecordKind::Current)
+                    && emptied_at_boundary
+                        .iter()
+                        .any(|emptied| cardinality_transition_replaces(record, emptied))
+            });
             future
                 .snapshots
-                .extend(set_states.into_iter().filter_map(|snapshot| {
-                    future_set_snapshot(snapshot, boundary, active_records, incoming_records, write)
-                }));
+                .extend(
+                    set_states
+                        .into_iter()
+                        .chain(demoted_scalars)
+                        .filter_map(|snapshot| {
+                            future_set_snapshot(
+                                snapshot,
+                                boundary,
+                                active_records,
+                                incoming_records,
+                                write,
+                            )
+                        }),
+                );
         }
         Ok(future)
     }
@@ -150,16 +171,8 @@ pub(super) fn reconcile_state_record_intervals(
         .filter(|active| {
             state_record_valid_at(active, incoming_boundary)
                 && records.iter().any(|record| {
-                    let promoted_to_set = active.state_kind == StateRecordKind::Current
-                        && record.state_kind == StateRecordKind::Set
-                        && active.slot_id == record.slot_id
-                        && active.slot_facet == record.slot_facet
-                        && !active.claim_ids.is_empty()
-                        && active
-                            .claim_ids
-                            .iter()
-                            .all(|id| record.claim_ids.contains(id));
-                    (exclusive_versions(record, active) || promoted_to_set)
+                    (exclusive_versions(record, active)
+                        || cardinality_transition_replaces(record, active))
                         && !state_records_semantically_equal(record, active)
                         && state_record_valid_at(record, Some(state_record_start_ms(active)))
                 })
@@ -323,6 +336,27 @@ pub(super) fn historical_revision(
     revision
 }
 
+fn cardinality_transition_replaces(record: &StateRecord, active: &StateRecord) -> bool {
+    if active.slot_id != record.slot_id || active.slot_facet != record.slot_facet {
+        return false;
+    }
+    let promoted_to_set = active.state_kind == StateRecordKind::Current
+        && record.state_kind == StateRecordKind::Set
+        && !active.claim_ids.is_empty()
+        && active
+            .claim_ids
+            .iter()
+            .all(|id| record.claim_ids.contains(id));
+    let demoted_from_set = active.state_kind == StateRecordKind::Set
+        && record.state_kind == StateRecordKind::Current
+        && !record.claim_ids.is_empty()
+        && record
+            .claim_ids
+            .iter()
+            .all(|id| active.claim_ids.contains(id));
+    promoted_to_set || demoted_from_set
+}
+
 /// Two versions that never hold at one time: versions of one state, or two values of one surface
 /// facet of a slot family. As in projection, a set holds beside the other states of its facet.
 fn exclusive_versions(left: &StateRecord, right: &StateRecord) -> bool {
@@ -340,12 +374,18 @@ fn compete_for_validity(left: &StateRecord, right: &StateRecord) -> bool {
         set.state_kind == StateRecordKind::Set
             && matches!(
                 other.state_kind,
-                StateRecordKind::Tombstone | StateRecordKind::Unsupported
+                StateRecordKind::Tombstone
+                    | StateRecordKind::Unsupported
+                    | StateRecordKind::Derived
             )
             && set.slot_id == other.slot_id
             && set.slot_facet == other.slot_facet
             && (!other.is_set_valued()
-                || set_claim_kind_key(other.claim_kind) == set_claim_kind_key(set.claim_kind))
+                || set_claim_kind_key(other.claim_kind) == set_claim_kind_key(set.claim_kind)
+                || (matches!(
+                    other.state_kind,
+                    StateRecordKind::Tombstone | StateRecordKind::Unsupported
+                ) && state_record_start_ms(set) > state_record_start_ms(other)))
     };
     exclusive_versions(left, right) || ends_set(left, right) || ends_set(right, left)
 }

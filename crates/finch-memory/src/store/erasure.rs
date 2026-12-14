@@ -216,6 +216,12 @@ impl MemoryStore {
             .filter(|claim| is_forget_marker(claim, &marker_ids))
             .map(|claim| claim.id.clone())
             .collect();
+        let multi_slots = multi_valued_slot_keys(&apply_corrections_to_claims(
+            claims.clone(),
+            &[],
+            &corrections,
+            None,
+        ));
         Ok(ForgetSnapshot {
             restores: corrections
                 .iter()
@@ -230,6 +236,7 @@ impl MemoryStore {
                 .collect(),
             corrections,
             claims,
+            multi_slots,
             marker_ids,
             stored_markers,
             traces: self.scope_rows(&self.dependency_traces, scope)?,
@@ -274,8 +281,7 @@ impl MemoryStore {
         BTreeMap<MemoryScope, ForgetPlan>,
         BTreeMap<MemoryScope, ForgottenValues>,
     )> {
-        let mut plans = BTreeMap::<MemoryScope, ForgetPlan>::new();
-        let mut values = BTreeMap::<MemoryScope, ForgottenValues>::new();
+        let (mut plans, mut values) = (BTreeMap::new(), BTreeMap::<_, ForgottenValues>::new());
         for forget in snapshot.forgets() {
             // The forget that a marker forget comes from writes it again or deletes it.
             if snapshot.is_marker_forget(forget) {
@@ -314,7 +320,7 @@ impl MemoryStore {
                 .filter(|claim| snapshot.explicit_subject_entities.contains(&claim.id))
                 .map(|claim| claim.id.clone())
                 .collect();
-            let targets = targets.into_iter().cloned().collect::<Vec<_>>();
+            let targets = snapshot.owned_targets(targets);
             values
                 .entry(forget.scope.clone())
                 .or_default()
@@ -1126,6 +1132,7 @@ struct ForgetSnapshot {
     corrections: Vec<CorrectionRecord>,
     restores: Vec<CorrectionRecord>,
     claims: Vec<ClaimRecord>,
+    multi_slots: MultiValuedSlotKeys,
     /// The ids that forgets target, which name the markers of earlier purges.
     marker_ids: BTreeSet<MemoryId>,
     /// The markers that earlier purges wrote.
@@ -1138,6 +1145,12 @@ struct ForgetSnapshot {
 }
 
 impl ForgetSnapshot {
+    fn owned_targets(&self, targets: Vec<&ClaimRecord>) -> Vec<ClaimRecord> {
+        let mut owned = targets.into_iter().cloned().collect::<Vec<_>>();
+        apply_slot_cardinality(&mut owned, &self.multi_slots);
+        owned
+    }
+
     fn forgets(&self) -> impl Iterator<Item = &CorrectionRecord> {
         self.corrections
             .iter()
@@ -1477,8 +1490,6 @@ fn forget_markers(
 ) -> (Vec<MemoryId>, Vec<(ClaimRecord, bool)>) {
     let mut newest = BTreeMap::<String, Option<&ClaimRecord>>::new();
     for claim in &targets.claims {
-        // Each facet of a slot keeps its own tombstone. A claim with no slot gets its own id,
-        // hashed so the id names no value.
         let key = match claim.slot_id {
             Some(_) => claim_facet_lifecycle_key(claim),
             None => claim.id.clone(),

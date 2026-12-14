@@ -181,8 +181,11 @@ impl SlotStateSources<'_> {
             .filter(|member| seen.insert(canonical_slot_part(member)))
             .cloned()
             .collect::<Vec<_>>();
+        let is_derived = self.current_claim.is_some_and(|claim| {
+            matches!(claim_state_record_kind(claim), StateRecordKind::Derived)
+        });
         if matches!(support.view, StateReadView::Set) {
-            if out.is_empty() {
+            if out.is_empty() && !is_derived {
                 if let Some(history) = self.history {
                     for value in distinct_history_values(&history.versions) {
                         if seen.insert(canonical_slot_part(&value)) {

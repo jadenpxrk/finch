@@ -91,11 +91,11 @@ pub(crate) use lifecycle::{check_correction_id, dedupe_claims_by_id};
 pub(crate) use projection::{StateProjectionFrontier, TraceLink};
 pub(crate) use state_records::ProjectionWrite;
 use state_records::{
-    apply_slot_cardinality, assess_state_records, claim_state_record_kind,
-    current_state_query_overlap, dependency_trace_from_application, dependency_trace_id,
-    lexical_query_terms, mentioned_entity_ids, merge_slot_identity_records, merge_trace_rule_ids,
-    multi_valued_slot_keys, normalized_phrase_present, normalized_query_ngrams,
-    prepare_slot_identity_revisions, proof_span_ids_for_claims,
+    apply_slot_cardinality, assess_state_records, can_promote_to_multi_slot,
+    claim_state_record_kind, current_state_query_overlap, dependency_trace_from_application,
+    dependency_trace_id, lexical_query_terms, mentioned_entity_ids, merge_slot_identity_records,
+    merge_trace_rule_ids, multi_valued_slot_keys, normalized_phrase_present,
+    normalized_query_ngrams, prepare_slot_identity_revisions, proof_span_ids_for_claims,
     reconcile_set_states_with_slot_lifecycle, same_instant_predecessors, select_state_records,
     slot_records_from_projection, sorted_unique_ids, start_set_states_after_member_ends,
     state_lexical_fields, state_record_from_claim, state_record_priority, state_record_recorded_at,

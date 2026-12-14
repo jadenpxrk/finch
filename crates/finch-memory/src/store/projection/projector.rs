@@ -320,20 +320,15 @@ impl MemoryStore {
     ) -> ZResult<CorrectedSlotVersions> {
         let all_versions =
             self.scan_claim_versions_for_slot_ids(scope, slot_ids, usize::MAX, None)?;
-        let multi_slots = multi_valued_slot_keys(&all_versions);
+        let corrections =
+            self.scan_claim_corrections_for_claims(scope, &all_versions, valid_at_ms)?;
+        let all_corrected =
+            apply_corrections_to_claims(all_versions.clone(), &[], &corrections, valid_at_ms);
+        let multi_slots = multi_valued_slot_keys(&all_corrected);
         let ended = all_versions
             .iter()
             .filter(|claim| {
-                let is_set = claim.is_set_valued()
-                    || (claim.cardinality.is_none()
-                        && matches!(claim.status, MemoryStatus::Active)
-                        && matches!(claim.polarity, ClaimPolarity::Affirmative)
-                        && crate::is_direct_state_claim(claim)
-                        && !matches!(claim.claim_kind, ClaimKind::Constraint)
-                        && claim.object_value.is_some()
-                        && multi_slots
-                            .contains(&(claim_slot_lifecycle_key(claim), claim.scope.clone())));
-                is_set
+                (claim.is_set_valued() || can_promote_to_multi_slot(claim, &multi_slots))
                     && claim
                         .valid_to_ms
                         .zip(valid_at_ms)
@@ -341,8 +336,6 @@ impl MemoryStore {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let corrections =
-            self.scan_claim_corrections_for_claims(scope, &all_versions, valid_at_ms)?;
         let mut ended = ended
             .into_iter()
             .flat_map(|claim| {

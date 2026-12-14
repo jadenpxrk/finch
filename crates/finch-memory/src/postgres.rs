@@ -70,9 +70,11 @@ const MIGRATIONS: &[Migration] = &[
     migrate_to_4,
     migrate_to_5,
     migrate_to_6,
+    migrate_to_7,
 ];
 const SCHEMA_VERSION: usize = MIGRATIONS.len();
 const HNSW_BUILD_WORK_MEM_BYTES: i64 = 512 * 1024 * 1024;
+const VECTOR_EXTENSION_LOCK_KEY: i64 = 0x5645_4354_4f52_4558;
 
 impl MemoryStore {
     /// Creates a store in the new schema `store.name`; fails if that schema exists.
@@ -85,10 +87,10 @@ impl MemoryStore {
     ) -> ZResult<Self> {
         let name = &store.name;
         let session = Arc::new(PgSession::connect(store)?);
+        ensure_vector_extension(&session)?;
         let created = session.with_client(|client| {
             client.batch_execute(&format!(
-                "CREATE EXTENSION IF NOT EXISTS vector; \
-                 CREATE SCHEMA {schema}; CREATE SEQUENCE {schema}.write_seq;",
+                "CREATE SCHEMA {schema}; CREATE SEQUENCE {schema}.write_seq;",
                 schema = quote(name)
             ))
         });
@@ -316,6 +318,38 @@ fn migrate_to_6(session: &Arc<PgSession>, _embedding_dim: usize) -> ZResult<()> 
         slots = quote(SLOTS_COLLECTION),
     );
     session.with_client(|client| client.batch_execute(&ddl))
+}
+
+fn ensure_vector_extension(session: &PgSession) -> ZResult<()> {
+    let installed = session.with_client(|client| {
+        client
+            .query_opt("SELECT 1 FROM pg_extension WHERE extname = 'vector'", &[])
+            .map(|row| row.is_some())
+    })?;
+    if installed {
+        return Ok(());
+    }
+    session.with_client(|client| {
+        client.batch_execute("BEGIN")?;
+        let outcome = (|| {
+            client.execute(
+                "SELECT pg_advisory_xact_lock($1)",
+                &[&VECTOR_EXTENSION_LOCK_KEY],
+            )?;
+            client.batch_execute("CREATE EXTENSION IF NOT EXISTS vector")
+        })();
+        match outcome {
+            Ok(()) => client.batch_execute("COMMIT"),
+            Err(err) => {
+                let _ = client.batch_execute("ROLLBACK");
+                Err(err)
+            }
+        }
+    })
+}
+
+fn migrate_to_7(session: &Arc<PgSession>, embedding_dim: usize) -> ZResult<()> {
+    add_missing_tables_and_columns(session, embedding_dim).map(drop)
 }
 
 /// Temporarily raises `maintenance_work_mem` to 512MB when Postgres has a lower default so large
@@ -3276,5 +3310,112 @@ mod tests {
             .unwrap()
             .get(0);
         assert_eq!(version as usize, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn open_adds_cardinality_columns_to_a_version_6_store() {
+        let url = crate::test_postgres_url();
+        let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+        let location = PostgresStore::new(&url, "t_migrate_v6_cardinality");
+        drop_store(&location).unwrap();
+        let _store = MemoryStore::create(&location, 3, false).unwrap();
+        let mut client = Client::connect(&url, NoTls).unwrap();
+        client
+            .batch_execute(
+                "ALTER TABLE t_migrate_v6_cardinality.memory_claims DROP COLUMN cardinality; \
+                 ALTER TABLE t_migrate_v6_cardinality.memory_state_records DROP COLUMN cardinality; \
+                 ALTER TABLE t_migrate_v6_cardinality.memory_slots DROP COLUMN cardinality; \
+                 UPDATE t_migrate_v6_cardinality.finch_meta SET schema_version = 6;",
+            )
+            .unwrap();
+        let reopened = MemoryStore::open(&location).unwrap();
+        let scope = MemoryScope::new("s");
+        assert!(reopened.scan_claims(&scope, 10, None).unwrap().is_empty());
+        assert!(reopened.scan_slots(&scope, 10, None).unwrap().is_empty());
+        let tables: BTreeSet<String> = client
+            .query(
+                "SELECT table_name FROM information_schema.columns \
+                 WHERE table_schema = 't_migrate_v6_cardinality' \
+                   AND column_name = 'cardinality'",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect();
+        assert_eq!(
+            tables,
+            BTreeSet::from([
+                "memory_claims".to_string(),
+                "memory_slots".to_string(),
+                "memory_state_records".to_string(),
+            ])
+        );
+        let version: i32 = client
+            .query_one(
+                "SELECT schema_version FROM t_migrate_v6_cardinality.finch_meta",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(version as usize, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn concurrent_create_on_fresh_database_serializes_vector_extension() {
+        let url = crate::test_postgres_url();
+        let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+        let mut admin = Client::connect(&url, NoTls).unwrap();
+        let db = "finch_vector_ext_race_test";
+        admin
+            .batch_execute(&format!(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                 WHERE datname = '{db}' AND pid <> pg_backend_pid();"
+            ))
+            .unwrap();
+        admin
+            .batch_execute(&format!("DROP DATABASE IF EXISTS {db};"))
+            .unwrap();
+        admin
+            .batch_execute(&format!("CREATE DATABASE {db};"))
+            .unwrap();
+        let config = url.parse::<postgres::Config>().unwrap();
+        let host = match &config.get_hosts()[0] {
+            postgres::config::Host::Tcp(host) => host.clone(),
+            postgres::config::Host::Unix(path) => path.display().to_string(),
+        };
+        let port = config.get_ports().first().copied().unwrap_or(5432);
+        let user = config.get_user().unwrap_or("postgres");
+        let pass = config
+            .get_password()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .unwrap_or("postgres");
+        let fresh_url = format!("host={host} port={port} dbname={db} user={user} password={pass}");
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let results: Vec<ZResult<()>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..6)
+                .map(|index| {
+                    let barrier = barrier.clone();
+                    let fresh_url = fresh_url.clone();
+                    scope.spawn(move || {
+                        let location =
+                            PostgresStore::new(&fresh_url, format!("t_ext_race_{index}"));
+                        barrier.wait();
+                        MemoryStore::create(&location, 3, false).map(drop)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let _ = admin.batch_execute(&format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = '{db}' AND pid <> pg_backend_pid();"
+        ));
+        let _ = admin.batch_execute(&format!("DROP DATABASE IF EXISTS {db};"));
+        let failures: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+        assert!(
+            failures.is_empty(),
+            "concurrent create failed: {failures:?}"
+        );
     }
 }
