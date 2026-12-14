@@ -10,10 +10,10 @@ use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 use finch_memory::{
-    ingest_episode, lexical_terms, ActorKind, ChunkOptions, EpisodeInput, IndexedSource,
-    MemoryScope, MemoryStore, PostgresStore, SourceFilter, SourceKind, SourceLexicalIndex,
-    SourceLexicalIndexBuilder, SourceSpanSelection, SourceTexts, SpanQueryFilter, SpanQueryResult,
-    SpanSearchHit, Visibility,
+    date_day_words_in_text, ingest_episode, lexical_terms, ActorKind, ChunkOptions, EpisodeInput,
+    IndexedSource, MemoryScope, MemoryStore, PostgresStore, SourceFilter, SourceKind,
+    SourceLexicalIndex, SourceLexicalIndexBuilder, SourceSpanSelection, SourceTexts,
+    SpanQueryFilter, SpanQueryResult, SpanSearchHit, Visibility,
 };
 use finch_types::{HnswIndexParams, MetricType, Status, StatusCode, ZResult};
 use regex::{Regex, RegexBuilder};
@@ -32,7 +32,7 @@ finch: search and read a store of documents.
   finch prompt
       Prints the system instructions that finch ask gives the agent.
   finch context \"QUESTION\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
-                [--sources N] [--pool N] [--chars N]
+                [--sort date|oldest] [--sources N] [--pool N] [--chars N]
       Prints the best passages of the documents that match QUESTION. Read it first.
       With a rerank command, it reranks the best N documents (default 120) first.
   finch find \"QUERY\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
@@ -836,7 +836,7 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
     let rerank = memory.settings.rerank_command.as_deref();
     let pool = match rerank {
         Some(_) => options.number("pool", CONTEXT_POOL)?.max(sources),
-        None => sources,
+        None => sources.saturating_mul(2).min(CONTEXT_POOL).max(sources),
     };
     let mode = if options.flag("exact").is_some() {
         RankMode::Exact
@@ -846,7 +846,7 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
     let filter = memory.filter_from(options)?;
     let (candidate_ids, dense_hits, passage_query) =
         context_candidates(memory, &question, pool, mode, rerank.is_some(), filter)?;
-    let mut selections = candidate_ids
+    let selections = candidate_ids
         .into_iter()
         .map(|source_id| SourceSpanSelection {
             source_id,
@@ -861,16 +861,81 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
         &memory.index,
         None,
     )?;
-    let mut passages_of = BTreeMap::<&str, Vec<&str>>::new();
-    for hit in &passages {
-        passages_of
-            .entry(hit.span.source_id.as_str())
-            .or_default()
-            .push(hit.span.text.trim());
+    let passages_of = dated_passages_by_source(memory, &passages);
+    let mut selected_ids = rank_and_diversify_context(
+        memory,
+        &question,
+        &passage_query,
+        &selections,
+        &passages_of,
+        rerank,
+        sources,
+    )?;
+    if let Some(sort) = options.flag("sort") {
+        apply_sort_flag(&mut selected_ids, Some(sort), |id| {
+            memory.index.source_info(id).and_then(|info| info.date_ms)
+        })?;
     }
-    let passages_of = |source_id: &str| passages_of.get(source_id).cloned().unwrap_or_default();
-    if let Some(command) = rerank {
-        let query_terms = lexical_terms(&passage_query);
+    let sections = selected_ids
+        .iter()
+        .map(|source_id| {
+            let list = passages_of
+                .get(source_id)
+                .map(|p| p.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            (memory.heading(source_id), list)
+        })
+        .collect::<Vec<_>>();
+    let max_chars = options.number("chars", CONTEXT_CHARS)?;
+    Ok(format_context_sections(&sections, max_chars))
+}
+
+fn dated_passages_by_source(
+    memory: &Memory,
+    passages: &[SpanSearchHit],
+) -> BTreeMap<String, Vec<String>> {
+    let mut passages_of = BTreeMap::<String, Vec<String>>::new();
+    for hit in passages {
+        let anchor_ms = hit.span.valid_from_ms.or_else(|| {
+            memory
+                .index
+                .source_info(&hit.span.source_id)
+                .and_then(|info| info.date_ms)
+        });
+        let raw = hit.span.text.trim();
+        let dated = match anchor_ms {
+            Some(ms) => date_day_words_in_text(raw, ms, 0),
+            None => raw.to_string(),
+        };
+        passages_of
+            .entry(hit.span.source_id.clone())
+            .or_default()
+            .push(dated);
+    }
+    passages_of
+}
+
+fn rank_and_diversify_context(
+    memory: &Memory,
+    question: &str,
+    passage_query: &str,
+    selections: &[SourceSpanSelection],
+    passages_of: &BTreeMap<String, Vec<String>>,
+    rerank: Option<&str>,
+    sources: usize,
+) -> ZResult<Vec<String>> {
+    let passages_for = |source_id: &str| -> Vec<&str> {
+        passages_of
+            .get(source_id)
+            .map(|list| list.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    };
+    let fps = selections
+        .iter()
+        .map(|sel| evidence_fingerprint(&passages_for(&sel.source_id).join("\n\n")))
+        .collect::<Vec<_>>();
+    let order = if let Some(command) = rerank {
+        let query_terms = lexical_terms(passage_query);
         let rare_terms = rarest_query_terms(&memory.index, &query_terms);
         let documents = selections
             .iter()
@@ -878,7 +943,7 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
                 let heading = memory.heading(&selection.source_id);
                 let meta = compact_metadata(memory, &selection.source_id, 180);
                 let body = format_rerank_body(
-                    &passages_of(&selection.source_id),
+                    &passages_for(&selection.source_id),
                     &query_terms,
                     Some(&rare_terms),
                     RERANK_DOC_CHARS,
@@ -890,23 +955,15 @@ fn context(memory: &Memory, options: &Options) -> ZResult<String> {
                 }
             })
             .collect::<Vec<_>>();
-        let scores = memory.settings.rerank(command, &question, &documents)?;
-        selections = fuse_rerank_order(&scores, sources)
-            .into_iter()
-            .map(|index| selections[index].clone())
-            .collect();
-    }
-    let sections = selections
-        .iter()
-        .map(|selection| {
-            (
-                memory.heading(&selection.source_id),
-                passages_of(&selection.source_id),
-            )
-        })
-        .collect::<Vec<_>>();
-    let max_chars = options.number("chars", CONTEXT_CHARS)?;
-    Ok(format_context_sections(&sections, max_chars))
+        let scores = memory.settings.rerank(command, question, &documents)?;
+        fuse_rerank_order(&scores, selections.len())
+    } else {
+        (0..selections.len()).collect()
+    };
+    Ok(mmr_select_indices(&order, &fps, sources)
+        .into_iter()
+        .map(|index| selections[index].source_id.clone())
+        .collect())
 }
 
 /// Renders context sections within `max_chars`, allocating fair per-source budgets when capped
@@ -1312,6 +1369,86 @@ fn fuse_rerank_order(scores: &[f32], n: usize) -> Vec<usize> {
         fused[idx] = 0.75 / (60.0 + rerank_rank as f32 + 1.0) + 0.25 / (60.0 + idx as f32 + 1.0);
     }
     best_first(&fused, n)
+}
+
+fn evidence_fingerprint(text: &str) -> BTreeSet<String> {
+    let mut has_speakers = false;
+    let mut in_user = false;
+    let mut user_text = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((role, _)) = trimmed.split_once(':') {
+            let r = role.trim();
+            if r.eq_ignore_ascii_case("user") || r.eq_ignore_ascii_case("human") {
+                has_speakers = true;
+                in_user = true;
+            } else if r.eq_ignore_ascii_case("assistant") || r.eq_ignore_ascii_case("ai") {
+                has_speakers = true;
+                in_user = false;
+            }
+        }
+        if in_user {
+            user_text.push_str(trimmed);
+            user_text.push(' ');
+        }
+    }
+    let source = if has_speakers && !user_text.trim().is_empty() {
+        user_text.as_str()
+    } else {
+        text
+    };
+    let tokens = lexical_terms(source)
+        .into_iter()
+        .filter(|t| t.chars().count() >= 3 && EXCERPT_STOPWORDS.binary_search(&t.as_str()).is_err())
+        .collect::<Vec<_>>();
+    let mut features = BTreeSet::new();
+    for tok in &tokens {
+        features.insert(tok.clone());
+    }
+    for win in tokens.windows(3) {
+        features.insert(format!("{} {} {}", win[0], win[1], win[2]));
+    }
+    features
+}
+
+fn jaccard_similarity(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f32 / union as f32
+    }
+}
+
+fn mmr_select_indices(order: &[usize], fps: &[BTreeSet<String>], limit: usize) -> Vec<usize> {
+    let mut selected: Vec<usize> = Vec::with_capacity(limit.min(order.len()));
+    let mut deferred = Vec::new();
+    for &idx in order {
+        if selected.len() >= limit {
+            break;
+        }
+        let fp = &fps[idx];
+        let redundant = fp.len() >= 6
+            && selected.iter().any(|&chosen| {
+                fps[chosen].len() >= 6 && jaccard_similarity(fp, &fps[chosen]) > 0.55
+            });
+        if redundant {
+            deferred.push(idx);
+        } else {
+            selected.push(idx);
+        }
+    }
+    for idx in deferred {
+        if selected.len() >= limit {
+            break;
+        }
+        selected.push(idx);
+    }
+    selected
 }
 
 fn find(memory: &Memory, options: &Options) -> ZResult<String> {
@@ -2618,10 +2755,67 @@ fn parse_range(range: &str) -> ZResult<(usize, usize)> {
     }
 }
 
-/// The first `YYYY-MM-DD` (with optional `HH:MM[:SS]`) in `text`, in Unix ms UTC.
+static MONTH_DATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[.\s-]+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+|\-)((?:19|20)\d{2})|(\d{1,2})(?:st|nd|rd|th)?[\s-]+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[.,]?\s+((?:19|20)\d{2}))\b")
+        .expect("fixed month date pattern is valid")
+});
+
+fn month_number(name: &str) -> Option<i64> {
+    match name.to_ascii_lowercase().get(..3)? {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_month_date_capture(cap: &regex::Captures<'_>) -> Option<i64> {
+    let (month_str, day_str, year_str) =
+        if let (Some(m), Some(d), Some(y)) = (cap.get(1), cap.get(2), cap.get(3)) {
+            (m.as_str(), d.as_str(), y.as_str())
+        } else {
+            (
+                cap.get(5)?.as_str(),
+                cap.get(4)?.as_str(),
+                cap.get(6)?.as_str(),
+            )
+        };
+    let year = parse_ascii_uint(year_str)?;
+    let month = month_number(month_str)?;
+    let day = parse_ascii_uint(day_str)?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    Some(days * 86_400_000)
+}
+
 fn first_date(text: &str) -> Option<i64> {
-    DATE.captures_iter(text)
-        .find_map(|found| parse_date(&found[1]))
+    let iso = DATE
+        .captures_iter(text)
+        .find_map(|found| Some((found.get(1)?.start(), parse_date(&found[1])?)));
+    let named = MONTH_DATE
+        .captures_iter(text)
+        .find_map(|cap| Some((cap.get(0)?.start(), parse_month_date_capture(&cap)?)));
+    match (iso, named) {
+        (Some((pos_a, ms_a)), Some((pos_b, ms_b))) => {
+            Some(if pos_a <= pos_b { ms_a } else { ms_b })
+        }
+        (Some((_, ms)), None) | (None, Some((_, ms))) => Some(ms),
+        (None, None) => None,
+    }
 }
 
 fn parse_date(text: &str) -> Option<i64> {
@@ -3232,5 +3426,31 @@ Longer verbose note about Coral Street diner on day 3 with lots of extra filler 
         let fused = fuse_rerank_order(&[0.50, 0.10, 0.99, 0.51, 0.52], 3);
         assert_eq!(fused[0], 2);
         assert!(fused.contains(&0), "got: {fused:?}");
+    }
+
+    #[test]
+    fn mmr_diversifies_near_duplicates_and_first_date_parses_month_names() {
+        let doc_a =
+            "USER: Deployed aurora gateway cluster east with canary rollback threshold 250ms.";
+        let doc_a_dup =
+            "USER: Deployed aurora gateway cluster east with canary rollback threshold 250ms today.";
+        let doc_b =
+            "USER: Updated billing invoice schedule for Redwood Private on-prem backup signing.";
+        let fps = [doc_a, doc_a_dup, doc_b].map(evidence_fingerprint).to_vec();
+        assert_eq!(mmr_select_indices(&[0, 1, 2], &fps, 2), vec![0, 2]);
+        assert_eq!(mmr_select_indices(&[0, 1, 2], &fps, 3), vec![0, 2, 1]);
+
+        assert_eq!(
+            first_date("Meeting held on Jan 15, 2025 with ops team."),
+            parse_date("2025-01-15")
+        );
+        assert_eq!(
+            first_date("Audit completed 31 March 2025."),
+            parse_date("2025-03-31")
+        );
+        assert_eq!(
+            first_date("Anchor March-31-2025 logged."),
+            parse_date("2025-03-31")
+        );
     }
 }

@@ -23,7 +23,7 @@ mod table;
 mod types;
 
 pub use context::*;
-pub use day_words::date_day_words;
+pub use day_words::{date_day_words, date_day_words_in_text};
 pub use eval::*;
 pub use ingest::*;
 pub use retrieval::*;
