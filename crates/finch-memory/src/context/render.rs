@@ -781,7 +781,7 @@ pub(super) fn is_active_set_claim(claim: &ClaimRecord) -> bool {
     matches!(claim.status, MemoryStatus::Active)
         && matches!(claim.polarity, ClaimPolarity::Affirmative)
         && crate::is_direct_state_claim(claim)
-        && claim.claim_kind.is_set_valued()
+        && claim.is_set_valued()
 }
 
 pub(super) fn set_claim_kind_key(claim_kind: ClaimKind) -> u8 {
@@ -858,8 +858,10 @@ pub(super) fn claim_context_kind(claim: &ClaimRecord) -> &'static str {
     if !crate::is_direct_state_claim(claim) {
         return "state_derived";
     }
+    if claim.is_set_valued() {
+        return "state_set";
+    }
     match claim.claim_kind {
-        kind if kind.is_set_valued() => "state_set",
         ClaimKind::Constraint => "state_rule",
         _ => "state_current",
     }

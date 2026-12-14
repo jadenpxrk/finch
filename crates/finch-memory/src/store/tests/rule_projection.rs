@@ -2141,6 +2141,7 @@ fn memory_store_canonical_entity_alias_collision_fails_closed_for_slots() {
                 predicate: Some("owner".to_string()),
                 object_value: Some("Dana".to_string()),
                 claim_kind: ClaimKind::Fact,
+                cardinality: None,
                 polarity: ClaimPolarity::Affirmative,
                 source_span_ids: vec!["span_claim_project_owner_collision".to_string()],
                 source_episode_ids: vec!["ep_claim_project_owner_collision".to_string()],

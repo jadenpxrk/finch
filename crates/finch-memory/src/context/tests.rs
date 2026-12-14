@@ -90,6 +90,7 @@ fn claim(
         slot_id: None,
         slot_facet: None,
         claim_kind: ClaimKind::Fact,
+        cardinality: None,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: Vec::new(),
         source_episode_ids: Vec::new(),

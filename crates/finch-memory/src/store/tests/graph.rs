@@ -359,6 +359,7 @@ fn entity_upsert_does_not_overwrite_another_tenant() {
                     predicate: None,
                     object_value: None,
                     claim_kind: ClaimKind::Fact,
+                    cardinality: None,
                     polarity: ClaimPolarity::Affirmative,
                     source_span_ids: vec![],
                     source_episode_ids: vec![],

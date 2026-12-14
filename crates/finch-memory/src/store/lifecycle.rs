@@ -185,9 +185,7 @@ fn record_correction_effects<'c>(
                 .filter(|claim| correction.target_ids.contains(&claim.id))
                 .collect()
         };
-        targets.retain(|claim| {
-            !claim.claim_kind.is_set_valued() || hidden.iter().any(|h| h.id == claim.id)
-        });
+        targets.retain(|claim| !claim.is_set_valued() || hidden.iter().any(|h| h.id == claim.id));
     }
     // Every target is judged against the effects before this correction, so target order is moot.
     let targets = targets
@@ -212,8 +210,7 @@ fn record_correction_effects<'c>(
                     .map(|replacement| (claim.id.clone(), replacement)),
             );
         }
-        // A replaced set member leaves its set at the replace, as a retracted one does.
-        if !replaced && (!replace || claim.claim_kind.is_set_valued()) {
+        if !replaced && (!replace || claim.is_set_valued()) {
             effect.lifecycle_source = Some(correction);
         }
     }
@@ -308,6 +305,7 @@ pub(super) fn replacement_claim_from_correction(
         slot_id: target.slot_id.clone(),
         slot_facet: target.slot_facet.clone(),
         claim_kind: target.claim_kind,
+        cardinality: target.cardinality,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: correction.source_span_ids.clone(),
         source_episode_ids: correction.source_episode_ids.clone(),
@@ -391,6 +389,7 @@ pub(super) fn materialize_rule_application(
             rule.target_slot_id.as_deref(),
         ),
         claim_kind: ClaimKind::Fact,
+        cardinality: None,
         polarity,
         source_span_ids,
         source_episode_ids,
@@ -741,8 +740,12 @@ pub(super) fn claim_matches_selector(claim: &ClaimRecord, selector: &str) -> boo
             .is_some_and(|value| value.to_lowercase().contains(&selector))
 }
 
-pub(super) fn resolve_current_claims(claims: Vec<ClaimRecord>, limit: usize) -> Vec<ClaimRecord> {
-    // Exact scope is part of the key: one scope's newer claim must not hide another scope's.
+pub(super) fn resolve_current_claims(
+    mut claims: Vec<ClaimRecord>,
+    limit: usize,
+) -> Vec<ClaimRecord> {
+    let multi_slots = multi_valued_slot_keys(&claims);
+    apply_slot_cardinality(&mut claims, &multi_slots);
     let mut by_key = BTreeMap::<(String, MemoryScope), ClaimRecord>::new();
     for claim in claims {
         let key = (claim_projection_key(&claim), claim.scope.clone());
@@ -766,7 +769,7 @@ pub(super) fn resolve_current_claims(claims: Vec<ClaimRecord>, limit: usize) -> 
 }
 
 pub(super) fn claim_projection_key(claim: &ClaimRecord) -> String {
-    if claim.claim_kind.is_set_valued() {
+    if claim.is_set_valued() {
         return format!(
             "{:?}\u{0}{}\u{0}{}",
             claim.claim_kind,

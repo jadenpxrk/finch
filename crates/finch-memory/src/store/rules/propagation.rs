@@ -971,7 +971,7 @@ fn application_replaces_derived_trace(
     let one_value_of_one_slot = |claim: &ClaimRecord| {
         claim.slot_id == new_trigger.slot_id
             && claim.slot_facet == new_trigger.slot_facet
-            && !claim.claim_kind.is_set_valued()
+            && !claim.is_set_valued()
     };
     trace.rule_id == application.rule_id
         && derived.scope == *scope

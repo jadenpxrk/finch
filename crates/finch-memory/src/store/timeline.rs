@@ -8,7 +8,10 @@ impl MemoryStore {
         scope: &MemoryScope,
         affected_slot_ids: &BTreeSet<MemoryId>,
         active_records: &[StateRecord],
-        rule_ids_by_claim: &BTreeMap<MemoryId, Vec<MemoryId>>,
+        (rule_ids_by_claim, multi_slots): (
+            &BTreeMap<MemoryId, Vec<MemoryId>>,
+            &MultiValuedSlotKeys,
+        ),
         (incoming_boundary, incoming_records): (Option<i64>, &[StateRecord]),
         write: ProjectionWrite<'_>,
     ) -> ZResult<FutureSetStates> {
@@ -40,6 +43,7 @@ impl MemoryStore {
                 Some(boundary),
             )?;
             claims.retain(|claim| claim.scope == *scope);
+            apply_slot_cardinality(&mut claims, multi_slots);
             let set_states =
                 state_records_from_claims(scope, &claims, rule_ids_by_claim, write.time_ms)
                     .into_iter()
@@ -146,7 +150,16 @@ pub(super) fn reconcile_state_record_intervals(
         .filter(|active| {
             state_record_valid_at(active, incoming_boundary)
                 && records.iter().any(|record| {
-                    exclusive_versions(record, active)
+                    let promoted_to_set = active.state_kind == StateRecordKind::Current
+                        && record.state_kind == StateRecordKind::Set
+                        && active.slot_id == record.slot_id
+                        && active.slot_facet == record.slot_facet
+                        && !active.claim_ids.is_empty()
+                        && active
+                            .claim_ids
+                            .iter()
+                            .all(|id| record.claim_ids.contains(id));
+                    (exclusive_versions(record, active) || promoted_to_set)
                         && !state_records_semantically_equal(record, active)
                         && state_record_valid_at(record, Some(state_record_start_ms(active)))
                 })
@@ -331,7 +344,7 @@ fn compete_for_validity(left: &StateRecord, right: &StateRecord) -> bool {
             )
             && set.slot_id == other.slot_id
             && set.slot_facet == other.slot_facet
-            && (!other.claim_kind.is_set_valued()
+            && (!other.is_set_valued()
                 || set_claim_kind_key(other.claim_kind) == set_claim_kind_key(set.claim_kind))
     };
     exclusive_versions(left, right) || ends_set(left, right) || ends_set(right, left)

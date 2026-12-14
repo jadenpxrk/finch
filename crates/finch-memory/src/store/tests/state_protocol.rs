@@ -4647,3 +4647,294 @@ fn a_full_rebuild_keeps_a_tombstone_ended_where_a_later_set_starts() {
     );
     assert_eq!(after, before);
 }
+
+#[test]
+fn explicit_slot_cardinality_overrides_claim_kind_for_facts_and_preferences() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("explicit_slot_cardinality");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    for (id, value, at) in [("med_1", "metformin", 10), ("med_2", "lisinopril", 20)] {
+        let mut claim = make_claim(
+            &scope,
+            id,
+            "user",
+            "medication",
+            Some(value),
+            at,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        );
+        claim.cardinality = Some(SlotCardinality::Multi);
+        write_pets(&store, &scope, at * 10, vec![claim]);
+    }
+    for (id, value, at) in [("lang_1", "English", 10), ("lang_2", "Spanish", 20)] {
+        let mut claim = make_claim(
+            &scope,
+            id,
+            "user",
+            "preferred language",
+            Some(value),
+            at,
+            (ClaimKind::Preference, ClaimPolarity::Affirmative),
+        );
+        claim.cardinality = Some(SlotCardinality::Single);
+        write_pets(&store, &scope, at * 10 + 5, vec![claim]);
+    }
+    let slots = store.scan_slots(&scope, 20, Some(30)).unwrap();
+    let med_slot = slots
+        .iter()
+        .find(|slot| slot.predicate.as_deref() == Some("medication"))
+        .unwrap();
+    let lang_slot = slots
+        .iter()
+        .find(|slot| slot.predicate.as_deref() == Some("preferred language"))
+        .unwrap();
+    assert_eq!(med_slot.cardinality, Some(SlotCardinality::Multi));
+    assert_eq!(lang_slot.cardinality, Some(SlotCardinality::Single));
+    let contexts = store
+        .canonical_slot_binding_contexts(&scope, 20, Some(30))
+        .unwrap();
+    assert_eq!(
+        contexts
+            .iter()
+            .find(|ctx| ctx.slot_id == med_slot.slot_key)
+            .and_then(|ctx| ctx.cardinality),
+        Some(SlotCardinality::Multi)
+    );
+    let med_proj = store
+        .project_answer_ready_state(
+            &scope,
+            &AnswerReadyStateRequest {
+                selections: &[StateReadSelection {
+                    slot_id: med_slot.slot_key.clone(),
+                    view: StateReadView::Current,
+                    role: StateReadRole::AnswerTarget,
+                }],
+                ..answer_request("med_cur", "medications", &[], 10, 0, Some(30))
+            },
+        )
+        .unwrap();
+    let mut med_members = med_proj.resolved_answer_slots()[0].members.clone();
+    med_members.sort();
+    assert_eq!(med_members, vec!["lisinopril", "metformin"]);
+    let lang_proj = store
+        .project_answer_ready_state(
+            &scope,
+            &AnswerReadyStateRequest {
+                selections: &[StateReadSelection {
+                    slot_id: lang_slot.slot_key.clone(),
+                    view: StateReadView::Current,
+                    role: StateReadRole::AnswerTarget,
+                }],
+                ..answer_request("lang_cur", "preferred language", &[], 10, 0, Some(30))
+            },
+        )
+        .unwrap();
+    let lang_resolved = &lang_proj.resolved_answer_slots()[0];
+    assert_eq!(lang_resolved.current_value.as_deref(), Some("Spanish"));
+    assert!(lang_resolved.members.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mixed_preference_and_fact_claims_on_one_slot_project_without_overwriting_facts() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let scope = scope();
+    let claims = [
+        ("guitar", 10, ClaimKind::Fact),
+        ("pickleball", 20, ClaimKind::Preference),
+        ("chess", 30, ClaimKind::Fact),
+    ];
+    for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+        let dir = temp_dir(&format!("mixed_kind_slot_{order:?}"));
+        let store = EvidencedStore::create(&dir, 3).unwrap();
+        for (step, index) in order.into_iter().enumerate() {
+            let (value, from_ms, kind) = claims[index];
+            let claim = hobby(&scope, "user", value, from_ms, kind);
+            write_pets(&store, &scope, 100 * (step as i64 + 1), vec![claim]);
+        }
+        let slot_id = store
+            .scan_slots(&scope, 10, Some(40))
+            .unwrap()
+            .into_iter()
+            .find(|slot| slot.predicate.as_deref() == Some("hobby"))
+            .unwrap()
+            .slot_key;
+        let projection = store
+            .project_answer_ready_state(
+                &scope,
+                &AnswerReadyStateRequest {
+                    selections: &[StateReadSelection {
+                        slot_id: slot_id.clone(),
+                        view: StateReadView::Set,
+                        role: StateReadRole::AnswerTarget,
+                    }],
+                    ..answer_request("mixed_set", "all hobbies", &[], 10, 0, Some(40))
+                },
+            )
+            .unwrap();
+        let resolved = &projection.resolved_answer_slots()[0];
+        let mut members = resolved.members.clone();
+        members.sort();
+        assert_eq!(resolved.support_state, AnswerSupportState::Supported);
+        assert_eq!(resolved.current_value, None);
+        assert_eq!(members, vec!["chess", "guitar", "pickleball"], "{order:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn set_read_view_over_single_version_scalar_slot_returns_supported_member() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("set_view_single_scalar");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    let visit = make_claim(
+        &scope,
+        "claim_visit_paris",
+        "Alice",
+        "visited",
+        Some("Paris"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    write_pets(&store, &scope, 100, vec![visit]);
+    let slot_id = store
+        .claims_by_ids(&scope, &["claim_visit_paris".to_string()])
+        .unwrap()[0]
+        .slot_id
+        .clone()
+        .unwrap();
+    let projection = store
+        .project_answer_ready_state(
+            &scope,
+            &AnswerReadyStateRequest {
+                selections: &[StateReadSelection {
+                    slot_id: slot_id.clone(),
+                    view: StateReadView::Set,
+                    role: StateReadRole::AnswerTarget,
+                }],
+                ..answer_request(
+                    "single_set",
+                    "all cities Alice visited",
+                    &[],
+                    10,
+                    0,
+                    Some(20),
+                )
+            },
+        )
+        .unwrap();
+    let resolved = &projection.resolved_answer_slots()[0];
+    assert_eq!(resolved.support_state, AnswerSupportState::Supported);
+    assert_eq!(resolved.current_value, None);
+    assert_eq!(resolved.members, vec!["Paris"]);
+    let packed = crate::build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &[],
+        crate::ContextOptions {
+            token_budget: 2048,
+            include_provenance: false,
+        },
+    );
+    assert!(packed.body.contains("support_state: supported"));
+    assert!(packed.body.contains("answer_disposition: answer"));
+    assert!(packed.body.contains("current_value: null"));
+    assert!(packed.body.contains("members: [\"Paris\"]"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn same_episode_scalar_collisions_are_preserved_for_set_and_timeline_reads() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("same_episode_scalar_collisions");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    store
+        .ingest_episode(
+            crate::ingest::EpisodeInput {
+                id: Some("ep_cities".to_string()),
+                scope: scope.clone(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                source_kind: SourceKind::UserMessage,
+                actor: ActorKind::User,
+                sequence_no: 5,
+                event_time_ms: Some(10),
+                valid_from_ms: None,
+                valid_to_ms: None,
+                raw_text: "Alice visited Paris and Rome.".to_string(),
+                blob_ref: None,
+                mime_type: None,
+                causal_parent_ids: Vec::new(),
+                metadata_json: None,
+            },
+            10,
+            &crate::ChunkOptions::default(),
+        )
+        .unwrap();
+    let mut claims = Vec::new();
+    for (id, city) in [("claim_city_paris", "Paris"), ("claim_city_rome", "Rome")] {
+        let mut claim = make_claim(
+            &scope,
+            id,
+            "Alice",
+            "visited",
+            Some(city),
+            10,
+            (ClaimKind::Fact, ClaimPolarity::Affirmative),
+        );
+        claim.source_episode_ids = vec!["ep_cities".to_string()];
+        claim.source_sequence_no = Some(5);
+        claims.push(claim);
+    }
+    write_pets(&store, &scope, 100, claims);
+    let slot_id = store
+        .claims_by_ids(&scope, &["claim_city_paris".to_string()])
+        .unwrap()[0]
+        .slot_id
+        .clone()
+        .unwrap();
+    let set_proj = store
+        .project_answer_ready_state(
+            &scope,
+            &AnswerReadyStateRequest {
+                selections: &[StateReadSelection {
+                    slot_id: slot_id.clone(),
+                    view: StateReadView::Set,
+                    role: StateReadRole::AnswerTarget,
+                }],
+                ..answer_request(
+                    "same_ep_set",
+                    "all cities Alice visited",
+                    &[],
+                    10,
+                    0,
+                    Some(20),
+                )
+            },
+        )
+        .unwrap();
+    let mut members = set_proj.resolved_answer_slots()[0].members.clone();
+    members.sort();
+    assert_eq!(members, vec!["Paris", "Rome"]);
+    let cur_proj = store
+        .project_answer_ready_state(
+            &scope,
+            &AnswerReadyStateRequest {
+                selections: &[StateReadSelection {
+                    slot_id,
+                    view: StateReadView::Current,
+                    role: StateReadRole::AnswerTarget,
+                }],
+                ..answer_request("same_ep_cur", "city Alice visited", &[], 10, 0, Some(20))
+            },
+        )
+        .unwrap();
+    let cur_resolved = &cur_proj.resolved_answer_slots()[0];
+    assert!(cur_resolved.members.is_empty());
+    assert!(cur_resolved.current_value.is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}

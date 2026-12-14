@@ -208,6 +208,7 @@ fn make_claim(
         predicate: Some(predicate.to_string()),
         object_value: object_value.map(std::string::ToString::to_string),
         claim_kind,
+        cardinality: None,
         polarity,
         source_span_ids: vec![format!("span_{id}")],
         source_episode_ids: vec![format!("ep_{id}")],

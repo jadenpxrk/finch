@@ -1484,7 +1484,7 @@ fn forget_markers(
             None => claim.id.clone(),
         };
         let entry = newest.entry(key).or_default();
-        if !claim.claim_kind.is_set_valued()
+        if !claim.is_set_valued()
             && targets.tombstoned.contains(&claim.id)
             && entry.is_none_or(|current| claim_is_newer(claim, current))
         {
