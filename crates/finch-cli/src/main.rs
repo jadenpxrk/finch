@@ -73,7 +73,8 @@ Settings:
   FINCH_INDEX          Directory of the keyword index. The default is ./finch-index.
   FINCH_SPACE          Memory space of the documents. The default is memory.
   FINCH_EMBED_COMMAND  Shell command that embeds text. It reads a JSON array of strings
-                       and writes a JSON array of vectors. Without it, find uses keywords only.
+                       and writes a JSON array of vectors. Without it, add stores text
+                       without vectors and searches use keywords only.
   ANTHROPIC_API_KEY    Claude API key for finch ask. FINCH_ASK_MODEL / FINCH_SYNTH_MODEL set models.
   GEMINI_API_KEY       Gemini API key when --model or --synth-model starts with gemini-.
                        Set FINCH_GEMINI_VERTEX=1 (or FINCH_VERTEX_PROJECT / FINCH_VERTEX_LOCATION)

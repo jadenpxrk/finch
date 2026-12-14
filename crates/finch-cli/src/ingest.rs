@@ -65,8 +65,10 @@ pub(crate) fn add(settings: &Settings, options: &Options) -> ZResult<String> {
     }
     if !index_only {
         store_spans(settings, &mut store, pending)?;
-        if let Some(store) = &store {
-            store.ensure_span_hnsw_index(HnswIndexParams::new(MetricType::Cosine), None)?;
+        if settings.embed_command.is_some() {
+            if let Some(store) = &store {
+                store.ensure_span_hnsw_index(HnswIndexParams::new(MetricType::Cosine), None)?;
+            }
         }
     }
     builder.write(&settings.index_dir)?;
@@ -126,22 +128,30 @@ fn store_spans(
     store: &mut Option<MemoryStore>,
     spans: Vec<finch_memory::SpanRecord>,
 ) -> ZResult<()> {
+    if spans.is_empty() {
+        return Ok(());
+    }
     let mut records = Vec::with_capacity(spans.len());
-    for batch in spans.chunks(EMBED_BATCH) {
-        let texts = batch
-            .iter()
-            .map(|span| span.text.clone())
-            .collect::<Vec<_>>();
-        records.extend(batch.iter().cloned().zip(settings.embed(&texts)?));
+    if settings.embed_command.is_some() {
+        for batch in spans.chunks(EMBED_BATCH) {
+            let texts = batch
+                .iter()
+                .map(|span| span.text.clone())
+                .collect::<Vec<_>>();
+            records.extend(batch.iter().cloned().zip(settings.embed(&texts)?));
+        }
+    } else {
+        records.extend(spans.iter().cloned().map(|span| (span, Vec::new())));
     }
     let Some((_, first)) = records.first() else {
         return Ok(());
     };
+    let embedding_dim = first.len().max(1);
     if store.is_none() {
         *store = Some(match MemoryStore::open(&settings.store) {
             Ok(store) => store,
             Err(error) if error.code() == StatusCode::NotFound => {
-                MemoryStore::create(&settings.store, first.len(), false)?
+                MemoryStore::create(&settings.store, embedding_dim, false)?
             }
             Err(error) => return Err(error),
         });

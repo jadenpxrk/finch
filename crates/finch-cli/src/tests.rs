@@ -676,3 +676,79 @@ fn day_word_anchor_respects_timezone_offset_and_skips_updated_mismatch() {
     assert_eq!(day_word_anchor_for_source(&index, "doc_edited", None), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn add_and_search_without_embed_command_runs_fully_locally() {
+    let base = std::env::temp_dir().join(format!(
+        "finch_cli_local_lexical_add_{}",
+        std::process::id()
+    ));
+    let docs_dir = base.join("docs");
+    let index_dir = base.join("index");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(docs_dir.join("granola")).unwrap();
+    std::fs::write(
+        docs_dir.join("granola/standup.md"),
+        "title: Weekly Standup\ndate: 2025-07-16\n\nShip local lexical mode without embeddings.\n",
+    )
+    .unwrap();
+    let add_opts = Options::parse(&[docs_dir.display().to_string()]).unwrap();
+    if let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") {
+        let store_cfg = PostgresStore::new(&url, "t_cli_local_lexical_add");
+        let _ = finch_memory::drop_store(&store_cfg);
+        let settings = Settings {
+            store: store_cfg.clone(),
+            index_dir: index_dir.clone(),
+            scope: MemoryScope::new("local"),
+            embed_command: None,
+            rerank_command: None,
+            expand_command: None,
+        };
+        let added = add(&settings, &add_opts).unwrap();
+        assert!(added.contains("added 1 documents"), "{added}");
+        let memory = Memory::open(settings).unwrap();
+        let found = find(
+            &memory,
+            &Options::parse(&["lexical".to_string(), "mode".to_string()]).unwrap(),
+        )
+        .unwrap();
+        assert!(found.contains("granola/standup"), "{found}");
+        let ctx = context(
+            &memory,
+            &Options::parse(&["local lexical mode".to_string()]).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            ctx.contains("Ship local lexical mode without embeddings"),
+            "{ctx}"
+        );
+        let shown = show(
+            &memory,
+            &Options::parse(&["granola/standup".to_string()]).unwrap(),
+        )
+        .unwrap();
+        assert!(shown.contains("Weekly Standup"), "{shown}");
+        let sim = similar(
+            &memory,
+            &Options::parse(&["granola/standup".to_string()]).unwrap(),
+        )
+        .unwrap();
+        assert!(!sim.contains("error:"), "{sim}");
+        let _ = finch_memory::drop_store(&store_cfg);
+    } else {
+        let settings = Settings {
+            store: PostgresStore::new("postgres://finch@127.0.0.1:1/finch", "t_cli_no_embed"),
+            index_dir,
+            scope: MemoryScope::new("local"),
+            embed_command: None,
+            rerank_command: None,
+            expand_command: None,
+        };
+        let err = add(&settings, &add_opts).unwrap_err();
+        assert!(
+            !err.message().contains("FINCH_EMBED_COMMAND"),
+            "add should not require FINCH_EMBED_COMMAND: {err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

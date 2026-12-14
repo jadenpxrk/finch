@@ -1161,3 +1161,29 @@ fn concurrent_ensure_span_hnsw_index_serializes_cleanly() {
         "concurrent ensure_span_hnsw_index failed: {failures:?}"
     );
 }
+
+#[test]
+fn append_vector_spans_stores_none_embedding_when_vector_is_empty() {
+    let url = crate::test_postgres_url();
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let location = PostgresStore::new(&url, "t_append_empty_vec_span");
+    drop_store(&location).unwrap();
+    let store = MemoryStore::create(&location, 1, false).unwrap();
+    let scope = MemoryScope::new("s");
+    let ingested = crate::ingest_episode(
+        episode(&scope, "ep_local", "Local lexical span without embeddings."),
+        10,
+        &chunks(),
+    );
+    let span = ingested.spans[0].clone();
+    store
+        .append_vector_spans(&[(span.clone(), Vec::new())])
+        .unwrap();
+    assert_eq!(store.span_embedding(&scope, &span.id, None).unwrap(), None);
+    let fetched = store
+        .fetch_spans_by_ids(&scope, std::slice::from_ref(&span.id), None)
+        .unwrap();
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].text, span.text);
+    drop_store(&location).unwrap();
+}
