@@ -24,19 +24,25 @@ const WEEKDAYS: [&str; 7] = [
 /// and neither does `today`, `tonight`, or `EOD` before another day word. A span without
 /// `valid_from_ms` stays as it is.
 pub fn date_day_words(hits: &[SpanSearchHit], utc_offset_minutes: i32) -> Vec<SpanSearchHit> {
-    let offset_ms = i64::from(utc_offset_minutes) * 60_000;
     hits.iter()
         .map(|hit| {
             let mut hit = hit.clone();
             if let Some(valid_from_ms) = hit.span.valid_from_ms {
-                let said_on = valid_from_ms
-                    .saturating_add(offset_ms)
-                    .div_euclid(MS_PER_DAY);
-                hit.span.text = text_with_dates(&hit.span.text, said_on);
+                hit.span.text =
+                    date_day_words_in_text(&hit.span.text, valid_from_ms, utc_offset_minutes);
             }
             hit
         })
         .collect()
+}
+
+#[doc = "Returns `text` with `[YYYY-MM-DD]` after relative day words anchored at `valid_from_ms`."]
+pub fn date_day_words_in_text(text: &str, valid_from_ms: i64, utc_offset_minutes: i32) -> String {
+    let offset_ms = i64::from(utc_offset_minutes) * 60_000;
+    let said_on = valid_from_ms
+        .saturating_add(offset_ms)
+        .div_euclid(MS_PER_DAY);
+    text_with_dates(text, said_on)
 }
 
 /// `text` with the date after each day word. `said_on` counts days since 1970-01-01.
