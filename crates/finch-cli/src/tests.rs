@@ -1,0 +1,678 @@
+use super::*;
+use crate::commands::*;
+use crate::context::*;
+use crate::dates::*;
+use crate::ingest::*;
+use crate::links::*;
+use finch_memory::{
+    date_day_words_in_text, ingest_episode, lexical_terms, ActorKind, ChunkOptions, EpisodeInput,
+    IndexedSource, SourceKind, SourceLexicalIndex, SourceLexicalIndexBuilder, SpanSearchHit,
+    Visibility,
+};
+use finch_types::Status;
+use std::collections::BTreeSet;
+use std::path::Path;
+
+#[test]
+fn best_first_keeps_the_highest_scores_and_breaks_ties_by_order() {
+    assert_eq!(best_first(&[0.2, 0.9, 0.5, 0.9], 3), vec![1, 3, 2]);
+    assert_eq!(best_first(&[0.1], 5), vec![0]);
+}
+
+#[test]
+fn dates_round_trip_and_reject_bad_values() {
+    for date in ["1970-01-01", "2000-02-29", "2026-10-27"] {
+        assert_eq!(format_date(parse_date(date).unwrap()), date);
+    }
+    assert_eq!(parse_date("2026-13-01"), None);
+    assert_eq!(
+        first_date("notes from 2025-03-04 and 2024-01-01"),
+        parse_date("2025-03-04")
+    );
+    let morning = parse_date("2026-05-01T10:00").unwrap();
+    let afternoon = parse_date("2026-05-01T14:30:15Z").unwrap();
+    assert!(morning < afternoon);
+    assert_eq!(format_date(morning), "2026-05-01 10:00:00");
+    assert_eq!(format_date(afternoon), "2026-05-01 14:30:15");
+    assert_eq!(format_date(parse_date("2026-05-01").unwrap()), "2026-05-01");
+    assert!(afternoon <= parse_date_bound("2026-05-01", true).unwrap());
+    let plus_two = parse_date("2026-05-01T10:00+02:00").unwrap();
+    let nine_utc = parse_date("2026-05-01T09:00Z").unwrap();
+    assert!(plus_two < nine_utc);
+    let late_minus_two = parse_date("2026-05-01T23:30-02:00").unwrap();
+    assert!(late_minus_two > parse_date_bound("2026-05-01", true).unwrap());
+    assert_eq!(
+        first_date("logged 2026-05-01T10:00+02:00 in EU"),
+        Some(plus_two)
+    );
+    let early_ms = parse_date("2026-05-01T10:00:00.100Z").unwrap();
+    let half_sec = parse_date("2026-05-01T10:00:00.5Z").unwrap();
+    let late_ms = parse_date("2026-05-01T10:00:00.900Z").unwrap();
+    assert!(early_ms < half_sec && half_sec < late_ms);
+    assert_eq!(half_sec - early_ms, 400);
+    assert_eq!(late_ms - early_ms, 800);
+    assert_eq!(parse_date("2026-05-01T10:00junk"), None);
+    assert_eq!(parse_date("2026-05-01junk"), None);
+    assert_eq!(parse_date("2026-05-01T-1:00"), None);
+    assert_eq!(parse_date("2026-05-01T10:-5"), None);
+    assert_eq!(parse_date("2026-05-01T10:00+24:00"), None);
+    assert_eq!(parse_date("2026-05-01T10:00+1€"), None);
+    assert_eq!(parse_date("2026-02-29"), None);
+    assert_eq!(parse_date("2026-04-31"), None);
+    assert!(parse_date("2024-02-29").is_some());
+}
+
+#[test]
+fn document_reads_header_fields_then_falls_back_to_the_file() {
+    let doc = Document::read(
+        Path::new("jira/ops/ticket.txt"),
+        "id: T-1\ntitle: Disk full on db-3\ncreated: 2026-05-01T10:00\n\nbody".to_string(),
+    );
+    assert_eq!(
+        (doc.id.as_str(), doc.title.as_str(), doc.directory.as_str()),
+        ("T-1", "Disk full on db-3", "jira/ops")
+    );
+    assert_eq!(doc.date_ms, parse_date("2026-05-01T10:00"));
+    assert_eq!(doc.text, "body");
+
+    let doc = Document::read(
+        Path::new("slack/eng/2026-02-03-standup.txt"),
+        "eng\nAda: the rollout of version 4 starts Monday".to_string(),
+    );
+    assert_eq!(doc.id, "slack/eng/2026-02-03-standup");
+    assert_eq!(
+        split_header("Ada: hi\nBo: ok"),
+        (Vec::new(), "Ada: hi\nBo: ok")
+    );
+    let (fields, body) = split_header("id: x\npath: a/b\n\nfirst line\n");
+    assert_eq!((fields.len(), body), (2, "first line\n"));
+    let chat = "Ada: we ship Friday\nBo: ok\n\nAda: done\n";
+    assert_eq!(split_header(chat), (Vec::new(), chat));
+    assert_eq!(doc.title, "eng — 2026 02 03 standup");
+    assert_eq!(doc.date_ms, parse_date("2026-02-03"));
+}
+
+#[test]
+fn files_with_one_name_get_separate_ids_and_a_repeated_id_header_is_an_error() {
+    let mut ids = BTreeSet::new();
+    let mut read = |path: &str, text: &str| {
+        let mut document = Document::read(Path::new(path), text.to_string());
+        keep_id_unique(&mut ids, &mut document, Path::new(path)).map(|()| document.id)
+    };
+    assert_eq!(read("a/report.md", "notes").unwrap(), "a/report");
+    assert_eq!(read("a/report.txt", "notes").unwrap(), "a/report.txt");
+    assert_eq!(read("jira/one.txt", "id: T-1\n\nbody").unwrap(), "T-1");
+    let repeated = read("jira/two.txt", "id: T-1\n\nbody").unwrap_err();
+    assert!(
+        repeated.message().contains("T-1") && repeated.message().contains("jira/two.txt"),
+        "{}",
+        repeated.message()
+    );
+    assert_eq!(read("T-1.txt", "notes").unwrap(), "T-1.txt");
+}
+
+#[test]
+fn a_bare_double_dash_ends_the_flags() {
+    let args = ["--limit", "5", "--", "--force", "push"].map(String::from);
+    let options = Options::parse(&args).unwrap();
+    assert_eq!(options.flag("limit"), Some("5"));
+    assert_eq!(options.text(), "--force push");
+}
+
+#[test]
+fn matching_paragraphs_keep_short_paragraphs_whole_and_trim_long_ones() {
+    let long = (0..20).map(|n| format!("row {n}")).collect::<Vec<_>>();
+    let mut lines = vec!["alpha one", "beta two", ""];
+    lines.extend(long.iter().map(String::as_str));
+    lines[10] = "row KESTREL";
+    let output = matching_paragraphs(&lines, "kestrel").unwrap();
+    assert!(!output.contains("alpha"));
+    assert!(
+        output.contains("row KESTREL") && output.contains("row 5") && !output.contains("row 0")
+    );
+    assert!(matching_paragraphs(&lines, "beta")
+        .unwrap()
+        .contains("alpha one"));
+}
+
+#[test]
+fn sort_by_date_orders_newest_or_oldest_with_deterministic_ties() {
+    let date_of = |id: &str| match id {
+        "t1" | "t2" => parse_date("2025-01-01"),
+        "new" => parse_date("2026-03-01"),
+        _ => None,
+    };
+    let mut newest = ["t1", "none", "t2", "new"].map(String::from).to_vec();
+    sort_by_date(&mut newest, date_of, false);
+    assert_eq!(newest, ["new", "t2", "t1", "none"]);
+
+    let mut oldest = ["new", "t2", "none", "t1"].map(String::from).to_vec();
+    sort_by_date(&mut oldest, date_of, true);
+    assert_eq!(oldest, ["t1", "t2", "new", "none"]);
+
+    assert!(apply_sort_flag(&mut oldest, Some("bogus"), date_of).is_err());
+}
+
+#[test]
+fn grep_lexical_terms_strips_regex_escape_tokens() {
+    assert_eq!(grep_lexical_terms(r"\bPROJ-104\b"), ["proj", "104"]);
+    assert_eq!(
+        grep_lexical_terms(r"cache\.entries\s+\d+"),
+        ["cache", "entries"]
+    );
+    assert_eq!(
+        grep_lexical_terms(r"(?i)[Rr]etry[^\n]{0,120}(policy|limit)"),
+        ["retry", "policy", "limit"]
+    );
+}
+
+#[test]
+fn document_prefers_updated_date_and_preserves_extra_metadata() {
+    let doc = Document::read(
+        Path::new("docs/conventions.md"),
+        "id: doc_1\ntitle: Event conventions\ncreated_at: 2025-02-05\nlast_updated: 2025-03-01\nstatus: published\nrelated_pages: adr-1\n\nbody text"
+            .to_string(),
+    );
+    assert_eq!(doc.date_ms, parse_date("2025-03-01"));
+    assert!(doc.metadata.contains("created_at: 2025-02-05"));
+    assert!(doc.metadata.contains("last_updated: 2025-03-01"));
+    assert!(doc.metadata.contains("related_pages: adr-1"));
+    assert!(!doc.metadata.contains("title:"));
+}
+
+#[test]
+fn fuse_source_rankings_combines_dense_and_lexical_deterministically() {
+    let dense = ["a", "b", "c"].map(String::from);
+    let lexical = ["b", "d", "a"].map(String::from);
+    let fused = fuse_source_rankings(&dense, &lexical, 3);
+    assert_eq!(fused, ["b", "a", "d"]);
+}
+
+#[test]
+fn matching_paragraphs_supports_regex_and_falls_back_to_literal() {
+    let lines = ["cost is $25 per seat", "", "enabled automatic failover", ""];
+    assert!(matching_paragraphs(&lines, "fallback|failover")
+        .unwrap()
+        .contains("automatic failover"));
+    assert!(matching_paragraphs(&lines, "$25")
+        .unwrap()
+        .contains("$25 per seat"));
+    assert!(matching_paragraphs(&lines, "[unclosed")
+        .unwrap()
+        .contains("no paragraph contains"));
+}
+
+#[test]
+fn interleave_unique_many_preserves_all_rankings_without_duplicates() {
+    let a = ["x", "y", "z"].map(String::from);
+    let b = ["y", "w", "v"].map(String::from);
+    let c = ["q", "x", "r"].map(String::from);
+    assert_eq!(
+        interleave_unique_many(&[&a, &b, &c], 5),
+        ["x", "y", "q", "w", "z"]
+    );
+}
+
+#[test]
+fn extract_cross_references_finds_tickets_prs_and_slugs() {
+    let meta = "created_at: 2024-08-19\nlinked_issue: ENG-205\nrelated_pages: wiki://eng/design-streaming-protocol-v1";
+    let body = "See PR-1024, PR #2048, PR 3072, and doc_abc123def4567890 for context.";
+    let refs = extract_cross_references(meta, body);
+    assert!(refs.contains(&"ENG-205".to_string()));
+    assert!(refs.contains(&"PR-1024".to_string()));
+    assert!(refs.contains(&"PR-2048".to_string()));
+    assert!(refs.contains(&"PR-3072".to_string()));
+    assert!(refs.contains(&"design-streaming-protocol-v1".to_string()));
+    assert!(!refs.iter().any(|r| r.starts_with("doc_")));
+    assert!(!refs.contains(&"2024-08-19".to_string()));
+}
+
+#[test]
+fn mean_unit_vector_averages_and_normalizes() {
+    let avg = mean_unit_vector(&[vec![1.0, 0.0], vec![0.0, 1.0]]).unwrap();
+    assert!((avg[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+    assert!((avg[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+    assert!(mean_unit_vector(&[]).is_none());
+}
+
+#[test]
+fn fuse_weighted_rankings_respects_weights_and_ties() {
+    let primary = ["a", "b", "c"].map(String::from).to_vec();
+    let expanded = ["c", "d", "a"].map(String::from).to_vec();
+    let fused = fuse_weighted_rankings(&[(1.0, primary), (0.6, expanded)], 3);
+    assert_eq!(fused, ["a", "c", "b"]);
+}
+
+#[test]
+fn grep_count_header_marks_exhaustive_only_on_complete_full_scan() {
+    let full = grep_count_header(13, 180, "documents in folder", Some(180), true, 0);
+    assert!(full.contains("exhaustive across all 180 documents in scope"));
+    let incomplete = grep_count_header(13, 178, "documents in folder", Some(180), true, 2);
+    assert!(!incomplete.contains("exhaustive"));
+    assert!(incomplete.contains("2 candidate documents failed to load"));
+    let prefiltered = grep_count_header(13, 180, "best keyword matches", Some(15_000), false, 0);
+    assert!(!prefiltered.contains("exhaustive across"));
+    assert!(prefiltered.contains("keyword-prefiltered, not a full regex scan"));
+    let capped = grep_count_header(
+        420,
+        GREP_CANDIDATES,
+        "best keyword matches",
+        Some(15_000),
+        false,
+        0,
+    );
+    assert!(capped.contains("keyword-prefiltered cap reached"));
+    let lex_note = sort_cap_note(Some("oldest"), FILTERED_CANDIDATES, true, false, false).unwrap();
+    assert!(lex_note.contains("keyword cap reached"));
+    let rrf_note = sort_cap_note(Some("oldest"), FILTERED_CANDIDATES, false, false, true).unwrap();
+    assert!(rrf_note.contains("hybrid fusion cap reached"));
+    let dense_note = sort_cap_note(Some("oldest"), 10, false, true, false).unwrap();
+    assert!(dense_note.contains("vector retrieval cap reached"));
+    assert!(sort_cap_note(Some("oldest"), FILTERED_CANDIDATES, false, false, false).is_none());
+    assert!(sort_cap_note(None, FILTERED_CANDIDATES, true, true, true).is_none());
+    let mut natural = ["turn_10", "turn_2", "turn_1"].map(String::from);
+    sort_by_date(&mut natural, |_| Some(1_000), true);
+    assert_eq!(natural, ["turn_1", "turn_2", "turn_10"]);
+    let long_a = "a".repeat(200);
+    let long_b = "b".repeat(200);
+    let rendered = format_context_sections(
+        &[
+            ("doc_1".to_string(), vec![long_a.as_str()]),
+            ("doc_2".to_string(), vec![long_b.as_str()]),
+        ],
+        120,
+    );
+    assert!(rendered.contains("## doc_1") && rendered.contains("## doc_2"));
+}
+
+#[test]
+fn rerank_body_preserves_all_passages_and_interleaves_expansion_dense_hits() {
+    let p1 = format!("{} FIRST_NEEDLE {}", "a ".repeat(450), "tail ".repeat(40));
+    let p2 = format!("{} SECOND_NEEDLE {}", "b ".repeat(450), "tail ".repeat(40));
+    let p3 = format!("{} THIRD_NEEDLE {}", "c ".repeat(450), "tail ".repeat(40));
+    let q_terms = lexical_terms("first_needle second_needle third_needle");
+    let rerank_body = format_rerank_body(&[&p1, &p2, &p3], &q_terms, None, RERANK_DOC_CHARS);
+    assert!(rerank_body.chars().count() <= RERANK_DOC_CHARS);
+    assert!(rerank_body.contains("FIRST_NEEDLE"), "got: {rerank_body}");
+    assert!(rerank_body.contains("SECOND_NEEDLE"), "got: {rerank_body}");
+    assert!(rerank_body.contains("THIRD_NEEDLE"), "got: {rerank_body}");
+    let dummy_hit = |id: &str| {
+        let mut span = ingest_episode(
+            EpisodeInput {
+                id: Some(id.to_string()),
+                scope: MemoryScope::new("test"),
+                visibility: Visibility::Shared,
+                policy_tags: Vec::new(),
+                source_kind: SourceKind::Import,
+                actor: ActorKind::External,
+                sequence_no: 1,
+                event_time_ms: None,
+                valid_from_ms: None,
+                valid_to_ms: None,
+                raw_text: id.to_string(),
+                blob_ref: None,
+                mime_type: None,
+                causal_parent_ids: Vec::new(),
+                metadata_json: None,
+            },
+            1,
+            &ChunkOptions::default(),
+        )
+        .spans
+        .pop()
+        .unwrap();
+        span.id = id.to_string();
+        SpanSearchHit { span, score: 0.1 }
+    };
+    let merged = interleave_dense_hits(vec![
+        vec![dummy_hit("p0"), dummy_hit("p1"), dummy_hit("shared")],
+        vec![dummy_hit("e0"), dummy_hit("shared")],
+    ]);
+    let merged_ids = merged
+        .iter()
+        .map(|h| h.span.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(merged_ids, ["p0", "e0", "p1", "shared"]);
+}
+
+#[test]
+fn backlinks_and_shared_metadata_link_docs_across_sources_deterministically() {
+    let dir = std::env::temp_dir().join(format!("finch_cli_backlinks_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut builder = SourceLexicalIndexBuilder::new();
+    builder
+        .add_source(IndexedSource {
+            source_id: "spec-eng-205",
+            title: "ENG-205 Streaming Protocol Rollout",
+            metadata: "project: Aurora Core\nstatus: active\nupdated_at: 2026-03-01",
+            directory: "confluence",
+            body: "Initial protocol specification.",
+            date_ms: Some(1_000),
+            span_ids: vec!["s1".to_string()],
+        })
+        .unwrap();
+    builder
+        .add_source(IndexedSource {
+            source_id: "slack-eng-update",
+            title: "Rollout update",
+            metadata: "status: active",
+            directory: "slack",
+            body: "We shipped the fix for ENG-205 in canary.",
+            date_ms: Some(3_000),
+            span_ids: vec!["s2".to_string()],
+        })
+        .unwrap();
+    builder
+        .add_source(IndexedSource {
+            source_id: "spec-followup",
+            title: "Followup",
+            metadata: "status: active",
+            directory: "confluence",
+            body: "Notes on ENG-205.",
+            date_ms: Some(2_000),
+            span_ids: vec!["s3".to_string()],
+        })
+        .unwrap();
+    builder
+        .add_source(IndexedSource {
+            source_id: "gmail-aurora-budget",
+            title: "Q2 Budget",
+            metadata: "project: Aurora Core\nstatus: active",
+            directory: "gmail",
+            body: "Budget approval for next quarter.",
+            date_ms: Some(4_000),
+            span_ids: vec!["s4".to_string()],
+        })
+        .unwrap();
+    builder
+        .add_source(IndexedSource {
+            source_id: "jira-unrelated",
+            title: "Office snacks",
+            metadata: "status: active",
+            directory: "jira",
+            body: "Restock espresso beans.",
+            date_ms: Some(5_000),
+            span_ids: vec!["s5".to_string()],
+        })
+        .unwrap();
+    builder.write(&dir).unwrap();
+    let index = SourceLexicalIndex::open(&dir).unwrap();
+
+    let all =
+        resolve_backlinks_and_shared(&index, "spec-eng-205", 10, &BTreeSet::new(), false).unwrap();
+    let ids = all.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        ["slack-eng-update", "spec-followup", "gmail-aurora-budget"]
+    );
+    assert!(all[0].1.contains("ENG-205"));
+    assert!(all[2].1.contains("project: Aurora Core"));
+
+    let strict =
+        resolve_backlinks_and_shared(&index, "spec-eng-205", 10, &BTreeSet::new(), true).unwrap();
+    let strict_ids = strict.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
+    assert_eq!(strict_ids, ["slack-eng-update", "spec-followup"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn best_line_ignores_stopwords_and_prefers_denser_rare_term_matches() {
+    let doc = "\
+Opening boilerplate line with nothing relevant.
+This is the answer for what you can do with all of your plans and ideas.
+Target stop: Coral Street diner on day 3.
+Longer verbose note about Coral Street diner on day 3 with lots of extra filler words that add no value.";
+    let terms = lexical_terms("What is the Coral Street plan for your trip?");
+    assert_eq!(
+        best_line(doc, &terms),
+        "Target stop: Coral Street diner on day 3."
+    );
+}
+
+#[test]
+fn rerank_window_anchors_on_rare_term_and_fuse_rerank_order_blends_ranks() {
+    let text = format!(
+        "Our policy overview covers general rules. {} Specific requirement ENG205 uses 300ms timeout. {}",
+        "filler text ".repeat(55),
+        "tail ".repeat(40)
+    );
+    let q_terms = lexical_terms("policy ENG205 timeout");
+    let terms = excerpt_query_terms(&q_terms);
+    let rare = BTreeSet::from(["eng205".to_string()]);
+    let win = window_around_match(&text, &terms, Some(&rare), 160);
+    assert!(win.contains("ENG205 uses 300ms"), "got: {win}");
+
+    let mut scores = vec![0.0_f32; 100];
+    for (i, s) in scores.iter_mut().enumerate() {
+        *s = 0.01 * (100 - i) as f32 / 100.0;
+    }
+    scores[90] = 0.95;
+    scores[0] = 0.20;
+    for idx in [10, 20, 30, 40, 50, 60, 70, 80] {
+        scores[idx] = 0.50;
+    }
+    let fused = fuse_rerank_order(&scores, 10);
+    assert_eq!(fused[0], 90);
+    let pos_90 = fused.iter().position(|&i| i == 90).unwrap();
+    let pos_0 = fused.iter().position(|&i| i == 0).unwrap();
+    assert!(pos_90 < pos_0, "got: {fused:?}");
+
+    let flat = fuse_rerank_order(&[0.5, 0.5, 0.5, 0.5], 4);
+    assert_eq!(flat, vec![0, 1, 2, 3]);
+
+    let docs = (0..120).map(|i| format!("doc_{i:03}")).collect::<Vec<_>>();
+    let batch_sizes = std::sync::Mutex::new(Vec::new());
+    let batched = rerank_strided_batches(&docs, 60, |batch| {
+        batch_sizes.lock().unwrap().push(batch.len());
+        Ok(batch
+            .iter()
+            .map(|d| d.strip_prefix("doc_").unwrap().parse::<f32>().unwrap())
+            .collect())
+    })
+    .unwrap();
+    let sizes = batch_sizes.lock().unwrap().clone();
+    assert!(
+        sizes.len() >= 2 && sizes.iter().all(|&s| s <= 60),
+        "{sizes:?}"
+    );
+    assert_eq!(batched.len(), 120);
+    assert_eq!(batched[0], 0.0);
+    assert_eq!(batched[1], 1.0);
+    assert_eq!(batched[119], 119.0);
+}
+
+#[test]
+fn mmr_diversifies_near_duplicates_and_first_date_parses_month_names() {
+    let doc_a = "USER: Deployed aurora gateway cluster east with canary rollback threshold 250ms.";
+    let doc_a_dup =
+        "USER: Deployed aurora gateway cluster east with canary rollback threshold 250ms today.";
+    let doc_b =
+        "USER: Updated billing invoice schedule for Redwood Private on-prem backup signing.";
+    let fps = [doc_a, doc_a_dup, doc_b].map(evidence_fingerprint).to_vec();
+    assert_eq!(mmr_select_indices(&[0, 1, 2], &fps, 2), vec![0, 2]);
+    assert_eq!(mmr_select_indices(&[0, 1, 2], &fps, 3), vec![0, 2, 1]);
+
+    assert_eq!(
+        first_date("Meeting held on Jan 15, 2025 with ops team."),
+        parse_date("2025-01-15")
+    );
+    assert_eq!(
+        first_date("Audit completed 31 March 2025."),
+        parse_date("2025-03-31")
+    );
+    assert_eq!(
+        first_date("Anchor March-31-2025 logged."),
+        parse_date("2025-03-31")
+    );
+}
+
+#[test]
+fn rerank_strided_batches_handles_empty_calibrates_drift_and_isolates_flat_batch() {
+    let empty = rerank_strided_batches(&[], 60, |_| {
+        Err(Status::invalid_argument("empty documents"))
+    });
+    assert_eq!(empty.unwrap(), Vec::<f32>::new());
+
+    let docs = (0..120).map(|i| format!("doc_{i:03}")).collect::<Vec<_>>();
+    let drift = rerank_strided_batches(&docs, 60, |batch| {
+        let has_doc_1 = batch.iter().any(|d| d == "doc_001");
+        let bias = if has_doc_1 { 0.40_f32 } else { 0.0 };
+        Ok(batch
+            .iter()
+            .map(|d| {
+                let idx = d.strip_prefix("doc_").unwrap().parse::<usize>().unwrap();
+                let base = match idx {
+                    2 => 0.70,
+                    3 => 0.50,
+                    _ => (120 - idx) as f32 * 0.002,
+                };
+                base + bias
+            })
+            .collect())
+    })
+    .unwrap();
+    assert!(
+        drift[2] > drift[3],
+        "drift[2]={} should beat drift[3]={}",
+        drift[2],
+        drift[3]
+    );
+
+    let partial_flat = rerank_strided_batches(&docs, 60, |batch| {
+        let has_doc_1 = batch.iter().any(|d| d == "doc_001");
+        if !has_doc_1 {
+            return Ok(vec![0.0_f32; batch.len()]);
+        }
+        Ok(batch
+            .iter()
+            .map(|d| if d == "doc_001" { -0.3_f32 } else { -8.5_f32 })
+            .collect())
+    })
+    .unwrap();
+    assert!(
+        partial_flat[1] > partial_flat[2],
+        "real negative logit {} must beat failed flat batch {}",
+        partial_flat[1],
+        partial_flat[2]
+    );
+}
+
+#[test]
+fn evidence_fingerprint_keeps_yaml_preface_and_assistant_updates() {
+    let yaml = "service: aurora_gateway\ncluster: east_primary\nuser: postgres\nport: 5432\n";
+    let fp = evidence_fingerprint(yaml);
+    assert!(
+        fp.contains("aurora_gateway") || fp.contains("aurora"),
+        "{fp:?}"
+    );
+
+    let jan = "USER: What is our current failover SLA and primary owner?\nASSISTANT: 300ms latency budget owned by Alice Martinez in Boston.";
+    let jun = "USER: What is our current failover SLA and primary owner?\nASSISTANT: 50ms latency budget owned by Robert Chen in Seattle.";
+    let sim = jaccard_similarity(&evidence_fingerprint(jan), &evidence_fingerprint(jun));
+    assert!(sim < 0.55, "assistant update collapsed with sim={sim}");
+}
+
+#[test]
+fn first_date_parses_hyphenated_day_month_year_and_underscored_stems() {
+    assert_eq!(first_date("date: 31-Mar-2025"), parse_date("2025-03-31"));
+    assert_eq!(first_date("audit_31_Mar_2025"), parse_date("2025-03-31"));
+    assert_eq!(first_date("v1-may-2025"), None);
+}
+
+#[test]
+fn matching_paragraphs_strips_day_word_date_annotations_on_fallback() {
+    let lines = ["We will ship by Thursday morning."];
+    let matched = matching_paragraphs(&lines, "ship by Thursday [2025-07-17]").unwrap();
+    assert!(matched.contains("ship by Thursday morning"), "{matched}");
+}
+
+#[test]
+fn resolve_references_finds_ticket_beyond_200_alphabetical_docs() {
+    let dir =
+        std::env::temp_dir().join(format!("finch_cli_ticket_200_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut builder = SourceLexicalIndexBuilder::new();
+    for i in 0..210 {
+        let id = format!("aaa_doc_{i:03}");
+        builder
+            .add_source(IndexedSource {
+                source_id: &id,
+                title: "General notes",
+                metadata: "",
+                directory: "docs",
+                body: "The eng team tracked 100 metrics across services.",
+                date_ms: Some(1_000),
+                span_ids: vec![format!("s_{i}")],
+            })
+            .unwrap();
+    }
+    builder
+        .add_source(IndexedSource {
+            source_id: "zzz_jira/ENG-100",
+            title: "ENG-100 Auth Token Rotation",
+            metadata: "ticket: ENG-100",
+            directory: "jira",
+            body: "Auth token rotation ticket ENG-100 details.",
+            date_ms: Some(2_000),
+            span_ids: vec!["s_ticket".to_string()],
+        })
+        .unwrap();
+    builder.write(&dir).unwrap();
+    let index = SourceLexicalIndex::open(&dir).unwrap();
+    let linked = resolve_references(
+        &index,
+        "zzz_note",
+        "",
+        "Follow up on ENG-100 before launch.",
+        5,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        linked,
+        vec![("zzz_jira/ENG-100".to_string(), "ENG-100".to_string())]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn day_word_anchor_respects_timezone_offset_and_skips_updated_mismatch() {
+    let dir = std::env::temp_dir().join(format!("finch_cli_anchor_tz_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut builder = SourceLexicalIndexBuilder::new();
+    let sent_ms = parse_date("2025-07-16T21:30:00-05:00").unwrap();
+    builder
+        .add_source(IndexedSource {
+            source_id: "email_tz",
+            title: "Deploy",
+            metadata: "sent: 2025-07-16T21:30:00-05:00",
+            directory: "mail",
+            body: "deployed today",
+            date_ms: Some(sent_ms),
+            span_ids: vec!["s_tz".to_string()],
+        })
+        .unwrap();
+    let updated_ms = parse_date("2025-03-01").unwrap();
+    builder
+        .add_source(IndexedSource {
+            source_id: "doc_edited",
+            title: "Incident",
+            metadata: "created_at: 2025-02-05\nlast_updated: 2025-03-01",
+            directory: "docs",
+            body: "incident started today",
+            date_ms: Some(updated_ms),
+            span_ids: vec!["s_ed".to_string()],
+        })
+        .unwrap();
+    builder.write(&dir).unwrap();
+    let index = SourceLexicalIndex::open(&dir).unwrap();
+
+    let (ms, offset) = day_word_anchor_for_source(&index, "email_tz", None).unwrap();
+    assert_eq!(offset, -300);
+    assert_eq!(
+        date_day_words_in_text("deployed today", ms, offset),
+        "deployed today [2025-07-16]"
+    );
+    assert_eq!(day_word_anchor_for_source(&index, "doc_edited", None), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
