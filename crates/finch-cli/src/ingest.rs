@@ -18,28 +18,223 @@ static HEADER_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([A-Za-z][A-Za-z_-]{0,30}):\s?(.*)$").expect("fixed header pattern is valid")
 });
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DocumentDelta {
+    StoreAndIndex,
+    IndexOnly,
+    Unchanged,
+}
+
+struct ScanOutcome {
+    total: usize,
+    updated: usize,
+    unchanged: usize,
+    skipped: usize,
+    ids: BTreeSet<String>,
+    cleared_ids: Vec<String>,
+    pending: Vec<finch_memory::SpanRecord>,
+    store_written: bool,
+    builder: Option<SourceLexicalIndexBuilder>,
+}
+
 pub(crate) fn add(settings: &Settings, options: &Options) -> ZResult<String> {
     let root = PathBuf::from(options.text());
     if !root.is_dir() {
         return Err(Status::invalid_argument("finch add needs a directory"));
     }
-    SourceLexicalIndex::check_replaceable(&settings.index_dir)?;
     let index_only = options.flag("index-only").is_some();
+    let sync = options.flag("sync").is_some();
+    if index_only && sync {
+        return Err(Status::invalid_argument(
+            "--sync cannot be combined with --index-only",
+        ));
+    }
+    SourceLexicalIndex::check_replaceable(&settings.index_dir)?;
+    let previous = if sync {
+        SourceLexicalIndex::open(&settings.index_dir).ok()
+    } else {
+        None
+    };
     let mut store = if index_only {
         Some(MemoryStore::open(&settings.store)?)
     } else {
         None
     };
-    let mut builder = SourceLexicalIndexBuilder::new();
+    let mut outcome = scan_corpus(settings, &root, previous.as_ref(), index_only, &mut store)?;
+    if outcome.total == 0 {
+        return Err(Status::invalid_argument("no text files found"));
+    }
+    let removed = previous.as_ref().map_or_else(Vec::new, |prev| {
+        prev.source_ids()
+            .filter(|id| !outcome.ids.contains(*id))
+            .map(str::to_string)
+            .collect()
+    });
+    let incremental = previous.is_some();
+    drop(previous);
+    if !index_only {
+        if !outcome.pending.is_empty() {
+            store_spans(settings, &mut store, std::mem::take(&mut outcome.pending))?;
+            outcome.store_written = true;
+        }
+        let mut erase_ids = removed.clone();
+        erase_ids.extend(outcome.cleared_ids);
+        erase_removed_sources(settings, &mut store, &erase_ids)?;
+        if outcome.store_written && settings.embed_command.is_some() {
+            if let Some(store) = &store {
+                store.ensure_span_hnsw_index(HnswIndexParams::new(MetricType::Cosine), None)?;
+            }
+        }
+    }
+    if let Some(builder) = outcome.builder {
+        builder.write(&settings.index_dir)?;
+    } else if outcome.updated > 0 || !removed.is_empty() {
+        write_lexical_index(settings, &root)?;
+    }
+    if incremental {
+        Ok(format!(
+            "synced: {} added/updated, {} unchanged, {} deleted; skipped {} files that are not UTF-8 text\n",
+            outcome.updated,
+            outcome.unchanged,
+            removed.len(),
+            outcome.skipped
+        ))
+    } else {
+        Ok(format!(
+            "added {} documents; skipped {} files that are not UTF-8 text\n",
+            outcome.total, outcome.skipped
+        ))
+    }
+}
+
+fn scan_corpus(
+    settings: &Settings,
+    root: &Path,
+    previous: Option<&SourceLexicalIndex>,
+    index_only: bool,
+    store: &mut Option<MemoryStore>,
+) -> ZResult<ScanOutcome> {
+    let mut builder = previous.is_none().then(SourceLexicalIndexBuilder::new);
     let mut pending = Vec::new();
+    let mut pending_docs = 0usize;
+    let mut total = 0usize;
+    let mut updated = 0usize;
+    let mut unchanged = 0usize;
     let mut skipped = 0usize;
     let mut ids = BTreeSet::new();
-    for path in text_files(&root)? {
+    let mut cleared_ids = Vec::new();
+    let mut store_written = false;
+    for path in text_files(root)? {
         let Ok(text) = std::fs::read_to_string(&path) else {
             skipped += 1;
             continue;
         };
-        let relative = path.strip_prefix(&root).unwrap_or(&path);
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        let mut document = Document::read(relative, text);
+        keep_id_unique(&mut ids, &mut document, relative)?;
+        let spans = document_spans(settings, &document, relative, total as i64);
+        let span_ids = spans.iter().map(|span| span.id.clone()).collect::<Vec<_>>();
+        let delta = document_delta(previous, &document, &span_ids);
+        if let Some(builder) = &mut builder {
+            builder.add_source(IndexedSource {
+                source_id: &document.id,
+                title: &document.title,
+                metadata: &document.metadata,
+                directory: &document.directory,
+                body: &document.text,
+                date_ms: document.date_ms,
+                span_ids,
+            })?;
+        }
+        total += 1;
+        match delta {
+            DocumentDelta::Unchanged => unchanged += 1,
+            DocumentDelta::IndexOnly => updated += 1,
+            DocumentDelta::StoreAndIndex => {
+                updated += 1;
+                if !index_only {
+                    if spans.is_empty() {
+                        if previous
+                            .and_then(|prev| prev.span_ids_for_source(&document.id))
+                            .is_some_and(|prev_spans| !prev_spans.is_empty())
+                        {
+                            cleared_ids.push(document.id.clone());
+                        }
+                    } else {
+                        pending.extend(spans);
+                        pending_docs += 1;
+                        if pending_docs.is_multiple_of(STORE_BATCH_DOCUMENTS) {
+                            store_spans(settings, store, std::mem::take(&mut pending))?;
+                            store_written = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(ScanOutcome {
+        total,
+        updated,
+        unchanged,
+        skipped,
+        ids,
+        cleared_ids,
+        pending,
+        store_written,
+        builder,
+    })
+}
+
+fn document_delta(
+    previous: Option<&SourceLexicalIndex>,
+    document: &Document,
+    span_ids: &[String],
+) -> DocumentDelta {
+    let Some(previous) = previous else {
+        return DocumentDelta::StoreAndIndex;
+    };
+    let Some(info) = previous.source_info(&document.id) else {
+        return DocumentDelta::StoreAndIndex;
+    };
+    let store_same = info.date_ms == document.date_ms
+        && info.title == document.title
+        && info.directory == document.directory
+        && previous.span_ids_for_source(&document.id) == Some(span_ids);
+    if !store_same {
+        return DocumentDelta::StoreAndIndex;
+    }
+    if info.metadata != document.metadata {
+        return DocumentDelta::IndexOnly;
+    }
+    DocumentDelta::Unchanged
+}
+
+fn erase_removed_sources(
+    settings: &Settings,
+    store: &mut Option<MemoryStore>,
+    removed: &[String],
+) -> ZResult<()> {
+    if removed.is_empty() {
+        return Ok(());
+    }
+    if store.is_none() {
+        *store = Some(MemoryStore::open(&settings.store)?);
+    }
+    let store = store
+        .as_ref()
+        .ok_or_else(|| Status::internal("store is not open"))?;
+    store.erase_episodes(&settings.scope, removed)?;
+    Ok(())
+}
+
+fn write_lexical_index(settings: &Settings, root: &Path) -> ZResult<()> {
+    let mut builder = SourceLexicalIndexBuilder::new();
+    let mut ids = BTreeSet::new();
+    for path in text_files(root)? {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let relative = path.strip_prefix(root).unwrap_or(&path);
         let mut document = Document::read(relative, text);
         keep_id_unique(&mut ids, &mut document, relative)?;
         let spans = document_spans(settings, &document, relative, builder.source_count() as i64);
@@ -52,29 +247,8 @@ pub(crate) fn add(settings: &Settings, options: &Options) -> ZResult<String> {
             date_ms: document.date_ms,
             span_ids: spans.iter().map(|span| span.id.clone()).collect(),
         })?;
-        if !index_only {
-            pending.extend(spans);
-            if builder.source_count().is_multiple_of(STORE_BATCH_DOCUMENTS) {
-                store_spans(settings, &mut store, std::mem::take(&mut pending))?;
-            }
-        }
     }
-    let count = builder.source_count();
-    if count == 0 {
-        return Err(Status::invalid_argument("no text files found"));
-    }
-    if !index_only {
-        store_spans(settings, &mut store, pending)?;
-        if settings.embed_command.is_some() {
-            if let Some(store) = &store {
-                store.ensure_span_hnsw_index(HnswIndexParams::new(MetricType::Cosine), None)?;
-            }
-        }
-    }
-    builder.write(&settings.index_dir)?;
-    Ok(format!(
-        "added {count} documents; skipped {skipped} files that are not UTF-8 text\n"
-    ))
+    builder.write(&settings.index_dir)
 }
 
 pub(crate) fn keep_id_unique(

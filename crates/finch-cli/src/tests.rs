@@ -752,3 +752,238 @@ fn add_and_search_without_embed_command_runs_fully_locally() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn add_sync_rejects_index_only_combination() {
+    let base = std::env::temp_dir().join(format!(
+        "finch_cli_sync_reject_combo_{}",
+        std::process::id()
+    ));
+    let docs_dir = base.join("docs");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&docs_dir).unwrap();
+    let settings = Settings {
+        store: PostgresStore::new("postgres://finch@127.0.0.1:1/finch", "t_cli_sync_combo"),
+        index_dir: base.join("index"),
+        scope: MemoryScope::new("sync"),
+        embed_command: None,
+        rerank_command: None,
+        expand_command: None,
+    };
+    let opts = Options::parse(&[
+        docs_dir.display().to_string(),
+        "--sync".to_string(),
+        "--index-only".to_string(),
+    ])
+    .unwrap();
+    let err = add(&settings, &opts).unwrap_err();
+    assert_eq!(err.code(), finch_types::StatusCode::InvalidArgument);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn add_sync_noop_and_metadata_only_skip_postgres_writes() {
+    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let base = std::env::temp_dir().join(format!("finch_cli_sync_noop_{}", std::process::id()));
+    let docs_dir = base.join("docs");
+    let index_dir = base.join("index");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&docs_dir).unwrap();
+    std::fs::write(
+        docs_dir.join("alpha.md"),
+        "title: Alpha\ndate: 2026-05-01\nstatus: draft\n\nAlpha stable body.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        docs_dir.join("beta.md"),
+        "title: Beta\ndate: 2026-05-02\n\nBeta stable body.\n",
+    )
+    .unwrap();
+    let store_cfg = PostgresStore::new(&url, "t_cli_sync_noop");
+    let _ = finch_memory::drop_store(&store_cfg);
+    let settings = Settings {
+        store: store_cfg.clone(),
+        index_dir: index_dir.clone(),
+        scope: MemoryScope::new("sync"),
+        embed_command: None,
+        rerank_command: None,
+        expand_command: None,
+    };
+    let sync_opts =
+        Options::parse(&[docs_dir.display().to_string(), "--sync".to_string()]).unwrap();
+    let initial = add(&settings, &sync_opts).unwrap();
+    assert!(initial.contains("added 2 documents"), "{initial}");
+
+    #[cfg(unix)]
+    let manifest_ino = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(index_dir.join("manifest.json"))
+            .unwrap()
+            .ino()
+    };
+    let offline_settings = Settings {
+        store: PostgresStore::new("postgres://finch@127.0.0.1:1/finch", "t_cli_sync_noop"),
+        index_dir: index_dir.clone(),
+        scope: MemoryScope::new("sync"),
+        embed_command: Some("exit 1".to_string()),
+        rerank_command: None,
+        expand_command: None,
+    };
+    let noop = add(&offline_settings, &sync_opts).unwrap();
+    assert!(
+        noop.contains("0 added/updated, 2 unchanged, 0 deleted"),
+        "{noop}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after_ino = std::fs::metadata(index_dir.join("manifest.json"))
+            .unwrap()
+            .ino();
+        assert_eq!(manifest_ino, after_ino);
+    }
+
+    std::fs::write(
+        docs_dir.join("alpha.md"),
+        "title: Alpha\ndate: 2026-05-01\nstatus: published\n\nAlpha stable body.\n",
+    )
+    .unwrap();
+    let meta_only = add(&offline_settings, &sync_opts).unwrap();
+    assert!(
+        meta_only.contains("1 added/updated, 1 unchanged, 0 deleted"),
+        "{meta_only}"
+    );
+    let reopened = SourceLexicalIndex::open(&index_dir).unwrap();
+    assert!(reopened
+        .source_info("alpha")
+        .unwrap()
+        .metadata
+        .contains("status: published"));
+    let _ = finch_memory::drop_store(&store_cfg);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn add_sync_updates_adds_deletes_and_renames_incrementally() {
+    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let base = std::env::temp_dir().join(format!("finch_cli_sync_mutate_{}", std::process::id()));
+    let docs_dir = base.join("docs");
+    let index_dir = base.join("index");
+    let embed_log = base.join("embed.log");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&docs_dir).unwrap();
+    for (name, body) in [
+        ("keep.md", "title: Keep\n\nKeep original body.\n"),
+        ("edit.md", "title: Edit\n\nEdit v1 body.\n"),
+        ("drop.md", "title: Drop\n\nDrop body.\n"),
+        ("old_name.md", "title: Rename\n\nMoved body.\n"),
+    ] {
+        std::fs::write(docs_dir.join(name), body).unwrap();
+    }
+    let embed_cmd = format!(
+        "python3 -c 'import json,sys; t=json.load(sys.stdin); open(sys.argv[1],\"a\").write(\"\\n\".join(t)+\"\\n\"); print(json.dumps([[1.0,0.0] for _ in t]))' {}",
+        embed_log.display()
+    );
+    let store_cfg = PostgresStore::new(&url, "t_cli_sync_mutate");
+    let _ = finch_memory::drop_store(&store_cfg);
+    let settings = Settings {
+        store: store_cfg.clone(),
+        index_dir: index_dir.clone(),
+        scope: MemoryScope::new("sync"),
+        embed_command: Some(embed_cmd),
+        rerank_command: None,
+        expand_command: None,
+    };
+    let sync_opts =
+        Options::parse(&[docs_dir.display().to_string(), "--sync".to_string()]).unwrap();
+    add(&settings, &sync_opts).unwrap();
+    std::fs::write(&embed_log, "").unwrap();
+
+    std::fs::write(docs_dir.join("edit.md"), "title: Edit\n\nEdit v2 body.\n").unwrap();
+    std::fs::write(
+        docs_dir.join("added.md"),
+        "title: Added\n\nBrand new body.\n",
+    )
+    .unwrap();
+    std::fs::remove_file(docs_dir.join("drop.md")).unwrap();
+    std::fs::rename(docs_dir.join("old_name.md"), docs_dir.join("new_name.md")).unwrap();
+
+    let synced = add(&settings, &sync_opts).unwrap();
+    assert!(
+        synced.contains("3 added/updated, 1 unchanged, 2 deleted"),
+        "{synced}"
+    );
+    let logged = std::fs::read_to_string(&embed_log).unwrap();
+    assert!(!logged.contains("Keep original body"), "{logged}");
+    assert!(logged.contains("Edit v2 body"), "{logged}");
+    assert!(logged.contains("Brand new body"), "{logged}");
+    assert!(logged.contains("Moved body"), "{logged}");
+
+    let indexed_ids: BTreeSet<String> = SourceLexicalIndex::open(&index_dir)
+        .unwrap()
+        .source_ids()
+        .map(str::to_string)
+        .collect();
+    let expected: BTreeSet<String> = ["added", "edit", "keep", "new_name"]
+        .map(String::from)
+        .into_iter()
+        .collect();
+    assert_eq!(indexed_ids, expected);
+    let store = MemoryStore::open(&store_cfg).unwrap();
+    let pg_spans = store.scan_spans(&settings.scope, 100, None).unwrap();
+    let pg_ids: BTreeSet<String> = pg_spans.iter().map(|s| s.source_id.clone()).collect();
+    assert_eq!(pg_ids, expected);
+    assert!(pg_spans.iter().any(|s| s.text.contains("Edit v2 body")));
+    assert!(!pg_spans.iter().any(|s| s.text.contains("Edit v1 body")));
+    let _ = finch_memory::drop_store(&store_cfg);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn add_sync_delete_only_erases_from_postgres() {
+    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let base = std::env::temp_dir().join(format!("finch_cli_sync_delonly_{}", std::process::id()));
+    let docs_dir = base.join("docs");
+    let index_dir = base.join("index");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&docs_dir).unwrap();
+    std::fs::write(docs_dir.join("keep.md"), "title: Keep\n\nKeep body.\n").unwrap();
+    std::fs::write(docs_dir.join("gone.md"), "title: Gone\n\nGone body.\n").unwrap();
+    let store_cfg = PostgresStore::new(&url, "t_cli_sync_delonly");
+    let _ = finch_memory::drop_store(&store_cfg);
+    let settings = Settings {
+        store: store_cfg.clone(),
+        index_dir: index_dir.clone(),
+        scope: MemoryScope::new("sync"),
+        embed_command: None,
+        rerank_command: None,
+        expand_command: None,
+    };
+    let sync_opts =
+        Options::parse(&[docs_dir.display().to_string(), "--sync".to_string()]).unwrap();
+    add(&settings, &sync_opts).unwrap();
+    std::fs::remove_file(docs_dir.join("gone.md")).unwrap();
+    let res = add(&settings, &sync_opts).unwrap();
+    assert!(
+        res.contains("0 added/updated, 1 unchanged, 1 deleted"),
+        "{res}"
+    );
+    let store = MemoryStore::open(&store_cfg).unwrap();
+    let pg_ids: BTreeSet<String> = store
+        .scan_spans(&settings.scope, 100, None)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.source_id)
+        .collect();
+    assert_eq!(pg_ids, BTreeSet::from(["keep".to_string()]));
+    let index = SourceLexicalIndex::open(&index_dir).unwrap();
+    assert_eq!(index.source_ids().collect::<Vec<_>>(), vec!["keep"]);
+    let _ = finch_memory::drop_store(&store_cfg);
+    let _ = std::fs::remove_dir_all(&base);
+}

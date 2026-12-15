@@ -34,9 +34,11 @@ pub(crate) use links::{links, resolve_backlinks_and_shared};
 const HELP: &str = "\
 finch: search and read a store of documents.
 
-  finch add DIR [--index-only]
+  finch add DIR [--index-only | --sync]
       Adds each text file under DIR as one document and writes the keyword index.
       --index-only writes only the index, for documents that the store holds.
+      --sync updates only new or changed documents, erases removed ones, and skips
+      Postgres and index writes when nothing changed.
   finch ask \"QUESTION\" [--model M] [--synth-model M] [--effort E] [--steps N] [--verify] [--json]
       Answers QUESTION with an LLM agent that uses the commands below, and cites documents.
       The defaults are claude-opus-5-5, medium effort, and 20 steps. --verify runs a second
@@ -163,15 +165,14 @@ impl Options {
                 words.push(arg.clone());
                 continue;
             };
-            let value = match name {
-                "exact" | "semantic" | "index-only" | "json" | "verify" | "snippets" => {
-                    String::new()
-                }
-                _ => args
-                    .next()
-                    .cloned()
-                    .ok_or_else(|| Status::invalid_argument(format!("--{name} needs a value")))?,
-            };
+            let value =
+                match name {
+                    "exact" | "semantic" | "index-only" | "sync" | "json" | "verify"
+                    | "snippets" => String::new(),
+                    _ => args.next().cloned().ok_or_else(|| {
+                        Status::invalid_argument(format!("--{name} needs a value"))
+                    })?,
+                };
             flags.insert(name.to_string(), value);
         }
         Ok(Self { words, flags })
