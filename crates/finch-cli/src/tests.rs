@@ -1208,3 +1208,261 @@ fn grep_count_reports_doc_line_and_full_folder_counts_without_snippets() {
     let _ = finch_memory::drop_store(&store_cfg);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+fn parse_opts(args: &[&str]) -> Options {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    Options::parse(&owned).unwrap()
+}
+
+fn facts_test_settings(name: &str) -> Option<Settings> {
+    let url = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL").ok()?;
+    let store = PostgresStore::new(&url, name);
+    let _ = finch_memory::drop_store(&store);
+    Some(Settings {
+        store,
+        index_dir: std::env::temp_dir().join(format!("finch_cli_{name}_idx")),
+        scope: MemoryScope::new("facts"),
+        embed_command: None,
+        rerank_command: None,
+        expand_command: None,
+    })
+}
+
+#[test]
+fn remember_resolve_and_facts_track_history_and_corrections() {
+    let Some(settings) = facts_test_settings("t_cli_facts_history") else {
+        return;
+    };
+    assert_eq!(
+        facts::facts(&settings, &parse_opts(&[])).unwrap(),
+        "0 facts\n"
+    );
+
+    let r1 = facts::remember(
+        &settings,
+        &parse_opts(&[
+            "--subject",
+            "contractor access",
+            "--predicate",
+            "default expiry",
+            "--date",
+            "2026-01-10",
+            "--source",
+            "doc_old",
+            "90 days",
+        ]),
+    )
+    .unwrap();
+    assert!(
+        r1.contains("contractor access / default expiry = 90 days"),
+        "{r1}"
+    );
+
+    facts::remember(
+        &settings,
+        &parse_opts(&[
+            "--subject",
+            "contractor access",
+            "--predicate",
+            "default expiry",
+            "--date",
+            "2026-03-01",
+            "--source",
+            "doc_new",
+            "30 days",
+        ]),
+    )
+    .unwrap();
+
+    let with_hist = facts::facts(&settings, &parse_opts(&["expiry", "--history"])).unwrap();
+    assert!(
+        with_hist.contains("contractor access / default expiry = 30 days"),
+        "{with_hist}"
+    );
+    assert!(with_hist.contains("90 days"), "{with_hist}");
+    assert!(with_hist.contains("source:doc_new"), "{with_hist}");
+
+    let rep = facts::resolve(
+        &settings,
+        &parse_opts(&[
+            "--subject",
+            "contractor access",
+            "--predicate",
+            "default expiry",
+            "--replace",
+            "14 days",
+            "--date",
+            "2026-04-01",
+        ]),
+    )
+    .unwrap();
+    assert!(
+        rep.contains("replaced contractor access / default expiry -> 14 days"),
+        "{rep}"
+    );
+
+    let after_rep =
+        facts::facts(&settings, &parse_opts(&["--subject", "contractor access"])).unwrap();
+    assert!(after_rep.contains("= 14 days"), "{after_rep}");
+
+    let _ = finch_memory::drop_store(&settings.store);
+}
+
+#[test]
+fn remember_multi_and_resolve_retract_stale_and_validation() {
+    let Some(settings) = facts_test_settings("t_cli_facts_sets_retract") else {
+        return;
+    };
+
+    for member in ["peanuts", "shellfish"] {
+        facts::remember(
+            &settings,
+            &parse_opts(&[
+                "--subject",
+                "alice",
+                "--predicate",
+                "allergy",
+                "--multi",
+                member,
+            ]),
+        )
+        .unwrap();
+    }
+    let alice = facts::facts(&settings, &parse_opts(&["--subject", "alice"])).unwrap();
+    assert!(alice.contains("peanuts"), "{alice}");
+    assert!(alice.contains("shellfish"), "{alice}");
+
+    facts::remember(
+        &settings,
+        &parse_opts(&[
+            "--subject",
+            "billing",
+            "--predicate",
+            "owner",
+            "--date",
+            "2026-01-01",
+            "Alice",
+        ]),
+    )
+    .unwrap();
+    facts::resolve(
+        &settings,
+        &parse_opts(&[
+            "--subject",
+            "billing",
+            "--predicate",
+            "owner",
+            "--stale",
+            "--date",
+            "2026-02-01",
+        ]),
+    )
+    .unwrap();
+    let stale = facts::facts(&settings, &parse_opts(&["--subject", "billing"])).unwrap();
+    assert!(stale.contains("[stale]"), "{stale}");
+
+    facts::resolve(
+        &settings,
+        &parse_opts(&[
+            "--subject",
+            "billing",
+            "--predicate",
+            "owner",
+            "--retract",
+            "--date",
+            "2026-03-01",
+        ]),
+    )
+    .unwrap();
+    let retracted = facts::facts(&settings, &parse_opts(&["--subject", "billing"])).unwrap();
+    assert!(retracted.contains("[deleted]"), "{retracted}");
+
+    assert!(facts::resolve(
+        &settings,
+        &parse_opts(&[
+            "--subject",
+            "billing",
+            "--predicate",
+            "owner",
+            "--retract",
+            "--stale",
+        ]),
+    )
+    .is_err());
+
+    let _ = finch_memory::drop_store(&settings.store);
+}
+
+#[test]
+fn facts_forget_hides_history_limit_zero_and_resolve_edge_cases() {
+    let Some(settings) = facts_test_settings("t_cli_facts_edges") else {
+        return;
+    };
+    let rem = |a: &[&str]| facts::remember(&settings, &parse_opts(a));
+    let res = |a: &[&str]| facts::resolve(&settings, &parse_opts(a));
+    let q = |a: &[&str]| facts::facts(&settings, &parse_opts(a));
+
+    assert!(rem(&["", "", ""]).is_err());
+    assert!(rem(&["---", "key", "val"]).is_err());
+    rem(&["--subject", "alice", "--predicate", "secret", "s3cr3t"]).unwrap();
+    rem(&[
+        "--subject",
+        "billing",
+        "--predicate",
+        "owner",
+        "--date",
+        "2026-06-10",
+        "Alice",
+    ])
+    .unwrap();
+
+    assert_eq!(q(&["secret", "--limit", "0"]).unwrap(), "0 facts\n");
+    assert!(res(&[
+        "--subject",
+        "billing",
+        "--predicate",
+        "owner",
+        "--replace",
+        "Bob",
+        "--date",
+        "2026-06-01",
+    ])
+    .is_err());
+    assert!(res(&[
+        "--subject",
+        "billing",
+        "--predicate",
+        "owner",
+        "--replace",
+        "14",
+        "days",
+    ])
+    .is_err());
+
+    res(&["--subject", "alice", "--predicate", "secret", "--forget"]).unwrap();
+    res(&[
+        "--subject",
+        "billing",
+        "--predicate",
+        "owner",
+        "--replace",
+        "Bob",
+        "--date",
+        "2026-06-10",
+    ])
+    .unwrap();
+
+    let forgotten = q(&["--subject", "alice", "--history"]).unwrap();
+    assert!(!forgotten.contains("s3cr3t"), "{forgotten}");
+    assert!(forgotten.contains("[deleted]"), "{forgotten}");
+    assert!(q(&["--subject", "billing"]).unwrap().contains("= Bob"));
+
+    let with_embed = Settings {
+        embed_command: Some("false".to_string()),
+        ..settings
+    };
+    let local_q = facts::facts(&with_embed, &parse_opts(&["billing"])).unwrap();
+    assert!(local_q.contains("= Bob"), "{local_q}");
+
+    let _ = finch_memory::drop_store(&with_embed.store);
+}

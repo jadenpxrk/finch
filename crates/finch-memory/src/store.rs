@@ -900,6 +900,11 @@ impl MemoryStore {
             .create_hnsw_index("embedding", hnsw_params, concurrency)
     }
 
+    /// Returns the configured vector dimension of the store's embedding columns.
+    pub fn embedding_dim(&self) -> ZResult<usize> {
+        self.session.embedding_dim()
+    }
+
     /// Builds the store from one table per collection of the session's schema.
     pub(crate) fn from_tables(
         session: Arc<PgSession>,

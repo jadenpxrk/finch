@@ -5,7 +5,7 @@ mod synthesis;
 #[cfg(test)]
 mod tests;
 
-use super::{check, context, find, grep, links, list, show, similar, Memory, Options};
+use super::{check, context, facts, find, grep, links, list, show, similar, Memory, Options};
 use finch_types::{Status, ZResult};
 use providers::{
     ask_model, build_request, call_turn, normalize_effort, provider_for, push_assistant_turn,
@@ -57,7 +57,9 @@ using alternate terms before concluding. Do not answer from a document that matc
 of the question.
 5. Use grep for exact strings such as IDs, flags, error text or numbers (with source, after, \
 before, or offset to inspect all matches). Use list (with sort: 'oldest' or 'date' and \
-snippets: true) to browse folders, count documents, or scan a timeline chronologically.
+snippets: true) to browse folders, count documents, or scan a timeline chronologically. Use \
+facts to check resolved structured facts, user corrections, and version history; never put \
+slot_* IDs or source: prefixes into document_ids.
 6. Answer every part of the question thoroughly with concrete details rather than a vague \
 summary. If it asks where something is written, give the file path, page or link. Include the \
 exact values, IDs, dates, counts, owners, conditions, steps, and exceptions supported by the \
@@ -101,6 +103,21 @@ struct PassResult {
     usage: Value,
     trace: Vec<Value>,
     inspected_ids: BTreeSet<String>,
+    facts_notes: Vec<String>,
+}
+
+impl PassResult {
+    fn merge(&mut self, other: Self) {
+        add_usage(&mut self.usage, &other.usage);
+        self.tool_calls += other.tool_calls;
+        self.trace.extend(other.trace);
+        self.inspected_ids.extend(other.inspected_ids);
+        for note in other.facts_notes {
+            if !self.facts_notes.contains(&note) {
+                self.facts_notes.push(note);
+            }
+        }
+    }
 }
 
 const SYNTH_SYSTEM: &str = "\
@@ -163,11 +180,8 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
         .flatten();
     if let Some(pass2_q) = pass2_prompt {
         if let Ok(pass2) = run_pass(memory, &target, &pass2_q, &system_prompt(true), steps) {
-            add_usage(&mut pass1.usage, &pass2.usage);
-            pass1.tool_calls += pass2.tool_calls;
-            pass1.trace.extend(pass2.trace);
-            pass1.inspected_ids.extend(pass2.inspected_ids);
-            pass2_answer = Some(pass2.answer);
+            pass2_answer = Some(pass2.answer.clone());
+            pass1.merge(pass2);
         }
     }
     let do_synth = should_run_synthesis(verify, pass2_answer.is_some(), distinct_synth);
@@ -183,6 +197,7 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
             &question,
             (&pass1_answer, pass2_answer.as_ref()),
             &pass1.inspected_ids,
+            &pass1.facts_notes,
             &mut synth_usage,
         ) {
             Ok((synthesized, meta)) => {
@@ -230,6 +245,7 @@ fn run_pass(
     let mut tool_calls = 0;
     let mut trace = Vec::new();
     let mut inspected_ids = BTreeSet::new();
+    let mut facts_notes = Vec::new();
     let mut nudged = false;
     for step in 0..steps + 3 {
         let turn = call_turn(provider, target.model, target.auth, &request)?;
@@ -260,6 +276,7 @@ fn run_pass(
                 usage,
                 trace,
                 inspected_ids,
+                facts_notes,
             });
         }
         let (items, trailing) = run_tool_turn(
@@ -267,9 +284,12 @@ fn run_pass(
             &turn.uses,
             step,
             steps,
-            &mut tool_calls,
-            &mut trace,
-            &mut inspected_ids,
+            &mut PassAccum {
+                tool_calls: &mut tool_calls,
+                trace: &mut trace,
+                inspected_ids: &mut inspected_ids,
+                facts_notes: &mut facts_notes,
+            },
         );
         push_tool_turn(provider, &mut request, &items, trailing)?;
     }
@@ -305,14 +325,19 @@ fn skipped_answer_items(uses: &[Value], answer_idx: usize, message: &str) -> Vec
         .collect()
 }
 
+struct PassAccum<'a> {
+    tool_calls: &'a mut usize,
+    trace: &'a mut Vec<Value>,
+    inspected_ids: &'a mut BTreeSet<String>,
+    facts_notes: &'a mut Vec<String>,
+}
+
 fn run_tool_turn(
     memory: &Memory,
     uses: &[Value],
     step: usize,
     steps: usize,
-    tool_calls: &mut usize,
-    trace: &mut Vec<Value>,
-    inspected_ids: &mut BTreeSet<String>,
+    accum: &mut PassAccum<'_>,
 ) -> (Vec<ToolResultItem>, Option<&'static str>) {
     let mut outcomes = Vec::with_capacity(uses.len());
     for batch in uses.chunks(MAX_PARALLEL_TOOLS) {
@@ -343,10 +368,17 @@ fn run_tool_turn(
     let mut items = Vec::with_capacity(outcomes.len());
     for outcome in outcomes {
         if let Some(entry) = outcome.trace_entry {
-            *tool_calls += 1;
-            trace.push(entry);
+            *accum.tool_calls += 1;
+            accum.trace.push(entry);
         }
-        inspected_ids.extend(outcome.inspected_ids);
+        if outcome.item.name == "facts"
+            && !outcome.item.is_error
+            && !outcome.item.content.starts_with("0 facts")
+            && !accum.facts_notes.contains(&outcome.item.content)
+        {
+            accum.facts_notes.push(outcome.item.content.clone());
+        }
+        accum.inspected_ids.extend(outcome.inspected_ids);
         items.push(outcome.item);
     }
     let trailing = if uses.is_empty() {
@@ -416,6 +448,7 @@ fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize)
     };
     let mut inspected_ids = extract_inspected_ids(&name, &block["input"], &text, is_error);
     inspected_ids.retain(|id| memory.index.source_info(id).is_some());
+    let has_facts = name == "facts" && !is_error && !text.starts_with("0 facts");
     ToolOutcome {
         trace_entry: Some(json!({
             "step": step + 1,
@@ -423,6 +456,7 @@ fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize)
             "input": block["input"],
             "chars": text.len(),
             "is_error": is_error,
+            "has_facts": has_facts,
         })),
         item: ToolResultItem {
             id: block["id"].clone(),
@@ -441,8 +475,11 @@ fn answer_followup_nudge(input: &Value, trace: &[Value]) -> Option<String> {
         .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
         .unwrap_or_default();
     let context_calls = trace.iter().filter(|t| t["tool"] == "context").count();
+    let used_facts = trace
+        .iter()
+        .any(|t| t["tool"] == "facts" && t["has_facts"].as_bool() == Some(true));
     let lower = answer_text.to_ascii_lowercase();
-    let gave_up = ids.is_empty()
+    let gave_up = (ids.is_empty() && !used_facts)
         || lower.contains("could not find")
         || lower.contains("cannot confirm")
         || lower.contains("no document");
@@ -578,6 +615,7 @@ fn run_tool(memory: &Memory, block: &Value) -> ZResult<String> {
         "links" => links(memory, &options),
         "similar" => similar(memory, &options),
         "grep" => grep(memory, &options),
+        "facts" => facts::facts_from_store(&memory.store, &memory.settings, &options),
         _ => check(memory, &options),
     }
 }
@@ -590,6 +628,7 @@ fn tool_args(name: &str, input: &Value) -> ZResult<Vec<String>> {
         "list" => &["source"],
         "show" | "similar" | "links" => &["id"],
         "grep" => &["regex"],
+        "facts" => &["query"],
         "check" => &["id", "text"],
         name => return Err(Status::invalid_argument(format!("no tool {name}"))),
     };
@@ -672,6 +711,11 @@ fn tools() -> Value {
                     "count": {"type": "boolean", "description": "Print only the matching document count, total matching lines, and full folder breakdown."}}), &["regex"]),
         tool("check", "Prints the lines of a document that contain the text, or the closest lines.",
              json!({"id": text("Document ID."), "text": text("Exact text to look for.")}), &["id", "text"]),
+        tool("facts", "Lists or searches resolved structured facts, corrections, and version history from finch-memory.",
+             json!({"query": text("Optional search query over stored facts."),
+                    "subject": text("Filter facts by subject or entity name."),
+                    "history": {"type": "boolean", "description": "Include ordered version history for each matched fact slot."},
+                    "limit": number("Maximum number of facts to return (default 20).")}), &[]),
         tool("answer", "Gives the final answer. Call it once, at the end.",
              json!({"answer": text("The complete answer to every part of the question."),
                     "document_ids": {"type": "array", "items": {"type": "string"}, "description": "IDs of the documents the answer uses."}}),

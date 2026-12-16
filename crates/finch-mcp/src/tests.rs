@@ -32,7 +32,7 @@ fn initialize_negotiates_version_and_notifications_produce_no_response() {
 }
 
 #[test]
-fn tools_list_exposes_all_eight_read_only_tools() {
+fn tools_list_exposes_all_read_only_tools() {
     let req = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
     let resp = handle_message(&req, |_| Ok(String::new())).expect("tools/list response");
     let list = resp["result"]["tools"]
@@ -53,6 +53,7 @@ fn tools_list_exposes_all_eight_read_only_tools() {
             "finch_similar",
             "finch_grep",
             "finch_check",
+            "finch_facts",
         ]
     );
     for item in list {
@@ -79,6 +80,29 @@ fn build_cli_args_validates_strictly_and_isolates_positionals() {
     let check = tools::build_cli_args("finch_check", &json!({ "id": "doc_1", "text": "v2" }))
         .expect("valid check args");
     assert_eq!(check, vec!["check", "--", "doc_1", "v2"]);
+
+    let facts = tools::build_cli_args(
+        "finch_facts",
+        &json!({ "query": "expiry", "subject": "contractor", "history": true, "limit": 5 }),
+    )
+    .expect("valid facts args");
+    assert_eq!(
+        facts,
+        vec![
+            "facts",
+            "--history",
+            "--limit",
+            "5",
+            "--subject",
+            "contractor",
+            "--",
+            "expiry",
+        ]
+    );
+    let empty_q_facts =
+        tools::build_cli_args("finch_facts", &json!({ "query": "  ", "subject": "alice" }))
+            .expect("empty optional query allowed");
+    assert_eq!(empty_q_facts, vec!["facts", "--subject", "alice"]);
 
     assert!(tools::build_cli_args("finch_add", &json!({})).is_err());
     assert!(tools::build_cli_args("finch_show", &json!({})).is_err());

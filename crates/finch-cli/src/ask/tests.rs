@@ -41,6 +41,15 @@ fn tool_args_put_flags_before_double_dash_and_positionals() {
     let parsed_count = Options::parse(&grep_count_args).unwrap();
     assert_eq!(parsed_count.text(), "fallback");
     assert!(parsed_count.flag("count").is_some());
+    let facts_args = tool_args(
+        "facts",
+        &json!({"query": "expiry", "subject": "contractor", "history": true}),
+    )
+    .unwrap();
+    let parsed_facts = Options::parse(&facts_args).unwrap();
+    assert_eq!(parsed_facts.text(), "expiry");
+    assert_eq!(parsed_facts.flag("subject"), Some("contractor"));
+    assert!(parsed_facts.flag("history").is_some());
     assert!(tool_args("rm", &json!({})).is_err());
 }
 
@@ -214,6 +223,12 @@ fn answer_followup_nudge_flags_unread_multidoc_and_single_pass_not_found() {
     assert!(answer_followup_nudge(
         &json!({"answer": "Brief.", "document_ids": ["doc_a", "doc_b"]}),
         &trace_both_ok
+    )
+    .is_none());
+    let trace_facts = vec![json!({"tool": "facts", "input": {}, "has_facts": true})];
+    assert!(answer_followup_nudge(
+        &json!({"answer": "Owner is Bob.", "document_ids": []}),
+        &trace_facts
     )
     .is_none());
 }

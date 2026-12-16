@@ -137,6 +137,17 @@ const SPECS: &[ToolSpec] = &[
             param("text", ParamKind::String, true, true, "Exact text to verify."),
         ],
     },
+    ToolSpec {
+        mcp_name: "finch_facts",
+        subcommand: "facts",
+        description: "Lists or searches resolved structured facts, corrections, and version history from finch-memory.",
+        params: &[
+            param("query", ParamKind::String, true, false, "Optional search query over stored facts."),
+            param("subject", ParamKind::String, false, false, "Filter facts by subject or entity name."),
+            param("history", ParamKind::Bool, false, false, "Include ordered version history for each matched fact slot."),
+            param("limit", ParamKind::Integer, false, false, "Maximum number of facts to return (default 20)."),
+        ],
+    },
 ];
 
 pub(crate) fn build_cli_args(name: &str, arguments: &Value) -> Result<Vec<String>, String> {
@@ -169,7 +180,7 @@ pub(crate) fn build_cli_args(name: &str, arguments: &Value) -> Result<Vec<String
     for p in spec.params.iter().filter(|p| p.positional) {
         match obj.get(p.name) {
             Some(Value::String(s)) if !s.trim().is_empty() => positionals.push(s.clone()),
-            Some(Value::Null) | None if !p.required => {}
+            Some(Value::String(_)) | Some(Value::Null) | None if !p.required => {}
             _ => return Err(format!("missing required string argument '{}'", p.name)),
         }
     }

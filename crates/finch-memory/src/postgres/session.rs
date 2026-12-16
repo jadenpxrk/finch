@@ -92,7 +92,7 @@ impl PgSession {
         })
     }
 
-    pub(super) fn embedding_dim(&self) -> ZResult<usize> {
+    pub(crate) fn embedding_dim(&self) -> ZResult<usize> {
         let dim: i32 = self
             .with_client(|client| {
                 client.query_one(

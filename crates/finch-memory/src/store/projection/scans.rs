@@ -181,6 +181,17 @@ impl MemoryStore {
             .len())
     }
 
+    /// Returns every non-forgotten state record version for `slot_ids` visible at `temporal`.
+    pub fn scan_slot_state_history(
+        &self,
+        scope: &MemoryScope,
+        slot_ids: &BTreeSet<MemoryId>,
+        temporal: BiTemporalQuery,
+    ) -> ZResult<Vec<StateRecord>> {
+        let _state_guard = self.lock_state_read(scope)?;
+        self.scan_state_record_history_for_slot_ids(scope, slot_ids, temporal)
+    }
+
     /// Every version of the slots' states recorded by `temporal.transaction_at_ms` that began by
     /// `temporal.valid_at_ms`, oldest first.
     pub(super) fn scan_state_record_history_for_slot_ids(

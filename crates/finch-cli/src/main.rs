@@ -4,6 +4,7 @@ mod ask;
 mod commands;
 mod context;
 mod dates;
+mod facts;
 mod ingest;
 mod links;
 #[cfg(test)]
@@ -68,6 +69,12 @@ finch: search and read a store of documents.
       --count prints only the matching document count, total matching lines, and full folder breakdown.
   finch check ID \"TEXT\"
       Prints the lines of ID that contain TEXT, or the closest lines.
+  finch remember --subject S --predicate P VALUE [--source ID] [--date YYYY-MM-DD] [--multi]
+      Stores a durable fact in finch-memory (superseding prior scalar values, or adding a set member with --multi).
+  finch resolve --subject S --predicate P (--replace VALUE | --retract | --stale | --forget) [--reason TEXT] [--date YYYY-MM-DD]
+      Records a correction against a stored fact slot and updates projected state.
+  finch facts [QUERY] [--subject S] [--history] [--limit N]
+      Lists or searches resolved facts from finch-memory with current status, dates, and optional version history.
   Put -- before text that starts with --, as in finch grep -- \"--force\".
 
 Settings:
@@ -143,6 +150,9 @@ fn run(args: &[String]) -> ZResult<String> {
         "similar" => similar(&Memory::open(settings)?, &options),
         "grep" => grep(&Memory::open(settings)?, &options),
         "check" => check(&Memory::open(settings)?, &options),
+        "remember" => facts::remember(&settings, &options),
+        "resolve" => facts::resolve(&settings, &options),
+        "facts" => facts::facts(&settings, &options),
         _ => Ok(HELP.to_string()),
     }
 }
@@ -170,7 +180,7 @@ impl Options {
             };
             let value = match name {
                 "exact" | "semantic" | "index-only" | "sync" | "json" | "verify" | "snippets"
-                | "count" => String::new(),
+                | "count" | "multi" | "retract" | "stale" | "forget" | "history" => String::new(),
                 _ => args
                     .next()
                     .cloned()

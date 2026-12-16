@@ -19,12 +19,15 @@ the agent system instructions used by `finch ask` (one source of truth in `crate
   OpenAI-compatible endpoint) over the search commands in the same process (default 20 steps; pass
   `--model`, `--synth-model`, `--effort`, `--steps`, `--verify`, and `--json` to customize).
 
+- `finch remember`, `finch resolve`, and `finch facts` store and query resolved dated facts,
+  multi-valued sets, retractions, replacements, and version timelines directly in `finch-memory`.
+
 ## MCP server
 
-`finch-mcp` (`crates/finch-mcp`) is an isolated stdio MCP server that exposes the eight read-only
+`finch-mcp` (`crates/finch-mcp`) is an isolated stdio MCP server that exposes the nine read-only
 search tools (`finch_context`, `finch_find`, `finch_list`, `finch_show`, `finch_links`,
-`finch_similar`, `finch_grep`, `finch_check`) by invoking `finch` (or a wrapper script set via
-`FINCH_MCP_BIN` or `--bin PATH`).
+`finch_similar`, `finch_grep`, `finch_check`, `finch_facts`) by invoking `finch` (or a wrapper
+script set via `FINCH_MCP_BIN` or `--bin PATH`).
 
 ```bash
 cargo build --release -p finch-mcp

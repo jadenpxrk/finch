@@ -148,6 +148,7 @@ pub(super) fn synthesize_answers(
     question: &str,
     candidates: (&Value, Option<&Value>),
     inspected_ids: &BTreeSet<String>,
+    facts_notes: &[String],
     usage: &mut Value,
 ) -> ZResult<(Value, SynthMeta)> {
     let (cand_a, cand_b) = candidates;
@@ -202,21 +203,10 @@ pub(super) fn synthesize_answers(
         incomplete_docs: ctx.incomplete_sources,
     };
     let user_msg = format!(
-        "{prompt}\n\nCall the answer tool now with your final verified answer and ONLY its supporting document IDs."
+        "{prompt}{}\n\nCall the answer tool now with your final verified answer and ONLY its supporting document IDs.",
+        format_facts_section(facts_notes)
     );
-    let answer_tool = json!([{
-        "name": "answer",
-        "description": "Gives the final verified answer and ONLY its supporting document IDs.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "answer": {"type": "string", "description": "The complete verified answer."},
-                "document_ids": {"type": "array", "items": {"type": "string"}, "description": "IDs of the supporting documents."}
-            },
-            "required": ["answer", "document_ids"],
-            "additionalProperties": false
-        }
-    }]);
+    let answer_tool = synthesis_answer_tool();
     let provider = provider_for(target.model);
     let mut request = build_request(
         provider,
@@ -229,6 +219,32 @@ pub(super) fn synthesize_answers(
     );
     let answer = run_synthesis_loop(provider, target, &mut request, &hydrated_ids, usage)?;
     Ok((answer, meta))
+}
+
+fn format_facts_section(facts_notes: &[String]) -> String {
+    if facts_notes.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\n## Structured facts (from finch-memory)\nUser-recorded facts and corrections below are valid evidence; do not invent document IDs for facts without a backing document.\n{}",
+        clip(&facts_notes.join("\n"), 16_000)
+    )
+}
+
+fn synthesis_answer_tool() -> Value {
+    json!([{
+        "name": "answer",
+        "description": "Gives the final verified answer and ONLY its supporting document IDs.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "answer": {"type": "string", "description": "The complete verified answer."},
+                "document_ids": {"type": "array", "items": {"type": "string"}, "description": "IDs of the supporting documents."}
+            },
+            "required": ["answer", "document_ids"],
+            "additionalProperties": false
+        }
+    }])
 }
 
 pub(super) fn cited_id_set(cand: &Value) -> BTreeSet<String> {
