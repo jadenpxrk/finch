@@ -1118,3 +1118,93 @@ fn context_surfaces_distinct_document_behind_near_duplicate_pool_crowd() {
     let _ = finch_memory::drop_store(&store_cfg);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn context_includes_compact_metadata_in_section_headers() {
+    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let base = std::env::temp_dir().join(format!("finch_cli_ctx_meta_{}", std::process::id()));
+    let docs_dir = base.join("docs");
+    let index_dir = base.join("index");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&docs_dir).unwrap();
+    std::fs::write(
+        docs_dir.join("adr.md"),
+        "title: ADR-101 Cache Policy\nstatus: accepted\nowner: platform\n\n\
+         In-memory cache TTL is bounded to 60 seconds.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        docs_dir.join("plain.md"),
+        "Plain note without headers mentions cache TTL fallback.\n",
+    )
+    .unwrap();
+    let store_cfg = PostgresStore::new(&url, "t_cli_ctx_meta");
+    let _ = finch_memory::drop_store(&store_cfg);
+    let settings = Settings {
+        store: store_cfg.clone(),
+        index_dir: index_dir.clone(),
+        scope: MemoryScope::new("meta"),
+        embed_command: None,
+        rerank_command: None,
+        expand_command: None,
+    };
+    let add_opts = Options::parse(&[docs_dir.display().to_string()]).unwrap();
+    add(&settings, &add_opts).unwrap();
+    let memory = Memory::open(settings).unwrap();
+    let opts = Options::parse(&["cache TTL".to_string()]).unwrap();
+    let out = context(&memory, &opts).unwrap();
+    assert!(out.contains("owner: platform | status: accepted"), "{out}");
+    assert!(
+        out.contains(
+            "Plain note without headers mentions cache TTL fallback.\nPlain note without headers"
+        ),
+        "{out}"
+    );
+    let _ = finch_memory::drop_store(&store_cfg);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn grep_count_reports_doc_line_and_full_folder_counts_without_snippets() {
+    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let base = std::env::temp_dir().join(format!("finch_cli_grep_count_{}", std::process::id()));
+    let docs_dir = base.join("docs");
+    let index_dir = base.join("index");
+    let _ = std::fs::remove_dir_all(&base);
+    for i in 1..=12 {
+        let dir = docs_dir.join(format!("folder_{i:02}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = if i == 1 {
+            "automatic fallback triggered\nsecond automatic fallback line\n"
+        } else {
+            "automatic fallback triggered\n"
+        };
+        std::fs::write(dir.join("doc.md"), body).unwrap();
+    }
+    let store_cfg = PostgresStore::new(&url, "t_cli_grep_count");
+    let _ = finch_memory::drop_store(&store_cfg);
+    let settings = Settings {
+        store: store_cfg.clone(),
+        index_dir: index_dir.clone(),
+        scope: MemoryScope::new("gcount"),
+        embed_command: None,
+        rerank_command: None,
+        expand_command: None,
+    };
+    let add_opts = Options::parse(&[docs_dir.display().to_string()]).unwrap();
+    add(&settings, &add_opts).unwrap();
+    let memory = Memory::open(settings).unwrap();
+    let opts = Options::parse(&["automatic fallback".to_string(), "--count".to_string()]).unwrap();
+    let out = grep(&memory, &opts).unwrap();
+    assert!(out.contains("12 documents match"), "{out}");
+    assert!(out.contains("Total matching lines: 13"), "{out}");
+    assert!(out.contains("folder_01 (1)"), "{out}");
+    assert!(out.contains("folder_12 (1)"), "{out}");
+    assert!(!out.contains("automatic fallback triggered"), "{out}");
+    let _ = finch_memory::drop_store(&store_cfg);
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -37,6 +37,10 @@ fn tool_args_put_flags_before_double_dash_and_positionals() {
     let parsed = Options::parse(&grep_args).unwrap();
     assert_eq!(parsed.text(), "--snippets");
     assert!(parsed.flag("snippets").is_none());
+    let grep_count_args = tool_args("grep", &json!({"regex": "fallback", "count": true})).unwrap();
+    let parsed_count = Options::parse(&grep_count_args).unwrap();
+    assert_eq!(parsed_count.text(), "fallback");
+    assert!(parsed_count.flag("count").is_some());
     assert!(tool_args("rm", &json!({})).is_err());
 }
 
