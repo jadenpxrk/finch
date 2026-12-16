@@ -1,9 +1,11 @@
 use crate::commands::clip;
 use crate::dates::{first_date, DATE_FIELDS};
+use crate::extract::{extract_documents, now_ms, ExtractCandidate, ExtractStats};
 use crate::{Options, Settings, EMBED_BATCH, STORE_BATCH_DOCUMENTS, TITLE_CHARS};
 use finch_memory::{
-    ingest_episode, ActorKind, ChunkOptions, EpisodeInput, IndexedSource, MemoryStore, SourceKind,
-    SourceLexicalIndex, SourceLexicalIndexBuilder, Visibility,
+    ingest_episode, ActorKind, ChunkOptions, EpisodeInput, IndexedSource, IngestedEpisode,
+    MemoryStore, SourceFilter, SourceKind, SourceLexicalIndex, SourceLexicalIndexBuilder,
+    Visibility,
 };
 use finch_types::{HnswIndexParams, MetricType, Status, StatusCode, ZResult};
 use regex::Regex;
@@ -25,6 +27,12 @@ enum DocumentDelta {
     Unchanged,
 }
 
+struct ExtractConfig<'a> {
+    command: &'a str,
+    filter: SourceFilter<'a>,
+    existing_episodes: BTreeSet<String>,
+}
+
 struct ScanOutcome {
     total: usize,
     updated: usize,
@@ -33,8 +41,143 @@ struct ScanOutcome {
     ids: BTreeSet<String>,
     cleared_ids: Vec<String>,
     pending: Vec<finch_memory::SpanRecord>,
+    to_extract: Vec<ExtractCandidate>,
     store_written: bool,
     builder: Option<SourceLexicalIndexBuilder>,
+}
+
+pub(crate) fn open_existing_store(settings: &Settings) -> ZResult<Option<MemoryStore>> {
+    match MemoryStore::open(&settings.store) {
+        Ok(store) => Ok(Some(store)),
+        Err(err) if err.code() == StatusCode::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn build_extract_config<'a>(
+    settings: &'a Settings,
+    options: &'a Options,
+    index_only: bool,
+    previous: Option<&SourceLexicalIndex>,
+    store: &mut Option<MemoryStore>,
+) -> ZResult<Option<ExtractConfig<'a>>> {
+    let extract_source = match options.flag("extract-source") {
+        Some(raw) => {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                return Err(Status::invalid_argument(
+                    "--extract-source needs a non-empty directory prefix",
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let enabled = options.flag("extract").is_some() || extract_source.is_some();
+    if !enabled {
+        return Ok(None);
+    }
+    if index_only {
+        return Err(Status::invalid_argument(
+            "--extract cannot be combined with --index-only",
+        ));
+    }
+    let command = settings
+        .extract_command
+        .as_deref()
+        .ok_or_else(|| Status::invalid_argument("set FINCH_EXTRACT_COMMAND to use --extract"))?;
+    let filter = SourceFilter {
+        directory_prefix: extract_source,
+        after_ms: None,
+        before_ms: None,
+    };
+    let mut existing_episodes = BTreeSet::new();
+    if let Some(prev) = previous {
+        let matching_ids: Vec<String> = prev
+            .source_ids()
+            .filter(|id| {
+                prev.source_info(id)
+                    .is_some_and(|info| filter.matches(info.directory, None))
+            })
+            .map(str::to_string)
+            .collect();
+        if !matching_ids.is_empty() {
+            if store.is_none() {
+                *store = open_existing_store(settings)?;
+            }
+            if let Some(open_store) = store.as_ref() {
+                existing_episodes =
+                    open_store.existing_episode_ids(&settings.scope, &matching_ids)?;
+            }
+        }
+    }
+    Ok(Some(ExtractConfig {
+        command,
+        filter,
+        existing_episodes,
+    }))
+}
+
+fn format_add_summary(
+    incremental: bool,
+    outcome: &ScanOutcome,
+    removed_count: usize,
+    extract_stats: Option<&ExtractStats>,
+) -> String {
+    let extract_suffix = extract_stats.map_or_else(String::new, |stats| {
+        format!(
+            "; extracted {} documents ({} claims, {} corrections)",
+            stats.docs, stats.claims, stats.corrections
+        )
+    });
+    if incremental {
+        format!(
+            "synced: {} added/updated, {} unchanged, {} deleted; skipped {} files that are not UTF-8 text{extract_suffix}\n",
+            outcome.updated, outcome.unchanged, removed_count, outcome.skipped
+        )
+    } else {
+        format!(
+            "added {} documents; skipped {} files that are not UTF-8 text{extract_suffix}\n",
+            outcome.total, outcome.skipped
+        )
+    }
+}
+
+fn commit_store_changes(
+    settings: &Settings,
+    store: &mut Option<MemoryStore>,
+    outcome: &mut ScanOutcome,
+    removed: &[String],
+    extract_cfg: Option<&ExtractConfig<'_>>,
+) -> ZResult<ExtractStats> {
+    if !outcome.pending.is_empty() {
+        store_spans(settings, store, std::mem::take(&mut outcome.pending))?;
+        outcome.store_written = true;
+    }
+    let mut erase_ids = removed.to_vec();
+    erase_ids.extend(std::mem::take(&mut outcome.cleared_ids));
+    erase_removed_sources(settings, store, &erase_ids)?;
+    let mut extract_stats = ExtractStats::default();
+    if let Some(cfg) = extract_cfg {
+        if !outcome.to_extract.is_empty() {
+            extract_stats = extract_documents(
+                settings,
+                cfg.command,
+                store,
+                std::mem::take(&mut outcome.to_extract),
+            )?;
+            outcome.store_written = true;
+        }
+    }
+    if outcome.store_written && settings.embed_command.is_some() {
+        if let Some(open_store) = store.as_ref() {
+            if open_store.embedding_dim()? > 1 {
+                open_store
+                    .ensure_span_hnsw_index(HnswIndexParams::new(MetricType::Cosine), None)?;
+            }
+        }
+    }
+    Ok(extract_stats)
 }
 
 pub(crate) fn add(settings: &Settings, options: &Options) -> ZResult<String> {
@@ -60,7 +203,16 @@ pub(crate) fn add(settings: &Settings, options: &Options) -> ZResult<String> {
     } else {
         None
     };
-    let mut outcome = scan_corpus(settings, &root, previous.as_ref(), index_only, &mut store)?;
+    let extract_cfg =
+        build_extract_config(settings, options, index_only, previous.as_ref(), &mut store)?;
+    let mut outcome = scan_corpus(
+        settings,
+        &root,
+        previous.as_ref(),
+        index_only,
+        extract_cfg.as_ref(),
+        &mut store,
+    )?;
     if outcome.total == 0 {
         return Err(Status::invalid_argument("no text files found"));
     }
@@ -72,38 +224,106 @@ pub(crate) fn add(settings: &Settings, options: &Options) -> ZResult<String> {
     });
     let incremental = previous.is_some();
     drop(previous);
-    if !index_only {
-        if !outcome.pending.is_empty() {
-            store_spans(settings, &mut store, std::mem::take(&mut outcome.pending))?;
-            outcome.store_written = true;
-        }
-        let mut erase_ids = removed.clone();
-        erase_ids.extend(outcome.cleared_ids);
-        erase_removed_sources(settings, &mut store, &erase_ids)?;
-        if outcome.store_written && settings.embed_command.is_some() {
-            if let Some(store) = &store {
-                store.ensure_span_hnsw_index(HnswIndexParams::new(MetricType::Cosine), None)?;
-            }
-        }
-    }
-    if let Some(builder) = outcome.builder {
+    let extract_stats = if index_only {
+        ExtractStats::default()
+    } else {
+        commit_store_changes(
+            settings,
+            &mut store,
+            &mut outcome,
+            &removed,
+            extract_cfg.as_ref(),
+        )?
+    };
+    if let Some(builder) = outcome.builder.take() {
         builder.write(&settings.index_dir)?;
     } else if outcome.updated > 0 || !removed.is_empty() {
         write_lexical_index(settings, &root)?;
     }
-    if incremental {
-        Ok(format!(
-            "synced: {} added/updated, {} unchanged, {} deleted; skipped {} files that are not UTF-8 text\n",
-            outcome.updated,
-            outcome.unchanged,
-            removed.len(),
-            outcome.skipped
-        ))
-    } else {
-        Ok(format!(
-            "added {} documents; skipped {} files that are not UTF-8 text\n",
-            outcome.total, outcome.skipped
-        ))
+    Ok(format_add_summary(
+        incremental,
+        &outcome,
+        removed.len(),
+        extract_cfg.is_some().then_some(&extract_stats),
+    ))
+}
+
+struct ScanState<'a> {
+    settings: &'a Settings,
+    previous: Option<&'a SourceLexicalIndex>,
+    extract_cfg: Option<&'a ExtractConfig<'a>>,
+    store: &'a mut Option<MemoryStore>,
+    pending_docs: usize,
+    outcome: ScanOutcome,
+}
+
+impl ScanState<'_> {
+    fn route(
+        &mut self,
+        delta: DocumentDelta,
+        document: Document,
+        ingested: IngestedEpisode,
+    ) -> ZResult<()> {
+        let wants_extract = self
+            .extract_cfg
+            .is_some_and(|cfg| cfg.filter.matches(&document.directory, None));
+        let needs_backfill = wants_extract
+            && self
+                .extract_cfg
+                .is_some_and(|cfg| !cfg.existing_episodes.contains(&document.id));
+        match delta {
+            DocumentDelta::Unchanged => {
+                self.outcome.unchanged += 1;
+                if needs_backfill && !ingested.spans.is_empty() {
+                    self.outcome.to_extract.push(ExtractCandidate {
+                        document,
+                        ingested,
+                        restore_spans_on_error: true,
+                    });
+                }
+            }
+            DocumentDelta::IndexOnly => {
+                self.outcome.updated += 1;
+                if needs_backfill && !ingested.spans.is_empty() {
+                    self.outcome.to_extract.push(ExtractCandidate {
+                        document,
+                        ingested,
+                        restore_spans_on_error: true,
+                    });
+                }
+            }
+            DocumentDelta::StoreAndIndex => {
+                self.outcome.updated += 1;
+                if ingested.spans.is_empty() {
+                    let should_clear = self.previous.is_none()
+                        || self
+                            .previous
+                            .and_then(|prev| prev.span_ids_for_source(&document.id))
+                            .is_some_and(|prev_spans| !prev_spans.is_empty());
+                    if should_clear {
+                        self.outcome.cleared_ids.push(document.id);
+                    }
+                } else if wants_extract {
+                    self.outcome.to_extract.push(ExtractCandidate {
+                        document,
+                        ingested,
+                        restore_spans_on_error: false,
+                    });
+                } else {
+                    self.outcome.pending.extend(ingested.spans);
+                    self.pending_docs += 1;
+                    if self.pending_docs.is_multiple_of(STORE_BATCH_DOCUMENTS) {
+                        store_spans(
+                            self.settings,
+                            self.store,
+                            std::mem::take(&mut self.outcome.pending),
+                        )?;
+                        self.outcome.store_written = true;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -112,30 +332,44 @@ fn scan_corpus(
     root: &Path,
     previous: Option<&SourceLexicalIndex>,
     index_only: bool,
+    extract_cfg: Option<&ExtractConfig<'_>>,
     store: &mut Option<MemoryStore>,
 ) -> ZResult<ScanOutcome> {
-    let mut builder = previous.is_none().then(SourceLexicalIndexBuilder::new);
-    let mut pending = Vec::new();
-    let mut pending_docs = 0usize;
-    let mut total = 0usize;
-    let mut updated = 0usize;
-    let mut unchanged = 0usize;
-    let mut skipped = 0usize;
-    let mut ids = BTreeSet::new();
-    let mut cleared_ids = Vec::new();
-    let mut store_written = false;
+    let mut state = ScanState {
+        settings,
+        previous,
+        extract_cfg,
+        store,
+        pending_docs: 0,
+        outcome: ScanOutcome {
+            total: 0,
+            updated: 0,
+            unchanged: 0,
+            skipped: 0,
+            ids: BTreeSet::new(),
+            cleared_ids: Vec::new(),
+            pending: Vec::new(),
+            to_extract: Vec::new(),
+            store_written: false,
+            builder: previous.is_none().then(SourceLexicalIndexBuilder::new),
+        },
+    };
     for path in text_files(root)? {
         let Ok(text) = std::fs::read_to_string(&path) else {
-            skipped += 1;
+            state.outcome.skipped += 1;
             continue;
         };
         let relative = path.strip_prefix(root).unwrap_or(&path);
         let mut document = Document::read(relative, text);
-        keep_id_unique(&mut ids, &mut document, relative)?;
-        let spans = document_spans(settings, &document, relative, total as i64);
-        let span_ids = spans.iter().map(|span| span.id.clone()).collect::<Vec<_>>();
+        keep_id_unique(&mut state.outcome.ids, &mut document, relative)?;
+        let ingested = document_episode(settings, &document, relative, state.outcome.total as i64);
+        let span_ids = ingested
+            .spans
+            .iter()
+            .map(|span| span.id.clone())
+            .collect::<Vec<_>>();
         let delta = document_delta(previous, &document, &span_ids);
-        if let Some(builder) = &mut builder {
+        if let Some(builder) = &mut state.outcome.builder {
             builder.add_source(IndexedSource {
                 source_id: &document.id,
                 title: &document.title,
@@ -146,43 +380,18 @@ fn scan_corpus(
                 span_ids,
             })?;
         }
-        total += 1;
-        match delta {
-            DocumentDelta::Unchanged => unchanged += 1,
-            DocumentDelta::IndexOnly => updated += 1,
-            DocumentDelta::StoreAndIndex => {
-                updated += 1;
-                if !index_only {
-                    if spans.is_empty() {
-                        if previous
-                            .and_then(|prev| prev.span_ids_for_source(&document.id))
-                            .is_some_and(|prev_spans| !prev_spans.is_empty())
-                        {
-                            cleared_ids.push(document.id.clone());
-                        }
-                    } else {
-                        pending.extend(spans);
-                        pending_docs += 1;
-                        if pending_docs.is_multiple_of(STORE_BATCH_DOCUMENTS) {
-                            store_spans(settings, store, std::mem::take(&mut pending))?;
-                            store_written = true;
-                        }
-                    }
-                }
+        state.outcome.total += 1;
+        if index_only {
+            if delta == DocumentDelta::Unchanged {
+                state.outcome.unchanged += 1;
+            } else {
+                state.outcome.updated += 1;
             }
+        } else {
+            state.route(delta, document, ingested)?;
         }
     }
-    Ok(ScanOutcome {
-        total,
-        updated,
-        unchanged,
-        skipped,
-        ids,
-        cleared_ids,
-        pending,
-        store_written,
-        builder,
-    })
+    Ok(state.outcome)
 }
 
 fn document_delta(
@@ -218,11 +427,11 @@ fn erase_removed_sources(
         return Ok(());
     }
     if store.is_none() {
-        *store = Some(MemoryStore::open(&settings.store)?);
+        *store = open_existing_store(settings)?;
     }
-    let store = store
-        .as_ref()
-        .ok_or_else(|| Status::internal("store is not open"))?;
+    let Some(store) = store.as_ref() else {
+        return Ok(());
+    };
     store.erase_episodes(&settings.scope, removed)?;
     Ok(())
 }
@@ -237,7 +446,8 @@ fn write_lexical_index(settings: &Settings, root: &Path) -> ZResult<()> {
         let relative = path.strip_prefix(root).unwrap_or(&path);
         let mut document = Document::read(relative, text);
         keep_id_unique(&mut ids, &mut document, relative)?;
-        let spans = document_spans(settings, &document, relative, builder.source_count() as i64);
+        let spans =
+            document_episode(settings, &document, relative, builder.source_count() as i64).spans;
         builder.add_source(IndexedSource {
             source_id: &document.id,
             title: &document.title,
@@ -269,12 +479,12 @@ pub(crate) fn keep_id_unique(
     Ok(())
 }
 
-fn document_spans(
+fn document_episode(
     settings: &Settings,
     document: &Document,
     relative: &Path,
     sequence_no: i64,
-) -> Vec<finch_memory::SpanRecord> {
+) -> IngestedEpisode {
     let path = relative.display().to_string();
     let metadata = serde_json::json!({"path": path, "title": document.title});
     let input = EpisodeInput {
@@ -294,7 +504,7 @@ fn document_spans(
         causal_parent_ids: Vec::new(),
         metadata_json: Some(metadata.to_string()),
     };
-    ingest_episode(input, sequence_no, &ChunkOptions::default()).spans
+    ingest_episode(input, now_ms(), &ChunkOptions::default())
 }
 
 fn store_spans(
@@ -305,14 +515,27 @@ fn store_spans(
     if spans.is_empty() {
         return Ok(());
     }
+    if store.is_none() {
+        *store = open_existing_store(settings)?;
+    }
+    let existing_dim = store.as_ref().map(MemoryStore::embedding_dim).transpose()?;
+    let should_embed = settings.embed_command.is_some() && existing_dim != Some(1);
     let mut records = Vec::with_capacity(spans.len());
-    if settings.embed_command.is_some() {
+    if should_embed {
         for batch in spans.chunks(EMBED_BATCH) {
             let texts = batch
                 .iter()
                 .map(|span| span.text.clone())
                 .collect::<Vec<_>>();
-            records.extend(batch.iter().cloned().zip(settings.embed(&texts)?));
+            let vecs = settings.embed(&texts)?;
+            if let Some(dim) = existing_dim {
+                if vecs.iter().any(|v| v.len() != dim) {
+                    return Err(Status::invalid_argument(format!(
+                        "embed command vector dimension does not match store dimension {dim}"
+                    )));
+                }
+            }
+            records.extend(batch.iter().cloned().zip(vecs));
         }
     } else {
         records.extend(spans.iter().cloned().map(|span| (span, Vec::new())));
@@ -322,13 +545,7 @@ fn store_spans(
     };
     let embedding_dim = first.len().max(1);
     if store.is_none() {
-        *store = Some(match MemoryStore::open(&settings.store) {
-            Ok(store) => store,
-            Err(error) if error.code() == StatusCode::NotFound => {
-                MemoryStore::create(&settings.store, embedding_dim, false)?
-            }
-            Err(error) => return Err(error),
-        });
+        *store = Some(MemoryStore::create(&settings.store, embedding_dim, false)?);
     }
     let store = store
         .as_ref()

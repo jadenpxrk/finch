@@ -703,6 +703,7 @@ fn add_and_search_without_embed_command_runs_fully_locally() {
             embed_command: None,
             rerank_command: None,
             expand_command: None,
+            extract_command: None,
         };
         let added = add(&settings, &add_opts).unwrap();
         assert!(added.contains("added 1 documents"), "{added}");
@@ -743,6 +744,7 @@ fn add_and_search_without_embed_command_runs_fully_locally() {
             embed_command: None,
             rerank_command: None,
             expand_command: None,
+            extract_command: None,
         };
         let err = add(&settings, &add_opts).unwrap_err();
         assert!(
@@ -769,6 +771,7 @@ fn add_sync_rejects_index_only_combination() {
         embed_command: None,
         rerank_command: None,
         expand_command: None,
+        extract_command: None,
     };
     let opts = Options::parse(&[
         docs_dir.display().to_string(),
@@ -810,6 +813,7 @@ fn add_sync_noop_and_metadata_only_skip_postgres_writes() {
         embed_command: None,
         rerank_command: None,
         expand_command: None,
+        extract_command: None,
     };
     let sync_opts =
         Options::parse(&[docs_dir.display().to_string(), "--sync".to_string()]).unwrap();
@@ -830,6 +834,7 @@ fn add_sync_noop_and_metadata_only_skip_postgres_writes() {
         embed_command: Some("exit 1".to_string()),
         rerank_command: None,
         expand_command: None,
+        extract_command: None,
     };
     let noop = add(&offline_settings, &sync_opts).unwrap();
     assert!(
@@ -897,6 +902,7 @@ fn add_sync_updates_adds_deletes_and_renames_incrementally() {
         embed_command: Some(embed_cmd),
         rerank_command: None,
         expand_command: None,
+        extract_command: None,
     };
     let sync_opts =
         Options::parse(&[docs_dir.display().to_string(), "--sync".to_string()]).unwrap();
@@ -964,6 +970,7 @@ fn add_sync_delete_only_erases_from_postgres() {
         embed_command: None,
         rerank_command: None,
         expand_command: None,
+        extract_command: None,
     };
     let sync_opts =
         Options::parse(&[docs_dir.display().to_string(), "--sync".to_string()]).unwrap();
@@ -1102,6 +1109,7 @@ fn context_surfaces_distinct_document_behind_near_duplicate_pool_crowd() {
         embed_command: None,
         rerank_command: None,
         expand_command: None,
+        extract_command: None,
     };
     let add_opts = Options::parse(&[docs_dir.display().to_string()]).unwrap();
     add(&settings, &add_opts).unwrap();
@@ -1149,6 +1157,7 @@ fn context_includes_compact_metadata_in_section_headers() {
         embed_command: None,
         rerank_command: None,
         expand_command: None,
+        extract_command: None,
     };
     let add_opts = Options::parse(&[docs_dir.display().to_string()]).unwrap();
     add(&settings, &add_opts).unwrap();
@@ -1194,6 +1203,7 @@ fn grep_count_reports_doc_line_and_full_folder_counts_without_snippets() {
         embed_command: None,
         rerank_command: None,
         expand_command: None,
+        extract_command: None,
     };
     let add_opts = Options::parse(&[docs_dir.display().to_string()]).unwrap();
     add(&settings, &add_opts).unwrap();
@@ -1225,6 +1235,7 @@ fn facts_test_settings(name: &str) -> Option<Settings> {
         embed_command: None,
         rerank_command: None,
         expand_command: None,
+        extract_command: None,
     })
 }
 
@@ -1465,4 +1476,269 @@ fn facts_forget_hides_history_limit_zero_and_resolve_edge_cases() {
     assert!(local_q.contains("= Bob"), "{local_q}");
 
     let _ = finch_memory::drop_store(&with_embed.store);
+}
+
+#[test]
+fn add_extract_rejects_index_only_and_missing_command() {
+    let dir = std::env::temp_dir().join(format!("finch_cli_extract_val_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.md"), "hello").unwrap();
+    let settings = Settings {
+        store: PostgresStore::new("postgres://127.0.0.1:1/unused", "t_unused"),
+        index_dir: dir.join("idx"),
+        scope: MemoryScope::new("extract_val"),
+        embed_command: None,
+        rerank_command: None,
+        expand_command: None,
+        extract_command: None,
+    };
+    let dir_arg = dir.to_string_lossy().to_string();
+    assert!(add(&settings, &parse_opts(&["--extract", &dir_arg])).is_err());
+    assert!(add(
+        &settings,
+        &parse_opts(&["--extract-source", "decisions", &dir_arg])
+    )
+    .is_err());
+    let with_cmd = Settings {
+        extract_command: Some("true".to_string()),
+        ..settings
+    };
+    assert!(add(
+        &with_cmd,
+        &parse_opts(&["--index-only", "--extract", &dir_arg])
+    )
+    .is_err());
+    assert!(add(&with_cmd, &parse_opts(&["--extract-source", "", &dir_arg])).is_err());
+    assert!(add(&with_cmd, &parse_opts(&["--extract-source", "/", &dir_arg])).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn write_test_extractor(script_path: &Path, log_path: &Path) {
+    let script = format!(
+        r#"import json, sys
+data = json.load(sys.stdin)
+sid = data["source_id"]
+with open({:?}, "a") as f:
+    f.write(sid + "\n")
+if sid == "decisions/old":
+    print(json.dumps({{"claims": [{{"subject": "contractor access", "predicate": "default expiry", "value": "90 days"}}]}}))
+elif sid == "decisions/new":
+    assert any(s["subject"] == "contractor access" for s in data["existing_slots"]), data["existing_slots"]
+    print(json.dumps({{"corrections": [{{"subject": "contractor access", "predicate": "default expiry", "operation": "replace", "new_value": "30 days"}}]}}))
+else:
+    print(json.dumps({{"claims": []}}))
+"#,
+        log_path.to_string_lossy()
+    );
+    std::fs::write(script_path, script).unwrap();
+}
+
+fn seed_extract_corpus(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let _ = std::fs::remove_dir_all(root);
+    let corpus = root.join("corpus");
+    std::fs::create_dir_all(corpus.join("decisions")).unwrap();
+    std::fs::create_dir_all(corpus.join("notes")).unwrap();
+    for (rel, body) in [
+        (
+            "decisions/old.md",
+            "date: 2026-01-10\n\nExpiry is 90 days.\n",
+        ),
+        (
+            "decisions/new.md",
+            "date: 2026-03-01\n\nExpiry updated to 30 days.\n",
+        ),
+        ("notes/ignore.md", "date: 2026-02-01\n\nUnrelated note.\n"),
+    ] {
+        std::fs::write(corpus.join(rel), body).unwrap();
+    }
+    let (log_path, script_path) = (root.join("extract.log"), root.join("extract.py"));
+    write_test_extractor(&script_path, &log_path);
+    (corpus, log_path, script_path)
+}
+
+#[test]
+fn add_extract_backfills_skips_unchanged_and_cascades_deletes() {
+    let Some(mut settings) = facts_test_settings("t_cli_extract_e2e") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("finch_cli_extract_e2e_{}", std::process::id()));
+    let (corpus, log_path, script_path) = seed_extract_corpus(&root);
+    settings.index_dir = root.join("index");
+    let cdir = corpus.to_string_lossy().to_string();
+
+    add(&settings, &parse_opts(&[&cdir])).unwrap();
+    assert_eq!(
+        facts::facts(&settings, &parse_opts(&[])).unwrap(),
+        "0 facts\n"
+    );
+
+    let ext = Settings {
+        extract_command: Some(format!("python3 {}", script_path.display())),
+        ..settings
+    };
+    let out = add(
+        &ext,
+        &parse_opts(&["--sync", "--extract-source", "decisions", &cdir]),
+    )
+    .unwrap();
+    assert!(
+        out.contains("extracted 2 documents (1 claims, 1 corrections)"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log_path).unwrap(),
+        "decisions/old\ndecisions/new\n"
+    );
+
+    let shown = facts::facts(
+        &ext,
+        &parse_opts(&["--subject", "contractor access", "--history"]),
+    )
+    .unwrap();
+    assert!(
+        shown.contains("= 30 days") && shown.contains("90 days"),
+        "{shown}"
+    );
+
+    let noop = add(
+        &ext,
+        &parse_opts(&["--sync", "--extract-source", "decisions", &cdir]),
+    )
+    .unwrap();
+    assert!(noop.contains("extracted 0 documents"), "{noop}");
+    assert_eq!(
+        std::fs::read_to_string(&log_path).unwrap(),
+        "decisions/old\ndecisions/new\n"
+    );
+
+    facts::remember(
+        &ext,
+        &parse_opts(&["--subject", "manual", "--predicate", "keep", "yes"]),
+    )
+    .unwrap();
+    std::fs::remove_file(corpus.join("decisions/new.md")).unwrap();
+    add(&ext, &parse_opts(&["--sync", &cdir])).unwrap();
+    assert!(
+        facts::facts(&ext, &parse_opts(&["--subject", "contractor access"]))
+            .unwrap()
+            .contains("= 90 days")
+    );
+    assert!(facts::facts(&ext, &parse_opts(&["--subject", "manual"]))
+        .unwrap()
+        .contains("= yes"));
+
+    let _ = finch_memory::drop_store(&ext.store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn add_extract_failure_leaves_no_orphan_episode_for_retry() {
+    let Some(mut settings) = facts_test_settings("t_cli_extract_retry") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("finch_cli_extract_retry_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let corpus = root.join("corpus");
+    std::fs::create_dir_all(corpus.join("decisions")).unwrap();
+    std::fs::write(
+        corpus.join("decisions/old.md"),
+        "date: 2026-01-10\n\nExpiry is 90 days.\n",
+    )
+    .unwrap();
+    let log_path = root.join("extract.log");
+    let script_path = root.join("extract.py");
+    write_test_extractor(&script_path, &log_path);
+    settings.index_dir = root.join("index");
+    let cdir = corpus.to_string_lossy().to_string();
+
+    add(&settings, &parse_opts(&[&cdir])).unwrap();
+    let failing = Settings {
+        extract_command: Some("exit 1".to_string()),
+        ..settings
+    };
+    assert!(add(&failing, &parse_opts(&["--sync", "--extract", &cdir])).is_err());
+
+    let working = Settings {
+        extract_command: Some(format!("python3 {}", script_path.display())),
+        ..failing
+    };
+    let retried = add(&working, &parse_opts(&["--sync", "--extract", &cdir])).unwrap();
+    assert!(
+        retried.contains("extracted 1 documents (1 claims, 0 corrections)"),
+        "{retried}"
+    );
+    assert!(
+        facts::facts(&working, &parse_opts(&["--subject", "contractor access"]))
+            .unwrap()
+            .contains("= 90 days")
+    );
+
+    let _ = finch_memory::drop_store(&working.store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn add_extract_dedups_claims_completes_jobs_and_clears_emptied_docs() {
+    let Some(mut settings) = facts_test_settings("t_cli_extract_dedup") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("finch_cli_extract_dedup_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let corpus = root.join("corpus");
+    std::fs::create_dir_all(corpus.join("decisions")).unwrap();
+    std::fs::write(
+        corpus.join("decisions/dup.md"),
+        "date: 2026-04-01\n\nDuplicate and missing target test.\n",
+    )
+    .unwrap();
+    let script = root.join("dup.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys
+json.load(sys.stdin)
+print(json.dumps({
+    "claims": [
+        {"subject": "dup", "predicate": "val", "value": "same"},
+        {"subject": "dup", "predicate": "val", "value": "same"}
+    ],
+    "corrections": [
+        {"subject": "fresh", "predicate": "owner", "operation": "replace", "new_value": "Alice"},
+        {"subject": "ghost", "predicate": "owner", "operation": "retract"}
+    ]
+}))
+"#,
+    )
+    .unwrap();
+    settings.index_dir = root.join("index");
+    let cdir = corpus.to_string_lossy().to_string();
+    let ext = Settings {
+        extract_command: Some(format!("python3 {}", script.display())),
+        ..settings
+    };
+    let out = add(&ext, &parse_opts(&["--extract", &cdir])).unwrap();
+    assert!(
+        out.contains("extracted 1 documents (2 claims, 0 corrections)"),
+        "{out}"
+    );
+    assert!(facts::facts(&ext, &parse_opts(&["--subject", "fresh"]))
+        .unwrap()
+        .contains("= Alice"));
+    let store = MemoryStore::open(&ext.store).unwrap();
+    assert_eq!(store.extraction_backlog(&ext.scope).unwrap().jobs, 0);
+
+    std::fs::write(corpus.join("decisions/dup.md"), "").unwrap();
+    std::fs::write(
+        corpus.join("decisions/keep.md"),
+        "date: 2026-04-02\n\nKeep.\n",
+    )
+    .unwrap();
+    add(&ext, &parse_opts(&[&cdir])).unwrap();
+    assert_eq!(
+        facts::facts(&ext, &parse_opts(&["--subject", "fresh"])).unwrap(),
+        "0 facts\n"
+    );
+
+    let _ = finch_memory::drop_store(&ext.store);
+    let _ = std::fs::remove_dir_all(&root);
 }

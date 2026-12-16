@@ -905,6 +905,31 @@ impl MemoryStore {
         self.session.embedding_dim()
     }
 
+    /// Returns the subset of `episode_ids` that already exist as episodes in `scope`.
+    pub fn existing_episode_ids(
+        &self,
+        scope: &MemoryScope,
+        episode_ids: &[MemoryId],
+    ) -> ZResult<BTreeSet<MemoryId>> {
+        if episode_ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let _state_guard = self.lock_state_read(scope)?;
+        let ids: Vec<&str> = episode_ids.iter().map(String::as_str).collect();
+        let docs = scan_in_chunks(
+            &self.episodes,
+            &ids,
+            usize::MAX,
+            erasure::SCOPE_FIELDS,
+            |chunk| scoped_field_in(scope, "id", chunk),
+        )?;
+        Ok(docs
+            .into_iter()
+            .filter(|doc| erasure::doc_scope(doc) == *scope)
+            .map(|doc| doc.pk.clone())
+            .collect())
+    }
+
     /// Builds the store from one table per collection of the session's schema.
     pub(crate) fn from_tables(
         session: Arc<PgSession>,
@@ -983,7 +1008,8 @@ impl MemoryStore {
             episode_docs.push(episode_doc(&ingested.episode).map_err(json_error)?);
             job_docs.push(extraction_job_doc(&ingested.episode).map_err(json_error)?);
             for (span, embedding) in ingested.spans.iter().zip(embeddings) {
-                span_docs.push(span_doc(span, Some(embedding), true).map_err(json_error)?);
+                let vector = (!embedding.is_empty()).then_some(embedding.as_slice());
+                span_docs.push(span_doc(span, vector, true).map_err(json_error)?);
             }
         }
 

@@ -6,7 +6,7 @@ use super::*;
 use finch_types::Value;
 use std::borrow::Borrow;
 
-const SCOPE_FIELDS: &[&str] = &[
+pub(super) const SCOPE_FIELDS: &[&str] = &[
     "id",
     "space_id",
     "tenant_id",
@@ -1751,7 +1751,7 @@ fn fold_case(c: char) -> impl Iterator<Item = char> {
     c.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c })
 }
 
-fn doc_scope(doc: &Doc) -> MemoryScope {
+pub(super) fn doc_scope(doc: &Doc) -> MemoryScope {
     let field = |name: &str| {
         doc.fields
             .get(name)

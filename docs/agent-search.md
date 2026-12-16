@@ -15,6 +15,11 @@ the agent system instructions used by `finch ask` (one source of truth in `crate
   documents skip Postgres writes and embeddings, removed or renamed documents are erased from
   Postgres, and a no-op sync skips both Postgres and index rewrites. `--sync` cannot be combined
   with `--index-only`.
+- Pass `--extract` (or `--extract-source PREFIX`) to `finch add DIR` with `FINCH_EXTRACT_COMMAND`
+  set to extract structured claims and corrections from added, updated, or unextracted matching
+  documents into `finch-memory` (in chronological order, with document and span provenance).
+  Subsequent edits or deletions via `finch add --sync` automatically cascade-erase extracted
+  records for changed or removed documents while preserving manual `finch remember` facts.
 - `finch ask "QUESTION"` runs the built-in agent loop (Anthropic, Gemini/Vertex, Fireworks, or any
   OpenAI-compatible endpoint) over the search commands in the same process (default 20 steps; pass
   `--model`, `--synth-model`, `--effort`, `--steps`, `--verify`, and `--json` to customize).
