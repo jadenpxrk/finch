@@ -182,6 +182,94 @@ fn first_utc_offset_minutes(text: &str) -> Option<i32> {
     i32::try_from(offset_ms / 60_000).ok()
 }
 
+const MAX_RERANK_VIEWS_PER_DOC: usize = 3;
+const MIN_RERANK_TRUNCATION_CHARS: usize = 100;
+const MAX_RERANK_TOTAL_VIEWS: usize = 180;
+const MAX_RERANK_CONCURRENCY: usize = 4;
+
+fn format_rerank_doc(heading: &str, meta: &str, body: &str) -> String {
+    if meta.is_empty() {
+        format!("{heading}\n{body}")
+    } else {
+        format!("{heading}\n{meta}\n{body}")
+    }
+}
+
+pub(crate) fn build_rerank_views(
+    heading: &str,
+    meta: &str,
+    passages: &[&str],
+    query_terms: &[String],
+    rare_terms: Option<&BTreeSet<String>>,
+    budget: usize,
+) -> Vec<String> {
+    let (primary_body, losses) =
+        format_rerank_body_with_losses(passages, query_terms, rare_terms, budget);
+    let mut views = vec![format_rerank_doc(heading, meta, &primary_body)];
+    if passages.len() <= 1 || budget == 0 {
+        return views;
+    }
+    let mut candidates: Vec<(usize, usize, &str)> = losses
+        .into_iter()
+        .filter(|(lost, _)| *lost >= MIN_RERANK_TRUNCATION_CHARS)
+        .map(|(lost, idx)| (lost, idx, passages[idx]))
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut seen_bodies = BTreeSet::from([primary_body]);
+    for (_, _, passage) in candidates {
+        if views.len() >= MAX_RERANK_VIEWS_PER_DOC {
+            break;
+        }
+        let body = format_rerank_body(&[passage], query_terms, rare_terms, budget);
+        if seen_bodies.insert(body.clone()) {
+            views.push(format_rerank_doc(heading, meta, &body));
+        }
+    }
+    views
+}
+
+pub(crate) fn aggregate_max_doc_scores(
+    view_scores: &[f32],
+    is_fallback: &[bool],
+    view_doc_indices: &[usize],
+    doc_count: usize,
+) -> Vec<f32> {
+    debug_assert_eq!(view_scores.len(), view_doc_indices.len());
+    let mut real_best = vec![f32::NEG_INFINITY; doc_count];
+    let mut has_real = vec![false; doc_count];
+    let mut fallback_best = vec![f32::NEG_INFINITY; doc_count];
+    let mut has_fallback = vec![false; doc_count];
+    for (idx, (&score, &doc_idx)) in view_scores.iter().zip(view_doc_indices).enumerate() {
+        if doc_idx >= doc_count || !score.is_finite() {
+            continue;
+        }
+        if is_fallback.get(idx).copied().unwrap_or(false) {
+            if !has_fallback[doc_idx] || score > fallback_best[doc_idx] {
+                fallback_best[doc_idx] = score;
+                has_fallback[doc_idx] = true;
+            }
+        } else if !has_real[doc_idx] || score > real_best[doc_idx] {
+            real_best[doc_idx] = score;
+            has_real[doc_idx] = true;
+        }
+    }
+    let any_finite = (0..doc_count).any(|i| has_real[i] || has_fallback[i]);
+    if !any_finite {
+        return vec![0.0; doc_count];
+    }
+    (0..doc_count)
+        .map(|i| {
+            if has_real[i] {
+                real_best[i]
+            } else if has_fallback[i] {
+                fallback_best[i]
+            } else {
+                f32::NEG_INFINITY
+            }
+        })
+        .collect()
+}
+
 fn rank_and_diversify_context(
     memory: &Memory,
     question: &str,
@@ -204,27 +292,44 @@ fn rank_and_diversify_context(
     let order = if let Some(command) = rerank {
         let query_terms = lexical_terms(passage_query);
         let rare_terms = rarest_query_terms(&memory.index, &query_terms);
-        let documents = selections
-            .iter()
-            .map(|selection| {
-                let heading = memory.heading(&selection.source_id);
-                let meta = compact_metadata(memory, &selection.source_id, 180);
-                let body = format_rerank_body(
-                    &passages_for(&selection.source_id),
-                    &query_terms,
-                    Some(&rare_terms),
-                    RERANK_DOC_CHARS,
-                );
-                if meta.is_empty() {
-                    format!("{heading}\n{body}")
-                } else {
-                    format!("{heading}\n{meta}\n{body}")
-                }
-            })
-            .collect::<Vec<_>>();
-        let scores = rerank_strided_batches(&documents, RERANK_BATCH_SIZE, |batch| {
-            memory.settings.rerank(command, question, batch)
-        })?;
+        let mut extra_budget = MAX_RERANK_TOTAL_VIEWS.saturating_sub(selections.len());
+        let mut documents = Vec::new();
+        let mut view_doc_indices = Vec::new();
+        for (doc_idx, selection) in selections.iter().enumerate() {
+            let heading = memory.heading(&selection.source_id);
+            let meta = compact_metadata(memory, &selection.source_id, 180);
+            let mut views = build_rerank_views(
+                &heading,
+                &meta,
+                &passages_for(&selection.source_id),
+                &query_terms,
+                Some(&rare_terms),
+                RERANK_DOC_CHARS,
+            );
+            let extras = views.len().saturating_sub(1);
+            if extras > extra_budget {
+                views.truncate(1 + extra_budget);
+                extra_budget = 0;
+            } else {
+                extra_budget -= extras;
+            }
+            for view in views {
+                documents.push(view);
+                view_doc_indices.push(doc_idx);
+            }
+        }
+        let calibrated = rerank_strided_batches(
+            &documents,
+            Some(&view_doc_indices),
+            RERANK_BATCH_SIZE,
+            |batch| memory.settings.rerank(command, question, batch),
+        )?;
+        let scores = aggregate_max_doc_scores(
+            &calibrated.scores,
+            &calibrated.is_fallback,
+            &view_doc_indices,
+            selections.len(),
+        );
         fuse_rerank_order(&scores, selections.len())
     } else {
         (0..selections.len()).collect()
@@ -509,8 +614,17 @@ pub(crate) fn format_rerank_body(
     rare_terms: Option<&BTreeSet<String>>,
     budget: usize,
 ) -> String {
+    format_rerank_body_with_losses(passages, query_terms, rare_terms, budget).0
+}
+
+fn format_rerank_body_with_losses(
+    passages: &[&str],
+    query_terms: &[String],
+    rare_terms: Option<&BTreeSet<String>>,
+    budget: usize,
+) -> (String, Vec<(usize, usize)>) {
     if passages.is_empty() || budget == 0 {
-        return String::new();
+        return (String::new(), Vec::new());
     }
     let terms = excerpt_query_terms(query_terms);
     let sep = "\n...\n";
@@ -519,6 +633,7 @@ pub(crate) fn format_rerank_body(
     let usable = budget.saturating_sub(total_sep);
     let mut remaining = usable;
     let mut out = String::new();
+    let mut losses = Vec::with_capacity(passages.len());
     for (idx, passage) in passages.iter().enumerate() {
         let left = passages.len() - idx;
         let share = if idx == 0 && passages.len() > 1 {
@@ -531,13 +646,15 @@ pub(crate) fn format_rerank_body(
         } else {
             window_around_match(passage, &terms, rare_terms, share)
         };
+        let snippet_chars = snippet.chars().count();
+        losses.push((passage.chars().count().saturating_sub(snippet_chars), idx));
         if idx > 0 {
             out.push_str(sep);
         }
         out.push_str(snippet);
-        remaining = remaining.saturating_sub(snippet.chars().count());
+        remaining = remaining.saturating_sub(snippet_chars);
     }
-    out
+    (out, losses)
 }
 
 pub(crate) fn interleave_dense_hits(lists: Vec<Vec<SpanSearchHit>>) -> Vec<SpanSearchHit> {
@@ -629,19 +746,80 @@ pub(crate) fn best_first(scores: &[f32], n: usize) -> Vec<usize> {
     order
 }
 
+pub(crate) struct CalibratedScores {
+    pub(crate) scores: Vec<f32>,
+    pub(crate) is_fallback: Vec<bool>,
+}
+
+fn build_strided_batches(
+    documents: &[String],
+    doc_groups: Option<&[usize]>,
+    anchors: &[usize],
+    batch_size: usize,
+) -> Vec<(Vec<usize>, Vec<String>)> {
+    let anchor_set = anchors.iter().copied().collect::<BTreeSet<_>>();
+    let non_anchors = (0..documents.len())
+        .filter(|i| !anchor_set.contains(i))
+        .collect::<Vec<_>>();
+    let unique_cap = batch_size.saturating_sub(anchors.len()).max(1);
+    let batch_count = non_anchors.len().div_ceil(unique_cap).max(2);
+    let mut batches: Vec<(Vec<usize>, Vec<String>)> = (0..batch_count)
+        .map(|_| {
+            let docs = anchors.iter().map(|&i| documents[i].clone()).collect();
+            (anchors.to_vec(), docs)
+        })
+        .collect();
+    if let Some(groups) = doc_groups {
+        let mut group_order = Vec::new();
+        let mut by_group: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for orig_idx in non_anchors {
+            let group = groups[orig_idx];
+            if !by_group.contains_key(&group) {
+                group_order.push(group);
+            }
+            by_group.entry(group).or_default().push(orig_idx);
+        }
+        for (pos, group) in group_order.into_iter().enumerate() {
+            let bucket = pos % batch_count;
+            if let Some(indices) = by_group.remove(&group) {
+                for orig_idx in indices {
+                    batches[bucket].0.push(orig_idx);
+                    batches[bucket].1.push(documents[orig_idx].clone());
+                }
+            }
+        }
+    } else {
+        for (pos, orig_idx) in non_anchors.into_iter().enumerate() {
+            let bucket = pos % batch_count;
+            batches[bucket].0.push(orig_idx);
+            batches[bucket].1.push(documents[orig_idx].clone());
+        }
+    }
+    batches
+}
+
 pub(crate) fn rerank_strided_batches<F>(
     documents: &[String],
+    doc_groups: Option<&[usize]>,
     batch_size: usize,
     score_batch: F,
-) -> ZResult<Vec<f32>>
+) -> ZResult<CalibratedScores>
 where
     F: Fn(&[String]) -> ZResult<Vec<f32>> + Sync,
 {
     if documents.is_empty() {
-        return Ok(Vec::new());
+        return Ok(CalibratedScores {
+            scores: Vec::new(),
+            is_fallback: Vec::new(),
+        });
     }
     if documents.len() <= batch_size || batch_size == 0 {
-        return score_batch(documents);
+        let scores = score_batch(documents)?;
+        let is_fallback = vec![false; scores.len()];
+        return Ok(CalibratedScores {
+            scores,
+            is_fallback,
+        });
     }
     let anchors = if batch_size > 4 {
         let len = documents.len();
@@ -652,36 +830,24 @@ where
     } else {
         Vec::new()
     };
-    let anchor_set = anchors.iter().copied().collect::<BTreeSet<_>>();
-    let non_anchors = (0..documents.len())
-        .filter(|i| !anchor_set.contains(i))
-        .collect::<Vec<_>>();
-    let unique_cap = batch_size.saturating_sub(anchors.len()).max(1);
-    let batch_count = non_anchors.len().div_ceil(unique_cap).max(2);
-    let mut batches: Vec<(Vec<usize>, Vec<String>)> = (0..batch_count)
-        .map(|_| {
-            let docs = anchors.iter().map(|&i| documents[i].clone()).collect();
-            (anchors.clone(), docs)
-        })
-        .collect();
-    for (pos, orig_idx) in non_anchors.into_iter().enumerate() {
-        let bucket = pos % batch_count;
-        batches[bucket].0.push(orig_idx);
-        batches[bucket].1.push(documents[orig_idx].clone());
+    let batches = build_strided_batches(documents, doc_groups, &anchors, batch_size);
+    let mut results = Vec::with_capacity(batches.len());
+    for chunk in batches.chunks(MAX_RERANK_CONCURRENCY) {
+        let chunk_res = std::thread::scope(|scope| {
+            let handles = chunk
+                .iter()
+                .map(|(_, docs)| scope.spawn(|| score_batch(docs)))
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(Status::internal("rerank worker thread panicked")))
+                })
+                .collect::<ZResult<Vec<_>>>()
+        })?;
+        results.extend(chunk_res);
     }
-    let results = std::thread::scope(|scope| {
-        let handles = batches
-            .iter()
-            .map(|(_, docs)| scope.spawn(|| score_batch(docs)))
-            .collect::<Vec<_>>();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err(Status::internal("rerank worker thread panicked")))
-            })
-            .collect::<ZResult<Vec<_>>>()
-    })?;
     Ok(merge_calibrated_batches(
         documents.len(),
         anchors.len(),
@@ -755,16 +921,20 @@ fn merge_calibrated_batches(
     anchor_count: usize,
     batches: Vec<(Vec<usize>, Vec<String>)>,
     results: Vec<Vec<f32>>,
-) -> Vec<f32> {
+) -> CalibratedScores {
     let flat_flags = results
         .iter()
         .map(|s| is_flat_score_batch(s))
         .collect::<Vec<_>>();
     let Some(ref_idx) = flat_flags.iter().position(|&flat| !flat) else {
-        return vec![0.0_f32; total_docs];
+        return CalibratedScores {
+            scores: vec![0.0_f32; total_docs],
+            is_fallback: vec![true; total_docs],
+        };
     };
     let ref_anchors = results[ref_idx].get(..anchor_count).unwrap_or(&[]).to_vec();
     let mut scores = vec![0.0_f32; total_docs];
+    let mut is_fallback = vec![false; total_docs];
     let mut calibrated_pool = Vec::new();
     let mut flat_indices = Vec::new();
     for (b_idx, ((indices, _), batch_scores)) in batches.into_iter().zip(results).enumerate() {
@@ -784,8 +954,12 @@ fn merge_calibrated_batches(
     let fallback = median_f32(&calibrated_pool);
     for orig_idx in flat_indices {
         scores[orig_idx] = fallback;
+        is_fallback[orig_idx] = true;
     }
-    scores
+    CalibratedScores {
+        scores,
+        is_fallback,
+    }
 }
 
 pub(crate) fn fuse_rerank_order(scores: &[f32], n: usize) -> Vec<usize> {

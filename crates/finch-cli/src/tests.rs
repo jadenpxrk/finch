@@ -462,14 +462,15 @@ fn rerank_window_anchors_on_rare_term_and_fuse_rerank_order_blends_ranks() {
 
     let docs = (0..120).map(|i| format!("doc_{i:03}")).collect::<Vec<_>>();
     let batch_sizes = std::sync::Mutex::new(Vec::new());
-    let batched = rerank_strided_batches(&docs, 60, |batch| {
+    let batched = rerank_strided_batches(&docs, None, 60, |batch| {
         batch_sizes.lock().unwrap().push(batch.len());
         Ok(batch
             .iter()
             .map(|d| d.strip_prefix("doc_").unwrap().parse::<f32>().unwrap())
             .collect())
     })
-    .unwrap();
+    .unwrap()
+    .scores;
     let sizes = batch_sizes.lock().unwrap().clone();
     assert!(
         sizes.len() >= 2 && sizes.iter().all(|&s| s <= 60),
@@ -508,13 +509,13 @@ fn mmr_diversifies_near_duplicates_and_first_date_parses_month_names() {
 
 #[test]
 fn rerank_strided_batches_handles_empty_calibrates_drift_and_isolates_flat_batch() {
-    let empty = rerank_strided_batches(&[], 60, |_| {
+    let empty = rerank_strided_batches(&[], None, 60, |_| {
         Err(Status::invalid_argument("empty documents"))
     });
-    assert_eq!(empty.unwrap(), Vec::<f32>::new());
+    assert_eq!(empty.unwrap().scores, Vec::<f32>::new());
 
     let docs = (0..120).map(|i| format!("doc_{i:03}")).collect::<Vec<_>>();
-    let drift = rerank_strided_batches(&docs, 60, |batch| {
+    let drift = rerank_strided_batches(&docs, None, 60, |batch| {
         let has_doc_1 = batch.iter().any(|d| d == "doc_001");
         let bias = if has_doc_1 { 0.40_f32 } else { 0.0 };
         Ok(batch
@@ -530,7 +531,8 @@ fn rerank_strided_batches_handles_empty_calibrates_drift_and_isolates_flat_batch
             })
             .collect())
     })
-    .unwrap();
+    .unwrap()
+    .scores;
     assert!(
         drift[2] > drift[3],
         "drift[2]={} should beat drift[3]={}",
@@ -538,7 +540,7 @@ fn rerank_strided_batches_handles_empty_calibrates_drift_and_isolates_flat_batch
         drift[3]
     );
 
-    let partial_flat = rerank_strided_batches(&docs, 60, |batch| {
+    let partial_flat = rerank_strided_batches(&docs, None, 60, |batch| {
         let has_doc_1 = batch.iter().any(|d| d == "doc_001");
         if !has_doc_1 {
             return Ok(vec![0.0_f32; batch.len()]);
@@ -548,7 +550,8 @@ fn rerank_strided_batches_handles_empty_calibrates_drift_and_isolates_flat_batch
             .map(|d| if d == "doc_001" { -0.3_f32 } else { -8.5_f32 })
             .collect())
     })
-    .unwrap();
+    .unwrap()
+    .scores;
     assert!(
         partial_flat[1] > partial_flat[2],
         "real negative logit {} must beat failed flat batch {}",
@@ -1740,5 +1743,150 @@ print(json.dumps({
     );
 
     let _ = finch_memory::drop_store(&ext.store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn multi_span_rerank_views_surface_truncated_clause_and_aggregate_max_scores() {
+    let q_terms = lexical_terms("retention exception");
+    let short_views = build_rerank_views(
+        "doc_short",
+        "",
+        &["Short retention policy.", "Exception applies to audits."],
+        &q_terms,
+        None,
+        RERANK_DOC_CHARS,
+    );
+    assert_eq!(short_views.len(), 1);
+
+    let p0 = format!("General retention preamble. {}", "filler ".repeat(170));
+    let p1 = format!(
+        "Section two retention notes. {} DECISIVE_EXCEPTION_CLAUSE {}",
+        "context ".repeat(110),
+        "tail ".repeat(40)
+    );
+    let p2 = format!("Section three retention appendix. {}", "notes ".repeat(170));
+    let views = build_rerank_views(
+        "policy_long",
+        "owner: legal",
+        &[&p0, &p1, &p2],
+        &q_terms,
+        None,
+        RERANK_DOC_CHARS,
+    );
+    assert_eq!(views.len(), 3);
+    assert!(
+        !views[0].contains("DECISIVE_EXCEPTION_CLAUSE"),
+        "{}",
+        views[0]
+    );
+    assert!(
+        views[1..]
+            .iter()
+            .any(|v| v.contains("DECISIVE_EXCEPTION_CLAUSE")),
+        "{views:?}"
+    );
+    for v in &views {
+        assert!(v.starts_with("policy_long\nowner: legal\n"), "{v}");
+    }
+
+    let asymmetric = build_rerank_views(
+        "asym",
+        "",
+        &[&"a".repeat(1200), &"b".repeat(250)],
+        &q_terms,
+        None,
+        RERANK_DOC_CHARS,
+    );
+    assert_eq!(asymmetric.len(), 2);
+
+    let rollover = build_rerank_views(
+        "roll",
+        "",
+        &[&"a".repeat(200), &"b".repeat(600), &"c".repeat(1100)],
+        &q_terms,
+        None,
+        RERANK_DOC_CHARS,
+    );
+    assert_eq!(rollover.len(), 2);
+    assert!(rollover[1].contains(&"c".repeat(200)));
+}
+
+#[test]
+fn aggregate_max_doc_scores_handles_negative_logits_nan_and_flat_fallback() {
+    let agg = aggregate_max_doc_scores(
+        &[0.2, 0.91, 0.4, f32::NAN, 0.55],
+        &[false; 5],
+        &[0, 0, 1, 2, 2],
+        3,
+    );
+    assert!((agg[0] - 0.91).abs() < 1e-6);
+    assert!((agg[1] - 0.4).abs() < 1e-6);
+    assert!((agg[2] - 0.55).abs() < 1e-6);
+
+    let neg_and_nan = aggregate_max_doc_scores(&[-0.3, -1.5, f32::NAN], &[false; 3], &[0, 0, 1], 2);
+    assert!(neg_and_nan[0] > neg_and_nan[1]);
+    assert_eq!(best_first(&neg_and_nan, 2), vec![0, 1]);
+
+    let flat_isolated = aggregate_max_doc_scores(
+        &[0.01, 0.40, 0.35, 0.40],
+        &[false, true, false, true],
+        &[0, 0, 1, 2],
+        3,
+    );
+    assert!((flat_isolated[0] - 0.01).abs() < 1e-6);
+    assert!((flat_isolated[1] - 0.35).abs() < 1e-6);
+    assert!((flat_isolated[2] - 0.40).abs() < 1e-6);
+
+    let all_nan = aggregate_max_doc_scores(&[f32::NAN, f32::INFINITY], &[false; 2], &[0, 1], 2);
+    assert_eq!(all_nan, vec![0.0, 0.0]);
+}
+
+#[test]
+fn context_multi_span_rerank_promotes_long_doc_with_late_clause() {
+    let Some(mut settings) = facts_test_settings("t_cli_multispan_rerank") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("finch_cli_multispan_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let corpus = root.join("corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    let long_policy = format!(
+        "title: Long Retention Policy\n\nGeneral retention overview. {}\n\nSection 2 retention details. {} DECISIVE_EXCEPTION_CLAUSE {}\n\nSection 3 retention appendix. {}\n",
+        "preamble ".repeat(150),
+        "boilerplate ".repeat(90),
+        "closing ".repeat(30),
+        "appendix ".repeat(150),
+    );
+    let distractor =
+        "title: Short Retention Summary\n\nRetention exception summary for routine reviews.\n";
+    std::fs::write(corpus.join("policy_long.md"), long_policy).unwrap();
+    std::fs::write(corpus.join("distractor.md"), distractor).unwrap();
+    let reranker = root.join("rerank.py");
+    std::fs::write(
+        &reranker,
+        r#"import json, sys
+data = json.load(sys.stdin)
+scores = [1.0 if "DECISIVE_EXCEPTION_CLAUSE" in d else 0.5 if "Short Retention Summary" in d else 0.1 for d in data["documents"]]
+print(json.dumps(scores))
+"#,
+    )
+    .unwrap();
+    settings.index_dir = root.join("index");
+    let cdir = corpus.to_string_lossy().to_string();
+    add(&settings, &parse_opts(&[&cdir])).unwrap();
+    let rerank_settings = Settings {
+        rerank_command: Some(format!("python3 {}", reranker.display())),
+        ..settings
+    };
+    let memory = Memory::open(rerank_settings).unwrap();
+    let out = context(
+        &memory,
+        &parse_opts(&["retention exception", "--sources", "2"]),
+    )
+    .unwrap();
+    let first_heading = out.lines().find(|l| l.starts_with("## ")).unwrap_or("");
+    assert!(first_heading.contains("policy_long"), "got:\n{out}");
+    let _ = finch_memory::drop_store(&memory.settings.store);
     let _ = std::fs::remove_dir_all(&root);
 }
