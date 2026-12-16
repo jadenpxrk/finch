@@ -333,15 +333,20 @@ fn context_candidates(
     };
     let primary_dense = filtered_dense_ids(memory, &primary_dense_hits, filter);
     let primary_hybrid = if mode == RankMode::Exact || primary_dense.is_empty() {
-        primary_lex.iter().take(pool).cloned().collect::<Vec<_>>()
+        primary_lex
+            .iter()
+            .take(scan_limit)
+            .cloned()
+            .collect::<Vec<_>>()
     } else {
-        fuse_source_rankings(&primary_dense, &primary_lex, pool)
+        fuse_source_rankings(&primary_dense, &primary_lex, scan_limit)
     };
-    let mut primary_pool = if use_rerank && mode == RankMode::Hybrid && !primary_dense.is_empty() {
-        interleave_unique_many(&[&primary_hybrid, &primary_dense, &primary_lex], pool)
+    let primary_ranked = if use_rerank && mode == RankMode::Hybrid && !primary_dense.is_empty() {
+        interleave_unique_many(&[&primary_hybrid, &primary_dense, &primary_lex], scan_limit)
     } else {
         primary_hybrid
     };
+    let mut primary_pool = diversify_candidate_pool(&memory.index, &primary_ranked, pool);
     if queries.len() == 1 {
         return Ok((primary_pool, primary_dense_hits, passage_query));
     }
@@ -583,14 +588,15 @@ fn expand_candidate_pool(
             dense_lists.push(hits);
         }
     }
-    let exp_fused = fuse_weighted_rankings(&exp_rankings, pool);
-    Ok(if !exp_dense.is_empty() {
-        let dense_fused = fuse_weighted_rankings(&exp_dense, pool);
-        let lex_fused = fuse_weighted_rankings(&exp_lex, pool);
-        interleave_unique_many(&[&exp_fused, &dense_fused, &lex_fused], pool)
+    let exp_fused = fuse_weighted_rankings(&exp_rankings, scan_limit);
+    let exp_ranked = if !exp_dense.is_empty() {
+        let dense_fused = fuse_weighted_rankings(&exp_dense, scan_limit);
+        let lex_fused = fuse_weighted_rankings(&exp_lex, scan_limit);
+        interleave_unique_many(&[&exp_fused, &dense_fused, &lex_fused], scan_limit)
     } else {
         exp_fused
-    })
+    };
+    Ok(diversify_candidate_pool(&memory.index, &exp_ranked, pool))
 }
 
 pub(crate) fn fuse_weighted_rankings(rankings: &[(f32, Vec<String>)], k: usize) -> Vec<String> {
@@ -839,6 +845,52 @@ pub(crate) fn mmr_select_indices(
             break;
         }
         selected.push(idx);
+    }
+    selected
+}
+
+pub(crate) fn diversify_candidate_pool(
+    index: &SourceLexicalIndex,
+    candidates: &[String],
+    limit: usize,
+) -> Vec<String> {
+    let mut selected = Vec::with_capacity(limit.min(candidates.len()));
+    let mut selected_fps: Vec<BTreeSet<String>> = Vec::new();
+    let mut seen_exact: BTreeSet<String> = BTreeSet::new();
+    let mut deferred = Vec::new();
+    for id in candidates {
+        if selected.len() >= limit {
+            break;
+        }
+        let title = index.source_info(id).map_or("", |info| info.title);
+        let cleaned = lexical_terms(title)
+            .into_iter()
+            .filter(|tok| !(tok.len() >= 6 && tok.chars().all(|c| c.is_ascii_digit())))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fp = evidence_fingerprint(&cleaned);
+        let redundant = (!cleaned.is_empty() && seen_exact.contains(&cleaned))
+            || (fp.len() >= 6
+                && selected_fps
+                    .iter()
+                    .any(|chosen| chosen.len() >= 6 && jaccard_similarity(&fp, chosen) > 0.55));
+        if redundant {
+            deferred.push(id.clone());
+        } else {
+            if !cleaned.is_empty() {
+                seen_exact.insert(cleaned);
+            }
+            if fp.len() >= 6 {
+                selected_fps.push(fp);
+            }
+            selected.push(id.clone());
+        }
+    }
+    for id in deferred {
+        if selected.len() >= limit {
+            break;
+        }
+        selected.push(id);
     }
     selected
 }

@@ -987,3 +987,134 @@ fn add_sync_delete_only_erases_from_postgres() {
     let _ = finch_memory::drop_store(&store_cfg);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn diversify_candidate_pool_defers_near_duplicate_titles_and_backfills_small_corpora() {
+    let dir = std::env::temp_dir().join(format!(
+        "finch_cli_diversify_pool_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut builder = SourceLexicalIndexBuilder::new();
+    let sources = [
+        (
+            "dup_ts_1",
+            "eng-sre - 1774004321 latency spike mitigation thread",
+        ),
+        (
+            "dup_ts_2",
+            "eng-sre - 1774009999 latency spike mitigation thread",
+        ),
+        (
+            "dup_ts_3",
+            "eng-sre - 1774015555 latency spike mitigation thread",
+        ),
+        ("dup_short_1", "Daily Notes"),
+        ("dup_short_2", "Daily Notes"),
+        ("distinct_pr_101", "PR 101"),
+        ("distinct_pr_102", "PR 102"),
+        (
+            "distinct_policy",
+            "Contractor Access Expiration Policy Guide",
+        ),
+    ];
+    for (id, title) in sources {
+        builder
+            .add_source(IndexedSource {
+                source_id: id,
+                title,
+                metadata: "",
+                directory: "docs",
+                body: "body",
+                date_ms: None,
+                span_ids: vec![format!("span_{id}")],
+            })
+            .unwrap();
+    }
+    builder.write(&dir).unwrap();
+    let index = SourceLexicalIndex::open(&dir).unwrap();
+    let ranked: Vec<String> = sources.iter().map(|(id, _)| (*id).to_string()).collect();
+
+    let top5 = diversify_candidate_pool(&index, &ranked, 5);
+    assert_eq!(
+        top5,
+        vec![
+            "dup_ts_1",
+            "dup_short_1",
+            "distinct_pr_101",
+            "distinct_pr_102",
+            "distinct_policy",
+        ]
+    );
+
+    let all8 = diversify_candidate_pool(&index, &ranked, 8);
+    assert_eq!(
+        all8,
+        vec![
+            "dup_ts_1",
+            "dup_short_1",
+            "distinct_pr_101",
+            "distinct_pr_102",
+            "distinct_policy",
+            "dup_ts_2",
+            "dup_ts_3",
+            "dup_short_2",
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn context_surfaces_distinct_document_behind_near_duplicate_pool_crowd() {
+    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let base = std::env::temp_dir().join(format!(
+        "finch_cli_context_diversify_{}",
+        std::process::id()
+    ));
+    let docs_dir = base.join("docs");
+    let index_dir = base.join("index");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&docs_dir).unwrap();
+    for i in 1..=4 {
+        std::fs::write(
+            docs_dir.join(format!("dup_{i}.md")),
+            format!(
+                "title: sales - 177400000{i} gateway latency incident escalation\n\n\
+                 Gateway latency incident escalation gateway latency incident escalation batcher config.\n"
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        docs_dir.join("distinct.md"),
+        "title: Dedicated Pool Eviction Root Cause\n\n\
+         Gateway latency incident was caused by allocator fragmentation.\n",
+    )
+    .unwrap();
+    let store_cfg = PostgresStore::new(&url, "t_cli_context_diversify");
+    let _ = finch_memory::drop_store(&store_cfg);
+    let settings = Settings {
+        store: store_cfg.clone(),
+        index_dir: index_dir.clone(),
+        scope: MemoryScope::new("div"),
+        embed_command: None,
+        rerank_command: None,
+        expand_command: None,
+    };
+    let add_opts = Options::parse(&[docs_dir.display().to_string()]).unwrap();
+    add(&settings, &add_opts).unwrap();
+    let memory = Memory::open(settings).unwrap();
+    let opts = Options::parse(&[
+        "gateway latency incident".to_string(),
+        "--sources".to_string(),
+        "2".to_string(),
+    ])
+    .unwrap();
+    let out = context(&memory, &opts).unwrap();
+    assert!(out.contains("distinct"), "{out}");
+    assert!(out.contains("allocator fragmentation"), "{out}");
+    let _ = finch_memory::drop_store(&store_cfg);
+    let _ = std::fs::remove_dir_all(&base);
+}
