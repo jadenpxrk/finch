@@ -1,6 +1,7 @@
-use crate::dates::{format_date, parse_date_bound};
-use crate::ingest::{open_existing_store, Document};
-use crate::{Settings, EMBED_BATCH};
+use crate::dates::{format_date, now_ms, parse_date_bound};
+use crate::facts::validate_slot_parts;
+use crate::ingest::{embed_for_store, open_existing_store, open_or_create_store, Document};
+use crate::Settings;
 use finch_memory::{
     add_correction, canonical_slot_part, create_manual_claim, lexical_terms, stable_hash_hex,
     ActorKind, ClaimKind, ClaimPolarity, ClaimRecord, CorrectionAuthority, CorrectionInput,
@@ -8,11 +9,10 @@ use finch_memory::{
     ExtractionLeaseRequest, IngestedEpisode, ManualClaimInput, MemoryId, MemoryScope, MemoryStore,
     SlotCardinality, StateMutationBatch, StateRecordKind, Visibility,
 };
-use finch_types::{Status, StatusCode, ZResult};
+use finch_types::{Status, ZResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CONTEXT_SLOTS: usize = 50;
 const DAY_MS: i64 = 86_400_000;
@@ -66,12 +66,6 @@ struct ExtractedCorrection {
     span_ids: Vec<String>,
 }
 
-pub(crate) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
 fn parse_operation(raw: &str) -> ZResult<CorrectionOperation> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "replace" => Ok(CorrectionOperation::Replace),
@@ -98,14 +92,6 @@ fn parse_optional_date(
     }
 }
 
-fn correction_fallback_ms(doc_date_ms: Option<i64>, created_ms: i64) -> i64 {
-    match doc_date_ms {
-        Some(ms) if ms.rem_euclid(DAY_MS) == 0 => ms + DAY_MS - 1,
-        Some(ms) => ms,
-        None => created_ms,
-    }
-}
-
 fn resolve_span_ids(requested: &[String], valid_order: &[String]) -> Vec<String> {
     let valid_set: BTreeSet<&str> = valid_order.iter().map(String::as_str).collect();
     let mut picked = Vec::new();
@@ -121,8 +107,15 @@ fn resolve_span_ids(requested: &[String], valid_order: &[String]) -> Vec<String>
     }
 }
 
-fn is_sole_source_doc(claim: &ClaimRecord, doc_id: &str) -> bool {
-    claim.source_episode_ids.len() == 1 && claim.source_episode_ids[0] == doc_id
+fn record_claim_earliest(by_key: &mut BTreeMap<(String, String), i64>, claim: &ClaimRecord) {
+    if let (Some(s), Some(p)) = (claim.subject.as_deref(), claim.predicate.as_deref()) {
+        let key = (canonical_slot_part(s), canonical_slot_part(p));
+        let ts = claim.valid_from_ms.unwrap_or(claim.observed_at_ms);
+        by_key
+            .entry(key)
+            .and_modify(|prev| *prev = (*prev).min(ts))
+            .or_insert(ts);
+    }
 }
 
 struct ExistingSlotTimes {
@@ -142,22 +135,17 @@ fn non_self_slot_earliest_times(
         });
     };
     let mut slot_ids = BTreeSet::new();
-    let mut earliest_by_key: BTreeMap<(String, String), i64> = BTreeMap::new();
+    let mut earliest_by_key = BTreeMap::new();
     for claim in store.scan_claims(scope, usize::MAX, None)? {
-        if claim.scope != *scope || is_sole_source_doc(&claim, doc_id) {
+        let sole_self =
+            claim.source_episode_ids.len() == 1 && claim.source_episode_ids[0] == doc_id;
+        if claim.scope != *scope || sole_self {
             continue;
         }
         if let Some(slot_id) = claim.slot_id.clone() {
             slot_ids.insert(slot_id);
         }
-        if let (Some(s), Some(p)) = (claim.subject.as_deref(), claim.predicate.as_deref()) {
-            let key = (canonical_slot_part(s), canonical_slot_part(p));
-            let ts = claim.valid_from_ms.unwrap_or(claim.observed_at_ms);
-            earliest_by_key
-                .entry(key)
-                .and_modify(|prev| *prev = (*prev).min(ts))
-                .or_insert(ts);
-        }
+        record_claim_earliest(&mut earliest_by_key, &claim);
     }
     Ok(ExistingSlotTimes {
         slot_ids,
@@ -268,17 +256,11 @@ fn build_claims(
     let mut claims = Vec::with_capacity(raw.len());
     let mut seen_ids = BTreeSet::new();
     for item in raw {
-        let subject = item.subject.trim();
-        let predicate = item.predicate.trim();
+        let (subject, predicate) = validate_slot_parts(&item.subject, &item.predicate)?;
         let value = item.value.trim();
-        if subject.is_empty()
-            || predicate.is_empty()
-            || value.is_empty()
-            || canonical_slot_part(subject).is_empty()
-            || canonical_slot_part(predicate).is_empty()
-        {
+        if value.is_empty() {
             return Err(Status::invalid_argument(format!(
-                "extract command returned blank claim field for {}",
+                "extract command returned blank claim value for {}",
                 doc.id
             )));
         }
@@ -287,7 +269,7 @@ fn build_claims(
         let claim = build_claim_record(
             scope,
             &doc.id,
-            (subject, predicate, value),
+            (&subject, &predicate, value),
             item.multi,
             span_ids,
             date_ms,
@@ -299,78 +281,78 @@ fn build_claims(
     Ok(claims)
 }
 
-struct CorrectionBuild<'a> {
-    scope: &'a MemoryScope,
-    doc_id: &'a str,
+fn build_one_correction(
+    scope: &MemoryScope,
+    doc: &Document,
     idx: usize,
-    subj_key: String,
-    pred_key: String,
-    operation: CorrectionOperation,
-    op_raw: &'a str,
-    new_value: Option<String>,
-    reason: Option<String>,
-    effective_ms: i64,
-    created_at_ms: i64,
+    item: ExtractedCorrection,
     span_ids: Vec<String>,
-}
-
-fn make_correction_record(b: CorrectionBuild<'_>) -> CorrectionRecord {
+    times: (i64, i64),
+) -> ZResult<CorrectionRecord> {
+    let (subject, predicate) = validate_slot_parts(&item.subject, &item.predicate)?;
+    let (subj_key, pred_key) = (
+        canonical_slot_part(&subject),
+        canonical_slot_part(&predicate),
+    );
+    let operation = parse_operation(&item.operation)?;
+    let new_value = item
+        .new_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if matches!(operation, CorrectionOperation::Replace) && new_value.is_none() {
+        return Err(Status::invalid_argument(format!(
+            "extracted replace correction for {} needs new_value",
+            doc.id
+        )));
+    }
+    let (fallback_ms, created_at_ms) = times;
+    let effective_ms = parse_optional_date(item.date.as_deref(), true, fallback_ms, "correction")?;
     let id = format!(
         "corr_ext_{}",
         stable_hash_hex(&[
-            b.doc_id,
-            &b.idx.to_string(),
-            &b.subj_key,
-            &b.pred_key,
-            b.op_raw
+            &doc.id,
+            &idx.to_string(),
+            &subj_key,
+            &pred_key,
+            &item.operation
         ])
     );
+    let reason = item
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let mut record = add_correction(
         CorrectionInput {
             id: Some(id),
-            scope: b.scope.clone(),
+            scope: scope.clone(),
             visibility: Visibility::Shared,
             policy_tags: Vec::new(),
-            operation: b.operation,
+            operation,
             target_type: "claim".to_string(),
             target_ids: Vec::new(),
             target_selector: None,
-            new_value: b.new_value,
-            reason: b.reason,
+            new_value,
+            reason,
             actor: ActorKind::External,
             authority: CorrectionAuthority::System,
-            effective_at_ms: Some(b.effective_ms),
+            effective_at_ms: Some(effective_ms),
             applies_valid_from_ms: None,
             applies_valid_to_ms: None,
             cascade_policy: None,
             metadata_json: None,
         },
-        b.created_at_ms,
+        created_at_ms,
     );
     record.target_match = CorrectionTargetMatch::CanonicalSlot;
-    record.target_subject_key = Some(b.subj_key);
-    record.target_predicate_key = Some(b.pred_key);
-    record.source_span_ids = b.span_ids;
-    record.source_episode_ids = vec![b.doc_id.to_string()];
-    record
-}
-
-fn merge_pending_claim_times(
-    earliest_by_key: &BTreeMap<(String, String), i64>,
-    claims: &[ClaimRecord],
-) -> BTreeMap<(String, String), i64> {
-    let mut known = earliest_by_key.clone();
-    for claim in claims {
-        if let (Some(s), Some(p)) = (claim.subject.as_deref(), claim.predicate.as_deref()) {
-            let key = (canonical_slot_part(s), canonical_slot_part(p));
-            let ts = claim.valid_from_ms.unwrap_or(claim.observed_at_ms);
-            known
-                .entry(key)
-                .and_modify(|prev| *prev = (*prev).min(ts))
-                .or_insert(ts);
-        }
-    }
-    known
+    record.target_subject_key = Some(subj_key);
+    record.target_predicate_key = Some(pred_key);
+    record.source_span_ids = span_ids;
+    record.source_episode_ids = vec![doc.id.clone()];
+    Ok(record)
 }
 
 fn build_corrections_and_promotions(
@@ -382,47 +364,44 @@ fn build_corrections_and_promotions(
     claims: &mut Vec<ClaimRecord>,
     created_at_ms: i64,
 ) -> ZResult<Vec<CorrectionRecord>> {
-    let fallback_ms = correction_fallback_ms(doc.date_ms, created_at_ms);
-    let known_earliest = merge_pending_claim_times(earliest_by_key, claims);
+    let fallback_ms = match doc.date_ms {
+        Some(ms) if ms.rem_euclid(DAY_MS) == 0 => ms + DAY_MS - 1,
+        Some(ms) => ms,
+        None => created_at_ms,
+    };
+    let mut known_earliest = earliest_by_key.clone();
+    for claim in claims.iter() {
+        record_claim_earliest(&mut known_earliest, claim);
+    }
     let mut seen_claim_ids: BTreeSet<MemoryId> = claims.iter().map(|c| c.id.clone()).collect();
     let mut corrections = Vec::with_capacity(raw.len());
     for (idx, item) in raw.into_iter().enumerate() {
-        let (subject, predicate) = (item.subject.trim(), item.predicate.trim());
-        let (subj_key, pred_key) = (canonical_slot_part(subject), canonical_slot_part(predicate));
-        if subject.is_empty() || predicate.is_empty() || subj_key.is_empty() || pred_key.is_empty()
-        {
-            return Err(Status::invalid_argument(format!(
-                "extract command returned blank correction target for {}",
-                doc.id
-            )));
-        }
-        let operation = parse_operation(&item.operation)?;
-        let new_value = item
-            .new_value
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if matches!(operation, CorrectionOperation::Replace) && new_value.is_none() {
-            return Err(Status::invalid_argument(format!(
-                "extracted replace correction for {} needs new_value",
-                doc.id
-            )));
-        }
-        let effective_ms =
-            parse_optional_date(item.date.as_deref(), true, fallback_ms, "correction")?;
+        let (subject, predicate) = validate_slot_parts(&item.subject, &item.predicate)?;
         let span_ids = resolve_span_ids(&item.span_ids, valid_spans);
-        let key = (subj_key.clone(), pred_key.clone());
+        let record = build_one_correction(
+            scope,
+            doc,
+            idx,
+            item,
+            span_ids,
+            (fallback_ms, created_at_ms),
+        )?;
+        let key = (
+            record.target_subject_key.clone().unwrap_or_default(),
+            record.target_predicate_key.clone().unwrap_or_default(),
+        );
         let Some(&earliest_ms) = known_earliest.get(&key) else {
-            if let Some(val) =
-                new_value.filter(|_| matches!(operation, CorrectionOperation::Replace))
+            if let Some(val) = record
+                .new_value
+                .as_deref()
+                .filter(|_| matches!(record.operation, CorrectionOperation::Replace))
             {
                 let promoted = build_claim_record(
                     scope,
                     &doc.id,
-                    (subject, predicate, &val),
+                    (&subject, &predicate, val),
                     false,
-                    span_ids,
+                    record.source_span_ids,
                     doc.date_ms.unwrap_or(created_at_ms),
                 );
                 if seen_claim_ids.insert(promoted.id.clone()) {
@@ -431,80 +410,16 @@ fn build_corrections_and_promotions(
             }
             continue;
         };
-        if effective_ms < earliest_ms {
+        if record.effective_at_ms < earliest_ms {
             return Err(Status::invalid_argument(format!(
                 "extracted correction on {subject} / {predicate} ({}) predates earliest fact ({})",
-                format_date(effective_ms),
+                format_date(record.effective_at_ms),
                 format_date(earliest_ms)
             )));
         }
-        let reason = item
-            .reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        corrections.push(make_correction_record(CorrectionBuild {
-            scope,
-            doc_id: &doc.id,
-            idx,
-            subj_key,
-            pred_key,
-            operation,
-            op_raw: &item.operation,
-            new_value,
-            reason,
-            effective_ms,
-            created_at_ms,
-            span_ids,
-        }));
+        corrections.push(record);
     }
     Ok(corrections)
-}
-
-fn embed_texts_for_store(
-    settings: &Settings,
-    store: Option<&MemoryStore>,
-    texts: &[String],
-) -> ZResult<Vec<Vec<f32>>> {
-    if texts.is_empty() || settings.embed_command.is_none() {
-        return Ok(vec![Vec::new(); texts.len()]);
-    }
-    let existing_dim = store.map(MemoryStore::embedding_dim).transpose()?;
-    if existing_dim == Some(1) {
-        return Ok(vec![Vec::new(); texts.len()]);
-    }
-    let mut vectors = Vec::with_capacity(texts.len());
-    for chunk in texts.chunks(EMBED_BATCH) {
-        vectors.extend(settings.embed(chunk)?);
-    }
-    if let Some(dim) = existing_dim {
-        if vectors.iter().any(|v| v.len() != dim) {
-            return Err(Status::invalid_argument(format!(
-                "embed command vector dimension does not match store dimension {dim}"
-            )));
-        }
-    }
-    Ok(vectors)
-}
-
-fn ensure_store<'a>(
-    settings: &Settings,
-    store: &'a mut Option<MemoryStore>,
-    dim: usize,
-) -> ZResult<&'a MemoryStore> {
-    if store.is_none() {
-        *store = Some(match MemoryStore::open(&settings.store) {
-            Ok(s) => s,
-            Err(err) if err.code() == StatusCode::NotFound => {
-                MemoryStore::create(&settings.store, dim.max(1), false)?
-            }
-            Err(err) => return Err(err),
-        });
-    }
-    store
-        .as_ref()
-        .ok_or_else(|| Status::internal("store is not open"))
 }
 
 fn lease_job_for_episode(
@@ -536,9 +451,6 @@ pub(crate) fn extract_documents(
     store: &mut Option<MemoryStore>,
     mut candidates: Vec<ExtractCandidate>,
 ) -> ZResult<ExtractStats> {
-    if candidates.is_empty() {
-        return Ok(ExtractStats::default());
-    }
     if store.is_none() {
         *store = open_existing_store(settings)?;
     }
@@ -571,11 +483,11 @@ fn persist_extracted_episode(
 ) -> ZResult<(usize, usize)> {
     let doc_id = item.document.id;
     let span_texts: Vec<String> = item.ingested.spans.iter().map(|s| s.text.clone()).collect();
-    let span_vecs = embed_texts_for_store(settings, store.as_ref(), &span_texts)?;
+    let span_vecs = embed_for_store(settings, store.as_ref(), &span_texts)?;
     let dim = span_vecs.first().map_or(1, Vec::len).max(1);
-    let open_store = ensure_store(settings, store, dim)?;
+    let open_store = open_or_create_store(settings, store, dim)?;
     let claim_texts: Vec<String> = claims.iter().map(|c| c.claim_text.clone()).collect();
-    let claim_vecs = embed_texts_for_store(settings, Some(open_store), &claim_texts)?;
+    let claim_vecs = embed_for_store(settings, Some(open_store), &claim_texts)?;
     let claim_embeddings: BTreeMap<MemoryId, Vec<f32>> = claims
         .iter()
         .zip(claim_vecs)

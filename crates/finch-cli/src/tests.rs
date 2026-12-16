@@ -1537,8 +1537,13 @@ else:
     std::fs::write(script_path, script).unwrap();
 }
 
-fn seed_extract_corpus(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    let _ = std::fs::remove_dir_all(root);
+#[test]
+fn add_extract_backfills_skips_unchanged_and_cascades_deletes() {
+    let Some(mut settings) = facts_test_settings("t_cli_extract_e2e") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("finch_cli_extract_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
     let corpus = root.join("corpus");
     std::fs::create_dir_all(corpus.join("decisions")).unwrap();
     std::fs::create_dir_all(corpus.join("notes")).unwrap();
@@ -1557,34 +1562,28 @@ fn seed_extract_corpus(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     }
     let (log_path, script_path) = (root.join("extract.log"), root.join("extract.py"));
     write_test_extractor(&script_path, &log_path);
-    (corpus, log_path, script_path)
-}
-
-#[test]
-fn add_extract_backfills_skips_unchanged_and_cascades_deletes() {
-    let Some(mut settings) = facts_test_settings("t_cli_extract_e2e") else {
-        return;
-    };
-    let root = std::env::temp_dir().join(format!("finch_cli_extract_e2e_{}", std::process::id()));
-    let (corpus, log_path, script_path) = seed_extract_corpus(&root);
     settings.index_dir = root.join("index");
     let cdir = corpus.to_string_lossy().to_string();
+    let run = |s: &Settings, args: &[&str]| add(s, &parse_opts(args));
+    let sync_args = ["--sync", "--extract-source", "decisions", &cdir];
 
-    add(&settings, &parse_opts(&[&cdir])).unwrap();
+    run(&settings, &[&cdir]).unwrap();
     assert_eq!(
         facts::facts(&settings, &parse_opts(&[])).unwrap(),
         "0 facts\n"
     );
 
-    let ext = Settings {
-        extract_command: Some(format!("python3 {}", script_path.display())),
+    let failing = Settings {
+        extract_command: Some("exit 1".to_string()),
         ..settings
     };
-    let out = add(
-        &ext,
-        &parse_opts(&["--sync", "--extract-source", "decisions", &cdir]),
-    )
-    .unwrap();
+    assert!(run(&failing, &sync_args).is_err());
+
+    let ext = Settings {
+        extract_command: Some(format!("python3 {}", script_path.display())),
+        ..failing
+    };
+    let out = run(&ext, &sync_args).unwrap();
     assert!(
         out.contains("extracted 2 documents (1 claims, 1 corrections)"),
         "{out}"
@@ -1594,21 +1593,14 @@ fn add_extract_backfills_skips_unchanged_and_cascades_deletes() {
         "decisions/old\ndecisions/new\n"
     );
 
-    let shown = facts::facts(
-        &ext,
-        &parse_opts(&["--subject", "contractor access", "--history"]),
-    )
-    .unwrap();
+    let q = |a: &[&str]| facts::facts(&ext, &parse_opts(a)).unwrap();
+    let shown = q(&["--subject", "contractor access", "--history"]);
     assert!(
         shown.contains("= 30 days") && shown.contains("90 days"),
         "{shown}"
     );
 
-    let noop = add(
-        &ext,
-        &parse_opts(&["--sync", "--extract-source", "decisions", &cdir]),
-    )
-    .unwrap();
+    let noop = run(&ext, &sync_args).unwrap();
     assert!(noop.contains("extracted 0 documents"), "{noop}");
     assert_eq!(
         std::fs::read_to_string(&log_path).unwrap(),
@@ -1621,63 +1613,11 @@ fn add_extract_backfills_skips_unchanged_and_cascades_deletes() {
     )
     .unwrap();
     std::fs::remove_file(corpus.join("decisions/new.md")).unwrap();
-    add(&ext, &parse_opts(&["--sync", &cdir])).unwrap();
-    assert!(
-        facts::facts(&ext, &parse_opts(&["--subject", "contractor access"]))
-            .unwrap()
-            .contains("= 90 days")
-    );
-    assert!(facts::facts(&ext, &parse_opts(&["--subject", "manual"]))
-        .unwrap()
-        .contains("= yes"));
+    run(&ext, &["--sync", &cdir]).unwrap();
+    assert!(q(&["--subject", "contractor access"]).contains("= 90 days"));
+    assert!(q(&["--subject", "manual"]).contains("= yes"));
 
     let _ = finch_memory::drop_store(&ext.store);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn add_extract_failure_leaves_no_orphan_episode_for_retry() {
-    let Some(mut settings) = facts_test_settings("t_cli_extract_retry") else {
-        return;
-    };
-    let root = std::env::temp_dir().join(format!("finch_cli_extract_retry_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let corpus = root.join("corpus");
-    std::fs::create_dir_all(corpus.join("decisions")).unwrap();
-    std::fs::write(
-        corpus.join("decisions/old.md"),
-        "date: 2026-01-10\n\nExpiry is 90 days.\n",
-    )
-    .unwrap();
-    let log_path = root.join("extract.log");
-    let script_path = root.join("extract.py");
-    write_test_extractor(&script_path, &log_path);
-    settings.index_dir = root.join("index");
-    let cdir = corpus.to_string_lossy().to_string();
-
-    add(&settings, &parse_opts(&[&cdir])).unwrap();
-    let failing = Settings {
-        extract_command: Some("exit 1".to_string()),
-        ..settings
-    };
-    assert!(add(&failing, &parse_opts(&["--sync", "--extract", &cdir])).is_err());
-
-    let working = Settings {
-        extract_command: Some(format!("python3 {}", script_path.display())),
-        ..failing
-    };
-    let retried = add(&working, &parse_opts(&["--sync", "--extract", &cdir])).unwrap();
-    assert!(
-        retried.contains("extracted 1 documents (1 claims, 0 corrections)"),
-        "{retried}"
-    );
-    assert!(
-        facts::facts(&working, &parse_opts(&["--subject", "contractor access"]))
-            .unwrap()
-            .contains("= 90 days")
-    );
-
-    let _ = finch_memory::drop_store(&working.store);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1747,7 +1687,7 @@ print(json.dumps({
 }
 
 #[test]
-fn multi_span_rerank_views_surface_truncated_clause_and_aggregate_max_scores() {
+fn multi_span_rerank_views_surface_truncated_clauses() {
     let q_terms = lexical_terms("retention exception");
     let short_views = build_rerank_views(
         "doc_short",

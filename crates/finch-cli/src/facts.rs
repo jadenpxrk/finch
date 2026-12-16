@@ -1,4 +1,5 @@
-use crate::dates::format_date;
+use crate::dates::{format_date, now_ms};
+use crate::ingest::{embed_for_store, open_existing_store, open_or_create_store};
 use crate::{Options, Settings};
 use finch_memory::{
     add_correction, canonical_slot_part, lexical_terms, ActorKind, AnswerReadyStateRequest,
@@ -7,28 +8,16 @@ use finch_memory::{
     ManualClaimInput, MemoryId, MemoryScope, MemoryStore, ResolvedAnswerSlot, SlotCardinality,
     StateReadRole, StateReadSelection, StateReadView, StateRecord, StateRecordKind, Visibility,
 };
-use finch_types::{Status, StatusCode, ZResult};
+use finch_types::{Status, ZResult};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const FACTS_LIMIT: usize = 20;
 static RESOLVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
-fn validate_slot_parts(subject: &str, predicate: &str) -> ZResult<(String, String)> {
-    let s = subject.trim();
-    let p = predicate.trim();
-    if s.is_empty()
-        || p.is_empty()
-        || canonical_slot_part(s).is_empty()
-        || canonical_slot_part(p).is_empty()
-    {
+pub(crate) fn validate_slot_parts(subject: &str, predicate: &str) -> ZResult<(String, String)> {
+    let (s, p) = (subject.trim(), predicate.trim());
+    if canonical_slot_part(s).is_empty() || canonical_slot_part(p).is_empty() {
         return Err(Status::invalid_argument(
             "subject and predicate must contain at least one letter or digit",
         ));
@@ -97,21 +86,9 @@ fn parse_subject_predicate(options: &Options) -> ZResult<(String, String)> {
     validate_slot_parts(s, p)
 }
 
-fn correction_op_label(operation: CorrectionOperation) -> &'static str {
-    match operation {
-        CorrectionOperation::Assert => "asserted",
-        CorrectionOperation::Replace => "replaced",
-        CorrectionOperation::Retract => "retracted",
-        CorrectionOperation::Tombstone => "deleted",
-        CorrectionOperation::MarkStale => "marked stale",
-        CorrectionOperation::Forget => "forgot",
-        CorrectionOperation::Restore => "restored",
-        CorrectionOperation::Merge => "merged",
-        CorrectionOperation::Split => "split",
-    }
-}
-
-fn resolve_operation(options: &Options) -> ZResult<(CorrectionOperation, Option<String>)> {
+fn resolve_operation(
+    options: &Options,
+) -> ZResult<(CorrectionOperation, &'static str, Option<String>)> {
     let mut ops = Vec::new();
     if let Some(val) = options.flag("replace") {
         let trimmed = val.trim();
@@ -120,68 +97,27 @@ fn resolve_operation(options: &Options) -> ZResult<(CorrectionOperation, Option<
                 "--replace needs a non-empty value",
             ));
         }
-        ops.push((CorrectionOperation::Replace, Some(trimmed.to_string())));
+        ops.push((
+            CorrectionOperation::Replace,
+            "replaced",
+            Some(trimmed.to_string()),
+        ));
     }
     if options.flag("retract").is_some() {
-        ops.push((CorrectionOperation::Retract, None));
+        ops.push((CorrectionOperation::Retract, "retracted", None));
     }
     if options.flag("stale").is_some() {
-        ops.push((CorrectionOperation::MarkStale, None));
+        ops.push((CorrectionOperation::MarkStale, "marked stale", None));
     }
     if options.flag("forget").is_some() {
-        ops.push((CorrectionOperation::Forget, None));
+        ops.push((CorrectionOperation::Forget, "forgot", None));
     }
     if ops.len() != 1 {
         return Err(Status::invalid_argument(
             "finch resolve requires exactly one of --replace VALUE, --retract, --stale, or --forget",
         ));
     }
-    ops.into_iter()
-        .next()
-        .ok_or_else(|| Status::invalid_argument("missing resolve operation"))
-}
-
-fn open_store_with_embedding(
-    settings: &Settings,
-    claim_text: &str,
-) -> ZResult<(MemoryStore, Option<Vec<f32>>)> {
-    match MemoryStore::open(&settings.store) {
-        Ok(store) => {
-            let store_dim = store.embedding_dim()?;
-            let embedding = if settings.embed_command.is_some() && store_dim > 1 {
-                let vec = settings
-                    .embed(&[claim_text.to_string()])?
-                    .into_iter()
-                    .next();
-                if let Some(ref v) = vec {
-                    if v.len() != store_dim {
-                        return Err(Status::invalid_argument(format!(
-                            "embed command returned {} dimensions, store expects {store_dim}",
-                            v.len()
-                        )));
-                    }
-                }
-                vec
-            } else {
-                None
-            };
-            Ok((store, embedding))
-        }
-        Err(err) if err.code() == StatusCode::NotFound => {
-            let embedding = if settings.embed_command.is_some() {
-                settings
-                    .embed(&[claim_text.to_string()])?
-                    .into_iter()
-                    .next()
-            } else {
-                None
-            };
-            let dim = embedding.as_ref().map_or(1, Vec::len).max(1);
-            let store = MemoryStore::create(&settings.store, dim, false)?;
-            Ok((store, embedding))
-        }
-        Err(err) => Err(err),
-    }
+    Ok(ops.remove(0))
 }
 
 pub(crate) fn remember(settings: &Settings, options: &Options) -> ZResult<String> {
@@ -195,7 +131,14 @@ pub(crate) fn remember(settings: &Settings, options: &Options) -> ZResult<String
         .filter(|s| !s.is_empty())
         .map_or_else(|| "user".to_string(), |src| format!("source:{src}"));
     let claim_text = format!("{subject} / {predicate}: {value}");
-    let (store, embedding) = open_store_with_embedding(settings, &claim_text)?;
+    let mut store = open_existing_store(settings)?;
+    let vec = embed_for_store(settings, store.as_ref(), std::slice::from_ref(&claim_text))?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let embedding = (!vec.is_empty()).then_some(vec);
+    let open_store =
+        open_or_create_store(settings, &mut store, embedding.as_ref().map_or(1, Vec::len))?;
     let input = ManualClaimInput {
         id: None,
         scope: settings.scope.clone(),
@@ -224,7 +167,7 @@ pub(crate) fn remember(settings: &Settings, options: &Options) -> ZResult<String
         valid_from_ms: Some(valid_from_ms),
         valid_to_ms: None,
     };
-    let stored = store.add_manual_claim(input, embedding.as_deref())?;
+    let stored = open_store.add_manual_claim(input, embedding.as_deref())?;
     let slot = stored.slot_id.as_deref().unwrap_or("-");
     Ok(format!(
         "remembered {}: {subject} / {predicate} = {value} (slot {slot})\n",
@@ -289,26 +232,22 @@ fn find_resolve_slot(
         .into_iter()
         .filter(|slot| slot_matches_subject_predicate(slot, subj_key, pred_key))
         .collect();
-    if matches.is_empty() {
-        return Err(Status::not_found(format!(
+    match matches.len() {
+        0 => Err(Status::not_found(format!(
             "no stored fact slot matching {subject} / {predicate}"
-        )));
+        ))),
+        1 => Ok(matches.swap_remove(0)),
+        _ => {
+            let ids: Vec<String> = matches
+                .iter()
+                .map(|s| format!("{} ({} / {})", s.slot_id, s.subject, s.predicate))
+                .collect();
+            Err(Status::invalid_argument(format!(
+                "ambiguous fact slot for {subject} / {predicate}: {}",
+                ids.join(", ")
+            )))
+        }
     }
-    if matches.len() > 1 {
-        let ids: Vec<String> = matches
-            .iter()
-            .map(|s| format!("{} ({} / {})", s.slot_id, s.subject, s.predicate))
-            .collect();
-        return Err(Status::invalid_argument(format!(
-            "ambiguous fact slot for {subject} / {predicate}: {}",
-            ids.join(", ")
-        )));
-    }
-    matches.pop().ok_or_else(|| {
-        Status::not_found(format!(
-            "no stored fact slot matching {subject} / {predicate}"
-        ))
-    })
 }
 
 fn verify_effective_date(
@@ -339,7 +278,7 @@ fn verify_effective_date(
 
 pub(crate) fn resolve(settings: &Settings, options: &Options) -> ZResult<String> {
     let (subject, predicate) = parse_subject_predicate(options)?;
-    let (operation, new_value) = resolve_operation(options)?;
+    let (operation, op_label, new_value) = resolve_operation(options)?;
     let created_at_ms = now_ms();
     let effective_at_ms = options.date("date", true)?.unwrap_or(created_at_ms);
     let reason = options
@@ -399,7 +338,6 @@ pub(crate) fn resolve(settings: &Settings, options: &Options) -> ZResult<String>
     record.target_subject_key = Some(subj_key);
     record.target_predicate_key = Some(pred_key);
     store.add_correction(&record)?;
-    let op_label = correction_op_label(operation);
     let suffix = new_value.map_or_else(String::new, |v| format!(" -> {v}"));
     Ok(format!(
         "resolved {}: {op_label} {subject} / {predicate}{suffix} (slot {})\n",
@@ -408,10 +346,8 @@ pub(crate) fn resolve(settings: &Settings, options: &Options) -> ZResult<String>
 }
 
 pub(crate) fn facts(settings: &Settings, options: &Options) -> ZResult<String> {
-    let store = match MemoryStore::open(&settings.store) {
-        Ok(store) => store,
-        Err(err) if err.code() == StatusCode::NotFound => return Ok("0 facts\n".to_string()),
-        Err(err) => return Err(err),
+    let Some(store) = open_existing_store(settings)? else {
+        return Ok("0 facts\n".to_string());
     };
     facts_from_store(&store, settings, options)
 }
@@ -501,9 +437,6 @@ fn load_state_history_lines(
     scope: &MemoryScope,
     slot_ids: &BTreeSet<MemoryId>,
 ) -> ZResult<BTreeMap<String, Vec<String>>> {
-    if slot_ids.is_empty() {
-        return Ok(BTreeMap::new());
-    }
     let records = store.scan_slot_state_history(scope, slot_ids, BiTemporalQuery::default())?;
     let mut by_slot: BTreeMap<String, Vec<StateRecord>> = BTreeMap::new();
     for record in records {
@@ -588,9 +521,6 @@ fn rank_fact_slots(
     query: &str,
     limit: usize,
 ) -> ZResult<Vec<CanonicalSlotBindingContext>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
     if query.is_empty() {
         return Ok(slots.iter().take(limit).cloned().collect());
     }
@@ -676,55 +606,40 @@ fn format_facts(
 }
 
 fn slot_status_and_value(
-    slot: &CanonicalSlotBindingContext,
     resolved: Option<&ResolvedAnswerSlot>,
 ) -> (&'static str, String, Option<i64>) {
-    if let Some(res) = resolved {
-        return match res.support_state {
-            AnswerSupportState::Deleted => ("deleted", "[deleted]".to_string(), res.valid_from_ms),
-            AnswerSupportState::Unsupported => ("stale", "[stale]".to_string(), res.valid_from_ms),
-            AnswerSupportState::NoEvidence => ("empty", "[none]".to_string(), res.valid_from_ms),
-            AnswerSupportState::Supported => {
-                if !res.members.is_empty() {
-                    ("set", res.members.join(", "), res.valid_from_ms)
-                } else if let Some(val) = res.current_value.as_deref() {
-                    let label = match res.state_kind {
-                        Some(StateRecordKind::Derived) => "derived",
-                        Some(StateRecordKind::Rule) => "rule",
-                        _ => "current",
-                    };
-                    (label, val.to_string(), res.valid_from_ms)
+    let Some(res) = resolved else {
+        return ("empty", "[none]".to_string(), None);
+    };
+    match res.support_state {
+        AnswerSupportState::Deleted => ("deleted", "[deleted]".to_string(), res.valid_from_ms),
+        AnswerSupportState::Unsupported => ("stale", "[stale]".to_string(), res.valid_from_ms),
+        AnswerSupportState::NoEvidence => ("empty", "[none]".to_string(), res.valid_from_ms),
+        AnswerSupportState::Supported => {
+            if !res.members.is_empty() {
+                ("set", res.members.join(", "), res.valid_from_ms)
+            } else if let Some(val) = res.current_value.as_deref() {
+                let label = match res.state_kind {
+                    Some(StateRecordKind::Derived) => "derived",
+                    Some(StateRecordKind::Rule) => "rule",
+                    _ => "current",
+                };
+                (label, val.to_string(), res.valid_from_ms)
+            } else {
+                let joined = res
+                    .facets
+                    .iter()
+                    .filter(|f| matches!(f.support_state, AnswerSupportState::Supported))
+                    .filter_map(|f| f.value.as_deref().or(f.state_text.as_deref()))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                if joined.is_empty() {
+                    ("empty", "[none]".to_string(), res.valid_from_ms)
                 } else {
-                    let joined = res
-                        .facets
-                        .iter()
-                        .filter(|f| matches!(f.support_state, AnswerSupportState::Supported))
-                        .filter_map(|f| f.value.as_deref().or(f.state_text.as_deref()))
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    if joined.is_empty() {
-                        ("empty", "[none]".to_string(), res.valid_from_ms)
-                    } else {
-                        ("current", joined, res.valid_from_ms)
-                    }
+                    ("current", joined, res.valid_from_ms)
                 }
             }
-        };
-    }
-    match slot.temporal_state.first() {
-        Some(state) => match state.state_kind {
-            StateRecordKind::Tombstone => ("deleted", "[deleted]".to_string(), state.valid_from_ms),
-            StateRecordKind::Unsupported => ("stale", "[stale]".to_string(), state.valid_from_ms),
-            StateRecordKind::Current
-            | StateRecordKind::Derived
-            | StateRecordKind::Set
-            | StateRecordKind::Rule => (
-                state.state_kind.as_str(),
-                state.state_text.clone(),
-                state.valid_from_ms,
-            ),
-        },
-        None => ("empty", "[none]".to_string(), None),
+        }
     }
 }
 
@@ -733,7 +648,7 @@ fn format_slot_line(
     resolved: Option<&ResolvedAnswerSlot>,
     source_claims: &BTreeMap<String, ClaimRecord>,
 ) -> String {
-    let (status, value, date_ms) = slot_status_and_value(slot, resolved);
+    let (status, value, date_ms) = slot_status_and_value(resolved);
     let date = date_ms.map_or_else(|| "----------".to_string(), format_date);
     let mut sources: Vec<String> = Vec::new();
     if let Some(res) = resolved {
@@ -748,7 +663,6 @@ fn format_slot_line(
             }
             if claim.source_episode_ids.is_empty()
                 && !claim.asserted_by.is_empty()
-                && claim.asserted_by != "state_projection"
                 && !sources.contains(&claim.asserted_by)
             {
                 sources.push(claim.asserted_by.clone());

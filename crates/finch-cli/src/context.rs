@@ -187,14 +187,6 @@ const MIN_RERANK_TRUNCATION_CHARS: usize = 100;
 const MAX_RERANK_TOTAL_VIEWS: usize = 180;
 const MAX_RERANK_CONCURRENCY: usize = 4;
 
-fn format_rerank_doc(heading: &str, meta: &str, body: &str) -> String {
-    if meta.is_empty() {
-        format!("{heading}\n{body}")
-    } else {
-        format!("{heading}\n{meta}\n{body}")
-    }
-}
-
 pub(crate) fn build_rerank_views(
     heading: &str,
     meta: &str,
@@ -203,9 +195,14 @@ pub(crate) fn build_rerank_views(
     rare_terms: Option<&BTreeSet<String>>,
     budget: usize,
 ) -> Vec<String> {
+    let prefix = if meta.is_empty() {
+        heading.to_string()
+    } else {
+        format!("{heading}\n{meta}")
+    };
     let (primary_body, losses) =
         format_rerank_body_with_losses(passages, query_terms, rare_terms, budget);
-    let mut views = vec![format_rerank_doc(heading, meta, &primary_body)];
+    let mut views = vec![format!("{prefix}\n{primary_body}")];
     if passages.len() <= 1 || budget == 0 {
         return views;
     }
@@ -222,7 +219,7 @@ pub(crate) fn build_rerank_views(
         }
         let body = format_rerank_body(&[passage], query_terms, rare_terms, budget);
         if seen_bodies.insert(body.clone()) {
-            views.push(format_rerank_doc(heading, meta, &body));
+            views.push(format!("{prefix}\n{body}"));
         }
     }
     views
@@ -235,38 +232,34 @@ pub(crate) fn aggregate_max_doc_scores(
     doc_count: usize,
 ) -> Vec<f32> {
     debug_assert_eq!(view_scores.len(), view_doc_indices.len());
-    let mut real_best = vec![f32::NEG_INFINITY; doc_count];
-    let mut has_real = vec![false; doc_count];
-    let mut fallback_best = vec![f32::NEG_INFINITY; doc_count];
-    let mut has_fallback = vec![false; doc_count];
+    let mut real: Vec<Option<f32>> = vec![None; doc_count];
+    let mut fallback: Vec<Option<f32>> = vec![None; doc_count];
     for (idx, (&score, &doc_idx)) in view_scores.iter().zip(view_doc_indices).enumerate() {
         if doc_idx >= doc_count || !score.is_finite() {
             continue;
         }
-        if is_fallback.get(idx).copied().unwrap_or(false) {
-            if !has_fallback[doc_idx] || score > fallback_best[doc_idx] {
-                fallback_best[doc_idx] = score;
-                has_fallback[doc_idx] = true;
-            }
-        } else if !has_real[doc_idx] || score > real_best[doc_idx] {
-            real_best[doc_idx] = score;
-            has_real[doc_idx] = true;
+        let slot = if is_fallback.get(idx).copied().unwrap_or(false) {
+            &mut fallback[doc_idx]
+        } else {
+            &mut real[doc_idx]
+        };
+        if slot.is_none_or(|cur| score > cur) {
+            *slot = Some(score);
         }
     }
-    let any_finite = (0..doc_count).any(|i| has_real[i] || has_fallback[i]);
-    if !any_finite {
-        return vec![0.0; doc_count];
-    }
-    (0..doc_count)
-        .map(|i| {
-            if has_real[i] {
-                real_best[i]
-            } else if has_fallback[i] {
-                fallback_best[i]
-            } else {
-                f32::NEG_INFINITY
-            }
-        })
+    let merged: Vec<Option<f32>> = real
+        .into_iter()
+        .zip(fallback)
+        .map(|(r, f)| r.or(f))
+        .collect();
+    let default_missing = if merged.iter().any(Option::is_some) {
+        f32::NEG_INFINITY
+    } else {
+        0.0
+    };
+    merged
+        .into_iter()
+        .map(|s| s.unwrap_or(default_missing))
         .collect()
 }
 
@@ -769,28 +762,18 @@ fn build_strided_batches(
             (anchors.to_vec(), docs)
         })
         .collect();
-    if let Some(groups) = doc_groups {
-        let mut group_order = Vec::new();
-        let mut by_group: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for orig_idx in non_anchors {
-            let group = groups[orig_idx];
-            if !by_group.contains_key(&group) {
-                group_order.push(group);
-            }
-            by_group.entry(group).or_default().push(orig_idx);
+    let mut group_order = Vec::new();
+    let mut by_group: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for orig_idx in non_anchors {
+        let group = doc_groups.map_or(orig_idx, |g| g[orig_idx]);
+        if !by_group.contains_key(&group) {
+            group_order.push(group);
         }
-        for (pos, group) in group_order.into_iter().enumerate() {
-            let bucket = pos % batch_count;
-            if let Some(indices) = by_group.remove(&group) {
-                for orig_idx in indices {
-                    batches[bucket].0.push(orig_idx);
-                    batches[bucket].1.push(documents[orig_idx].clone());
-                }
-            }
-        }
-    } else {
-        for (pos, orig_idx) in non_anchors.into_iter().enumerate() {
-            let bucket = pos % batch_count;
+        by_group.entry(group).or_default().push(orig_idx);
+    }
+    for (pos, group) in group_order.into_iter().enumerate() {
+        let bucket = pos % batch_count;
+        for orig_idx in by_group.remove(&group).unwrap_or_default() {
             batches[bucket].0.push(orig_idx);
             batches[bucket].1.push(documents[orig_idx].clone());
         }

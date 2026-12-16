@@ -1,6 +1,6 @@
 use crate::commands::clip;
-use crate::dates::{first_date, DATE_FIELDS};
-use crate::extract::{extract_documents, now_ms, ExtractCandidate, ExtractStats};
+use crate::dates::{first_date, now_ms, DATE_FIELDS};
+use crate::extract::{extract_documents, ExtractCandidate, ExtractStats};
 use crate::{Options, Settings, EMBED_BATCH, STORE_BATCH_DOCUMENTS, TITLE_CHARS};
 use finch_memory::{
     ingest_episode, ActorKind, ChunkOptions, EpisodeInput, IndexedSource, IngestedEpisode,
@@ -52,6 +52,48 @@ pub(crate) fn open_existing_store(settings: &Settings) -> ZResult<Option<MemoryS
         Err(err) if err.code() == StatusCode::NotFound => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+pub(crate) fn open_or_create_store<'a>(
+    settings: &Settings,
+    store: &'a mut Option<MemoryStore>,
+    dim: usize,
+) -> ZResult<&'a MemoryStore> {
+    if store.is_none() {
+        *store = Some(match open_existing_store(settings)? {
+            Some(existing) => existing,
+            None => MemoryStore::create(&settings.store, dim.max(1), false)?,
+        });
+    }
+    store
+        .as_ref()
+        .ok_or_else(|| Status::internal("store is not open"))
+}
+
+pub(crate) fn embed_for_store(
+    settings: &Settings,
+    store: Option<&MemoryStore>,
+    texts: &[String],
+) -> ZResult<Vec<Vec<f32>>> {
+    if texts.is_empty() || settings.embed_command.is_none() {
+        return Ok(vec![Vec::new(); texts.len()]);
+    }
+    let existing_dim = store.map(MemoryStore::embedding_dim).transpose()?;
+    if existing_dim == Some(1) {
+        return Ok(vec![Vec::new(); texts.len()]);
+    }
+    let mut vectors = Vec::with_capacity(texts.len());
+    for chunk in texts.chunks(EMBED_BATCH) {
+        vectors.extend(settings.embed(chunk)?);
+    }
+    if let Some(dim) = existing_dim {
+        if vectors.iter().any(|v| v.len() != dim) {
+            return Err(Status::invalid_argument(format!(
+                "embed command vector dimension does not match store dimension {dim}"
+            )));
+        }
+    }
+    Ok(vectors)
 }
 
 fn build_extract_config<'a>(
@@ -272,18 +314,12 @@ impl ScanState<'_> {
                 .extract_cfg
                 .is_some_and(|cfg| !cfg.existing_episodes.contains(&document.id));
         match delta {
-            DocumentDelta::Unchanged => {
-                self.outcome.unchanged += 1;
-                if needs_backfill && !ingested.spans.is_empty() {
-                    self.outcome.to_extract.push(ExtractCandidate {
-                        document,
-                        ingested,
-                        restore_spans_on_error: true,
-                    });
+            DocumentDelta::Unchanged | DocumentDelta::IndexOnly => {
+                if delta == DocumentDelta::Unchanged {
+                    self.outcome.unchanged += 1;
+                } else {
+                    self.outcome.updated += 1;
                 }
-            }
-            DocumentDelta::IndexOnly => {
-                self.outcome.updated += 1;
                 if needs_backfill && !ingested.spans.is_empty() {
                     self.outcome.to_extract.push(ExtractCandidate {
                         document,
@@ -518,44 +554,19 @@ fn store_spans(
     if store.is_none() {
         *store = open_existing_store(settings)?;
     }
-    let existing_dim = store.as_ref().map(MemoryStore::embedding_dim).transpose()?;
-    let should_embed = settings.embed_command.is_some() && existing_dim != Some(1);
-    let mut records = Vec::with_capacity(spans.len());
-    if should_embed {
-        for batch in spans.chunks(EMBED_BATCH) {
-            let texts = batch
-                .iter()
-                .map(|span| span.text.clone())
-                .collect::<Vec<_>>();
-            let vecs = settings.embed(&texts)?;
-            if let Some(dim) = existing_dim {
-                if vecs.iter().any(|v| v.len() != dim) {
-                    return Err(Status::invalid_argument(format!(
-                        "embed command vector dimension does not match store dimension {dim}"
-                    )));
-                }
-            }
-            records.extend(batch.iter().cloned().zip(vecs));
-        }
-    } else {
-        records.extend(spans.iter().cloned().map(|span| (span, Vec::new())));
-    }
-    let Some((_, first)) = records.first() else {
-        return Ok(());
-    };
-    let embedding_dim = first.len().max(1);
-    if store.is_none() {
-        *store = Some(MemoryStore::create(&settings.store, embedding_dim, false)?);
-    }
-    let store = store
-        .as_ref()
-        .ok_or_else(|| Status::internal("store is not open"))?;
-    let documents = spans
+    let texts: Vec<String> = spans.iter().map(|s| s.text.clone()).collect();
+    let vecs = embed_for_store(settings, store.as_ref(), &texts)?;
+    let dim = vecs.first().map_or(1, Vec::len).max(1);
+    let open_store = open_or_create_store(settings, store, dim)?;
+    let documents: Vec<String> = spans
         .iter()
         .map(|span| span.source_id.clone())
-        .collect::<BTreeSet<_>>();
-    store.erase_episodes(&settings.scope, &documents.into_iter().collect::<Vec<_>>())?;
-    store.append_vector_spans(&records)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let records: Vec<_> = spans.into_iter().zip(vecs).collect();
+    open_store.erase_episodes(&settings.scope, &documents)?;
+    open_store.append_vector_spans(&records)
 }
 
 fn text_files(root: &Path) -> ZResult<Vec<PathBuf>> {
