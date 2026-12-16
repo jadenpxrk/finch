@@ -63,8 +63,9 @@ finch: search and read a store of documents.
       Lists outbound references, incoming backlinks and shared metadata/entity links, and small-folder siblings.
   finch similar ID [--limit N]
       Lists documents similar by rare words and by meaning: other versions, events or customers.
-  finch grep REGEX [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--limit N] [--offset N]
+  finch grep REGEX [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--limit N] [--offset N] [--count]
       Finds exact text in matching documents (or every document in DIR when small).
+      --count prints only the matching document count, total matching lines, and full folder breakdown.
   finch check ID \"TEXT\"
       Prints the lines of ID that contain TEXT, or the closest lines.
   Put -- before text that starts with --, as in finch grep -- \"--force\".
@@ -165,14 +166,14 @@ impl Options {
                 words.push(arg.clone());
                 continue;
             };
-            let value =
-                match name {
-                    "exact" | "semantic" | "index-only" | "sync" | "json" | "verify"
-                    | "snippets" => String::new(),
-                    _ => args.next().cloned().ok_or_else(|| {
-                        Status::invalid_argument(format!("--{name} needs a value"))
-                    })?,
-                };
+            let value = match name {
+                "exact" | "semantic" | "index-only" | "sync" | "json" | "verify" | "snippets"
+                | "count" => String::new(),
+                _ => args
+                    .next()
+                    .cloned()
+                    .ok_or_else(|| Status::invalid_argument(format!("--{name} needs a value")))?,
+            };
             flags.insert(name.to_string(), value);
         }
         Ok(Self { words, flags })

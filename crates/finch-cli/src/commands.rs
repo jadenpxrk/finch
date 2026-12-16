@@ -510,10 +510,8 @@ pub(crate) fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
         })
         .collect::<Vec<_>>();
     matches.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let (offset, limit) = (
-        options.number("offset", 0)?,
-        options.number("limit", GREP_LIMIT)?,
-    );
+    let count_only = options.flag("count").is_some();
+    let total_lines: usize = matches.iter().map(|(count, ..)| *count).sum();
     let mut output = grep_count_header(
         matches.len(),
         texts.len(),
@@ -522,15 +520,25 @@ pub(crate) fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
         scan.full_scan,
         missing,
     );
-    if matches.len() > 1 {
+    if count_only {
+        output.push_str(&format!("Total matching lines: {total_lines}\n"));
+    }
+    if matches.len() > 1 || (count_only && !matches.is_empty()) {
         let matched_ids = matches
             .iter()
             .map(|(_, _, id, _)| id.as_str())
             .collect::<Vec<_>>();
-        if let Some(line) = folder_breakdown(memory, &matched_ids) {
+        if let Some(line) = folder_breakdown(memory, &matched_ids, count_only) {
             output.push_str(&line);
         }
     }
+    if count_only {
+        return Ok(output);
+    }
+    let (offset, limit) = (
+        options.number("offset", 0)?,
+        options.number("limit", GREP_LIMIT)?,
+    );
     let shown = matches.iter().skip(offset).take(limit).collect::<Vec<_>>();
     for (count, _, id, first) in &shown {
         output.push_str(&format!(
@@ -653,7 +661,7 @@ fn grep_candidates(memory: &Memory, pattern: &str, filter: SourceFilter<'_>) -> 
     })
 }
 
-fn folder_breakdown(memory: &Memory, ids: &[&str]) -> Option<String> {
+fn folder_breakdown(memory: &Memory, ids: &[&str], show_all: bool) -> Option<String> {
     let mut by_dir = BTreeMap::<&str, usize>::new();
     for id in ids {
         let dir = memory
@@ -664,14 +672,15 @@ fn folder_breakdown(memory: &Memory, ids: &[&str]) -> Option<String> {
             *by_dir.entry(dir).or_insert(0) += 1;
         }
     }
-    if by_dir.len() <= 1 {
+    if (!show_all && by_dir.len() <= 1) || by_dir.is_empty() {
         return None;
     }
     let mut ranked = by_dir.into_iter().collect::<Vec<_>>();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let limit = if show_all { ranked.len() } else { 10 };
     let summary = ranked
         .into_iter()
-        .take(10)
+        .take(limit)
         .map(|(dir, count)| format!("{dir} ({count})"))
         .collect::<Vec<_>>()
         .join(", ");

@@ -69,7 +69,14 @@ pub(crate) fn context(memory: &Memory, options: &Options) -> ZResult<String> {
                 .get(source_id)
                 .map(|p| p.iter().map(String::as_str).collect())
                 .unwrap_or_default();
-            (memory.heading(source_id), list)
+            let heading = memory.heading(source_id);
+            let meta = compact_metadata(memory, source_id, 180);
+            let header = if meta.is_empty() {
+                heading
+            } else {
+                format!("{heading}\n{meta}")
+            };
+            (header, list)
         })
         .collect::<Vec<_>>();
     let max_chars = options.number("chars", CONTEXT_CHARS)?;
