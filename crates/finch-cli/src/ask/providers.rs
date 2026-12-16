@@ -9,17 +9,23 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+const FIREWORKS_URL_BASE: &str = "https://api.fireworks.ai/inference/v1";
+const OPENAI_URL_BASE: &str = "https://api.openai.com/v1";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Provider {
     Anthropic,
     Gemini,
+    OpenAiCompat,
 }
 
 pub(super) fn provider_for(model: &str) -> Provider {
     if model.starts_with("gemini-") {
         Provider::Gemini
-    } else {
+    } else if model.starts_with("claude-") {
         Provider::Anthropic
+    } else {
+        Provider::OpenAiCompat
     }
 }
 
@@ -37,18 +43,42 @@ pub(super) enum ProviderAuth {
         client_secret: String,
         refresh_token: String,
     },
+    OpenAiCompat {
+        key: String,
+        base_url: String,
+    },
 }
 
 pub(super) fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-pub(super) fn auth_for(provider: Provider) -> ZResult<ProviderAuth> {
+pub(super) fn auth_for(provider: Provider, model: &str) -> ZResult<ProviderAuth> {
     match provider {
         Provider::Anthropic => env_nonempty("ANTHROPIC_API_KEY")
             .map(ProviderAuth::AnthropicKey)
             .ok_or_else(|| Status::invalid_argument("set ANTHROPIC_API_KEY")),
         Provider::Gemini => gemini_auth(),
+        Provider::OpenAiCompat => openai_compat_auth(model),
+    }
+}
+
+fn openai_compat_auth(model: &str) -> ZResult<ProviderAuth> {
+    if model.starts_with("accounts/fireworks/") {
+        let key = env_nonempty("FIREWORKS_API_KEY")
+            .or_else(|| env_nonempty("OPENAI_API_KEY"))
+            .ok_or_else(|| Status::invalid_argument("set FIREWORKS_API_KEY"))?;
+        let base_url = env_nonempty("FINCH_OPENAI_BASE_URL")
+            .or_else(|| env_nonempty("FIREWORKS_BASE_URL"))
+            .unwrap_or_else(|| FIREWORKS_URL_BASE.to_string());
+        Ok(ProviderAuth::OpenAiCompat { key, base_url })
+    } else {
+        let key = env_nonempty("OPENAI_API_KEY")
+            .ok_or_else(|| Status::invalid_argument("set OPENAI_API_KEY"))?;
+        let base_url = env_nonempty("FINCH_OPENAI_BASE_URL")
+            .or_else(|| env_nonempty("OPENAI_BASE_URL"))
+            .unwrap_or_else(|| OPENAI_URL_BASE.to_string());
+        Ok(ProviderAuth::OpenAiCompat { key, base_url })
     }
 }
 
@@ -230,7 +260,7 @@ pub(super) fn validated_auth(
 ) -> ZResult<ProviderAuth> {
     let provider = provider_for(model);
     validate_effort(provider, model, effort, explicit_effort)?;
-    auth_for(provider)
+    auth_for(provider, model)
 }
 
 pub(super) fn ask_model(options: &Options) -> String {
@@ -316,6 +346,15 @@ pub(super) fn build_request(
                 "contents": [{"role": "user", "parts": [{"text": user_text}]}],
             })
         }
+        Provider::OpenAiCompat => json!({
+            "model": model,
+            "max_tokens": MAX_TOKENS,
+            "tools": anthropic_tools_to_openai(tool_defs),
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_text},
+            ],
+        }),
     }
 }
 
@@ -348,6 +387,7 @@ fn supports_xhigh(provider: Provider, model: &str) -> bool {
                 || lower.contains("mythos-6")
         }
         Provider::Gemini => lower.contains("hydrogen") || lower.contains("neon"),
+        Provider::OpenAiCompat => false,
     }
 }
 
@@ -371,6 +411,7 @@ fn supports_max_effort(provider: Provider, model: &str) -> bool {
     match provider {
         Provider::Anthropic => !lower.contains("opus-4-5") && !lower.contains("opus-4.5"),
         Provider::Gemini => true,
+        Provider::OpenAiCompat => false,
     }
 }
 
@@ -412,6 +453,25 @@ pub(super) fn gemini_thinking_level(model: &str, effort: &str) -> &'static str {
         "xhigh" | "max" => "HIGH",
         _ => "MEDIUM",
     }
+}
+
+pub(super) fn anthropic_tools_to_openai(tool_defs: &Value) -> Value {
+    let tools = tool_defs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": tool["name"],
+                    "description": tool["description"],
+                    "parameters": tool["input_schema"],
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    Value::Array(tools)
 }
 
 pub(super) fn anthropic_tools_to_gemini(tool_defs: &Value) -> Value {
@@ -475,6 +535,13 @@ pub(super) fn push_assistant_turn(
                 .push(payload);
             Ok(())
         }
+        Provider::OpenAiCompat => {
+            request["messages"]
+                .as_array_mut()
+                .ok_or_else(|| Status::internal("request has no messages"))?
+                .push(payload);
+            Ok(())
+        }
     }
 }
 
@@ -535,6 +602,22 @@ pub(super) fn push_tool_turn(
                 .as_array_mut()
                 .ok_or_else(|| Status::internal("gemini request has no contents"))?
                 .push(json!({"role": "user", "parts": parts}));
+            Ok(())
+        }
+        Provider::OpenAiCompat => {
+            let messages = request["messages"]
+                .as_array_mut()
+                .ok_or_else(|| Status::internal("request has no messages"))?;
+            for item in items {
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": item.id,
+                    "content": item.content,
+                }));
+            }
+            if let Some(text) = trailing_text {
+                messages.push(json!({"role": "user", "content": text}));
+            }
             Ok(())
         }
     }
@@ -611,7 +694,62 @@ pub(super) fn call_turn(
             })
         }
         Provider::Gemini => parse_gemini_turn(&response),
+        Provider::OpenAiCompat => parse_openai_turn(&response),
     }
+}
+
+pub(super) fn openai_usage(usage: &Value) -> Value {
+    let prompt = usage["prompt_tokens"].as_u64().unwrap_or(0);
+    let cached = usage["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap_or(0);
+    let completion = usage["completion_tokens"].as_u64().unwrap_or(0);
+    json!({
+        "input_tokens": prompt.saturating_sub(cached),
+        "cache_read_input_tokens": cached,
+        "output_tokens": completion,
+    })
+}
+
+pub(super) fn parse_openai_turn(response: &Value) -> ZResult<TurnResponse> {
+    let choice = response["choices"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| Status::internal("openai-compatible API returned no choices"))?;
+    let finish = choice["finish_reason"].as_str().unwrap_or("");
+    let refusal = finish == "content_filter";
+    let message = choice
+        .get("message")
+        .cloned()
+        .ok_or_else(|| Status::internal("openai-compatible API choice missing message"))?;
+    let uses = message["tool_calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|call| {
+            let func = call.get("function")?;
+            let name = func.get("name")?.as_str()?;
+            let id = call.get("id").cloned().unwrap_or(Value::Null);
+            let input = match func.get("arguments") {
+                Some(Value::String(raw)) if !raw.trim().is_empty() => {
+                    serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({}))
+                }
+                Some(Value::Object(map)) => Value::Object(map.clone()),
+                _ => json!({}),
+            };
+            Some(json!({
+                "id": id,
+                "name": name,
+                "input": input,
+            }))
+        })
+        .collect::<Vec<_>>();
+    Ok(TurnResponse {
+        usage: openai_usage(&response["usage"]),
+        refusal,
+        assistant_payload: message,
+        uses,
+    })
 }
 
 pub(super) fn parse_gemini_turn(response: &Value) -> ZResult<TurnResponse> {
@@ -734,6 +872,12 @@ fn call_http(model: &str, auth: &ProviderAuth, request: &Value) -> ZResult<Value
                 ureq::post(&url)
                     .set("Authorization", &format!("Bearer {token}"))
                     .set("x-goog-user-project", project)
+            }
+            ProviderAuth::OpenAiCompat { key, base_url } => {
+                let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+                ureq::post(&url)
+                    .set("Authorization", &format!("Bearer {key}"))
+                    .set("User-Agent", "finch/0.1")
             }
         };
         let response = req

@@ -83,6 +83,8 @@ Settings:
                        Set FINCH_GEMINI_VERTEX=1 (or FINCH_VERTEX_PROJECT / FINCH_VERTEX_LOCATION)
                        to route gemini- models through Vertex AI (prefers authorized_user ADC from
                        gcloud auth application-default login, falling back to GEMINI_API_KEY).
+  FIREWORKS_API_KEY    Fireworks API key for accounts/fireworks/... models (or set OPENAI_API_KEY
+                       and FINCH_OPENAI_BASE_URL for any OpenAI-compatible chat completions API).
   FINCH_RERANK_COMMAND Shell command that scores documents for context. It reads
                        {\"query\": Q, \"documents\": [...]} and writes a JSON array of scores.
                        Large pools may run concurrently in batches of up to 60 documents.

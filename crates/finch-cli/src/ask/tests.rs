@@ -743,3 +743,88 @@ fn priority_orders_cited_docs_above_uncited_auto_linked_backlinks() {
     assert!(prompt.contains("(1 of 2 cited, chronological)"), "{prompt}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn openai_compat_provider_builds_requests_parses_tools_and_preserves_reasoning() {
+    assert_eq!(
+        provider_for("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+        Provider::OpenAiCompat
+    );
+    assert_eq!(provider_for("gpt-4.1-mini"), Provider::OpenAiCompat);
+    assert_eq!(provider_for("claude-opus-5-5"), Provider::Anthropic);
+    assert_eq!(provider_for("gemini-4-hydrogen"), Provider::Gemini);
+
+    let mut req = build_request(
+        Provider::OpenAiCompat,
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        "what is the limit?",
+        "high",
+        "sys prompt",
+        &tools(),
+        true,
+    );
+    assert_eq!(
+        req["model"],
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+    );
+    assert_eq!(req["messages"][0]["role"], "system");
+    assert_eq!(req["messages"][1]["role"], "user");
+    assert_eq!(req["tools"][0]["type"], "function");
+    assert_eq!(req["tools"][0]["function"]["name"], "context");
+
+    let turn = parse_openai_turn(&json!({
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "reasoning_content": "Need to search context first.",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "context",
+                        "arguments": "{\"question\":\"upload limit\"}"
+                    }
+                }]
+            }
+        }],
+        "usage": {
+            "prompt_tokens": 300,
+            "completion_tokens": 55,
+            "prompt_tokens_details": {"cached_tokens": 100}
+        }
+    }))
+    .unwrap();
+    assert!(!turn.refusal);
+    assert_eq!(turn.uses.len(), 1);
+    assert_eq!(turn.uses[0]["id"], "call_1");
+    assert_eq!(turn.uses[0]["name"], "context");
+    assert_eq!(turn.uses[0]["input"]["question"], "upload limit");
+    assert_eq!(turn.usage["input_tokens"], 200);
+    assert_eq!(turn.usage["cache_read_input_tokens"], 100);
+    assert_eq!(turn.usage["output_tokens"], 55);
+
+    push_assistant_turn(Provider::OpenAiCompat, &mut req, turn.assistant_payload).unwrap();
+    assert_eq!(
+        req["messages"][2]["reasoning_content"],
+        "Need to search context first."
+    );
+    let items = vec![ToolResultItem {
+        id: json!("call_1"),
+        name: "context".to_string(),
+        content: "10 MiB limit".to_string(),
+        is_error: false,
+    }];
+    push_tool_turn(
+        Provider::OpenAiCompat,
+        &mut req,
+        &items,
+        Some("call answer now"),
+    )
+    .unwrap();
+    assert_eq!(req["messages"][3]["role"], "tool");
+    assert_eq!(req["messages"][3]["tool_call_id"], "call_1");
+    assert_eq!(req["messages"][4]["role"], "user");
+    assert_eq!(req["messages"][4]["content"], "call answer now");
+}

@@ -15,9 +15,9 @@ the agent system instructions used by `finch ask` (one source of truth in `crate
   documents skip Postgres writes and embeddings, removed or renamed documents are erased from
   Postgres, and a no-op sync skips both Postgres and index rewrites. `--sync` cannot be combined
   with `--index-only`.
-- `finch ask "QUESTION"` runs the built-in agent loop (Anthropic or Gemini/Vertex) over the search
-  commands in the same process (default 20 steps; pass `--model`, `--synth-model`, `--effort`,
-  `--steps`, `--verify`, and `--json` to customize).
+- `finch ask "QUESTION"` runs the built-in agent loop (Anthropic, Gemini/Vertex, Fireworks, or any
+  OpenAI-compatible endpoint) over the search commands in the same process (default 20 steps; pass
+  `--model`, `--synth-model`, `--effort`, `--steps`, `--verify`, and `--json` to customize).
 
 ## MCP server
 
