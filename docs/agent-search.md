@@ -18,3 +18,22 @@ the agent system instructions used by `finch ask` (one source of truth in `crate
 - `finch ask "QUESTION"` runs the built-in agent loop (Anthropic or Gemini/Vertex) over the search
   commands in the same process (default 20 steps; pass `--model`, `--synth-model`, `--effort`,
   `--steps`, `--verify`, and `--json` to customize).
+
+## MCP server
+
+`finch-mcp` (`crates/finch-mcp`) is an isolated stdio MCP server that exposes the eight read-only
+search tools (`finch_context`, `finch_find`, `finch_list`, `finch_show`, `finch_links`,
+`finch_similar`, `finch_grep`, `finch_check`) by invoking `finch` (or a wrapper script set via
+`FINCH_MCP_BIN` or `--bin PATH`).
+
+```bash
+cargo build --release -p finch-mcp
+claude mcp add finch -- /path/to/finch-mcp
+```
+
+To point it at a wrapper script (for example a workspace-specific script that exports
+`FINCH_POSTGRES_URL` and `FINCH_INDEX`), pass `--bin`:
+
+```bash
+claude mcp add finch -- /path/to/finch-mcp --bin /path/to/wrapper
+```

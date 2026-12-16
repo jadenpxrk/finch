@@ -4,6 +4,7 @@ members = [
     "crates/finch-types",
     "crates/finch-memory",
     "crates/finch-cli",
+    "crates/finch-mcp",
     "finch-py",
     "finch-node",
 ]
@@ -11,6 +12,7 @@ default-members = [
     "crates/finch-types",
     "crates/finch-memory",
     "crates/finch-cli",
+    "crates/finch-mcp",
 ]
 
 [workspace.lints.clippy]

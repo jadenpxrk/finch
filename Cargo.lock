@@ -250,6 +250,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "finch-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "finch-memory"
 version = "0.1.0"
 dependencies = [

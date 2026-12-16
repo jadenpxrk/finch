@@ -14,6 +14,7 @@ Finch is a memory layer for language-model agents, written in Rust. It does thes
 | `crates/finch-types` | Value and error types |
 | `crates/finch-memory` | The memory layer, stored in Postgres with pgvector |
 | `crates/finch-cli` | The `finch` command for agent search over documents |
+| `crates/finch-mcp` | Isolated stdio MCP server wrapping read-only `finch` search tools |
 | `finch-py`, `finch-node` | Python and Node.js bindings |
 
 ## Postgres
