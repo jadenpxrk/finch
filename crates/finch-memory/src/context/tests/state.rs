@@ -1148,13 +1148,25 @@ fn supported_set_target_is_authoritative_while_empty_unsupported_and_timeline_ar
         &slot(
             crate::StateReadView::Set,
             crate::AnswerSupportState::Supported,
-            &["#platform-dev"],
+            &["#platform-dev", "#ops-alerts"],
         ),
         false,
     );
     assert!(supported_set.contains("read_view: set"));
     assert!(supported_set.contains("authoritative_current_value: true"));
-    assert!(supported_set.contains("members: [\"#platform-dev\"]"));
+    assert!(supported_set.contains("current_value: #platform-dev, #ops-alerts"));
+    assert!(supported_set.contains("members: [\"#platform-dev\",\"#ops-alerts\"]"));
+
+    let supported_current_set = render_resolved_answer_slot(
+        &slot(
+            crate::StateReadView::Current,
+            crate::AnswerSupportState::Supported,
+            &["#platform-dev"],
+        ),
+        false,
+    );
+    assert!(supported_current_set.contains("authoritative_current_value: true"));
+    assert!(supported_current_set.contains("current_value: #platform-dev"));
 
     for inactive in [
         slot(
@@ -1180,6 +1192,7 @@ fn supported_set_target_is_authoritative_while_empty_unsupported_and_timeline_ar
     ] {
         let rendered = render_resolved_answer_slot(&inactive, false);
         assert!(rendered.contains("authoritative_current_value: false"));
+        assert!(rendered.contains("current_value: null"));
     }
 }
 

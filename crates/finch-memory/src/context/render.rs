@@ -525,7 +525,6 @@ pub(super) fn render_resolved_answer_slot(
         "refuse"
     };
     let rendered_slot = render_slot(slot.subject.as_deref(), slot.predicate.as_deref());
-    let current_value = slot.current_value.as_deref().unwrap_or("null");
     let members = serde_json::to_string(&slot.members).unwrap_or_else(|_| "[]".to_string());
     let authoritative_value = matches!(slot.support_state, crate::AnswerSupportState::Supported)
         && match slot.read_view {
@@ -535,6 +534,19 @@ pub(super) fn render_resolved_answer_slot(
             crate::StateReadView::Set => !slot.members.is_empty(),
             crate::StateReadView::Timeline => false,
         };
+    let joined_members = (matches!(slot.support_state, crate::AnswerSupportState::Supported)
+        && matches!(
+            slot.read_view,
+            crate::StateReadView::Current | crate::StateReadView::Set
+        )
+        && slot.current_value.is_none()
+        && !slot.members.is_empty())
+    .then(|| slot.members.join(", "));
+    let current_value = slot
+        .current_value
+        .as_deref()
+        .or(joined_members.as_deref())
+        .unwrap_or("null");
     let mut rendered = format!(
         "### ResolvedAnswerState {}\nslot: {rendered_slot}\nread_view: {read_view}\nsupport_state: {support_state}\nanswer_disposition: {answer_disposition}\nstate_kind: {state_kind}\nauthoritative_state: true\nauthoritative_current_value: {authoritative_value}\ncurrent_value: {current_value}\nmembers: {members}\nvalid_from_ms: {}\nvalid_to_ms: {}\n",
         slot.slot_id,

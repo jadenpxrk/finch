@@ -4822,7 +4822,8 @@ fn set_read_view_over_single_version_scalar_slot_returns_supported_member() {
     );
     assert!(packed.body.contains("support_state: supported"));
     assert!(packed.body.contains("answer_disposition: answer"));
-    assert!(packed.body.contains("current_value: null"));
+    assert!(packed.body.contains("authoritative_current_value: true"));
+    assert!(packed.body.contains("current_value: Paris"));
     assert!(packed.body.contains("members: [\"Paris\"]"));
     let _ = std::fs::remove_dir_all(dir);
 }
