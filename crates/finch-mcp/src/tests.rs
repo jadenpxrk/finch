@@ -128,7 +128,7 @@ fn build_cli_args_validates_strictly_and_isolates_positionals() {
             "--subject",
             "contractor",
             "--",
-            "expiry",
+            "expiry"
         ]
     );
     let empty_q_facts = tools::build_cli_args(
@@ -156,6 +156,56 @@ fn build_cli_args_validates_strictly_and_isolates_positionals() {
         false
     )
     .is_err());
+}
+
+#[test]
+fn build_cli_args_handles_timeline_and_facts_aggregation() {
+    let list_timeline = tools::build_cli_args(
+        "finch_list",
+        &json!({ "source": "sessions", "timeline": true, "limit": 50 }),
+        false,
+    )
+    .expect("timeline list args");
+    assert_eq!(
+        list_timeline,
+        vec!["list", "--limit", "50", "--timeline", "--", "sessions"]
+    );
+    let agg_facts = tools::build_cli_args(
+        "finch_facts",
+        &json!({
+            "subject": "alice",
+            "predicate": "database",
+            "value": "pg",
+            "after": "2026-01-01",
+            "before": "2026-12-31",
+            "at": "2026-06-01",
+            "active": true,
+            "sort": "oldest"
+        }),
+        false,
+    )
+    .expect("facts aggregation args");
+    assert_eq!(
+        agg_facts,
+        vec![
+            "facts",
+            "--active",
+            "--after",
+            "2026-01-01",
+            "--at",
+            "2026-06-01",
+            "--before",
+            "2026-12-31",
+            "--predicate",
+            "database",
+            "--sort",
+            "oldest",
+            "--subject",
+            "alice",
+            "--value",
+            "pg"
+        ]
+    );
 }
 
 #[test]

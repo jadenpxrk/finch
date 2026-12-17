@@ -706,6 +706,7 @@ fn priority_orders_cited_docs_above_uncited_auto_linked_backlinks() {
                 directory: "docs",
                 body: "body",
                 date_ms: Some(date_ms),
+                summary: "",
                 span_ids: vec![format!("s_{id}")],
             })
             .unwrap();

@@ -60,8 +60,9 @@ finch: search and read a store of documents.
       Lists the documents that match QUERY: id, date, folder, title, best line.
       It ranks by keywords and by meaning. --exact uses keywords only; --semantic uses meaning only.
   finch list [DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--sort date|oldest]
-             [--snippets] [--limit N] [--offset N]
-      Lists folders with document counts, or documents inside DIR. --snippets adds a first-line preview.
+             [--snippets | --timeline] [--limit N] [--offset N]
+      Lists folders with document counts, or documents inside DIR. --snippets adds a first-line
+      preview; --timeline scans documents chronologically with stored summaries from the index.
   finch show ID [--grep TERM] [--lines A-B]
       Prints one document with its metadata. --grep prints only the paragraphs that contain TERM.
   finch links ID [--limit N]
@@ -77,8 +78,10 @@ finch: search and read a store of documents.
       Stores a durable fact in finch-memory (superseding prior scalar values, or adding a set member with --multi).
   finch resolve --subject S --predicate P (--replace VALUE | --retract | --stale | --forget) [--reason TEXT] [--date YYYY-MM-DD]
       Records a correction against a stored fact slot and updates projected state.
-  finch facts [QUERY] [--subject S] [--history] [--limit N]
-      Lists or searches resolved facts from finch-memory with current status, dates, and optional version history.
+  finch facts [QUERY] [--subject S] [--predicate P] [--value V] [--after YYYY-MM-DD]
+              [--before YYYY-MM-DD] [--at YYYY-MM-DD] [--sort date|oldest] [--active] [--history] [--limit N]
+      Lists, searches, or aggregates resolved facts from finch-memory across subjects, predicates,
+      values, and dates, with current status and optional version history.
   Put -- before text that starts with --, as in finch grep -- \"--force\".
 
 Settings:
@@ -118,6 +121,7 @@ const RERANK_BATCH_SIZE: usize = 60;
 const FIND_LIMIT: usize = 20;
 const FIND_SORT_POOL: usize = 100;
 const LIST_LIMIT: usize = 30;
+const TIMELINE_LIMIT: usize = 100;
 const LINKS_LIMIT: usize = 25;
 const SIBLING_FOLDER_MAX: usize = 25;
 const FILTERED_CANDIDATES: usize = 5_000;
@@ -188,15 +192,15 @@ impl Options {
                 words.push(arg.clone());
                 continue;
             };
-            let value =
-                match name {
-                    "exact" | "semantic" | "index-only" | "sync" | "extract" | "json"
-                    | "verify" | "snippets" | "count" | "multi" | "retract" | "stale"
-                    | "forget" | "history" => String::new(),
-                    _ => args.next().cloned().ok_or_else(|| {
-                        Status::invalid_argument(format!("--{name} needs a value"))
-                    })?,
-                };
+            let value = match name {
+                "exact" | "semantic" | "index-only" | "sync" | "extract" | "json" | "verify"
+                | "snippets" | "timeline" | "count" | "multi" | "retract" | "stale" | "forget"
+                | "history" | "active" => String::new(),
+                _ => args
+                    .next()
+                    .cloned()
+                    .ok_or_else(|| Status::invalid_argument(format!("--{name} needs a value")))?,
+            };
             flags.insert(name.to_string(), value);
         }
         Ok(Self { words, flags })

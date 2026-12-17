@@ -404,6 +404,7 @@ fn memory_store_hybrid_source_diverse_search_fuses_lexical_sources_and_hydrates_
             directory: "",
             body: "general overview more detail",
             date_ms: None,
+            summary: "",
             span_ids: vec!["alpha_0".to_string(), "alpha_1".to_string()],
         })
         .unwrap();
@@ -415,6 +416,7 @@ fn memory_store_hybrid_source_diverse_search_fuses_lexical_sources_and_hydrates_
             directory: "",
             body: "kestrel failover runbook kestrel steps",
             date_ms: None,
+            summary: "",
             span_ids: vec!["beta_0".to_string(), "beta_1".to_string()],
         })
         .unwrap();
@@ -504,6 +506,7 @@ fn memory_store_hybrid_source_diverse_search_fuses_expansion_lexical_sources() {
             directory: "",
             body: "general orientation",
             date_ms: None,
+            summary: "",
             span_ids: vec!["overview_0".to_string()],
         })
         .unwrap();
@@ -515,6 +518,7 @@ fn memory_store_hybrid_source_diverse_search_fuses_expansion_lexical_sources() {
             directory: "",
             body: "avionics checklist",
             date_ms: None,
+            summary: "",
             span_ids: vec!["checklist_0".to_string()],
         })
         .unwrap();
@@ -526,6 +530,7 @@ fn memory_store_hybrid_source_diverse_search_fuses_expansion_lexical_sources() {
             directory: "",
             body: "deployment playbook",
             date_ms: None,
+            summary: "",
             span_ids: vec!["release_0".to_string()],
         })
         .unwrap();
@@ -630,6 +635,7 @@ fn memory_store_hybrid_source_diverse_search_appends_supplemental_sources() {
             directory: "",
             body: "incident response handbook",
             date_ms: None,
+            summary: "",
             span_ids: vec!["handbook_0".to_string()],
         })
         .unwrap();
@@ -641,6 +647,7 @@ fn memory_store_hybrid_source_diverse_search_appends_supplemental_sources() {
             directory: "",
             body: "incident response runbook",
             date_ms: None,
+            summary: "",
             span_ids: vec!["runbook_0".to_string()],
         })
         .unwrap();
@@ -652,6 +659,7 @@ fn memory_store_hybrid_source_diverse_search_appends_supplemental_sources() {
             directory: "",
             body: "quarterly release schedule",
             date_ms: None,
+            summary: "",
             span_ids: vec!["release_0".to_string()],
         })
         .unwrap();
@@ -804,6 +812,7 @@ fn memory_store_searches_matching_passages_inside_selected_sources() {
                 directory: "",
                 body: &texts.join(" "),
                 date_ms: None,
+                summary: "",
                 span_ids: ids,
             })
             .unwrap();
@@ -932,6 +941,7 @@ fn memory_store_hydrates_explicit_source_selections_in_round_robin_order() {
                 directory: "",
                 body: source_id,
                 date_ms: None,
+                summary: "",
                 span_ids: (0..span_count)
                     .map(|span_index| format!("{source_id}_{span_index}"))
                     .collect(),
@@ -1359,6 +1369,7 @@ fn selected_source_hydration_skips_forgotten_span() {
             directory: "",
             body: &span.text,
             date_ms: None,
+            summary: "",
             span_ids: vec![span.id.clone()],
         })
         .unwrap();
@@ -1478,6 +1489,7 @@ fn memory_store_rebuilds_source_text_and_ranks_whole_sources() {
                 directory: "docs",
                 body: text,
                 date_ms: Some(1_000 * sequence_no as i64),
+                summary: "",
                 span_ids: ingested.spans.iter().map(|span| span.id.clone()).collect(),
             })
             .unwrap();

@@ -340,6 +340,7 @@ fn backlinks_and_shared_metadata_link_docs_across_sources_deterministically() {
             directory: "confluence",
             body: "Initial protocol specification.",
             date_ms: Some(1_000),
+            summary: "",
             span_ids: vec!["s1".to_string()],
         })
         .unwrap();
@@ -351,6 +352,7 @@ fn backlinks_and_shared_metadata_link_docs_across_sources_deterministically() {
             directory: "slack",
             body: "We shipped the fix for ENG-205 in canary.",
             date_ms: Some(3_000),
+            summary: "",
             span_ids: vec!["s2".to_string()],
         })
         .unwrap();
@@ -362,6 +364,7 @@ fn backlinks_and_shared_metadata_link_docs_across_sources_deterministically() {
             directory: "confluence",
             body: "Notes on ENG-205.",
             date_ms: Some(2_000),
+            summary: "",
             span_ids: vec!["s3".to_string()],
         })
         .unwrap();
@@ -373,6 +376,7 @@ fn backlinks_and_shared_metadata_link_docs_across_sources_deterministically() {
             directory: "gmail",
             body: "Budget approval for next quarter.",
             date_ms: Some(4_000),
+            summary: "",
             span_ids: vec!["s4".to_string()],
         })
         .unwrap();
@@ -384,6 +388,7 @@ fn backlinks_and_shared_metadata_link_docs_across_sources_deterministically() {
             directory: "jira",
             body: "Restock espresso beans.",
             date_ms: Some(5_000),
+            summary: "",
             span_ids: vec!["s5".to_string()],
         })
         .unwrap();
@@ -597,6 +602,7 @@ fn resolve_references_finds_ticket_beyond_200_alphabetical_docs() {
                 directory: "docs",
                 body: "The eng team tracked 100 metrics across services.",
                 date_ms: Some(1_000),
+                summary: "",
                 span_ids: vec![format!("s_{i}")],
             })
             .unwrap();
@@ -609,6 +615,7 @@ fn resolve_references_finds_ticket_beyond_200_alphabetical_docs() {
             directory: "jira",
             body: "Auth token rotation ticket ENG-100 details.",
             date_ms: Some(2_000),
+            summary: "",
             span_ids: vec!["s_ticket".to_string()],
         })
         .unwrap();
@@ -644,6 +651,7 @@ fn day_word_anchor_respects_timezone_offset_and_skips_updated_mismatch() {
             directory: "mail",
             body: "deployed today",
             date_ms: Some(sent_ms),
+            summary: "",
             span_ids: vec!["s_tz".to_string()],
         })
         .unwrap();
@@ -656,6 +664,7 @@ fn day_word_anchor_respects_timezone_offset_and_skips_updated_mismatch() {
             directory: "docs",
             body: "incident started today",
             date_ms: Some(updated_ms),
+            summary: "",
             span_ids: vec!["s_ed".to_string()],
         })
         .unwrap();
@@ -963,6 +972,7 @@ fn diversify_candidate_pool_defers_near_duplicate_titles_and_backfills_small_cor
                 directory: "docs",
                 body: "body",
                 date_ms: None,
+                summary: "",
                 span_ids: vec![format!("span_{id}")],
             })
             .unwrap();
@@ -1813,4 +1823,179 @@ print(json.dumps(scores))
     assert!(first_heading.contains("policy_long"), "got:\n{out}");
     let _ = finch_memory::drop_store(&memory.settings.store);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn list_timeline_orders_chronologically_with_extracted_and_header_summaries() {
+    let Some(mut settings) = facts_test_settings("t_cli_timeline") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("finch_cli_timeline_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let corpus = root.join("corpus");
+    std::fs::create_dir_all(corpus.join("sessions")).unwrap();
+    std::fs::write(
+        corpus.join("sessions/s2.md"),
+        "title: Launch Review\ndate: 2026-04-10\nsummary: Cutover approved for billing v2\n\nDetailed notes.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        corpus.join("sessions/s1.md"),
+        "title: Kickoff\ndate: 2026-03-01\n\n# Goals\nSelected Stripe for payments.\n2026-03-15 prototype deadline agreed.\n",
+    )
+    .unwrap();
+    settings.index_dir = root.join("index");
+    let cdir = corpus.to_string_lossy().to_string();
+    add(&settings, &parse_opts(&[&cdir])).unwrap();
+    let memory = Memory::open(settings).unwrap();
+
+    let timeline = list(&memory, &parse_opts(&["--timeline"])).unwrap();
+    let s1_pos = timeline.find("sessions/s1").expect("s1 in timeline");
+    let s2_pos = timeline.find("sessions/s2").expect("s2 in timeline");
+    assert!(s1_pos < s2_pos, "expected oldest first:\n{timeline}");
+    assert!(
+        timeline.contains("Selected Stripe for payments.")
+            && timeline.contains("2026-03-15 prototype deadline agreed."),
+        "expected extracted summary and dated milestone:\n{timeline}"
+    );
+    assert!(
+        timeline.contains("Cutover approved for billing v2"),
+        "expected header summary:\n{timeline}"
+    );
+
+    let newest_first = list(&memory, &parse_opts(&["--timeline", "--sort", "date"])).unwrap();
+    assert!(
+        newest_first.find("sessions/s2").unwrap() < newest_first.find("sessions/s1").unwrap(),
+        "expected newest first:\n{newest_first}"
+    );
+    assert!(list(&memory, &parse_opts(&["--timeline", "--snippets"])).is_err());
+
+    let _ = finch_memory::drop_store(&memory.settings.store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn document_summary_skips_metadata_boilerplate_dedups_bullet_titles_and_parses_summary_only_header()
+{
+    let drive_doc = Document::read(
+        Path::new("repo/discovery/brief.md"),
+        "# Brief\nSource: Simplistic Drive (`discovery/brief.pdf`)\nOwner: Alice\nActual project overview for Q2 rollout.\n2026-04-05 beta milestone locked.\n"
+            .to_string(),
+    );
+    assert!(
+        !drive_doc.summary.contains("Source: Simplistic Drive")
+            && drive_doc
+                .summary
+                .contains("Actual project overview for Q2 rollout.")
+            && drive_doc
+                .summary
+                .contains("2026-04-05 beta milestone locked."),
+        "got: {}",
+        drive_doc.summary
+    );
+
+    let bullet_doc = Document::read(
+        Path::new("workspace/decisions.md"),
+        "- Thu Dec 10, 11:30 PM: Jaden approved rollout\n- 2026-12-11: Google sign-in set as default\n"
+            .to_string(),
+    );
+    assert!(
+        !bullet_doc.summary.contains("Thu Dec 10")
+            && bullet_doc
+                .summary
+                .contains("2026-12-11: Google sign-in set as default"),
+        "got: {}",
+        bullet_doc.summary
+    );
+
+    let summary_only = Document::read(
+        Path::new("notes/a.md"),
+        "summary: Cutover approved for v2\n\nBody text with Café 日本語 details.\n".to_string(),
+    );
+    assert_eq!(summary_only.summary, "Cutover approved for v2");
+    assert_eq!(
+        summary_only.text.trim(),
+        "Body text with Café 日本語 details."
+    );
+}
+
+#[test]
+fn facts_aggregates_by_predicate_value_active_date_and_truncation() {
+    let Some(settings) = facts_test_settings("t_cli_facts_agg") else {
+        return;
+    };
+    for (subject, date, value) in [
+        ("billing", "2026-01-10", "Postgres"),
+        ("billing", "2026-03-20", "MySQL"),
+        ("analytics", "2026-03-05", "Postgres"),
+        ("search", "2026-02-01", "SQLite"),
+        ("legacy", "2025-11-01", "MySQL"),
+    ] {
+        let args = [
+            "--subject",
+            subject,
+            "--predicate",
+            "database",
+            "--date",
+            date,
+            value,
+        ];
+        facts::remember(&settings, &parse_opts(&args)).unwrap();
+    }
+    facts::resolve(
+        &settings,
+        &parse_opts(&[
+            "--subject",
+            "legacy",
+            "--predicate",
+            "database",
+            "--retract",
+        ]),
+    )
+    .unwrap();
+    let run_facts = |args: &[&str]| facts::facts(&settings, &parse_opts(args)).unwrap();
+
+    let at_feb_history = run_facts(&["--subject", "billing", "--at", "2026-02-01", "--history"]);
+    assert!(
+        at_feb_history.contains("billing / database = Postgres")
+            && !at_feb_history.contains("MySQL"),
+        "expected --at with --history to omit future version:\n{at_feb_history}"
+    );
+
+    let all_active_pg = run_facts(&["--predicate", "database", "--value", "postgres", "--active"]);
+    assert!(all_active_pg.starts_with("1 facts\n") && all_active_pg.contains("analytics"));
+    assert!(!all_active_pg.contains("legacy") && !all_active_pg.contains("search"));
+
+    let ordered = run_facts(&["--predicate", "database", "--active", "--sort", "oldest"]);
+    assert!(ordered.find("search").unwrap() < ordered.find("analytics").unwrap());
+    assert!(ordered.find("analytics").unwrap() < ordered.find("billing").unwrap());
+
+    let truncated = run_facts(&["--predicate", "database", "--active", "--limit", "2"]);
+    assert!(truncated.starts_with("2 of 3 facts (pass --limit 3 to see all)\n"));
+
+    let after_feb = run_facts(&[
+        "--predicate",
+        "database",
+        "--active",
+        "--after",
+        "2026-02-01",
+        "--before",
+        "2026-02-28",
+    ]);
+    assert!(after_feb.starts_with("1 facts\n") && after_feb.contains("search / database = SQLite"));
+
+    let store = finch_memory::MemoryStore::open(&settings.store).unwrap();
+    let resolved = store
+        .query_resolved_slots(
+            &settings.scope,
+            &finch_memory::ResolvedSlotQuery {
+                predicate: Some("database"),
+                only_supported: true,
+                exact_scope: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(resolved.len(), 3);
+    let _ = finch_memory::drop_store(&settings.store);
 }

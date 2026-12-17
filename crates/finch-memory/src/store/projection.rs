@@ -1,4 +1,5 @@
 use super::*;
+use crate::ResolvedSlotQuery;
 
 mod answer_slots;
 mod dependency_closure;
@@ -156,6 +157,71 @@ impl MemoryStore {
         let projection =
             self.project_selected_states(scope, request, &plan, &selection_views, selected)?;
         self.attach_answer_support(scope, request, plan, &selection_views, &roots, projection)
+    }
+
+    /// Queries resolved answer slots across `scope` matching subject, predicate, value, and time filters.
+    pub fn query_resolved_slots(
+        &self,
+        scope: &MemoryScope,
+        query: &ResolvedSlotQuery<'_>,
+    ) -> ZResult<Vec<ResolvedAnswerSlot>> {
+        let mut contexts = self.canonical_slot_binding_contexts(scope, usize::MAX, query.at_ms)?;
+        if query.exact_scope {
+            let exact_ids: BTreeSet<MemoryId> = self
+                .scan_slots(scope, usize::MAX, query.at_ms)?
+                .into_iter()
+                .filter(|slot| slot.scope == *scope)
+                .map(|slot| slot.id)
+                .collect();
+            contexts.retain(|ctx| exact_ids.contains(&ctx.slot_id));
+        }
+        contexts.retain(|ctx| slot_context_matches_query(ctx, query));
+        if contexts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let by_id: BTreeMap<&str, &CanonicalSlotBindingContext> = contexts
+            .iter()
+            .map(|ctx| (ctx.slot_id.as_str(), ctx))
+            .collect();
+        let selections = contexts
+            .iter()
+            .map(|ctx| StateReadSelection {
+                slot_id: ctx.slot_id.clone(),
+                view: StateReadView::Current,
+                role: StateReadRole::AnswerTarget,
+            })
+            .collect::<Vec<_>>();
+        let request = AnswerReadyStateRequest {
+            projection_seed: "",
+            query_text: "",
+            evidence_hits: &[],
+            selections: &selections,
+            target_selections: None,
+            claim_limit: usize::MAX,
+            entity_limit: 0,
+            temporal: BiTemporalQuery {
+                valid_at_ms: query.at_ms,
+                transaction_at_ms: None,
+            },
+        };
+        let resolved = self
+            .project_answer_ready_state(scope, &request)?
+            .resolved_answer_slots();
+        let mut out = Vec::new();
+        for mut slot in resolved {
+            if let Some(&ctx) = by_id.get(slot.slot_id.as_str()) {
+                if slot.subject.is_none() {
+                    slot.subject = Some(ctx.subject.clone());
+                }
+                if slot.predicate.is_none() {
+                    slot.predicate = Some(ctx.predicate.clone());
+                }
+            }
+            if resolved_slot_matches_filters(&slot, query) {
+                out.push(slot);
+            }
+        }
+        Ok(out)
     }
 
     /// The selected states as a projection with their histories, the claims their dependency
@@ -484,4 +550,82 @@ pub(crate) struct StateProjectionFrontier<'a> {
     pub applications: &'a [ResolvedRuleApplication],
     pub valid_at_ms: Option<i64>,
     pub write: ProjectionWrite<'a>,
+}
+
+fn slot_context_matches_query(
+    ctx: &CanonicalSlotBindingContext,
+    query: &ResolvedSlotQuery<'_>,
+) -> bool {
+    if let Some(needle) = query.subject.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = canonical_slot_part(needle);
+        let lower = needle.to_ascii_lowercase();
+        let matched = (!norm.is_empty() && canonical_slot_part(&ctx.subject) == norm)
+            || ctx.subject.to_ascii_lowercase().contains(&lower)
+            || ctx
+                .canonical_entity_name
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().contains(&lower))
+            || ctx
+                .entity_aliases
+                .iter()
+                .any(|a| a.to_ascii_lowercase().contains(&lower))
+            || ctx.slot_aliases.iter().any(|a| {
+                (!norm.is_empty() && canonical_slot_part(&a.subject) == norm)
+                    || a.subject.to_ascii_lowercase().contains(&lower)
+            });
+        if !matched {
+            return false;
+        }
+    }
+    if let Some(needle) = query.predicate.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = canonical_slot_part(needle);
+        let lower = needle.to_ascii_lowercase();
+        let matched = (!norm.is_empty() && canonical_slot_part(&ctx.predicate) == norm)
+            || ctx.predicate.to_ascii_lowercase().contains(&lower)
+            || ctx.slot_aliases.iter().any(|a| {
+                (!norm.is_empty() && canonical_slot_part(&a.predicate) == norm)
+                    || a.predicate.to_ascii_lowercase().contains(&lower)
+            });
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolved_slot_matches_filters(slot: &ResolvedAnswerSlot, query: &ResolvedSlotQuery<'_>) -> bool {
+    if query.only_supported && !matches!(slot.support_state, AnswerSupportState::Supported) {
+        return false;
+    }
+    if let Some(needle) = query.value.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = needle.to_ascii_lowercase();
+        let matched = slot
+            .current_value
+            .as_deref()
+            .is_some_and(|v| v.to_ascii_lowercase().contains(&lower))
+            || slot
+                .members
+                .iter()
+                .any(|m| m.to_ascii_lowercase().contains(&lower))
+            || slot.facets.iter().any(|f| {
+                matches!(f.support_state, AnswerSupportState::Supported)
+                    && f.value
+                        .as_deref()
+                        .or(f.state_text.as_deref())
+                        .is_some_and(|v| v.to_ascii_lowercase().contains(&lower))
+            });
+        if !matched {
+            return false;
+        }
+    }
+    if query.after_ms.is_some() || query.before_ms.is_some() {
+        let in_window = slot.valid_from_ms.is_some_and(|ts| {
+            query.after_ms.is_none_or(|after| ts >= after)
+                && query.before_ms.is_none_or(|before| ts <= before)
+        });
+        if !in_window {
+            return false;
+        }
+    }
+    true
 }

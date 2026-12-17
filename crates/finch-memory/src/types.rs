@@ -1077,6 +1077,27 @@ pub struct AnswerReadyStateRequest<'a> {
     pub temporal: BiTemporalQuery,
 }
 
+/// Filter criteria for querying resolved slots across a scope.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedSlotQuery<'a> {
+    /// Optional subject or entity-alias filter (canonical match or case-insensitive substring).
+    pub subject: Option<&'a str>,
+    /// Optional predicate or slot-alias filter (canonical match or case-insensitive substring).
+    pub predicate: Option<&'a str>,
+    /// Optional value filter (case-insensitive substring against resolved value, members, or facets).
+    pub value: Option<&'a str>,
+    /// Optional lower bound (Unix ms) on resolved slot `valid_from_ms`.
+    pub after_ms: Option<i64>,
+    /// Optional upper bound (Unix ms) on resolved slot `valid_from_ms`.
+    pub before_ms: Option<i64>,
+    /// Point in time (Unix ms) to evaluate state at; `None` reads current state.
+    pub at_ms: Option<i64>,
+    /// When true, omits deleted, unsupported, and no-evidence slots.
+    pub only_supported: bool,
+    /// When true, matches only slots owned directly by `scope` rather than child scopes.
+    pub exact_scope: bool,
+}
+
 /// Limit and read time for a scan of state records.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StateRecordScan {

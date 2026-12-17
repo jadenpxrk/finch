@@ -1349,6 +1349,7 @@ fn source_text_masks_a_forgotten_value_after_it_joins_overlapping_spans() {
             directory: "docs",
             body: &text,
             date_ms: None,
+            summary: "",
             span_ids: span_ids.clone(),
         })
         .unwrap();
@@ -1410,6 +1411,7 @@ fn source_texts_masks_short_overlap_value_and_counts_retracted_spans() {
             directory: "docs",
             body: &text,
             date_ms: None,
+            summary: "",
             span_ids: span_ids.clone(),
         })
         .unwrap();
@@ -1486,6 +1488,7 @@ fn source_texts_masks_cut_edge_fragment_when_neighbor_span_is_retracted() {
             directory: "docs",
             body: &text,
             date_ms: None,
+            summary: "",
             span_ids,
         })
         .unwrap();
@@ -1539,6 +1542,7 @@ fn source_texts_masks_cut_edge_fragment_when_index_is_partial() {
             directory: "docs",
             body: &text,
             date_ms: None,
+            summary: "",
             span_ids: vec![span_ids[0].clone()],
         })
         .unwrap();
@@ -1604,6 +1608,7 @@ fn source_texts_masks_mixed_scope_spans_using_each_spans_own_scope() {
             directory: "docs",
             body: "shared",
             date_ms: None,
+            summary: "",
             span_ids: vec![span_a.id.clone(), said_b.spans[0].id.clone()],
         })
         .unwrap();
@@ -1662,6 +1667,7 @@ fn source_texts_retracted_middle_span_with_overlapping_neighbors_does_not_duplic
             directory: "docs",
             body: text,
             date_ms: None,
+            summary: "",
             span_ids,
         })
         .unwrap();
@@ -1970,6 +1976,7 @@ fn source_text_joins_overlapping_spans_that_a_purge_made_shorter() {
             directory: "docs",
             body: &text,
             date_ms: None,
+            summary: "",
             span_ids: span_ids.clone(),
         })
         .unwrap();
@@ -2162,6 +2169,7 @@ fn forget_of_a_space_masks_the_value_in_a_tenant_read() {
             directory: "docs",
             body: "Denver is cold.",
             date_ms: None,
+            summary: "",
             span_ids: vec!["span_space".to_string()],
         })
         .unwrap();

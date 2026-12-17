@@ -59,6 +59,8 @@ struct SourceRow {
     metadata: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     date_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    summary: String,
 }
 
 /// One source document to add to a lexical index.
@@ -75,6 +77,8 @@ pub struct IndexedSource<'a> {
     pub body: &'a str,
     /// Time the source was written, in Unix ms. `None` means unknown.
     pub date_ms: Option<i64>,
+    /// Compact single-line summary or dated event digest for timeline scans.
+    pub summary: &'a str,
     /// Ids of the source's spans, in text order.
     pub span_ids: Vec<String>,
 }
@@ -90,6 +94,8 @@ pub struct IndexedSourceInfo<'a> {
     pub metadata: &'a str,
     /// Time the source was written, in Unix ms. `None` means unknown.
     pub date_ms: Option<i64>,
+    /// Compact single-line summary or dated event digest. Empty means none stored.
+    pub summary: &'a str,
 }
 
 /// Optional directory and date bounds for source index queries and listings.
@@ -168,6 +174,7 @@ impl SourceLexicalIndexBuilder {
             directory,
             body,
             date_ms,
+            summary,
             span_ids,
         } = source;
         let ordinal = u32::try_from(self.sources.len()).map_err(|_| {
@@ -199,6 +206,7 @@ impl SourceLexicalIndexBuilder {
             title: title.to_string(),
             metadata: metadata.to_string(),
             date_ms,
+            summary: summary.to_string(),
         });
         Ok(())
     }
@@ -423,7 +431,7 @@ impl SourceLexicalIndex {
         Some(&self.sources[ordinal as usize].directory)
     }
 
-    /// Directory, title, metadata, and date recorded for one source, if the source is indexed.
+    /// Directory, title, metadata, date, and summary recorded for one source, if the source is indexed.
     pub fn source_info(&self, source_id: &str) -> Option<IndexedSourceInfo<'_>> {
         let ordinal = *self.ordinal_by_source.get(source_id)?;
         let source = &self.sources[ordinal as usize];
@@ -432,6 +440,7 @@ impl SourceLexicalIndex {
             title: &source.title,
             metadata: &source.metadata,
             date_ms: source.date_ms,
+            summary: &source.summary,
         })
     }
 
@@ -719,10 +728,10 @@ mod tests {
     fn build_index(dir: &Path) -> SourceLexicalIndex {
         let mut builder = SourceLexicalIndexBuilder::new();
         builder
-            .add_source(IndexedSource { source_id: "doc_alpha", title: "", metadata: "", directory: "projects/kestrel", body: "Kestrel deployment runbook. The kestrel rollout freezes traffic during failover.", date_ms: None, span_ids: vec!["span_a0".to_string(), "span_a1".to_string()] })
+            .add_source(IndexedSource { source_id: "doc_alpha", title: "", metadata: "", directory: "projects/kestrel", body: "Kestrel deployment runbook. The kestrel rollout freezes traffic during failover.", date_ms: None, summary: "", span_ids: vec!["span_a0".to_string(), "span_a1".to_string()] })
             .unwrap();
         builder
-            .add_source(IndexedSource { source_id: "doc_beta", title: "", metadata: "", directory: "departments/finance", body: "Quarterly finance summary. Revenue grew while the deployment budget stayed flat.", date_ms: None, span_ids: vec!["span_b0".to_string()] })
+            .add_source(IndexedSource { source_id: "doc_beta", title: "", metadata: "", directory: "departments/finance", body: "Quarterly finance summary. Revenue grew while the deployment budget stayed flat.", date_ms: None, summary: "", span_ids: vec!["span_b0".to_string()] })
             .unwrap();
         builder
             .add_source(IndexedSource {
@@ -732,6 +741,7 @@ mod tests {
                 directory: "teams/people",
                 body: "Weekly team notes. The team discussed hiring, onboarding, and the offsite.",
                 date_ms: None,
+                summary: "",
                 span_ids: vec!["span_c0".to_string()],
             })
             .unwrap();
@@ -758,6 +768,7 @@ mod tests {
                     directory: "",
                     body: "kestrel",
                     date_ms: None,
+                    summary: "",
                     span_ids: Vec::new(),
                 })
                 .unwrap();
@@ -808,6 +819,7 @@ mod tests {
                 directory: "",
                 body: "Operations brief",
                 date_ms: None,
+                summary: "",
                 span_ids: vec!["title_span".to_string()],
             })
             .unwrap();
@@ -819,6 +831,7 @@ mod tests {
                 directory: "",
                 body: "Kestrel operations brief",
                 date_ms: None,
+                summary: "",
                 span_ids: vec!["body_span".to_string()],
             })
             .unwrap();
@@ -866,6 +879,7 @@ mod tests {
                     directory,
                     body: "product knowledge",
                     date_ms: None,
+                    summary: "",
                     span_ids: vec![format!("{source_id}_span")],
                 })
                 .unwrap();
@@ -911,6 +925,7 @@ mod tests {
                 directory: "",
                 body: "kestrel kestrel",
                 date_ms: None,
+                summary: "",
                 span_ids: Vec::new(),
             })
             .unwrap();
@@ -922,6 +937,7 @@ mod tests {
                 directory: "",
                 body: "osprey",
                 date_ms: None,
+                summary: "",
                 span_ids: Vec::new(),
             })
             .unwrap();
@@ -958,6 +974,7 @@ mod tests {
                 directory: "docs/policies",
                 body: "Standard overview",
                 date_ms: None,
+                summary: "Standard overview; 2025-05-01 policy published",
                 span_ids: vec!["span_m0".to_string()],
             })
             .unwrap();
@@ -966,6 +983,10 @@ mod tests {
 
         let info = index.source_info("doc_meta").unwrap();
         assert!(info.metadata.contains("related_pages: adr-stream-shape"));
+        assert_eq!(
+            info.summary,
+            "Standard overview; 2025-05-01 policy published"
+        );
         let hits = index
             .search("adr-stream-shape", 5, 1.0, SourceFilter::default())
             .unwrap();
@@ -1009,6 +1030,7 @@ mod tests {
                 directory: "ops",
                 body: "Deployment TX12345 finished for gateway",
                 date_ms: Some(1_000),
+                summary: "",
                 span_ids: vec!["s1".to_string()],
             })
             .unwrap();
@@ -1020,6 +1042,7 @@ mod tests {
                 directory: "ops",
                 body: "Redeployed gateway without ticket",
                 date_ms: Some(2_000),
+                summary: "",
                 span_ids: vec!["s2".to_string()],
             })
             .unwrap();
@@ -1031,6 +1054,7 @@ mod tests {
                 directory: "notes",
                 body: "Only gateway mentioned here",
                 date_ms: Some(3_000),
+                summary: "",
                 span_ids: vec!["s3".to_string()],
             })
             .unwrap();

@@ -2,7 +2,7 @@ use crate::context::excerpt_query_terms;
 use crate::links::{resolve_backlinks_and_shared, resolve_references};
 use crate::{
     Memory, Options, RankMode, FILTERED_CANDIDATES, FIND_LIMIT, FIND_SORT_POOL, GREP_CANDIDATES,
-    GREP_LIMIT, LIST_LIMIT, SHOW_LINES, SIMILAR_TERMS,
+    GREP_LIMIT, LIST_LIMIT, SHOW_LINES, SIMILAR_TERMS, TIMELINE_LIMIT,
 };
 use finch_memory::{lexical_terms, SourceFilter, SourceTexts, SpanSearchHit};
 use finch_types::{Status, ZResult};
@@ -145,44 +145,28 @@ pub(crate) fn list(memory: &Memory, options: &Options) -> ZResult<String> {
     } else {
         options.flag("source")
     };
+    let timeline = options.flag("timeline").is_some();
+    let snippets = options.flag("snippets").is_some();
+    if timeline && snippets {
+        return Err(Status::invalid_argument(
+            "pass either --snippets or --timeline, not both",
+        ));
+    }
     let (offset, limit) = (
         options.number("offset", 0)?,
-        options.number("limit", LIST_LIMIT)?,
+        options.number("limit", if timeline { TIMELINE_LIMIT } else { LIST_LIMIT })?,
     );
     let filter = SourceFilter {
         directory_prefix: prefix,
         after_ms: options.date("after", false)?,
         before_ms: options.date("before", true)?,
     };
-    let has_doc_flags = ["after", "before", "sort", "offset", "snippets"]
+    let has_doc_flags = ["after", "before", "sort", "offset", "snippets", "timeline"]
         .iter()
         .any(|name| options.flag(name).is_some());
     let dirs = memory.index.list_directories(prefix);
     if (prefix.is_none() || dirs.len() > 1) && !has_doc_flags {
-        let mut output = format!(
-            "{} folders matching {}:\n",
-            dirs.len(),
-            prefix.unwrap_or("*")
-        );
-        for (dir, count) in dirs.iter().take(40) {
-            output.push_str(&format!("  {dir}  ({count} documents)\n"));
-        }
-        if dirs.len() > 40 {
-            output.push_str(&format!("... {} more folders\n", dirs.len() - 40));
-        }
-        let direct = prefix
-            .map(|dir| memory.index.sources_in_directory(dir.trim_end_matches('/')))
-            .unwrap_or_default();
-        if !direct.is_empty() {
-            output.push_str(&format!(
-                "\n{} documents directly in folder:\n",
-                direct.len()
-            ));
-            for (n, id) in direct.iter().take(limit).enumerate() {
-                output.push_str(&format!("{:>3}. {}\n", n + 1, memory.heading(id)));
-            }
-        }
-        return Ok(output);
+        return Ok(format_directory_listing(memory, prefix, &dirs, limit));
     }
     let mut ids = memory
         .index
@@ -190,16 +174,29 @@ pub(crate) fn list(memory: &Memory, options: &Options) -> ZResult<String> {
         .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
-    apply_sort_flag(&mut ids, options.flag("sort"), |id| {
+    let sort = options
+        .flag("sort")
+        .or_else(|| timeline.then_some("oldest"));
+    apply_sort_flag(&mut ids, sort, |id| {
         memory.index.source_info(id).and_then(|info| info.date_ms)
     })?;
     let mut output = format!("{} documents\n", ids.len());
-    if options.flag("snippets").is_some() {
+    if snippets {
         output.push_str(&memory.list(&ids, &[], offset, limit)?);
         return Ok(output);
     }
     for (n, id) in ids.iter().skip(offset).take(limit).enumerate() {
         output.push_str(&format!("{:>3}. {}\n", offset + n + 1, memory.heading(id)));
+        if timeline {
+            if let Some(summary) = memory
+                .index
+                .source_info(id)
+                .map(|info| info.summary)
+                .filter(|s| !s.is_empty())
+            {
+                output.push_str(&format!("       {summary}\n"));
+            }
+        }
     }
     let rest = ids.len().saturating_sub(offset + limit);
     if rest > 0 {
@@ -209,6 +206,38 @@ pub(crate) fn list(memory: &Memory, options: &Options) -> ZResult<String> {
         ));
     }
     Ok(output)
+}
+
+fn format_directory_listing(
+    memory: &Memory,
+    prefix: Option<&str>,
+    dirs: &BTreeMap<String, usize>,
+    limit: usize,
+) -> String {
+    let mut output = format!(
+        "{} folders matching {}:\n",
+        dirs.len(),
+        prefix.unwrap_or("*")
+    );
+    for (dir, count) in dirs.iter().take(40) {
+        output.push_str(&format!("  {dir}  ({count} documents)\n"));
+    }
+    if dirs.len() > 40 {
+        output.push_str(&format!("... {} more folders\n", dirs.len() - 40));
+    }
+    let direct = prefix
+        .map(|dir| memory.index.sources_in_directory(dir.trim_end_matches('/')))
+        .unwrap_or_default();
+    if !direct.is_empty() {
+        output.push_str(&format!(
+            "\n{} documents directly in folder:\n",
+            direct.len()
+        ));
+        for (n, id) in direct.iter().take(limit).enumerate() {
+            output.push_str(&format!("{:>3}. {}\n", n + 1, memory.heading(id)));
+        }
+    }
+    output
 }
 
 pub(crate) fn show(memory: &Memory, options: &Options) -> ZResult<String> {

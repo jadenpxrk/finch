@@ -56,10 +56,11 @@ lacks a detail the question asks for, search again with similar and with find (s
 using alternate terms before concluding. Do not answer from a document that matches only part \
 of the question.
 5. Use grep for exact strings such as IDs, flags, error text or numbers (with source, after, \
-before, or offset to inspect all matches). Use list (with sort: 'oldest' or 'date' and \
-snippets: true) to browse folders, count documents, or scan a timeline chronologically. Use \
-facts to check resolved structured facts, user corrections, and version history; never put \
-slot_* IDs or source: prefixes into document_ids.
+before, or offset to inspect all matches). Use list (with timeline: true for chronological event \
+ordering and multi-session overviews, or sort: 'oldest'/'date' and snippets: true) to browse \
+folders, count documents, or scan timelines. Use facts (with subject, predicate, value, after, \
+before, at, sort, or active) to check or aggregate resolved structured facts, user corrections, \
+and version history; never put slot_* IDs or source: prefixes into document_ids.
 6. Answer every part of the question thoroughly with concrete details rather than a vague \
 summary. If it asks where something is written, give the file path, page or link. Include the \
 exact values, IDs, dates, counts, owners, conditions, steps, and exceptions supported by the \
@@ -685,13 +686,14 @@ fn tools() -> Value {
                     "offset": number("Skip this number of documents."),
                     "exact": {"type": "boolean", "description": "Rank by keywords only."},
                     "semantic": {"type": "boolean", "description": "Rank by meaning only, ignoring keyword overlap. Useful when the question uses different wording than the documents."}}), &["query"]),
-        tool("list", "Lists folders with document counts, or documents inside a folder (with optional date bounds, chronological sort, first-line snippets, and pagination).",
+        tool("list", "Lists folders with document counts, or documents inside a folder (with optional date bounds, chronological sort, compact timeline summaries, first-line snippets, and pagination).",
              json!({"source": text("Folder prefix to browse, such as docs/runbooks or notes. Omit to list top-level folders."),
                     "after": text("Only documents dated on or after YYYY-MM-DD."),
                     "before": text("Only documents dated on or before YYYY-MM-DD."),
                     "sort": {"type": "string", "enum": ["date", "oldest"], "description": "Sort by date: 'date' for newest first, 'oldest' for chronological oldest first."},
                     "snippets": {"type": "boolean", "description": "Include a short first-line preview under each document for scanning timelines or summaries."},
-                    "limit": number("Number of documents. The default is 30."),
+                    "timeline": {"type": "boolean", "description": "Scan documents chronologically (oldest first by default, default limit 100) with stored summaries and dated highlights directly from the index."},
+                    "limit": number("Number of documents. The default is 30 (100 with timeline: true)."),
                     "offset": number("Skip this number of documents.")}), &[]),
         tool("show", "Prints one document with its date, title, and metadata.",
              json!({"id": text("Document ID."),
@@ -711,11 +713,18 @@ fn tools() -> Value {
                     "count": {"type": "boolean", "description": "Print only the matching document count, total matching lines, and full folder breakdown."}}), &["regex"]),
         tool("check", "Prints the lines of a document that contain the text, or the closest lines.",
              json!({"id": text("Document ID."), "text": text("Exact text to look for.")}), &["id", "text"]),
-        tool("facts", "Lists or searches resolved structured facts, corrections, and version history from finch-memory.",
+        tool("facts", "Lists, searches, or aggregates resolved structured facts, corrections, and version history from finch-memory across subjects, predicates, values, and dates.",
              json!({"query": text("Optional search query over stored facts."),
                     "subject": text("Filter facts by subject or entity name."),
+                    "predicate": text("Filter facts by predicate or attribute across all subjects."),
+                    "value": text("Filter facts whose resolved value or set members contain this text."),
+                    "after": text("Only facts effective on or after YYYY-MM-DD."),
+                    "before": text("Only facts effective on or before YYYY-MM-DD."),
+                    "at": text("Evaluate fact state as of YYYY-MM-DD."),
+                    "sort": {"type": "string", "enum": ["date", "oldest"], "description": "Sort facts by effective date: 'date' for newest first, 'oldest' for chronological oldest first."},
+                    "active": {"type": "boolean", "description": "Only return active supported facts, omitting deleted or stale slots."},
                     "history": {"type": "boolean", "description": "Include ordered version history for each matched fact slot."},
-                    "limit": number("Maximum number of facts to return (default 20).")}), &[]),
+                    "limit": number("Maximum number of facts to return (default 20, or 100 for predicate/value/date aggregations).")}), &[]),
         tool("answer", "Gives the final answer. Call it once, at the end.",
              json!({"answer": text("The complete answer to every part of the question."),
                     "document_ids": {"type": "array", "items": {"type": "string"}, "description": "IDs of the documents the answer uses."}}),

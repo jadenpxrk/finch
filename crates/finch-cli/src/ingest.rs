@@ -17,6 +17,8 @@ use std::sync::LazyLock;
 
 const ID_FIELDS: &[&str] = &["id", "document_id"];
 const TITLE_FIELDS: &[&str] = &["title", "subject"];
+const SUMMARY_FIELDS: &[&str] = &["summary", "abstract"];
+const SUMMARY_CHARS: usize = 240;
 
 static HEADER_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([A-Za-z][A-Za-z_-]{0,30}):\s?(.*)$").expect("fixed header pattern is valid")
@@ -421,6 +423,7 @@ fn scan_corpus(
                 directory: &document.directory,
                 body: &document.text,
                 date_ms: document.date_ms,
+                summary: &document.summary,
                 span_ids,
             })?;
         }
@@ -456,7 +459,7 @@ fn document_delta(
     if !store_same {
         return DocumentDelta::StoreAndIndex;
     }
-    if info.metadata != document.metadata {
+    if info.metadata != document.metadata || info.summary != document.summary {
         return DocumentDelta::IndexOnly;
     }
     DocumentDelta::Unchanged
@@ -481,6 +484,7 @@ fn write_lexical_index(settings: &Settings, root: &Path) -> ZResult<()> {
             directory: &document.directory,
             body: &document.text,
             date_ms: document.date_ms,
+            summary: &document.summary,
             span_ids: spans.iter().map(|span| span.id.clone()).collect(),
         })?;
     }
@@ -588,6 +592,7 @@ pub(crate) struct Document {
     id_from_header: bool,
     pub(crate) title: String,
     pub(crate) metadata: String,
+    pub(crate) summary: String,
     pub(crate) directory: String,
     pub(crate) date_ms: Option<i64>,
     pub(crate) text: String,
@@ -636,16 +641,88 @@ impl Document {
             .or_else(|| first_date(&stem))
             .or_else(|| first_date(&text.lines().take(20).collect::<Vec<_>>().join("\n")));
         let metadata = format_header_metadata(&header);
+        let title = clip(&title, TITLE_CHARS).to_string();
+        let summary = field(SUMMARY_FIELDS)
+            .map(|value| {
+                let single = value.split_whitespace().collect::<Vec<_>>().join(" ");
+                clip(&single, SUMMARY_CHARS).to_string()
+            })
+            .unwrap_or_else(|| extract_document_summary(&title, text));
         Self {
             id,
             id_from_header,
-            title: clip(&title, TITLE_CHARS).to_string(),
+            title,
             metadata,
+            summary,
             directory,
             date_ms,
             text: text.to_string(),
         }
     }
+}
+
+fn extract_document_summary(title: &str, body: &str) -> String {
+    let norm_title = title
+        .trim_start_matches(['#', '-', '*', '>'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let mut parts = Vec::<String>::new();
+    let mut seen = BTreeSet::<String>::new();
+    let mut push_part = |raw: &str, max_chars: usize| {
+        let clipped = clip(raw, max_chars).trim().to_string();
+        let key = clipped.to_ascii_lowercase();
+        if !clipped.is_empty() && key != norm_title && seen.insert(key) {
+            parts.push(clipped);
+        }
+    };
+    let mut dated = Vec::<String>::new();
+    let mut headings = Vec::<String>::new();
+    let mut opening = None::<String>;
+    for raw_line in body.lines().take(250) {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("```")
+            || trimmed
+                .chars()
+                .all(|c| matches!(c, '-' | '=' | '*' | '_' | '|'))
+        {
+            continue;
+        }
+        let clean = trimmed
+            .trim_start_matches(['#', '-', '*', '>'])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if clean.len() < 4 || clean.to_ascii_lowercase() == norm_title {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if headings.len() < 2 {
+                headings.push(clean);
+            }
+            continue;
+        }
+        if opening.is_none() {
+            if !HEADER_LINE.is_match(&clean) {
+                opening = Some(clean);
+            }
+        } else if dated.len() < 3 && !HEADER_LINE.is_match(&clean) && first_date(&clean).is_some() {
+            dated.push(clean);
+        }
+    }
+    if let Some(first) = opening {
+        push_part(&first, 110);
+    }
+    for heading in headings {
+        push_part(&heading, 60);
+    }
+    for item in dated {
+        push_part(&item, 95);
+    }
+    let joined = parts.join("; ");
+    clip(&joined, SUMMARY_CHARS).to_string()
 }
 
 fn format_header_metadata(header: &[(String, String)]) -> String {
@@ -673,7 +750,7 @@ pub(crate) fn split_header(text: &str) -> (Vec<(String, String)>, &str) {
         offset += row.len();
         if row.trim().is_empty() {
             let known = fields.iter().any(|(name, _)| {
-                [ID_FIELDS, TITLE_FIELDS, DATE_FIELDS]
+                [ID_FIELDS, TITLE_FIELDS, DATE_FIELDS, SUMMARY_FIELDS]
                     .iter()
                     .any(|names| names.contains(&name.as_str()))
             });

@@ -2,17 +2,18 @@ use crate::dates::{format_date, now_ms};
 use crate::ingest::{embed_for_store, open_existing_store, open_or_create_store};
 use crate::{Options, Settings};
 use finch_memory::{
-    add_correction, canonical_slot_part, lexical_terms, ActorKind, AnswerReadyStateRequest,
-    AnswerSupportState, BiTemporalQuery, CanonicalSlotBindingContext, ClaimKind, ClaimPolarity,
-    ClaimRecord, CorrectionAuthority, CorrectionInput, CorrectionOperation, CorrectionTargetMatch,
-    ManualClaimInput, MemoryId, MemoryScope, MemoryStore, ResolvedAnswerSlot, SlotCardinality,
-    StateReadRole, StateReadSelection, StateReadView, StateRecord, StateRecordKind, Visibility,
+    add_correction, canonical_slot_part, lexical_terms, ActorKind, AnswerSupportState,
+    BiTemporalQuery, CanonicalSlotBindingContext, ClaimKind, ClaimPolarity, ClaimRecord,
+    CorrectionAuthority, CorrectionInput, CorrectionOperation, CorrectionTargetMatch,
+    ManualClaimInput, MemoryId, MemoryScope, MemoryStore, ResolvedAnswerSlot, ResolvedSlotQuery,
+    SlotCardinality, StateRecord, StateRecordKind, Visibility,
 };
 use finch_types::{Status, ZResult};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FACTS_LIMIT: usize = 20;
+const AGGREGATE_FACTS_LIMIT: usize = 100;
 static RESOLVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn validate_slot_parts(subject: &str, predicate: &str) -> ZResult<(String, String)> {
@@ -358,54 +359,72 @@ pub(crate) fn facts_from_store(
     options: &Options,
 ) -> ZResult<String> {
     let query = options.text();
-    let subject_filter = options
+    let subject = options
         .flag("subject")
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let predicate = options
+        .flag("predicate")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let value = options
+        .flag("value")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let after_ms = options.date("after", false)?;
+    let before_ms = options.date("before", true)?;
+    let at_ms = options.date("at", true)?;
+    let sort = options.flag("sort");
+    let only_supported = options.flag("active").is_some();
     let include_history = options.flag("history").is_some();
-    let limit = options.number("limit", FACTS_LIMIT)?;
+    let default_limit = if predicate.is_some()
+        || value.is_some()
+        || sort.is_some()
+        || after_ms.is_some()
+        || before_ms.is_some()
+        || at_ms.is_some()
+    {
+        AGGREGATE_FACTS_LIMIT
+    } else {
+        FACTS_LIMIT
+    };
+    let limit = options.number("limit", default_limit)?;
     if limit == 0 {
         return Ok("0 facts\n".to_string());
     }
-    let all_slots = exact_scope_slot_contexts(store, &settings.scope)?;
-    let filtered = filter_slots_by_subject(all_slots, subject_filter);
-    if filtered.is_empty() {
-        return Ok("0 facts\n".to_string());
-    }
-    let ordered = rank_fact_slots(store, settings, &filtered, query.trim(), limit)?;
-    if ordered.is_empty() {
-        return Ok("0 facts\n".to_string());
-    }
-    let selections = ordered
-        .iter()
-        .map(|slot| StateReadSelection {
-            slot_id: slot.slot_id.clone(),
-            view: StateReadView::Current,
-            role: StateReadRole::AnswerTarget,
-        })
-        .collect::<Vec<_>>();
-    let request = AnswerReadyStateRequest {
-        projection_seed: query.trim(),
-        query_text: query.trim(),
-        evidence_hits: &[],
-        selections: &selections,
-        target_selections: None,
-        claim_limit: usize::MAX,
-        entity_limit: 0,
-        temporal: BiTemporalQuery::default(),
+    let slot_query = ResolvedSlotQuery {
+        subject,
+        predicate,
+        value,
+        after_ms,
+        before_ms,
+        at_ms,
+        only_supported,
+        exact_scope: true,
     };
-    let projection = store.project_answer_ready_state(&settings.scope, &request)?;
-    let resolved = projection.resolved_answer_slots();
+    let mut resolved = store.query_resolved_slots(&settings.scope, &slot_query)?;
+    if resolved.is_empty() {
+        return Ok("0 facts\n".to_string());
+    }
+    if !query.trim().is_empty() {
+        resolved = rank_resolved_slots(store, settings, resolved, query.trim(), at_ms)?;
+        if resolved.is_empty() {
+            return Ok("0 facts\n".to_string());
+        }
+    }
+    sort_resolved_slots(&mut resolved, sort)?;
+    let total_matched = resolved.len();
+    resolved.truncate(limit);
     let source_claims = load_resolved_source_claims(store, &settings.scope, &resolved)?;
     let history_lines = if include_history {
-        let selected_ids: BTreeSet<MemoryId> = ordered.iter().map(|s| s.slot_id.clone()).collect();
-        load_state_history_lines(store, &settings.scope, &selected_ids)?
+        let selected_ids: BTreeSet<MemoryId> = resolved.iter().map(|s| s.slot_id.clone()).collect();
+        load_state_history_lines(store, &settings.scope, &selected_ids, at_ms)?
     } else {
         BTreeMap::new()
     };
     Ok(format_facts(
-        &ordered,
         &resolved,
+        total_matched,
         &source_claims,
         &history_lines,
     ))
@@ -435,8 +454,13 @@ fn load_state_history_lines(
     store: &MemoryStore,
     scope: &MemoryScope,
     slot_ids: &BTreeSet<MemoryId>,
+    at_ms: Option<i64>,
 ) -> ZResult<BTreeMap<String, Vec<String>>> {
-    let records = store.scan_slot_state_history(scope, slot_ids, BiTemporalQuery::default())?;
+    let temporal = BiTemporalQuery {
+        valid_at_ms: at_ms,
+        transaction_at_ms: None,
+    };
+    let records = store.scan_slot_state_history(scope, slot_ids, temporal)?;
     let mut by_slot: BTreeMap<String, Vec<StateRecord>> = BTreeMap::new();
     for record in records {
         if record.scope != *scope || matches!(record.state_kind, StateRecordKind::Rule) {
@@ -487,44 +511,38 @@ fn load_state_history_lines(
     Ok(out)
 }
 
-fn filter_slots_by_subject(
-    slots: Vec<CanonicalSlotBindingContext>,
-    subject_filter: Option<&str>,
-) -> Vec<CanonicalSlotBindingContext> {
-    let Some(needle) = subject_filter else {
-        return slots;
+fn sort_resolved_slots(slots: &mut [ResolvedAnswerSlot], sort: Option<&str>) -> ZResult<()> {
+    let ascending = match sort {
+        None => return Ok(()),
+        Some("date") => false,
+        Some("oldest") => true,
+        Some(other) => {
+            return Err(Status::invalid_argument(format!(
+                "--sort must be 'date' or 'oldest', got '{other}'"
+            )));
+        }
     };
-    let needle_norm = canonical_slot_part(needle);
-    let needle_lower = needle.to_ascii_lowercase();
-    slots
-        .into_iter()
-        .filter(|slot| {
-            canonical_slot_part(&slot.subject) == needle_norm
-                || slot.subject.to_ascii_lowercase().contains(&needle_lower)
-                || slot
-                    .canonical_entity_name
-                    .as_deref()
-                    .is_some_and(|n| n.to_ascii_lowercase().contains(&needle_lower))
-                || slot
-                    .entity_aliases
-                    .iter()
-                    .any(|a| a.to_ascii_lowercase().contains(&needle_lower))
-        })
-        .collect()
+    slots.sort_by(|a, b| match (a.valid_from_ms, b.valid_from_ms) {
+        (Some(da), Some(db)) => {
+            let ord = if ascending { da.cmp(&db) } else { db.cmp(&da) };
+            ord.then_with(|| a.slot_id.cmp(&b.slot_id))
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.slot_id.cmp(&b.slot_id),
+    });
+    Ok(())
 }
 
-fn rank_fact_slots(
+fn rank_resolved_slots(
     store: &MemoryStore,
     settings: &Settings,
-    slots: &[CanonicalSlotBindingContext],
+    slots: Vec<ResolvedAnswerSlot>,
     query: &str,
-    limit: usize,
-) -> ZResult<Vec<CanonicalSlotBindingContext>> {
-    if query.is_empty() {
-        return Ok(slots.iter().take(limit).cloned().collect());
-    }
-    let by_id: BTreeMap<&str, &CanonicalSlotBindingContext> =
-        slots.iter().map(|s| (s.slot_id.as_str(), s)).collect();
+    at_ms: Option<i64>,
+) -> ZResult<Vec<ResolvedAnswerSlot>> {
+    let mut by_id: BTreeMap<String, ResolvedAnswerSlot> =
+        slots.into_iter().map(|s| (s.slot_id.clone(), s)).collect();
     let store_dim = store.embedding_dim()?;
     let query_vec = if settings.embed_command.is_some() && store_dim > 1 {
         settings
@@ -537,29 +555,36 @@ fn rank_fact_slots(
         Vec::new()
     };
     let ranked_ids = store
-        .query_current_state_slot_rankings(&settings.scope, query_vec, query, limit.max(50), None)?
+        .query_current_state_slot_rankings(
+            &settings.scope,
+            query_vec,
+            query,
+            by_id.len().max(50),
+            at_ms,
+        )?
         .fused;
     let mut picked = Vec::new();
-    let mut seen = BTreeSet::new();
     for id in ranked_ids {
-        if let Some(&slot) = by_id.get(id.as_str()) {
-            if seen.insert(slot.slot_id.clone()) {
-                picked.push(slot.clone());
-                if picked.len() >= limit {
-                    return Ok(picked);
-                }
-            }
+        if let Some(slot) = by_id.remove(&id) {
+            picked.push(slot);
         }
     }
     let q_terms: BTreeSet<String> = lexical_terms(query).into_iter().collect();
-    let mut fallback = slots
-        .iter()
-        .filter(|slot| !seen.contains(&slot.slot_id))
+    let mut fallback = by_id
+        .into_values()
         .filter_map(|slot| {
-            let mut text = format!("{} {}", slot.subject, slot.predicate);
-            for state in &slot.temporal_state {
+            let mut text = format!(
+                "{} {}",
+                slot.subject.as_deref().unwrap_or(""),
+                slot.predicate.as_deref().unwrap_or("")
+            );
+            if let Some(val) = slot.current_value.as_deref() {
                 text.push(' ');
-                text.push_str(&state.state_text);
+                text.push_str(val);
+            }
+            for member in &slot.members {
+                text.push(' ');
+                text.push_str(member);
             }
             let hits = lexical_terms(&text)
                 .into_iter()
@@ -570,29 +595,30 @@ fn rank_fact_slots(
         })
         .collect::<Vec<_>>();
     fallback.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.slot_id.cmp(&b.1.slot_id)));
-    for (_, slot) in fallback {
-        if picked.len() >= limit {
-            break;
-        }
-        picked.push(slot.clone());
-    }
+    picked.extend(fallback.into_iter().map(|(_, slot)| slot));
     Ok(picked)
 }
 
 fn format_facts(
-    slots: &[CanonicalSlotBindingContext],
     resolved: &[ResolvedAnswerSlot],
+    total_matched: usize,
     source_claims: &BTreeMap<String, ClaimRecord>,
     history_lines: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    let resolved_by_slot: BTreeMap<&str, &ResolvedAnswerSlot> =
-        resolved.iter().map(|r| (r.slot_id.as_str(), r)).collect();
-    let mut out = format!("{} facts\n", slots.len());
-    for (idx, slot) in slots.iter().enumerate() {
-        let slot_id: &str = &slot.slot_id;
-        let line = format_slot_line(slot, resolved_by_slot.get(slot_id).copied(), source_claims);
+    let mut out = if resolved.len() < total_matched {
+        format!(
+            "{} of {} facts (pass --limit {} to see all)\n",
+            resolved.len(),
+            total_matched,
+            total_matched
+        )
+    } else {
+        format!("{} facts\n", resolved.len())
+    };
+    for (idx, slot) in resolved.iter().enumerate() {
+        let line = format_slot_line(slot, source_claims);
         out.push_str(&format!("{:>3}. {line}\n", idx + 1));
-        if let Some(lines) = history_lines.get(slot_id) {
+        if let Some(lines) = history_lines.get(&slot.slot_id) {
             for hist_line in lines {
                 out.push_str(hist_line);
             }
@@ -601,28 +627,23 @@ fn format_facts(
     out
 }
 
-fn slot_status_and_value(
-    resolved: Option<&ResolvedAnswerSlot>,
-) -> (&'static str, String, Option<i64>) {
-    let Some(res) = resolved else {
-        return ("empty", "[none]".to_string(), None);
-    };
-    match res.support_state {
-        AnswerSupportState::Deleted => ("deleted", "[deleted]".to_string(), res.valid_from_ms),
-        AnswerSupportState::Unsupported => ("stale", "[stale]".to_string(), res.valid_from_ms),
-        AnswerSupportState::NoEvidence => ("empty", "[none]".to_string(), res.valid_from_ms),
+fn slot_status_and_value(resolved: &ResolvedAnswerSlot) -> (&'static str, String, Option<i64>) {
+    match resolved.support_state {
+        AnswerSupportState::Deleted => ("deleted", "[deleted]".to_string(), resolved.valid_from_ms),
+        AnswerSupportState::Unsupported => ("stale", "[stale]".to_string(), resolved.valid_from_ms),
+        AnswerSupportState::NoEvidence => ("empty", "[none]".to_string(), resolved.valid_from_ms),
         AnswerSupportState::Supported => {
-            if !res.members.is_empty() {
-                ("set", res.members.join(", "), res.valid_from_ms)
-            } else if let Some(val) = res.current_value.as_deref() {
-                let label = match res.state_kind {
+            if !resolved.members.is_empty() {
+                ("set", resolved.members.join(", "), resolved.valid_from_ms)
+            } else if let Some(val) = resolved.current_value.as_deref() {
+                let label = match resolved.state_kind {
                     Some(StateRecordKind::Derived) => "derived",
                     Some(StateRecordKind::Rule) => "rule",
                     _ => "current",
                 };
-                (label, val.to_string(), res.valid_from_ms)
+                (label, val.to_string(), resolved.valid_from_ms)
             } else {
-                let joined = res
+                let joined = resolved
                     .facets
                     .iter()
                     .filter(|f| matches!(f.support_state, AnswerSupportState::Supported))
@@ -630,9 +651,9 @@ fn slot_status_and_value(
                     .collect::<Vec<_>>()
                     .join(" | ");
                 if joined.is_empty() {
-                    ("empty", "[none]".to_string(), res.valid_from_ms)
+                    ("empty", "[none]".to_string(), resolved.valid_from_ms)
                 } else {
-                    ("current", joined, res.valid_from_ms)
+                    ("current", joined, resolved.valid_from_ms)
                 }
             }
         }
@@ -640,29 +661,26 @@ fn slot_status_and_value(
 }
 
 fn format_slot_line(
-    slot: &CanonicalSlotBindingContext,
-    resolved: Option<&ResolvedAnswerSlot>,
+    slot: &ResolvedAnswerSlot,
     source_claims: &BTreeMap<String, ClaimRecord>,
 ) -> String {
-    let (status, value, date_ms) = slot_status_and_value(resolved);
+    let (status, value, date_ms) = slot_status_and_value(slot);
     let date = date_ms.map_or_else(|| "----------".to_string(), format_date);
     let mut sources: Vec<String> = Vec::new();
-    if let Some(res) = resolved {
-        for claim_id in &res.source_claim_ids {
-            let Some(claim) = source_claims.get(claim_id) else {
-                continue;
-            };
-            for ep in &claim.source_episode_ids {
-                if !sources.contains(ep) {
-                    sources.push(ep.clone());
-                }
+    for claim_id in &slot.source_claim_ids {
+        let Some(claim) = source_claims.get(claim_id) else {
+            continue;
+        };
+        for ep in &claim.source_episode_ids {
+            if !sources.contains(ep) {
+                sources.push(ep.clone());
             }
-            if claim.source_episode_ids.is_empty()
-                && !claim.asserted_by.is_empty()
-                && !sources.contains(&claim.asserted_by)
-            {
-                sources.push(claim.asserted_by.clone());
-            }
+        }
+        if claim.source_episode_ids.is_empty()
+            && !claim.asserted_by.is_empty()
+            && !sources.contains(&claim.asserted_by)
+        {
+            sources.push(claim.asserted_by.clone());
         }
     }
     let prov = if sources.is_empty() {
@@ -670,8 +688,10 @@ fn format_slot_line(
     } else {
         format!("  [{}]", sources.join(", "))
     };
+    let subject = slot.subject.as_deref().unwrap_or("-");
+    let predicate = slot.predicate.as_deref().unwrap_or("-");
     format!(
-        "{} / {} = {value}  ({status}, {date}, {}){prov}",
-        slot.subject, slot.predicate, slot.slot_id
+        "{subject} / {predicate} = {value}  ({status}, {date}, {}){prov}",
+        slot.slot_id
     )
 }
