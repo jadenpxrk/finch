@@ -52,9 +52,10 @@ terms) only to filter long documents.
 4. Many documents describe similar events, versions, entities or teams. Before you answer from \
 a document, call similar on it (which searches by both rare words and meaning) and check that \
 your document matches every detail of the question: who, what, where, and when. If a candidate \
-lacks a detail the question asks for, search again with similar and with find (semantic: true) \
-using alternate terms before concluding. Do not answer from a document that matches only part \
-of the question.
+lacks a detail or qualifier the question asks for, search again with similar, with find \
+(semantic: true) using alternate terms, and with grep or list (sort: 'date') inside that \
+candidate's folder before concluding. Do not answer from a document that matches only part of \
+the question.
 5. Use grep for exact strings such as IDs, flags, error text or numbers (with source, after, \
 before, or offset to inspect all matches). Use list (with timeline: true for chronological event \
 ordering and multi-session overviews, or sort: 'oldest'/'date' and snippets: true) to browse \
@@ -67,9 +68,11 @@ exact values, IDs, dates, counts, owners, conditions, steps, and exceptions supp
 documents, without mixing in unrelated-document values.
 7. Commit to what the documents state. Check whether two documents complement each other or \
 reflect a change over time by comparing their dates and sequence order. When a later document \
-explicitly updates, corrects, or supersedes an earlier one, report the latest value. When \
-documents contain genuinely conflicting statements without a clear update, state the \
-contradiction clearly and cite both sides. Do not call a stated fact unconfirmed.
+explicitly updates, corrects, or supersedes an earlier one, report the latest value. A newer \
+incident postmortem, ticket, or draft does not implicitly supersede an architectural decision \
+record or standard unless it says it replaces it; combine the normative specification with \
+operational findings. When documents contain genuinely conflicting statements without a clear \
+update, state the contradiction clearly and cite both sides. Do not call a stated fact unconfirmed.
 Stop searching when the documents answer every part of the question. Most questions need fewer \
 than 8 tool calls. Old tool results can be removed from the conversation, so write down each fact \
 you need with its document ID when you find it.
@@ -142,9 +145,11 @@ detail, state clearly that the documents do not contain that information rather 
 verified fact, value, condition, step, and exception supported by the documents into one \
 thorough, concrete answer without omitting details or double-counting.
 4. Compare document dates and sequence order when documents conflict: if a later document \
-explicitly updates, corrects, or supersedes an earlier one, report the latest value; if \
-documents contain genuinely conflicting statements without a clear update, state the \
-contradiction clearly and cite both sides.
+explicitly updates, corrects, or supersedes an earlier one, report the latest value; a newer \
+incident postmortem, ticket, or draft does not implicitly supersede an architectural decision \
+record or standard unless it says it replaces it (combine the normative specification with \
+operational findings); if documents contain genuinely conflicting statements without a clear \
+update, state the contradiction clearly and cite both sides.
 Finish by calling the answer tool once with the final answer and ONLY the supporting document IDs \
 from the hydrated documents below.";
 
