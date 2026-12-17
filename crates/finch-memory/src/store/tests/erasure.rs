@@ -3375,89 +3375,6 @@ fn a_correction_at_the_same_time_keeps_its_order_after_the_marker_forget() {
 }
 
 #[test]
-fn a_caller_forget_named_like_a_marker_forget_keeps_no_value_after_a_purge() {
-    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let path = temp_dir("purge_caller_markers_id");
-    let store = crate::test_store(&path, 3).unwrap();
-    let scope = user_scope("user_caller_markers_id");
-    let said = ingest(&store, &scope, "ep1", "I live in Oslo.", 10);
-    let city = ("user", "city", "Oslo");
-    store
-        .append_claim(&cited_claim(&scope, "claim_oslo", city, 10, &said), None)
-        .unwrap();
-    store
-        .add_correction(&by_id(
-            &scope,
-            "forget_oslo",
-            CorrectionOperation::Forget,
-            "claim_oslo",
-            20,
-        ))
-        .unwrap();
-    let caller = forget_naming(
-        &scope,
-        "forget_oslo_markers",
-        "claim_oslo",
-        "remove Oslo",
-        25,
-    );
-    // A store may refuse the id; either way no row keeps the value after the purge.
-    let _ = store.add_correction(&caller);
-    store.purge_forgotten(&scope, 50).unwrap();
-    let rows = rows_with_text(&path, "oslo");
-    drop(store);
-    std::fs::remove_dir_all(path).unwrap();
-    drop(guard);
-
-    assert_eq!(rows, BTreeMap::new());
-}
-
-#[test]
-fn a_caller_forget_named_like_a_marker_forget_keeps_its_order() {
-    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let path = temp_dir("caller_markers_id_order");
-    let store = crate::test_store(&path, 3).unwrap();
-    let scope = user_scope("user_caller_markers_order");
-    let said = ingest(&store, &scope, "ep1", "I live in Quixadaville.", 10);
-    let city = ("user", "city", "Quixadaville");
-    store
-        .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
-        .unwrap();
-    store
-        .add_correction(&by_id(
-            &scope,
-            "a_1",
-            CorrectionOperation::Restore,
-            "claim_city",
-            20,
-        ))
-        .unwrap();
-    let written = store
-        .add_correction(&by_id(
-            &scope,
-            "a_markers",
-            CorrectionOperation::Forget,
-            "claim_city",
-            20,
-        ))
-        .is_ok();
-    let statuses = store
-        .scan_current_claims(&scope, usize::MAX, None)
-        .unwrap()
-        .into_iter()
-        .map(|claim| claim.status)
-        .collect::<Vec<_>>();
-    drop(store);
-    std::fs::remove_dir_all(path).unwrap();
-    drop(guard);
-
-    // At one time, corrections take effect in id order, so the forget comes after the restore.
-    if written {
-        assert_eq!(statuses, vec![MemoryStatus::Tombstoned]);
-    }
-}
-
-#[test]
 fn a_correction_id_with_the_marker_forget_suffix_is_refused() {
     let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let path = temp_dir("marker_suffix_refused");
@@ -4033,23 +3950,17 @@ fn purge_does_not_take_a_stored_caller_correction_for_the_marker_forget() {
             30,
         ))
         .unwrap();
-    // A store can hold such an id from before `add_correction` refused it.
-    let caller = by_id(
+    insert_raw_correction(
+        &store,
         &scope,
-        "forget_1_markers",
-        CorrectionOperation::Retract,
-        "claim_pet",
-        25,
+        &by_id(
+            &scope,
+            "forget_1_markers",
+            CorrectionOperation::Retract,
+            "claim_pet",
+            25,
+        ),
     );
-    let caller = store.resolve_existing_correction_target(&caller).unwrap();
-    upsert_many(
-        store.corrections.as_ref(),
-        vec![correction_doc(&caller).unwrap()],
-    )
-    .unwrap();
-    store
-        .rebuild_state_projection(&scope, None, system_time_ms())
-        .unwrap();
     let pet = |store: &MemoryStore| {
         store
             .scan_corrections(&scope, usize::MAX)
@@ -4192,23 +4103,17 @@ fn a_purge_that_renames_a_forget_keeps_no_copy_of_its_old_marker_forget() {
         slot_forget.target_slot_id = Some(slot_of(&store, &scope, "claim_lima"));
         store.add_correction(&slot_forget).unwrap();
         if let Some(caller_at) = caller {
-            // A store can hold such an id from before `add_correction` refused it.
-            let caller = by_id(
+            insert_raw_correction(
+                &store,
                 &scope,
-                "f_quixadaville_markers",
-                CorrectionOperation::Forget,
-                "claim_rex",
-                caller_at,
+                &by_id(
+                    &scope,
+                    "f_quixadaville_markers",
+                    CorrectionOperation::Forget,
+                    "claim_rex",
+                    caller_at,
+                ),
             );
-            let caller = store.resolve_existing_correction_target(&caller).unwrap();
-            upsert_many(
-                store.corrections.as_ref(),
-                vec![correction_doc(&caller).unwrap()],
-            )
-            .unwrap();
-            store
-                .rebuild_state_projection(&scope, None, system_time_ms())
-                .unwrap();
         }
         store.purge_forgotten(&scope, 22).unwrap();
         let first = forget_ids(&store, &scope);
@@ -4240,6 +4145,20 @@ fn a_purge_that_renames_a_forget_keeps_no_copy_of_its_old_marker_forget() {
     }
 }
 
+fn insert_raw_correction(store: &MemoryStore, scope: &MemoryScope, correction: &CorrectionRecord) {
+    let resolved = store
+        .resolve_existing_correction_target(correction)
+        .unwrap();
+    upsert_many(
+        store.corrections.as_ref(),
+        vec![correction_doc(&resolved).unwrap()],
+    )
+    .unwrap();
+    store
+        .rebuild_state_projection(scope, None, system_time_ms())
+        .unwrap();
+}
+
 #[test]
 fn purge_renames_a_stored_caller_forget_whose_id_ends_in_the_marker_suffix() {
     let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
@@ -4251,23 +4170,17 @@ fn purge_renames_a_stored_caller_forget_whose_id_ends_in_the_marker_suffix() {
     store
         .append_claim(&cited_claim(&scope, "claim_city", city, 10, &said), None)
         .unwrap();
-    // A store can hold such an id from before `add_correction` refused it.
-    let caller = by_id(
+    insert_raw_correction(
+        &store,
         &scope,
-        "forget_quixadaville_markers",
-        CorrectionOperation::Forget,
-        "claim_city",
-        20,
+        &by_id(
+            &scope,
+            "forget_quixadaville_markers",
+            CorrectionOperation::Forget,
+            "claim_city",
+            20,
+        ),
     );
-    let caller = store.resolve_existing_correction_target(&caller).unwrap();
-    upsert_many(
-        store.corrections.as_ref(),
-        vec![correction_doc(&caller).unwrap()],
-    )
-    .unwrap();
-    store
-        .rebuild_state_projection(&scope, None, system_time_ms())
-        .unwrap();
     store.purge_forgotten(&scope, 50).unwrap();
     let rows = rows_with_text(&path, "quixadaville");
     drop(store);
@@ -4638,23 +4551,17 @@ fn a_later_purge_renames_a_caller_forget_with_the_marker_suffix_left_with_only_m
     store
         .append_claim(&cited_claim(&scope, "c_quix", quix, 10, &home), None)
         .unwrap();
-    // A store can hold such an id from before `add_correction` refused it.
-    let caller = by_id(
+    insert_raw_correction(
+        &store,
         &scope,
-        "f_quixadaville_markers",
-        CorrectionOperation::Forget,
-        "c_lima",
-        20,
+        &by_id(
+            &scope,
+            "f_quixadaville_markers",
+            CorrectionOperation::Forget,
+            "c_lima",
+            20,
+        ),
     );
-    let caller = store.resolve_existing_correction_target(&caller).unwrap();
-    upsert_many(
-        store.corrections.as_ref(),
-        vec![correction_doc(&caller).unwrap()],
-    )
-    .unwrap();
-    store
-        .rebuild_state_projection(&scope, None, system_time_ms())
-        .unwrap();
     store.purge_forgotten(&scope, 25).unwrap();
     store
         .add_correction(&by_id(

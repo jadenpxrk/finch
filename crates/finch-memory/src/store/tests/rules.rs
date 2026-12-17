@@ -2729,34 +2729,7 @@ fn a_batch_entity_that_moves_claims_to_its_slots_projects_them_at_its_transactio
         10,
         (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
-    let project = EntityInput {
-        id: Some("entity_project".to_string()),
-        scope: scope(),
-        visibility: Visibility::Private,
-        policy_tags: Vec::new(),
-        entity_type: "project".to_string(),
-        canonical_name: "project".to_string(),
-        aliases: Vec::new(),
-        source_claim_ids: vec!["claim_owner".to_string()],
-        merge_parent_ids: Vec::new(),
-        split_from_id: None,
-        confidence: Some(1.0),
-    };
-    let batch = |time: i64,
-                 claims: Vec<ClaimRecord>,
-                 entities: Vec<EntityInput>,
-                 rules: Vec<RuleInput>| StateMutationBatch {
-        extraction_job: None,
-        scope: scope(),
-        transaction_time_ms: time,
-        propagation_seed: format!("batch-{time}"),
-        max_rule_hops: 8,
-        claims,
-        entities,
-        rules,
-        slot_aliases: Vec::new(),
-        corrections: Vec::new(),
-    };
+    let project = project_entity_input();
     let derived_reviewers_known_at = |transaction_at_ms: i64| {
         store
             .scan_state_records(
@@ -2777,8 +2750,9 @@ fn a_batch_entity_that_moves_claims_to_its_slots_projects_them_at_its_transactio
             .collect::<Vec<_>>()
     };
     store
-        .apply_state_mutation_batch(batch(
+        .apply_state_mutation_batch(entity_move_batch(
             100,
+            8,
             vec![dana],
             Vec::new(),
             vec![make_derived_rule_inputs()],
@@ -2789,9 +2763,14 @@ fn a_batch_entity_that_moves_claims_to_its_slots_projects_them_at_its_transactio
         vec![(Some("dana".to_string()), None)]
     );
 
-    // The entity moves the owner claim, and the reviewer it derives, into the entity's slots.
     let moved = store
-        .apply_state_mutation_batch(batch(200, Vec::new(), vec![project], Vec::new()))
+        .apply_state_mutation_batch(entity_move_batch(
+            200,
+            8,
+            Vec::new(),
+            vec![project],
+            Vec::new(),
+        ))
         .unwrap();
     assert!(moved.state_records.iter().any(|state| {
         state.object_value.as_deref() == Some("dana")

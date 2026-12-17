@@ -3868,27 +3868,6 @@ fn one_batch_writes_each_set_version_under_its_own_id() {
     assert_eq!(set_ids.iter().collect::<BTreeSet<_>>().len(), set_ids.len());
 }
 
-/// Retracts each (claim id, time) in its own batch, in the given order.
-fn retract_pets(store: &EvidencedStore, scope: &MemoryScope, retracts: &[(&str, i64)]) {
-    for (index, (target, at_ms)) in retracts.iter().enumerate() {
-        store
-            .apply_state_mutation_batch(mutation(
-                scope,
-                300 + index as i64,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                vec![claim_correction(
-                    scope,
-                    CorrectionOperation::Retract,
-                    target,
-                    *at_ms,
-                )],
-            ))
-            .unwrap();
-    }
-}
-
 #[test]
 fn a_set_keeps_its_other_members_from_the_time_one_member_is_retracted() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
@@ -3898,7 +3877,9 @@ fn a_set_keeps_its_other_members_from_the_time_one_member_is_retracted() {
         |label: &str, claims: fn(&MemoryScope) -> Vec<ClaimRecord>, retracts: &[(&str, i64)]| {
             pet_set_history(label, &times, |store, scope| {
                 write_pets(store, scope, 100, claims(scope));
-                retract_pets(store, scope, retracts);
+                for (index, retract) in retracts.iter().enumerate() {
+                    retract_claims(store, scope, 300 + index as i64, &[*retract]);
+                }
             })
         };
 
@@ -4939,50 +4920,6 @@ fn same_episode_scalar_collisions_are_preserved_for_set_and_timeline_reads() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-fn retract_claim_at(
-    store: &EvidencedStore,
-    scope: &MemoryScope,
-    id: &str,
-    claim_id: MemoryId,
-    effective_at_ms: i64,
-    tx_ms: i64,
-) {
-    let mut retract = crate::ingest::add_correction(
-        CorrectionInput {
-            id: Some(id.to_string()),
-            scope: scope.clone(),
-            visibility: Visibility::Private,
-            policy_tags: Vec::new(),
-            operation: CorrectionOperation::Retract,
-            target_type: "claim".to_string(),
-            target_ids: vec![claim_id],
-            target_selector: None,
-            new_value: None,
-            reason: None,
-            actor: ActorKind::User,
-            authority: CorrectionAuthority::User,
-            effective_at_ms: Some(effective_at_ms),
-            applies_valid_from_ms: None,
-            applies_valid_to_ms: None,
-            cascade_policy: None,
-            metadata_json: None,
-        },
-        effective_at_ms,
-    );
-    retract.source_span_ids = vec![format!("span_{id}")];
-    retract.source_episode_ids = vec![format!("ep_{id}")];
-    store
-        .apply_state_mutation_batch(mutation(
-            scope,
-            tx_ms,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            vec![retract],
-        ))
-        .unwrap();
-}
-
 fn project_slot_view(
     store: &EvidencedStore,
     scope: &MemoryScope,
@@ -5116,7 +5053,7 @@ fn retracted_preference_does_not_promote_later_facts_to_multi() {
         (ClaimKind::Preference, ClaimPolarity::Affirmative),
     );
     write_pets(&store, &scope, 100, vec![pref.clone()]);
-    retract_claim_at(&store, &scope, "corr_retract_vim", pref.id, 15, 200);
+    retract_claims(&store, &scope, 200, &[(&pref.id, 15)]);
     let helix = make_claim(
         &scope,
         "claim_ed_helix",
@@ -5160,7 +5097,7 @@ fn retracting_one_promoted_fact_member_keeps_other_set_members() {
     let pickleball = hobby(&scope, "user", "pickleball", 20, ClaimKind::Preference);
     let chess = hobby(&scope, "user", "chess", 30, ClaimKind::Fact);
     write_pets(&store, &scope, 100, vec![guitar, pickleball, chess.clone()]);
-    retract_claim_at(&store, &scope, "corr_retract_chess", chess.id, 35, 200);
+    retract_claims(&store, &scope, 200, &[(&chess.id, 35)]);
     let slot_id = store
         .scan_slots(&scope, 10, Some(40))
         .unwrap()

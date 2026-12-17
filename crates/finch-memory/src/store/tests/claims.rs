@@ -303,16 +303,16 @@ fn memory_store_current_claim_limit_applies_after_filtering() {
     assert_eq!(current[0].object_value.as_deref(), Some("America/Toronto"));
 }
 
-#[test]
-fn memory_store_claim_tombstone_survives_off_scope_correction_saturation() {
+fn assert_tombstone_survives_saturation(
+    label: &str,
+    blocker: impl Fn(usize, &MemoryScope) -> CorrectionRecord,
+    tombstone: impl Fn(&MemoryScope) -> CorrectionRecord,
+) {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let dir = temp_dir("claim_tombstone_scope_saturation");
+    let dir = temp_dir(label);
     let store = EvidencedStore::create(&dir, 3).unwrap();
     let mut target_scope = scope();
     target_scope.user_id = Some("target_user".to_string());
-    let mut other_scope = scope();
-    other_scope.user_id = Some("other_user".to_string());
-
     store
         .append_claim(
             &make_claim(
@@ -327,306 +327,167 @@ fn memory_store_claim_tombstone_survives_off_scope_correction_saturation() {
             None,
         )
         .unwrap();
-
     for i in 0..SATURATING_CORRECTION_COUNT {
-        let correction = crate::ingest::add_correction(
-            CorrectionInput {
-                id: Some(format!("corr_other_{i}")),
-                scope: other_scope.clone(),
-                visibility: Visibility::Private,
-                policy_tags: Vec::new(),
-                operation: CorrectionOperation::Assert,
-                target_type: "claim".to_string(),
-                target_ids: vec![format!("other_claim_{i}")],
-                target_selector: None,
-                new_value: None,
-                reason: None,
-                actor: ActorKind::User,
-                authority: CorrectionAuthority::User,
-                effective_at_ms: None,
-                applies_valid_from_ms: None,
-                applies_valid_to_ms: None,
-                cascade_policy: None,
-                metadata_json: None,
-            },
-            20,
-        );
-        store.add_correction(&correction).unwrap();
+        store.add_correction(&blocker(i, &target_scope)).unwrap();
     }
-
-    let tombstone = crate::ingest::add_correction(
-        CorrectionInput {
-            id: Some("corr_target_owner_deleted".to_string()),
-            scope: target_scope.clone(),
-            visibility: Visibility::Private,
-            policy_tags: Vec::new(),
-            operation: CorrectionOperation::Tombstone,
-            target_type: "claim".to_string(),
-            target_ids: vec!["claim_target_owner".to_string()],
-            target_selector: None,
-            new_value: None,
-            reason: None,
-            actor: ActorKind::User,
-            authority: CorrectionAuthority::User,
-            effective_at_ms: None,
-            applies_valid_from_ms: None,
-            applies_valid_to_ms: None,
-            cascade_policy: None,
-            metadata_json: None,
-        },
-        21,
-    );
-    store.add_correction(&tombstone).unwrap();
-
+    store.add_correction(&tombstone(&target_scope)).unwrap();
     let current = store
         .scan_current_claims(&target_scope, 10, Some(22))
         .unwrap();
     assert_eq!(current.len(), 1);
     assert_eq!(current[0].id, "claim_target_owner");
     assert_eq!(current[0].status, MemoryStatus::Tombstoned);
+}
+
+fn sat_correction(
+    id: String,
+    scope: MemoryScope,
+    operation: CorrectionOperation,
+    target_ids: Vec<String>,
+    target_selector: Option<String>,
+    effective_at_ms: Option<i64>,
+    created_at_ms: i64,
+) -> CorrectionRecord {
+    crate::ingest::add_correction(
+        CorrectionInput {
+            id: Some(id),
+            scope,
+            visibility: Visibility::Private,
+            policy_tags: Vec::new(),
+            operation,
+            target_type: "claim".to_string(),
+            target_ids,
+            target_selector,
+            new_value: None,
+            reason: None,
+            actor: ActorKind::User,
+            authority: CorrectionAuthority::User,
+            effective_at_ms,
+            applies_valid_from_ms: None,
+            applies_valid_to_ms: None,
+            cascade_policy: None,
+            metadata_json: None,
+        },
+        created_at_ms,
+    )
+}
+
+#[test]
+fn memory_store_claim_tombstone_survives_off_scope_correction_saturation() {
+    let mut other_scope = scope();
+    other_scope.user_id = Some("other_user".to_string());
+    assert_tombstone_survives_saturation(
+        "claim_tombstone_scope_saturation",
+        |i, _| {
+            sat_correction(
+                format!("corr_other_{i}"),
+                other_scope.clone(),
+                CorrectionOperation::Assert,
+                vec![format!("other_claim_{i}")],
+                None,
+                None,
+                20,
+            )
+        },
+        |target| {
+            sat_correction(
+                "corr_target_owner_deleted".to_string(),
+                target.clone(),
+                CorrectionOperation::Tombstone,
+                vec!["claim_target_owner".to_string()],
+                None,
+                None,
+                21,
+            )
+        },
+    );
 }
 
 #[test]
 fn memory_store_claim_tombstone_survives_future_correction_saturation() {
-    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let dir = temp_dir("claim_tombstone_future_saturation");
-    let store = EvidencedStore::create(&dir, 3).unwrap();
-    let mut target_scope = scope();
-    target_scope.user_id = Some("target_user".to_string());
-
-    store
-        .append_claim(
-            &make_claim(
-                &target_scope,
-                "claim_target_owner",
-                "project",
-                "owner",
-                Some("Morgan"),
-                10,
-                (ClaimKind::Fact, ClaimPolarity::Affirmative),
-            ),
-            None,
-        )
-        .unwrap();
-
-    for i in 0..SATURATING_CORRECTION_COUNT {
-        let correction = crate::ingest::add_correction(
-            CorrectionInput {
-                id: Some(format!("corr_future_{i}")),
-                scope: target_scope.clone(),
-                visibility: Visibility::Private,
-                policy_tags: Vec::new(),
-                operation: CorrectionOperation::Assert,
-                target_type: "claim".to_string(),
-                target_ids: vec!["claim_target_owner".to_string()],
-                target_selector: None,
-                new_value: None,
-                reason: None,
-                actor: ActorKind::User,
-                authority: CorrectionAuthority::User,
-                effective_at_ms: Some(100),
-                applies_valid_from_ms: None,
-                applies_valid_to_ms: None,
-                cascade_policy: None,
-                metadata_json: None,
-            },
-            100,
-        );
-        store.add_correction(&correction).unwrap();
-    }
-
-    let tombstone = crate::ingest::add_correction(
-        CorrectionInput {
-            id: Some("corr_target_owner_deleted".to_string()),
-            scope: target_scope.clone(),
-            visibility: Visibility::Private,
-            policy_tags: Vec::new(),
-            operation: CorrectionOperation::Tombstone,
-            target_type: "claim".to_string(),
-            target_ids: vec!["claim_target_owner".to_string()],
-            target_selector: None,
-            new_value: None,
-            reason: None,
-            actor: ActorKind::User,
-            authority: CorrectionAuthority::User,
-            effective_at_ms: Some(21),
-            applies_valid_from_ms: None,
-            applies_valid_to_ms: None,
-            cascade_policy: None,
-            metadata_json: None,
+    assert_tombstone_survives_saturation(
+        "claim_tombstone_future_saturation",
+        |i, target| {
+            sat_correction(
+                format!("corr_future_{i}"),
+                target.clone(),
+                CorrectionOperation::Assert,
+                vec!["claim_target_owner".to_string()],
+                None,
+                Some(100),
+                100,
+            )
         },
-        21,
+        |target| {
+            sat_correction(
+                "corr_target_owner_deleted".to_string(),
+                target.clone(),
+                CorrectionOperation::Tombstone,
+                vec!["claim_target_owner".to_string()],
+                None,
+                Some(21),
+                21,
+            )
+        },
     );
-    store.add_correction(&tombstone).unwrap();
-
-    let current = store
-        .scan_current_claims(&target_scope, 10, Some(22))
-        .unwrap();
-    assert_eq!(current.len(), 1);
-    assert_eq!(current[0].id, "claim_target_owner");
-    assert_eq!(current[0].status, MemoryStatus::Tombstoned);
 }
 
 #[test]
 fn memory_store_claim_tombstone_survives_same_scope_unrelated_correction_saturation() {
-    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let dir = temp_dir("claim_tombstone_unrelated_saturation");
-    let store = EvidencedStore::create(&dir, 3).unwrap();
-    let mut target_scope = scope();
-    target_scope.user_id = Some("target_user".to_string());
-
-    store
-        .append_claim(
-            &make_claim(
-                &target_scope,
-                "claim_target_owner",
-                "project",
-                "owner",
-                Some("Morgan"),
-                10,
-                (ClaimKind::Fact, ClaimPolarity::Affirmative),
-            ),
-            None,
-        )
-        .unwrap();
-
-    for i in 0..SATURATING_CORRECTION_COUNT {
-        let correction = crate::ingest::add_correction(
-            CorrectionInput {
-                id: Some(format!("corr_unrelated_{i}")),
-                scope: target_scope.clone(),
-                visibility: Visibility::Private,
-                policy_tags: Vec::new(),
-                operation: CorrectionOperation::Assert,
-                target_type: "claim".to_string(),
-                target_ids: vec![format!("claim_unrelated_{i}")],
-                target_selector: None,
-                new_value: None,
-                reason: None,
-                actor: ActorKind::User,
-                authority: CorrectionAuthority::User,
-                effective_at_ms: Some(20),
-                applies_valid_from_ms: None,
-                applies_valid_to_ms: None,
-                cascade_policy: None,
-                metadata_json: None,
-            },
-            20,
-        );
-        store.add_correction(&correction).unwrap();
-    }
-
-    let tombstone = crate::ingest::add_correction(
-        CorrectionInput {
-            id: Some("corr_target_owner_deleted".to_string()),
-            scope: target_scope.clone(),
-            visibility: Visibility::Private,
-            policy_tags: Vec::new(),
-            operation: CorrectionOperation::Tombstone,
-            target_type: "claim".to_string(),
-            target_ids: vec!["claim_target_owner".to_string()],
-            target_selector: None,
-            new_value: None,
-            reason: None,
-            actor: ActorKind::User,
-            authority: CorrectionAuthority::User,
-            effective_at_ms: Some(21),
-            applies_valid_from_ms: None,
-            applies_valid_to_ms: None,
-            cascade_policy: None,
-            metadata_json: None,
+    assert_tombstone_survives_saturation(
+        "claim_tombstone_unrelated_saturation",
+        |i, target| {
+            sat_correction(
+                format!("corr_unrelated_{i}"),
+                target.clone(),
+                CorrectionOperation::Assert,
+                vec![format!("claim_unrelated_{i}")],
+                None,
+                Some(20),
+                20,
+            )
         },
-        21,
+        |target| {
+            sat_correction(
+                "corr_target_owner_deleted".to_string(),
+                target.clone(),
+                CorrectionOperation::Tombstone,
+                vec!["claim_target_owner".to_string()],
+                None,
+                Some(21),
+                21,
+            )
+        },
     );
-    store.add_correction(&tombstone).unwrap();
-
-    let current = store
-        .scan_current_claims(&target_scope, 10, Some(22))
-        .unwrap();
-    assert_eq!(current.len(), 1);
-    assert_eq!(current[0].id, "claim_target_owner");
-    assert_eq!(current[0].status, MemoryStatus::Tombstoned);
 }
 
 #[test]
 fn memory_store_claim_selector_tombstone_survives_unrelated_correction_saturation() {
-    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let dir = temp_dir("claim_selector_tombstone_saturation");
-    let store = EvidencedStore::create(&dir, 3).unwrap();
-    let mut target_scope = scope();
-    target_scope.user_id = Some("target_user".to_string());
-
-    store
-        .append_claim(
-            &make_claim(
-                &target_scope,
-                "claim_target_owner",
-                "project",
-                "owner",
-                Some("Morgan"),
-                10,
-                (ClaimKind::Fact, ClaimPolarity::Affirmative),
-            ),
-            None,
-        )
-        .unwrap();
-
-    for i in 0..SATURATING_CORRECTION_COUNT {
-        let correction = crate::ingest::add_correction(
-            CorrectionInput {
-                id: Some(format!("corr_unrelated_selector_blocker_{i}")),
-                scope: target_scope.clone(),
-                visibility: Visibility::Private,
-                policy_tags: Vec::new(),
-                operation: CorrectionOperation::Assert,
-                target_type: "claim".to_string(),
-                target_ids: vec![format!("claim_unrelated_{i}")],
-                target_selector: None,
-                new_value: None,
-                reason: None,
-                actor: ActorKind::User,
-                authority: CorrectionAuthority::User,
-                effective_at_ms: Some(20),
-                applies_valid_from_ms: None,
-                applies_valid_to_ms: None,
-                cascade_policy: None,
-                metadata_json: None,
-            },
-            20,
-        );
-        store.add_correction(&correction).unwrap();
-    }
-
-    let tombstone = crate::ingest::add_correction(
-        CorrectionInput {
-            id: Some("corr_target_owner_selector_deleted".to_string()),
-            scope: target_scope.clone(),
-            visibility: Visibility::Private,
-            policy_tags: Vec::new(),
-            operation: CorrectionOperation::Tombstone,
-            target_type: "claim".to_string(),
-            target_ids: Vec::new(),
-            target_selector: Some("Morgan".to_string()),
-            new_value: None,
-            reason: None,
-            actor: ActorKind::User,
-            authority: CorrectionAuthority::User,
-            effective_at_ms: Some(21),
-            applies_valid_from_ms: None,
-            applies_valid_to_ms: None,
-            cascade_policy: None,
-            metadata_json: None,
+    assert_tombstone_survives_saturation(
+        "claim_selector_tombstone_saturation",
+        |i, target| {
+            sat_correction(
+                format!("corr_unrelated_selector_blocker_{i}"),
+                target.clone(),
+                CorrectionOperation::Assert,
+                vec![format!("claim_unrelated_{i}")],
+                None,
+                Some(20),
+                20,
+            )
         },
-        21,
+        |target| {
+            sat_correction(
+                "corr_target_owner_selector_deleted".to_string(),
+                target.clone(),
+                CorrectionOperation::Tombstone,
+                Vec::new(),
+                Some("Morgan".to_string()),
+                Some(21),
+                21,
+            )
+        },
     );
-    store.add_correction(&tombstone).unwrap();
-
-    let current = store
-        .scan_current_claims(&target_scope, 10, Some(22))
-        .unwrap();
-    assert_eq!(current.len(), 1);
-    assert_eq!(current[0].id, "claim_target_owner");
-    assert_eq!(current[0].status, MemoryStatus::Tombstoned);
 }
 
 #[test]

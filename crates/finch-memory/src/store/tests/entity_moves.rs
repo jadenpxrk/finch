@@ -493,9 +493,7 @@ fn an_entity_move_keeps_the_slot_corrections_of_the_vacated_slot() {
     }
 }
 
-#[test]
-fn a_rebuild_keeps_the_stored_embedding_of_a_derived_claim() {
-    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+fn store_with_derived_embedding(label: &str) -> (EvidencedStore, MemoryId, Vec<f32>) {
     let write = |store: &EvidencedStore, embeddings: BTreeMap<MemoryId, Vec<f32>>| {
         store
             .apply_state_mutation_batch_with_claim_embeddings(
@@ -510,15 +508,21 @@ fn a_rebuild_keeps_the_stored_embedding_of_a_derived_claim() {
             )
             .unwrap()
     };
-    let probe = EvidencedStore::create(&temp_dir("derived_embedding_probe"), 3).unwrap();
+    let probe = EvidencedStore::create(&temp_dir(&format!("{label}_probe")), 3).unwrap();
     let derived_id = write(&probe, BTreeMap::new()).derived_claims[0].id.clone();
-
-    let store = EvidencedStore::create(&temp_dir("derived_embedding"), 3).unwrap();
+    let store = EvidencedStore::create(&temp_dir(label), 3).unwrap();
     let embedding = vec![0.25f32, 0.5, 0.75];
     write(
         &store,
         BTreeMap::from([(derived_id.clone(), embedding.clone())]),
     );
+    (store, derived_id, embedding)
+}
+
+#[test]
+fn a_rebuild_keeps_the_stored_embedding_of_a_derived_claim() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let (store, derived_id, embedding) = store_with_derived_embedding("derived_embedding");
     let stored_embedding = || {
         store.claims.fetch(vec![derived_id.clone()]).unwrap()[&derived_id]
             .get_vec_f32("embedding")
@@ -531,31 +535,8 @@ fn a_rebuild_keeps_the_stored_embedding_of_a_derived_claim() {
 
 #[test]
 fn a_correction_keeps_the_stored_embedding_of_a_derived_claim_it_derives_again() {
-    // The retraction of the later owner "bea" at 15 fires the rule on "ana", who holds then.
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let write = |store: &EvidencedStore, embeddings: BTreeMap<MemoryId, Vec<f32>>| {
-        store
-            .apply_state_mutation_batch_with_claim_embeddings(
-                batch(
-                    100,
-                    vec![fact("claim_owner", "project", "owner", "ana", 10)],
-                    Vec::new(),
-                    vec![derive_rule("project", "owner", "project", "reviewer")],
-                    Vec::new(),
-                ),
-                embeddings,
-            )
-            .unwrap()
-    };
-    let probe = EvidencedStore::create(&temp_dir("corrected_embedding_probe"), 3).unwrap();
-    let derived_id = write(&probe, BTreeMap::new()).derived_claims[0].id.clone();
-
-    let store = EvidencedStore::create(&temp_dir("corrected_embedding"), 3).unwrap();
-    let embedding = vec![0.25f32, 0.5, 0.75];
-    write(
-        &store,
-        BTreeMap::from([(derived_id.clone(), embedding.clone())]),
-    );
+    let (store, derived_id, embedding) = store_with_derived_embedding("corrected_embedding");
     store
         .append_claim(
             &fact("claim_owner_bea", "project", "owner", "bea", 20),

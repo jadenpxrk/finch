@@ -232,27 +232,17 @@ fn a_stored_correction_ends_what_a_rule_derives_from_a_later_written_claim() {
                 })
                 .unwrap();
         }
-        let reviewer_states_at = |at_ms: i64| {
-            store
-                .scan_state_records(&scope(), state_scan(usize::MAX, Some(at_ms)))
-                .unwrap()
-                .into_iter()
-                .filter(|record| record.predicate.as_deref() == Some("reviewer"))
-                .map(|record| (record.state_kind, record.object_value))
-                .collect::<Vec<_>>()
-        };
-
         assert_eq!(
-            reviewer_states_at(30),
+            reviewer_states_at(&store, 30),
             [(StateRecordKind::Derived, Some("dana".to_string()))],
             "appended: {appended}"
         );
         assert!(
-            reviewer_states_at(60)
+            reviewer_states_at(&store, 60)
                 .iter()
                 .all(|(_, value)| value.as_deref() != Some("dana")),
             "appended: {appended}: {:?}",
-            reviewer_states_at(60)
+            reviewer_states_at(&store, 60)
         );
     }
 }
@@ -316,13 +306,7 @@ fn a_rule_without_a_start_derives_from_each_trigger_value_in_a_batch_and_in_add_
 #[test]
 fn a_rule_that_starts_after_a_derived_trigger_value_fires_at_its_start() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let mut approver = make_derived_rule_inputs();
-    approver.id = Some("rule_reviewer_approver".to_string());
-    approver.trigger_predicate_key = "reviewer".to_string();
-    approver.trigger_predicate = Some("reviewer".to_string());
-    approver.target_predicate_key = "approver".to_string();
-    approver.target_predicate = Some("approver".to_string());
-    approver.valid_from_ms = Some(20);
+    let approver = approver_rule(20);
     let approvers = |store: &MemoryStore| {
         store
             .scan_current_claims(&scope(), usize::MAX, Some(25))
@@ -366,13 +350,7 @@ fn a_chain_of_later_starting_rules_fires_at_each_start_in_every_write_order() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let mut reviewer = make_derived_rule_inputs();
     reviewer.valid_from_ms = Some(20);
-    let mut approver = make_derived_rule_inputs();
-    approver.id = Some("rule_reviewer_approver".to_string());
-    approver.trigger_predicate_key = "reviewer".to_string();
-    approver.trigger_predicate = Some("reviewer".to_string());
-    approver.target_predicate_key = "approver".to_string();
-    approver.target_predicate = Some("approver".to_string());
-    approver.valid_from_ms = Some(30);
+    let approver = approver_rule(30);
     let owner = owner_claim("claim_owner_ana", "ana", 10);
     let approvers = |store: &MemoryStore| {
         store
