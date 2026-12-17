@@ -239,7 +239,7 @@ fn mean_unit_vector_averages_and_normalizes() {
 fn fuse_weighted_rankings_respects_weights_and_ties() {
     let primary = ["a", "b", "c"].map(String::from).to_vec();
     let expanded = ["c", "d", "a"].map(String::from).to_vec();
-    let fused = fuse_weighted_rankings(&[(1.0, primary), (0.6, expanded)], 3);
+    let fused = fuse_weighted_rankings(&[(1.0, &primary), (0.6, &expanded)], 3);
     assert_eq!(fused, ["a", "c", "b"]);
 }
 
@@ -695,7 +695,8 @@ fn add_and_search_without_embed_command_runs_fully_locally() {
         "title: Weekly Standup\ndate: 2025-07-16\n\nShip local lexical mode without embeddings.\n",
     )
     .unwrap();
-    let add_opts = Options::parse(&[docs_dir.display().to_string()]).unwrap();
+    let docs_arg = docs_dir.display().to_string();
+    let add_opts = parse_opts(&[&docs_arg]);
     if let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") {
         let store_cfg = PostgresStore::new(&url, "t_cli_local_lexical_add");
         let _ = finch_memory::drop_store(&store_cfg);
@@ -711,32 +712,16 @@ fn add_and_search_without_embed_command_runs_fully_locally() {
         let added = add(&settings, &add_opts).unwrap();
         assert!(added.contains("added 1 documents"), "{added}");
         let memory = Memory::open(settings).unwrap();
-        let found = find(
-            &memory,
-            &Options::parse(&["lexical".to_string(), "mode".to_string()]).unwrap(),
-        )
-        .unwrap();
+        let found = find(&memory, &parse_opts(&["lexical", "mode"])).unwrap();
         assert!(found.contains("granola/standup"), "{found}");
-        let ctx = context(
-            &memory,
-            &Options::parse(&["local lexical mode".to_string()]).unwrap(),
-        )
-        .unwrap();
+        let ctx = context(&memory, &parse_opts(&["local lexical mode"])).unwrap();
         assert!(
             ctx.contains("Ship local lexical mode without embeddings"),
             "{ctx}"
         );
-        let shown = show(
-            &memory,
-            &Options::parse(&["granola/standup".to_string()]).unwrap(),
-        )
-        .unwrap();
+        let shown = show(&memory, &parse_opts(&["granola/standup"])).unwrap();
         assert!(shown.contains("Weekly Standup"), "{shown}");
-        let sim = similar(
-            &memory,
-            &Options::parse(&["granola/standup".to_string()]).unwrap(),
-        )
-        .unwrap();
+        let sim = similar(&memory, &parse_opts(&["granola/standup"])).unwrap();
         assert!(!sim.contains("error:"), "{sim}");
         let _ = finch_memory::drop_store(&store_cfg);
     } else {
@@ -776,12 +761,8 @@ fn add_sync_rejects_index_only_combination() {
         expand_command: None,
         extract_command: None,
     };
-    let opts = Options::parse(&[
-        docs_dir.display().to_string(),
-        "--sync".to_string(),
-        "--index-only".to_string(),
-    ])
-    .unwrap();
+    let docs_arg = docs_dir.display().to_string();
+    let opts = parse_opts(&[&docs_arg, "--sync", "--index-only"]);
     let err = add(&settings, &opts).unwrap_err();
     assert_eq!(err.code(), finch_types::StatusCode::InvalidArgument);
     let _ = std::fs::remove_dir_all(&base);
@@ -789,14 +770,9 @@ fn add_sync_rejects_index_only_combination() {
 
 #[test]
 fn add_sync_noop_and_metadata_only_skip_postgres_writes() {
-    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+    let Some((base, docs_dir, settings)) = pg_test_workspace("t_cli_sync_noop", "sync") else {
         return;
     };
-    let base = std::env::temp_dir().join(format!("finch_cli_sync_noop_{}", std::process::id()));
-    let docs_dir = base.join("docs");
-    let index_dir = base.join("index");
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&docs_dir).unwrap();
     std::fs::write(
         docs_dir.join("alpha.md"),
         "title: Alpha\ndate: 2026-05-01\nstatus: draft\n\nAlpha stable body.\n",
@@ -807,32 +783,21 @@ fn add_sync_noop_and_metadata_only_skip_postgres_writes() {
         "title: Beta\ndate: 2026-05-02\n\nBeta stable body.\n",
     )
     .unwrap();
-    let store_cfg = PostgresStore::new(&url, "t_cli_sync_noop");
-    let _ = finch_memory::drop_store(&store_cfg);
-    let settings = Settings {
-        store: store_cfg.clone(),
-        index_dir: index_dir.clone(),
-        scope: MemoryScope::new("sync"),
-        embed_command: None,
-        rerank_command: None,
-        expand_command: None,
-        extract_command: None,
-    };
-    let sync_opts =
-        Options::parse(&[docs_dir.display().to_string(), "--sync".to_string()]).unwrap();
+    let docs_arg = docs_dir.display().to_string();
+    let sync_opts = parse_opts(&[&docs_arg, "--sync"]);
     let initial = add(&settings, &sync_opts).unwrap();
     assert!(initial.contains("added 2 documents"), "{initial}");
 
     #[cfg(unix)]
     let manifest_ino = {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(index_dir.join("manifest.json"))
+        std::fs::metadata(settings.index_dir.join("manifest.json"))
             .unwrap()
             .ino()
     };
     let offline_settings = Settings {
         store: PostgresStore::new("postgres://finch@127.0.0.1:1/finch", "t_cli_sync_noop"),
-        index_dir: index_dir.clone(),
+        index_dir: settings.index_dir.clone(),
         scope: MemoryScope::new("sync"),
         embed_command: Some("exit 1".to_string()),
         rerank_command: None,
@@ -847,7 +812,7 @@ fn add_sync_noop_and_metadata_only_skip_postgres_writes() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let after_ino = std::fs::metadata(index_dir.join("manifest.json"))
+        let after_ino = std::fs::metadata(settings.index_dir.join("manifest.json"))
             .unwrap()
             .ino();
         assert_eq!(manifest_ino, after_ino);
@@ -863,27 +828,23 @@ fn add_sync_noop_and_metadata_only_skip_postgres_writes() {
         meta_only.contains("1 added/updated, 1 unchanged, 0 deleted"),
         "{meta_only}"
     );
-    let reopened = SourceLexicalIndex::open(&index_dir).unwrap();
+    let reopened = SourceLexicalIndex::open(&settings.index_dir).unwrap();
     assert!(reopened
         .source_info("alpha")
         .unwrap()
         .metadata
         .contains("status: published"));
-    let _ = finch_memory::drop_store(&store_cfg);
+    let _ = finch_memory::drop_store(&settings.store);
     let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
 fn add_sync_updates_adds_deletes_and_renames_incrementally() {
-    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+    let Some((base, docs_dir, mut settings)) = pg_test_workspace("t_cli_sync_mutate", "sync")
+    else {
         return;
     };
-    let base = std::env::temp_dir().join(format!("finch_cli_sync_mutate_{}", std::process::id()));
-    let docs_dir = base.join("docs");
-    let index_dir = base.join("index");
     let embed_log = base.join("embed.log");
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&docs_dir).unwrap();
     for (name, body) in [
         ("keep.md", "title: Keep\n\nKeep original body.\n"),
         ("edit.md", "title: Edit\n\nEdit v1 body.\n"),
@@ -892,23 +853,12 @@ fn add_sync_updates_adds_deletes_and_renames_incrementally() {
     ] {
         std::fs::write(docs_dir.join(name), body).unwrap();
     }
-    let embed_cmd = format!(
+    settings.embed_command = Some(format!(
         "python3 -c 'import json,sys; t=json.load(sys.stdin); open(sys.argv[1],\"a\").write(\"\\n\".join(t)+\"\\n\"); print(json.dumps([[1.0,0.0] for _ in t]))' {}",
         embed_log.display()
-    );
-    let store_cfg = PostgresStore::new(&url, "t_cli_sync_mutate");
-    let _ = finch_memory::drop_store(&store_cfg);
-    let settings = Settings {
-        store: store_cfg.clone(),
-        index_dir: index_dir.clone(),
-        scope: MemoryScope::new("sync"),
-        embed_command: Some(embed_cmd),
-        rerank_command: None,
-        expand_command: None,
-        extract_command: None,
-    };
-    let sync_opts =
-        Options::parse(&[docs_dir.display().to_string(), "--sync".to_string()]).unwrap();
+    ));
+    let docs_arg = docs_dir.display().to_string();
+    let sync_opts = parse_opts(&[&docs_arg, "--sync"]);
     add(&settings, &sync_opts).unwrap();
     std::fs::write(&embed_log, "").unwrap();
 
@@ -932,7 +882,7 @@ fn add_sync_updates_adds_deletes_and_renames_incrementally() {
     assert!(logged.contains("Brand new body"), "{logged}");
     assert!(logged.contains("Moved body"), "{logged}");
 
-    let indexed_ids: BTreeSet<String> = SourceLexicalIndex::open(&index_dir)
+    let indexed_ids: BTreeSet<String> = SourceLexicalIndex::open(&settings.index_dir)
         .unwrap()
         .source_ids()
         .map(str::to_string)
@@ -942,41 +892,25 @@ fn add_sync_updates_adds_deletes_and_renames_incrementally() {
         .into_iter()
         .collect();
     assert_eq!(indexed_ids, expected);
-    let store = MemoryStore::open(&store_cfg).unwrap();
+    let store = MemoryStore::open(&settings.store).unwrap();
     let pg_spans = store.scan_spans(&settings.scope, 100, None).unwrap();
     let pg_ids: BTreeSet<String> = pg_spans.iter().map(|s| s.source_id.clone()).collect();
     assert_eq!(pg_ids, expected);
     assert!(pg_spans.iter().any(|s| s.text.contains("Edit v2 body")));
     assert!(!pg_spans.iter().any(|s| s.text.contains("Edit v1 body")));
-    let _ = finch_memory::drop_store(&store_cfg);
+    let _ = finch_memory::drop_store(&settings.store);
     let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
 fn add_sync_delete_only_erases_from_postgres() {
-    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+    let Some((base, docs_dir, settings)) = pg_test_workspace("t_cli_sync_delonly", "sync") else {
         return;
     };
-    let base = std::env::temp_dir().join(format!("finch_cli_sync_delonly_{}", std::process::id()));
-    let docs_dir = base.join("docs");
-    let index_dir = base.join("index");
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&docs_dir).unwrap();
     std::fs::write(docs_dir.join("keep.md"), "title: Keep\n\nKeep body.\n").unwrap();
     std::fs::write(docs_dir.join("gone.md"), "title: Gone\n\nGone body.\n").unwrap();
-    let store_cfg = PostgresStore::new(&url, "t_cli_sync_delonly");
-    let _ = finch_memory::drop_store(&store_cfg);
-    let settings = Settings {
-        store: store_cfg.clone(),
-        index_dir: index_dir.clone(),
-        scope: MemoryScope::new("sync"),
-        embed_command: None,
-        rerank_command: None,
-        expand_command: None,
-        extract_command: None,
-    };
-    let sync_opts =
-        Options::parse(&[docs_dir.display().to_string(), "--sync".to_string()]).unwrap();
+    let docs_arg = docs_dir.display().to_string();
+    let sync_opts = parse_opts(&[&docs_arg, "--sync"]);
     add(&settings, &sync_opts).unwrap();
     std::fs::remove_file(docs_dir.join("gone.md")).unwrap();
     let res = add(&settings, &sync_opts).unwrap();
@@ -984,7 +918,7 @@ fn add_sync_delete_only_erases_from_postgres() {
         res.contains("0 added/updated, 1 unchanged, 1 deleted"),
         "{res}"
     );
-    let store = MemoryStore::open(&store_cfg).unwrap();
+    let store = MemoryStore::open(&settings.store).unwrap();
     let pg_ids: BTreeSet<String> = store
         .scan_spans(&settings.scope, 100, None)
         .unwrap()
@@ -992,9 +926,9 @@ fn add_sync_delete_only_erases_from_postgres() {
         .map(|s| s.source_id)
         .collect();
     assert_eq!(pg_ids, BTreeSet::from(["keep".to_string()]));
-    let index = SourceLexicalIndex::open(&index_dir).unwrap();
+    let index = SourceLexicalIndex::open(&settings.index_dir).unwrap();
     assert_eq!(index.source_ids().collect::<Vec<_>>(), vec!["keep"]);
-    let _ = finch_memory::drop_store(&store_cfg);
+    let _ = finch_memory::drop_store(&settings.store);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -1076,17 +1010,10 @@ fn diversify_candidate_pool_defers_near_duplicate_titles_and_backfills_small_cor
 
 #[test]
 fn context_surfaces_distinct_document_behind_near_duplicate_pool_crowd() {
-    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+    let Some((base, docs_dir, settings)) = pg_test_workspace("t_cli_context_diversify", "div")
+    else {
         return;
     };
-    let base = std::env::temp_dir().join(format!(
-        "finch_cli_context_diversify_{}",
-        std::process::id()
-    ));
-    let docs_dir = base.join("docs");
-    let index_dir = base.join("index");
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&docs_dir).unwrap();
     for i in 1..=4 {
         std::fs::write(
             docs_dir.join(format!("dup_{i}.md")),
@@ -1103,43 +1030,25 @@ fn context_surfaces_distinct_document_behind_near_duplicate_pool_crowd() {
          Gateway latency incident was caused by allocator fragmentation.\n",
     )
     .unwrap();
-    let store_cfg = PostgresStore::new(&url, "t_cli_context_diversify");
-    let _ = finch_memory::drop_store(&store_cfg);
-    let settings = Settings {
-        store: store_cfg.clone(),
-        index_dir: index_dir.clone(),
-        scope: MemoryScope::new("div"),
-        embed_command: None,
-        rerank_command: None,
-        expand_command: None,
-        extract_command: None,
-    };
-    let add_opts = Options::parse(&[docs_dir.display().to_string()]).unwrap();
-    add(&settings, &add_opts).unwrap();
+    let docs_arg = docs_dir.display().to_string();
+    add(&settings, &parse_opts(&[&docs_arg])).unwrap();
     let memory = Memory::open(settings).unwrap();
-    let opts = Options::parse(&[
-        "gateway latency incident".to_string(),
-        "--sources".to_string(),
-        "2".to_string(),
-    ])
+    let out = context(
+        &memory,
+        &parse_opts(&["gateway latency incident", "--sources", "2"]),
+    )
     .unwrap();
-    let out = context(&memory, &opts).unwrap();
     assert!(out.contains("distinct"), "{out}");
     assert!(out.contains("allocator fragmentation"), "{out}");
-    let _ = finch_memory::drop_store(&store_cfg);
+    let _ = finch_memory::drop_store(&memory.settings.store);
     let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
 fn context_includes_compact_metadata_in_section_headers() {
-    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+    let Some((base, docs_dir, settings)) = pg_test_workspace("t_cli_ctx_meta", "meta") else {
         return;
     };
-    let base = std::env::temp_dir().join(format!("finch_cli_ctx_meta_{}", std::process::id()));
-    let docs_dir = base.join("docs");
-    let index_dir = base.join("index");
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&docs_dir).unwrap();
     std::fs::write(
         docs_dir.join("adr.md"),
         "title: ADR-101 Cache Policy\nstatus: accepted\nowner: platform\n\n\
@@ -1151,22 +1060,10 @@ fn context_includes_compact_metadata_in_section_headers() {
         "Plain note without headers mentions cache TTL fallback.\n",
     )
     .unwrap();
-    let store_cfg = PostgresStore::new(&url, "t_cli_ctx_meta");
-    let _ = finch_memory::drop_store(&store_cfg);
-    let settings = Settings {
-        store: store_cfg.clone(),
-        index_dir: index_dir.clone(),
-        scope: MemoryScope::new("meta"),
-        embed_command: None,
-        rerank_command: None,
-        expand_command: None,
-        extract_command: None,
-    };
-    let add_opts = Options::parse(&[docs_dir.display().to_string()]).unwrap();
-    add(&settings, &add_opts).unwrap();
+    let docs_arg = docs_dir.display().to_string();
+    add(&settings, &parse_opts(&[&docs_arg])).unwrap();
     let memory = Memory::open(settings).unwrap();
-    let opts = Options::parse(&["cache TTL".to_string()]).unwrap();
-    let out = context(&memory, &opts).unwrap();
+    let out = context(&memory, &parse_opts(&["cache TTL"])).unwrap();
     assert!(out.contains("owner: platform | status: accepted"), "{out}");
     assert!(
         out.contains(
@@ -1174,19 +1071,15 @@ fn context_includes_compact_metadata_in_section_headers() {
         ),
         "{out}"
     );
-    let _ = finch_memory::drop_store(&store_cfg);
+    let _ = finch_memory::drop_store(&memory.settings.store);
     let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
 fn grep_count_reports_doc_line_and_full_folder_counts_without_snippets() {
-    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+    let Some((base, docs_dir, settings)) = pg_test_workspace("t_cli_grep_count", "gcount") else {
         return;
     };
-    let base = std::env::temp_dir().join(format!("finch_cli_grep_count_{}", std::process::id()));
-    let docs_dir = base.join("docs");
-    let index_dir = base.join("index");
-    let _ = std::fs::remove_dir_all(&base);
     for i in 1..=12 {
         let dir = docs_dir.join(format!("folder_{i:02}"));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1197,34 +1090,45 @@ fn grep_count_reports_doc_line_and_full_folder_counts_without_snippets() {
         };
         std::fs::write(dir.join("doc.md"), body).unwrap();
     }
-    let store_cfg = PostgresStore::new(&url, "t_cli_grep_count");
-    let _ = finch_memory::drop_store(&store_cfg);
-    let settings = Settings {
-        store: store_cfg.clone(),
-        index_dir: index_dir.clone(),
-        scope: MemoryScope::new("gcount"),
-        embed_command: None,
-        rerank_command: None,
-        expand_command: None,
-        extract_command: None,
-    };
-    let add_opts = Options::parse(&[docs_dir.display().to_string()]).unwrap();
-    add(&settings, &add_opts).unwrap();
+    let docs_arg = docs_dir.display().to_string();
+    add(&settings, &parse_opts(&[&docs_arg])).unwrap();
     let memory = Memory::open(settings).unwrap();
-    let opts = Options::parse(&["automatic fallback".to_string(), "--count".to_string()]).unwrap();
-    let out = grep(&memory, &opts).unwrap();
+    let out = grep(&memory, &parse_opts(&["automatic fallback", "--count"])).unwrap();
     assert!(out.contains("12 documents match"), "{out}");
     assert!(out.contains("Total matching lines: 13"), "{out}");
     assert!(out.contains("folder_01 (1)"), "{out}");
     assert!(out.contains("folder_12 (1)"), "{out}");
     assert!(!out.contains("automatic fallback triggered"), "{out}");
-    let _ = finch_memory::drop_store(&store_cfg);
+    let _ = finch_memory::drop_store(&memory.settings.store);
     let _ = std::fs::remove_dir_all(&base);
 }
 
 fn parse_opts(args: &[&str]) -> Options {
     let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     Options::parse(&owned).unwrap()
+}
+
+fn pg_test_workspace(name: &str, scope: &str) -> Option<(PathBuf, PathBuf, Settings)> {
+    let url = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL").ok()?;
+    let base = std::env::temp_dir().join(format!("finch_cli_{name}_{}", std::process::id()));
+    let docs = base.join("docs");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&docs).unwrap();
+    let store = PostgresStore::new(&url, name);
+    let _ = finch_memory::drop_store(&store);
+    Some((
+        base.clone(),
+        docs,
+        Settings {
+            store,
+            index_dir: base.join("index"),
+            scope: MemoryScope::new(scope),
+            embed_command: None,
+            rerank_command: None,
+            expand_command: None,
+            extract_command: None,
+        },
+    ))
 }
 
 fn facts_test_settings(name: &str) -> Option<Settings> {

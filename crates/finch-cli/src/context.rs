@@ -1,5 +1,5 @@
 use crate::commands::{apply_sort_flag, clip, fuse_source_rankings, unique_source_ids};
-use crate::dates::{first_date, format_date, parse_utc_offset_ms, DATE, DATE_FIELDS};
+use crate::dates::{first_date, format_date, parse_date_parts, DATE, DATE_FIELDS};
 use crate::links::interleave_unique_many;
 use crate::{
     Memory, Options, RankMode, CONTEXT_CHARS, CONTEXT_POOL, CONTEXT_SOURCES,
@@ -143,7 +143,10 @@ pub(crate) fn day_word_anchor_for_source(
             updated_ms = first_date(value);
         }
         if first_offset.is_none() && DATE_FIELDS.contains(&key.as_str()) {
-            first_offset = first_utc_offset_minutes(value);
+            first_offset = DATE
+                .captures(value)
+                .and_then(|c| c.get(1))
+                .and_then(|m| parse_date_parts(m.as_str())?.1);
         }
     }
     if let (Some(created), Some(updated)) = (created_ms, updated_ms) {
@@ -153,33 +156,6 @@ pub(crate) fn day_word_anchor_for_source(
     }
     let anchor_ms = fallback_ms.or_else(|| info.and_then(|info| info.date_ms))?;
     Some((anchor_ms, first_offset.unwrap_or(0)))
-}
-
-fn first_utc_offset_minutes(text: &str) -> Option<i32> {
-    let found = DATE.captures(text)?;
-    let raw = found.get(1)?.as_str().trim();
-    let rest = raw.get(10..)?;
-    if !matches!(rest.as_bytes().first(), Some(b'T' | b' ')) {
-        return None;
-    }
-    let time_part = &rest[1..];
-    let mut pos = if time_part.as_bytes().get(5) == Some(&b':') {
-        8
-    } else {
-        5
-    };
-    if time_part.as_bytes().get(pos) == Some(&b'.') {
-        pos += 1;
-        while time_part
-            .as_bytes()
-            .get(pos)
-            .is_some_and(u8::is_ascii_digit)
-        {
-            pos += 1;
-        }
-    }
-    let offset_ms = parse_utc_offset_ms(time_part.get(pos..)?)?;
-    i32::try_from(offset_ms / 60_000).ok()
 }
 
 const MAX_RERANK_VIEWS_PER_DOC: usize = 3;
@@ -683,7 +659,6 @@ fn expand_candidate_pool(
     filter: SourceFilter<'_>,
     dense_lists: &mut Vec<Vec<SpanSearchHit>>,
 ) -> ZResult<Vec<String>> {
-    let mut exp_rankings = Vec::new();
     let mut exp_dense = Vec::new();
     let mut exp_lex = Vec::new();
     for (idx, q) in expansions.iter().enumerate() {
@@ -693,22 +668,27 @@ fn expand_candidate_pool(
             .into_iter()
             .map(|hit| hit.source_id)
             .collect::<Vec<_>>();
-        exp_rankings.push((1.0, lex.clone()));
-        exp_lex.push((1.0, lex));
+        exp_lex.push(lex);
         if let Some(vec) = vectors.get(idx) {
             let hits = memory
                 .query_dense_spans(vec.clone(), scan_limit, filter)?
                 .hits;
-            let ids = filtered_dense_ids(memory, &hits, filter);
-            exp_rankings.push((1.0, ids.clone()));
-            exp_dense.push((1.0, ids));
+            exp_dense.push(filtered_dense_ids(memory, &hits, filter));
             dense_lists.push(hits);
         }
     }
-    let exp_fused = fuse_weighted_rankings(&exp_rankings, scan_limit);
+    let all_refs: Vec<(f32, &[String])> = exp_lex
+        .iter()
+        .chain(&exp_dense)
+        .map(|l| (1.0, l.as_slice()))
+        .collect();
+    let exp_fused = fuse_weighted_rankings(&all_refs, scan_limit);
     let exp_ranked = if !exp_dense.is_empty() {
-        let dense_fused = fuse_weighted_rankings(&exp_dense, scan_limit);
-        let lex_fused = fuse_weighted_rankings(&exp_lex, scan_limit);
+        let dense_refs: Vec<(f32, &[String])> =
+            exp_dense.iter().map(|l| (1.0, l.as_slice())).collect();
+        let lex_refs: Vec<(f32, &[String])> = exp_lex.iter().map(|l| (1.0, l.as_slice())).collect();
+        let dense_fused = fuse_weighted_rankings(&dense_refs, scan_limit);
+        let lex_fused = fuse_weighted_rankings(&lex_refs, scan_limit);
         interleave_unique_many(&[&exp_fused, &dense_fused, &lex_fused], scan_limit)
     } else {
         exp_fused
@@ -716,7 +696,7 @@ fn expand_candidate_pool(
     Ok(diversify_candidate_pool(&memory.index, &exp_ranked, pool))
 }
 
-pub(crate) fn fuse_weighted_rankings(rankings: &[(f32, Vec<String>)], k: usize) -> Vec<String> {
+pub(crate) fn fuse_weighted_rankings(rankings: &[(f32, &[String])], k: usize) -> Vec<String> {
     let mut scores = BTreeMap::<&str, f32>::new();
     for (weight, list) in rankings {
         for (rank, id) in list.iter().enumerate() {

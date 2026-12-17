@@ -152,34 +152,6 @@ impl Value {
         }
     }
 
-    pub(crate) fn as_vec_f32(&self) -> Option<&[f32]> {
-        match self {
-            Value::VecF32(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_vec_u32(&self) -> Option<&[u32]> {
-        match self {
-            Value::VecU32(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_vec_u64(&self) -> Option<&[u64]> {
-        match self {
-            Value::VecU64(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_sparse_f32(&self) -> Option<(&[u32], &[f32])> {
-        match self {
-            Value::SparseF32 { indices, values } => Some((indices, values)),
-            _ => None,
-        }
-    }
-
     /// Returns true for any vector variant (dense or sparse).
     /// Used by output-control stripping in query results.
     pub fn is_vector(&self) -> bool {
@@ -257,21 +229,6 @@ pub struct Doc {
     pub op: Operator,
     /// Field values by field name.
     pub fields: HashMap<String, Value>,
-}
-
-fn is_valid_doc_pk(pk: &str) -> bool {
-    // `^[a-zA-Z0-9_!@#$%+=.-]{1,64}$`
-    let b = pk.as_bytes();
-    if b.is_empty() || b.len() > 64 {
-        return false;
-    }
-    b.iter().all(|&c| {
-        c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                b'_' | b'!' | b'@' | b'#' | b'$' | b'%' | b'+' | b'=' | b'.' | b'-'
-            )
-    })
 }
 
 fn value_matches_data_type(v: &Value, dt: DataType) -> bool {
@@ -391,33 +348,49 @@ impl Doc {
 
     /// The components of `field`, if it holds a 32-bit float vector.
     pub fn get_vec_f32(&self, field: &str) -> Option<&[f32]> {
-        self.fields.get(field)?.as_vec_f32()
+        match self.fields.get(field)? {
+            Value::VecF32(v) => Some(v),
+            _ => None,
+        }
     }
 
     /// The words of `field`, if it holds an unsigned 32-bit vector.
     pub fn get_vec_u32(&self, field: &str) -> Option<&[u32]> {
-        self.fields.get(field)?.as_vec_u32()
+        match self.fields.get(field)? {
+            Value::VecU32(v) => Some(v),
+            _ => None,
+        }
     }
 
     /// The words of `field`, if it holds an unsigned 64-bit vector.
     pub fn get_vec_u64(&self, field: &str) -> Option<&[u64]> {
-        self.fields.get(field)?.as_vec_u64()
+        match self.fields.get(field)? {
+            Value::VecU64(v) => Some(v),
+            _ => None,
+        }
     }
 
     /// The indices and values of `field`, if it holds a 32-bit float sparse vector.
     pub fn get_sparse_f32(&self, field: &str) -> Option<(&[u32], &[f32])> {
-        self.fields.get(field)?.as_sparse_f32()
+        match self.fields.get(field)? {
+            Value::SparseF32 { indices, values } => Some((indices, values)),
+            _ => None,
+        }
     }
 
     /// Checks the document against `schema`: a valid primary key, no unknown fields, and valid values.
     /// Every non-nullable field must hold a value, except in an update (`is_update`), which can omit fields.
     pub fn validate(&self, schema: &CollectionSchema, is_update: bool) -> ZResult<()> {
-        if self.pk.is_empty() {
-            return Err(Status::invalid_argument(
-                "doc validate failed: doc_id is not set",
-            ));
-        }
-        if !is_valid_doc_pk(&self.pk) {
+        let pk_bytes = self.pk.as_bytes();
+        let valid_pk = (1..=64).contains(&pk_bytes.len())
+            && pk_bytes.iter().all(|&c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        b'_' | b'!' | b'@' | b'#' | b'$' | b'%' | b'+' | b'=' | b'.' | b'-'
+                    )
+            });
+        if !valid_pk {
             return Err(Status::invalid_argument(format!(
                 "doc validate failed: doc_id[{}] cannot pass the regex verification",
                 self.pk
@@ -591,134 +564,48 @@ fn validate_sparse_vector(value: &Value) -> ZResult<()> {
     Ok(())
 }
 
-/// Conversion helpers for common Rust types → Value
-impl From<bool> for Value {
-    fn from(v: bool) -> Self {
-        Value::Bool(v)
-    }
+macro_rules! impl_from_value {
+    ($($ty:ty => $variant:ident),* $(,)?) => {
+        $(
+            impl From<$ty> for Value {
+                fn from(v: $ty) -> Self {
+                    Value::$variant(v)
+                }
+            }
+        )*
+    };
 }
-impl From<i8> for Value {
-    fn from(v: i8) -> Self {
-        Value::I8(v)
-    }
-}
-impl From<i16> for Value {
-    fn from(v: i16) -> Self {
-        Value::I16(v)
-    }
-}
-impl From<i32> for Value {
-    fn from(v: i32) -> Self {
-        Value::I32(v)
-    }
-}
-impl From<i64> for Value {
-    fn from(v: i64) -> Self {
-        Value::I64(v)
-    }
-}
-impl From<u8> for Value {
-    fn from(v: u8) -> Self {
-        Value::U8(v)
-    }
-}
-impl From<u16> for Value {
-    fn from(v: u16) -> Self {
-        Value::U16(v)
-    }
-}
-impl From<u32> for Value {
-    fn from(v: u32) -> Self {
-        Value::U32(v)
-    }
-}
-impl From<u64> for Value {
-    fn from(v: u64) -> Self {
-        Value::U64(v)
-    }
-}
-impl From<f16> for Value {
-    fn from(v: f16) -> Self {
-        Value::F16(v)
-    }
-}
-impl From<f32> for Value {
-    fn from(v: f32) -> Self {
-        Value::F32(v)
-    }
-}
-impl From<f64> for Value {
-    fn from(v: f64) -> Self {
-        Value::F64(v)
-    }
-}
-impl From<String> for Value {
-    fn from(v: String) -> Self {
-        Value::String(v)
-    }
-}
+
+impl_from_value!(
+    bool => Bool,
+    i8 => I8,
+    i16 => I16,
+    i32 => I32,
+    i64 => I64,
+    u8 => U8,
+    u16 => U16,
+    u32 => U32,
+    u64 => U64,
+    f16 => F16,
+    f32 => F32,
+    f64 => F64,
+    String => String,
+    Vec<u8> => Bytes,
+    Vec<bool> => VecBool,
+    Vec<i8> => VecI8,
+    Vec<i16> => VecI16,
+    Vec<i32> => VecI32,
+    Vec<i64> => VecI64,
+    Vec<u32> => VecU32,
+    Vec<u64> => VecU64,
+    Vec<f16> => VecF16,
+    Vec<f32> => VecF32,
+    Vec<f64> => VecF64,
+    Vec<String> => VecString,
+);
+
 impl From<&str> for Value {
     fn from(v: &str) -> Self {
         Value::String(v.to_string())
-    }
-}
-impl From<Vec<u8>> for Value {
-    fn from(v: Vec<u8>) -> Self {
-        Value::Bytes(v)
-    }
-}
-impl From<Vec<bool>> for Value {
-    fn from(v: Vec<bool>) -> Self {
-        Value::VecBool(v)
-    }
-}
-impl From<Vec<i8>> for Value {
-    fn from(v: Vec<i8>) -> Self {
-        Value::VecI8(v)
-    }
-}
-impl From<Vec<i16>> for Value {
-    fn from(v: Vec<i16>) -> Self {
-        Value::VecI16(v)
-    }
-}
-impl From<Vec<f32>> for Value {
-    fn from(v: Vec<f32>) -> Self {
-        Value::VecF32(v)
-    }
-}
-impl From<Vec<f64>> for Value {
-    fn from(v: Vec<f64>) -> Self {
-        Value::VecF64(v)
-    }
-}
-impl From<Vec<i32>> for Value {
-    fn from(v: Vec<i32>) -> Self {
-        Value::VecI32(v)
-    }
-}
-impl From<Vec<i64>> for Value {
-    fn from(v: Vec<i64>) -> Self {
-        Value::VecI64(v)
-    }
-}
-impl From<Vec<u32>> for Value {
-    fn from(v: Vec<u32>) -> Self {
-        Value::VecU32(v)
-    }
-}
-impl From<Vec<u64>> for Value {
-    fn from(v: Vec<u64>) -> Self {
-        Value::VecU64(v)
-    }
-}
-impl From<Vec<String>> for Value {
-    fn from(v: Vec<String>) -> Self {
-        Value::VecString(v)
-    }
-}
-impl From<Vec<f16>> for Value {
-    fn from(v: Vec<f16>) -> Self {
-        Value::VecF16(v)
     }
 }

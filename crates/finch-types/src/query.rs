@@ -265,7 +265,14 @@ pub struct CollectionOptions {
 
 impl Default for CollectionOptions {
     fn default() -> Self {
-        Self::read_write()
+        CollectionOptions {
+            read_only: false,
+            enable_mmap: true,
+            index_storage: None,
+            forward_storage: None,
+            max_buffer_size: Self::DEFAULT_MAX_BUFFER_SIZE,
+            forward_file_format: None,
+        }
     }
 }
 
@@ -281,26 +288,11 @@ impl CollectionOptions {
         Self::DEFAULT_MAX_BUFFER_SIZE
     }
 
-    pub(crate) fn read_write() -> Self {
-        CollectionOptions {
-            read_only: false,
-            enable_mmap: true,
-            index_storage: None,
-            forward_storage: None,
-            max_buffer_size: Self::DEFAULT_MAX_BUFFER_SIZE,
-            forward_file_format: None,
-        }
-    }
-
     /// Options that open the collection read-only with memory maps.
     pub fn read_only() -> Self {
         CollectionOptions {
             read_only: true,
-            enable_mmap: true,
-            index_storage: None,
-            forward_storage: None,
-            max_buffer_size: Self::DEFAULT_MAX_BUFFER_SIZE,
-            forward_file_format: None,
+            ..Self::default()
         }
     }
 }

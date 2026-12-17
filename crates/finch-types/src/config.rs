@@ -36,15 +36,6 @@ fn read_to_string(path: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-fn normalize_cgroup_memory_limit(v: u64) -> Option<u64> {
-    // Some cgroup implementations use extremely large sentinel values to mean
-    // "unlimited". Treat those as unknown so we can fall back to physical RAM.
-    if v == 0 || v > (1u64 << 60) {
-        return None;
-    }
-    Some(v)
-}
-
 #[cfg(unix)]
 fn detect_physical_memory_bytes_unix() -> Option<u64> {
     // POSIX-ish physical memory detection via sysconf. Works on Linux and macOS.
@@ -82,22 +73,15 @@ fn detect_physical_memory_bytes_windows() -> Option<u64> {
 /// 2) OS-reported physical memory
 /// 3) `/proc/meminfo` total as a Unix fallback
 pub fn detect_memory_limit_bytes() -> Option<u64> {
-    // cgroup v2
-    if let Some(s) = read_to_string("/sys/fs/cgroup/memory.max") {
-        if s != "max" {
-            if let Ok(v) = s.parse::<u64>() {
-                if let Some(v) = normalize_cgroup_memory_limit(v) {
-                    return Some(v);
-                }
-            }
-        }
-    }
-    // cgroup v1
-    if let Some(s) = read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
-        if let Ok(v) = s.parse::<u64>() {
-            if let Some(v) = normalize_cgroup_memory_limit(v) {
-                return Some(v);
-            }
+    for path in [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ] {
+        if let Some(v) = read_to_string(path)
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&v| v > 0 && v <= (1u64 << 60))
+        {
+            return Some(v);
         }
     }
 

@@ -519,7 +519,7 @@ pub(super) fn format_synthesis_prompt(
     (out, hydrated_ids)
 }
 
-fn hydrate_and_collapse_docs(
+pub(super) fn hydrate_and_collapse_docs(
     prioritized_docs: &[(&str, String, &str, Option<&str>, usize)],
     terms: (&[String], &[String]),
     max_total_chars: usize,
@@ -667,25 +667,6 @@ pub(super) fn candidate_answer_terms(cand_a: &Value, cand_b: Option<&Value>) -> 
     out
 }
 
-#[cfg(test)]
-pub(super) fn append_hydrated_docs(
-    out: &mut String,
-    docs: &[(&str, String, &str, Option<&str>)],
-    terms: (&[String], &[String]),
-    max_total_chars: usize,
-    max_doc_chars: usize,
-) -> BTreeSet<String> {
-    let prioritized = docs
-        .iter()
-        .enumerate()
-        .map(|(idx, (id, heading, meta, body))| (*id, heading.clone(), *meta, *body, idx))
-        .collect::<Vec<_>>();
-    let (rendered, hydrated) =
-        hydrate_and_collapse_docs(&prioritized, terms, max_total_chars, max_doc_chars);
-    out.push_str(&rendered);
-    hydrated
-}
-
 pub(super) fn rare_terms_undercovered(
     rare_terms: &[&str],
     critical_terms: &[&str],
@@ -707,20 +688,21 @@ pub(super) fn rare_terms_undercovered(
     covered.saturating_mul(2) < rare_terms.len()
 }
 
-fn is_speaker_turn_line(line: &str) -> bool {
-    line.trim_start().split_once(':').is_some_and(|(role, _)| {
-        let role = role.trim();
-        role.eq_ignore_ascii_case("user")
-            || role.eq_ignore_ascii_case("human")
-            || role.eq_ignore_ascii_case("assistant")
-            || role.eq_ignore_ascii_case("ai")
-    })
+fn speaker_role(line: &str) -> Option<bool> {
+    let role = line.trim_start().split_once(':')?.0.trim();
+    if role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("human") {
+        Some(true)
+    } else if role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("ai") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 pub(super) fn split_excerpt_chunks(body: &str, max_chunk: usize) -> Vec<&str> {
     let mut chunks = Vec::new();
     for para in body.split("\n\n").map(str::trim).filter(|c| !c.is_empty()) {
-        let has_inner_turn = para.lines().skip(1).any(is_speaker_turn_line);
+        let has_inner_turn = para.lines().skip(1).any(|l| speaker_role(l).is_some());
         if (para.chars().count() > max_chunk && para.contains('\n')) || has_inner_turn {
             chunks.extend(para.lines().map(str::trim).filter(|l| !l.is_empty()));
         } else {
@@ -743,16 +725,16 @@ pub(super) fn speaker_flags(chunks: &[&str]) -> (bool, Vec<bool>) {
     let mut in_user = false;
     let mut flags = Vec::with_capacity(chunks.len());
     for chunk in chunks {
-        let trimmed = chunk.trim_start();
-        let prefix = trimmed.split_once(':').map(|(role, _)| role.trim());
-        if let Some(role) = prefix {
-            if role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("human") {
+        match speaker_role(chunk) {
+            Some(true) => {
                 has_user = true;
                 in_user = true;
-            } else if role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("ai") {
+            }
+            Some(false) => {
                 has_assistant = true;
                 in_user = false;
             }
+            None => {}
         }
         flags.push(in_user);
     }

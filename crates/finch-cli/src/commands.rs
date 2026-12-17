@@ -466,20 +466,7 @@ pub(crate) fn unique_source_ids(hits: &[SpanSearchHit], exclude: Option<&str>) -
 }
 
 pub(crate) fn fuse_source_rankings(first: &[String], second: &[String], k: usize) -> Vec<String> {
-    let mut scores = BTreeMap::<&str, f32>::new();
-    for (rank, id) in first.iter().enumerate() {
-        *scores.entry(id.as_str()).or_insert(0.0) += 1.0 / (60.0 + rank as f32 + 1.0);
-    }
-    for (rank, id) in second.iter().enumerate() {
-        *scores.entry(id.as_str()).or_insert(0.0) += 1.0 / (60.0 + rank as f32 + 1.0);
-    }
-    let mut fused = scores.into_iter().collect::<Vec<_>>();
-    fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    fused
-        .into_iter()
-        .take(k)
-        .map(|(id, _)| id.to_string())
-        .collect()
+    crate::context::fuse_weighted_rankings(&[(1.0, first), (1.0, second)], k)
 }
 
 pub(crate) fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
@@ -604,46 +591,39 @@ fn grep_candidates(memory: &Memory, pattern: &str, filter: SourceFilter<'_>) -> 
     let unrestricted = filter.directory_prefix.is_none()
         && filter.after_ms.is_none()
         && filter.before_ms.is_none();
-    let total = if unrestricted {
-        let count = memory.index.source_count();
-        if count <= GREP_CANDIDATES {
-            return Ok(GrepScan {
-                candidates: memory.index.source_ids().map(str::to_string).collect(),
-                scanned_label: "documents",
-                scope_total: Some(count),
-                full_scan: true,
-            });
-        }
-        count
+    let mut bounded = Vec::new();
+    let total = if unrestricted && memory.index.source_count() > GREP_CANDIDATES {
+        memory.index.source_count()
     } else {
-        let mut bounded = Vec::new();
         let mut count = 0usize;
         for id in memory.index.source_ids() {
-            let Some(info) = memory.index.source_info(id) else {
-                continue;
-            };
-            if filter.matches(info.directory, info.date_ms) {
+            if unrestricted
+                || memory
+                    .index
+                    .source_info(id)
+                    .is_some_and(|info| filter.matches(info.directory, info.date_ms))
+            {
                 count += 1;
                 if bounded.len() <= GREP_CANDIDATES {
                     bounded.push(id.to_string());
                 }
             }
         }
-        if count <= GREP_CANDIDATES {
-            let label = if filter.directory_prefix.is_some() {
-                "documents in folder"
-            } else {
-                "documents"
-            };
-            return Ok(GrepScan {
-                candidates: bounded,
-                scanned_label: label,
-                scope_total: Some(count),
-                full_scan: true,
-            });
-        }
         count
     };
+    if total <= GREP_CANDIDATES {
+        let scanned_label = if filter.directory_prefix.is_some() {
+            "documents in folder"
+        } else {
+            "documents"
+        };
+        return Ok(GrepScan {
+            candidates: bounded,
+            scanned_label,
+            scope_total: Some(total),
+            full_scan: true,
+        });
+    }
     let words = grep_lexical_terms(pattern);
     if words.is_empty() {
         return Err(Status::invalid_argument(
@@ -744,23 +724,16 @@ pub(crate) fn sort_by_date(
     date_of: impl Fn(&str) -> Option<i64>,
     oldest_first: bool,
 ) {
-    if oldest_first {
-        ids.sort_by(|a, b| {
-            let da = date_of(a);
-            let db = date_of(b);
-            (da.is_none(), da)
-                .cmp(&(db.is_none(), db))
-                .then_with(|| natural_cmp(a, b))
-        });
-    } else {
-        ids.sort_by(|a, b| {
-            let da = date_of(a);
-            let db = date_of(b);
-            (da.is_none(), std::cmp::Reverse(da))
-                .cmp(&(db.is_none(), std::cmp::Reverse(db)))
-                .then_with(|| natural_cmp(b, a))
-        });
-    }
+    ids.sort_by(|a, b| {
+        let (da, db) = (date_of(a), date_of(b));
+        da.is_none().cmp(&db.is_none()).then_with(|| {
+            if oldest_first {
+                da.cmp(&db).then_with(|| natural_cmp(a, b))
+            } else {
+                db.cmp(&da).then_with(|| natural_cmp(b, a))
+            }
+        })
+    });
 }
 
 pub(crate) fn grep_lexical_terms(pattern: &str) -> Vec<String> {

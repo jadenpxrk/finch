@@ -25,22 +25,16 @@ static MONTH_DATE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("fixed month date pattern is valid")
 });
 
-fn month_number(name: &str) -> Option<i64> {
-    match name.to_ascii_lowercase().get(..3)? {
-        "jan" => Some(1),
-        "feb" => Some(2),
-        "mar" => Some(3),
-        "apr" => Some(4),
-        "may" => Some(5),
-        "jun" => Some(6),
-        "jul" => Some(7),
-        "aug" => Some(8),
-        "sep" => Some(9),
-        "oct" => Some(10),
-        "nov" => Some(11),
-        "dec" => Some(12),
-        _ => None,
+const MONTHS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+fn civil_day_ms(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
     }
+    let days = days_from_civil(year, month, day);
+    (civil_from_days(days) == (year, month, day)).then_some(days * 86_400_000)
 }
 
 fn parse_month_date_capture(cap: &regex::Captures<'_>) -> Option<i64> {
@@ -55,16 +49,10 @@ fn parse_month_date_capture(cap: &regex::Captures<'_>) -> Option<i64> {
             )
         };
     let year = parse_ascii_uint(year_str)?;
-    let month = month_number(month_str)?;
+    let prefix = month_str.get(..3)?;
+    let month = MONTHS.iter().position(|m| m.eq_ignore_ascii_case(prefix))? as i64 + 1;
     let day = parse_ascii_uint(day_str)?;
-    if !(1..=31).contains(&day) {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    if civil_from_days(days) != (year, month, day) {
-        return None;
-    }
-    Some(days * 86_400_000)
+    civil_day_ms(year, month, day)
 }
 
 pub(crate) fn first_date(text: &str) -> Option<i64> {
@@ -84,26 +72,28 @@ pub(crate) fn first_date(text: &str) -> Option<i64> {
     }
 }
 
-pub(crate) fn parse_date(text: &str) -> Option<i64> {
+pub(crate) fn parse_date_parts(text: &str) -> Option<(i64, Option<i32>)> {
     let trimmed = text.trim();
     let day_ms = parse_date_day_ms(trimmed.get(..10)?)?;
     let rest = trimmed.get(10..).unwrap_or("");
-    let time_ms = match rest.as_bytes().first() {
-        None => 0,
-        Some(b'T' | b' ') => parse_time_ms(&rest[1..])?,
+    let (time_ms, offset_min) = match rest.as_bytes().first() {
+        None => (0, None),
+        Some(b'T' | b' ') => {
+            let (ms, off_ms) = parse_time_ms(&rest[1..])?;
+            (ms, i32::try_from(off_ms / 60_000).ok())
+        }
         Some(_) => return None,
     };
-    Some(day_ms + time_ms)
+    Some((day_ms + time_ms, offset_min))
+}
+
+pub(crate) fn parse_date(text: &str) -> Option<i64> {
+    Some(parse_date_parts(text)?.0)
 }
 
 pub(crate) fn parse_date_bound(text: &str, end_of_day: bool) -> Option<i64> {
-    let trimmed = text.trim();
-    let ms = parse_date(trimmed)?;
-    let has_time = trimmed
-        .as_bytes()
-        .get(10)
-        .is_some_and(|b| matches!(b, b'T' | b' '));
-    Some(if end_of_day && !has_time {
+    let (ms, offset_min) = parse_date_parts(text)?;
+    Some(if end_of_day && offset_min.is_none() {
         ms + 86_399_999
     } else {
         ms
@@ -128,17 +118,10 @@ fn parse_date_day_ms(date: &str) -> Option<i64> {
     let year = parse_ascii_uint(&date[0..4])?;
     let month = parse_ascii_uint(&date[5..7])?;
     let day = parse_ascii_uint(&date[8..10])?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    if civil_from_days(days) != (year, month, day) {
-        return None;
-    }
-    Some(days * 86_400_000)
+    civil_day_ms(year, month, day)
 }
 
-fn parse_time_ms(text: &str) -> Option<i64> {
+fn parse_time_ms(text: &str) -> Option<(i64, i64)> {
     if !text.is_ascii() {
         return None;
     }
@@ -173,10 +156,13 @@ fn parse_time_ms(text: &str) -> Option<i64> {
         }
     }
     let offset_ms = parse_utc_offset_ms(&text[pos..])?;
-    Some((hour * 3_600 + minute * 60 + second) * 1_000 + millis - offset_ms)
+    Some((
+        (hour * 3_600 + minute * 60 + second) * 1_000 + millis - offset_ms,
+        offset_ms,
+    ))
 }
 
-pub(crate) fn parse_utc_offset_ms(text: &str) -> Option<i64> {
+fn parse_utc_offset_ms(text: &str) -> Option<i64> {
     if !text.is_ascii() {
         return None;
     }

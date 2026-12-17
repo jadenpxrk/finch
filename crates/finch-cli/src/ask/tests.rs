@@ -76,12 +76,11 @@ fn alt_system_prompt_replaces_literal_first_rule_without_contradiction() {
 #[test]
 fn hydrated_docs_cap_and_missing_bodies_track_only_present_ids() {
     let docs = [
-        ("doc_a", "doc_a | A".to_string(), "", Some("first body")),
-        ("doc_missing", "doc_missing | M".to_string(), "", None),
-        ("doc_b", "doc_b | B".to_string(), "", Some("second body")),
+        ("doc_a", "doc_a | A".to_string(), "", Some("first body"), 0),
+        ("doc_missing", "doc_missing | M".to_string(), "", None, 1),
+        ("doc_b", "doc_b | B".to_string(), "", Some("second body"), 2),
     ];
-    let mut out = String::new();
-    let hydrated = append_hydrated_docs(&mut out, &docs, (&[], &[]), 32, 100);
+    let (out, hydrated) = hydrate_and_collapse_docs(&docs, (&[], &[]), 32, 100);
     assert!(hydrated.contains("doc_a"));
     assert!(!hydrated.contains("doc_missing"));
     assert!(!hydrated.contains("doc_b"));
@@ -106,9 +105,8 @@ fn hydrated_docs_cap_and_missing_bodies_track_only_present_ids() {
     );
 
     let utf8_body = "é".repeat(25);
-    let utf8_docs = [("doc_u", "u".to_string(), "", Some(utf8_body.as_str()))];
-    let mut utf8_out = String::new();
-    let utf8_hydrated = append_hydrated_docs(&mut utf8_out, &utf8_docs, (&[], &[]), 35, 100);
+    let utf8_docs = [("doc_u", "u".to_string(), "", Some(utf8_body.as_str()), 0)];
+    let (utf8_out, utf8_hydrated) = hydrate_and_collapse_docs(&utf8_docs, (&[], &[]), 35, 100);
     assert!(utf8_hydrated.contains("doc_u"));
     assert_eq!(utf8_out.chars().count(), 32);
     assert!(utf8_out.len() > 35);
@@ -348,13 +346,12 @@ fn select_relevant_excerpts_preserves_user_turns_over_verbose_assistant_boilerpl
 
 #[test]
 fn citation_pruning_inspected_extraction_and_duplicate_collapsing_work_deterministically() {
-    let ctx_out = "## doc_1  2025-01-01  slack | A\nbody\n## doc_2  2025-01-02  jira | B\n";
-    assert!(extract_inspected_ids("context", &json!({}), ctx_out, false).is_empty());
+    assert!(extract_inspected_id("context", &json!({}), false).is_none());
     assert_eq!(
-        extract_inspected_ids("show", &json!({"id": "doc_9"}), "body", false),
-        vec!["doc_9"]
+        extract_inspected_id("show", &json!({"id": "doc_9"}), false).as_deref(),
+        Some("doc_9")
     );
-    assert!(extract_inspected_ids("show", &json!({"id": "doc_9"}), "err", true).is_empty());
+    assert!(extract_inspected_id("show", &json!({"id": "doc_9"}), true).is_none());
 
     let mut ids = Vec::new();
     let mut texts = BTreeMap::new();
@@ -379,17 +376,22 @@ fn citation_pruning_inspected_extraction_and_duplicate_collapsing_work_determini
 
     let base = "Line one common.\nLine two common.\nLine three common.\nLine four common.";
     let dup = "Line one common.\nLine two common.\nLine three common.\nLine four common.\nExtra novel note: approved by Elena.";
-    let mut rendered = String::new();
-    append_hydrated_docs(
-        &mut rendered,
+    let (rendered, _) = hydrate_and_collapse_docs(
         &[
             (
                 "d1",
                 "d1  2025-01-01  ops | Base".to_string(),
                 "",
                 Some(base),
+                0,
             ),
-            ("d2", "d2  2025-01-02  ops | Dup".to_string(), "", Some(dup)),
+            (
+                "d2",
+                "d2  2025-01-02  ops | Dup".to_string(),
+                "",
+                Some(dup),
+                1,
+            ),
         ],
         (&[], &[]),
         20_000,
@@ -639,21 +641,21 @@ fn anthropic_effort_omits_and_rejects_unsupported_models() {
 fn near_duplicate_hydration_keeps_headings_metadata_and_short_edits() {
     let old_body = "Service aurora gateway cluster east canary rollback policy:\nRetention window: 30 days\nProtocol version: v1\nFailover enabled: yes";
     let new_body = "Service aurora gateway cluster east canary rollback policy:\nRetention window: 90 days\nProtocol version: v2\nFailover enabled: no";
-    let mut out = String::new();
-    append_hydrated_docs(
-        &mut out,
+    let (out, _) = hydrate_and_collapse_docs(
         &[
             (
                 "doc_1",
                 "doc_1  2025-01-10  ops  | Policy".to_string(),
                 "status: active",
                 Some(old_body),
+                0,
             ),
             (
                 "doc_2",
                 "doc_2  2025-04-01  ops  | Policy".to_string(),
                 "status: superseded",
                 Some(new_body),
+                1,
             ),
         ],
         (&[], &[]),
@@ -668,12 +670,6 @@ fn near_duplicate_hydration_keeps_headings_metadata_and_short_edits() {
     assert!(out.contains("90 days"), "missing short edit 90: {out}");
     assert!(out.contains("v2"), "missing short edit v2: {out}");
     assert!(out.contains("Failover enabled: no"), "missing no: {out}");
-}
-
-#[test]
-fn inspected_ids_ignore_context_markdown_headings() {
-    let ctx_out = "## doc_1  2025-01-01  docs  | Title\n## Overview\n## 1. Scope\nbody text\n";
-    assert!(extract_inspected_ids("context", &json!({}), ctx_out, false).is_empty());
 }
 
 #[test]

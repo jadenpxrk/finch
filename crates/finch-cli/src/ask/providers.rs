@@ -526,23 +526,16 @@ pub(crate) fn push_assistant_turn(
     request: &mut Value,
     payload: Value,
 ) -> ZResult<()> {
-    match provider {
-        Provider::Anthropic => push_message(request, "assistant", payload),
-        Provider::Gemini => {
-            request["contents"]
-                .as_array_mut()
-                .ok_or_else(|| Status::internal("gemini request has no contents"))?
-                .push(payload);
-            Ok(())
-        }
-        Provider::OpenAiCompat => {
-            request["messages"]
-                .as_array_mut()
-                .ok_or_else(|| Status::internal("request has no messages"))?
-                .push(payload);
-            Ok(())
-        }
-    }
+    let (key, item) = match provider {
+        Provider::Anthropic => ("messages", json!({"role": "assistant", "content": payload})),
+        Provider::Gemini => ("contents", payload),
+        Provider::OpenAiCompat => ("messages", payload),
+    };
+    request[key]
+        .as_array_mut()
+        .ok_or_else(|| Status::internal(format!("request has no {key}")))?
+        .push(item);
+    Ok(())
 }
 
 pub(crate) fn push_tool_turn(

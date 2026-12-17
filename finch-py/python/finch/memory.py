@@ -78,15 +78,6 @@ def _state_selections(values: Sequence[object]) -> List[Dict[str, str]]:
     return selections
 
 
-def _native_memory_store() -> Any:
-    from . import _finch
-
-    store_type = getattr(_finch, "MemoryStore", None) or getattr(_finch, "PyMemoryStore", None)
-    if store_type is None:
-        raise RuntimeError("finch memory bindings are not available in this build")
-    return store_type
-
-
 @dataclass(frozen=True)
 class MemoryScope:
     space: str
@@ -286,9 +277,10 @@ class FinchMemory:
         tenant_isolation: bool = False,
     ) -> "FinchMemory":
         """Create a store in the new Postgres schema `name` at `url`."""
-        store_type = _native_memory_store()
+        from ._finch import PyMemoryStore
+
         return cls(
-            store_type.create(
+            PyMemoryStore.create(
                 url, name, embedding_dim, vector_index, max_connections, tenant_isolation
             )
         )
@@ -298,8 +290,9 @@ class FinchMemory:
         cls, url: str, name: str, max_connections: int = 8, tenant_isolation: bool = False
     ) -> "FinchMemory":
         """Open the store in the Postgres schema `name` at `url`."""
-        store_type = _native_memory_store()
-        return cls(store_type.open(url, name, max_connections, tenant_isolation))
+        from ._finch import PyMemoryStore
+
+        return cls(PyMemoryStore.open(url, name, max_connections, tenant_isolation))
 
     def apply_state_mutation_batch(self, batch: Mapping[str, Any]) -> Dict[str, Any]:
         return _parse(self._store.apply_state_mutation_batch_json(_json(dict(batch))))
@@ -591,8 +584,10 @@ class FinchMemory:
         }))
         return _parse(packed)
 
-    def validate_answer(
+    def _answer_context(
         self,
+        name: str,
+        method: Any,
         input: Union[ValidateAnswerRequest, Mapping[str, Any]],
     ) -> Dict[str, Any]:
         raw = _raw(input)
@@ -601,29 +596,20 @@ class FinchMemory:
             emission = asdict(emission)
         scope_json = _json(_scope(raw["scope"]))
         if raw.get("context") is None:
-            raise ValueError("validate_answer requires the packed context returned by pack_context")
-        return _parse(self._store.validate_answer_context_json(
-            scope_json,
-            _json(raw["context"]),
-            _json(emission),
-        ))
+            raise ValueError(f"{name} requires the packed context returned by pack_context")
+        return _parse(method(scope_json, _json(raw["context"]), _json(emission)))
+
+    def validate_answer(
+        self,
+        input: Union[ValidateAnswerRequest, Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        return self._answer_context("validate_answer", self._store.validate_answer_context_json, input)
 
     def finalize_answer(
         self,
         input: Union[ValidateAnswerRequest, Mapping[str, Any]],
     ) -> Dict[str, Any]:
-        raw = _raw(input)
-        emission = raw["emission"]
-        if is_dataclass(emission):
-            emission = asdict(emission)
-        scope_json = _json(_scope(raw["scope"]))
-        if raw.get("context") is None:
-            raise ValueError("finalize_answer requires the packed context returned by pack_context")
-        return _parse(self._store.finalize_answer_context_json(
-            scope_json,
-            _json(raw["context"]),
-            _json(emission),
-        ))
+        return self._answer_context("finalize_answer", self._store.finalize_answer_context_json, input)
 
     def compare_search_modes(self, input: Mapping[str, Any]) -> Dict[str, Any]:
         scope = _json(_scope(input["scope"]))

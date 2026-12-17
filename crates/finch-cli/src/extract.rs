@@ -813,7 +813,7 @@ fn extract_one(
                 "spans": spans_json,
                 "existing_slots": existing_slots,
             });
-            settings.extract(command, &input)?
+            crate::json_command("extract", command, &input)?
         }
         Extractor::Model { model, auth } => run_builtin_extractor(
             model,

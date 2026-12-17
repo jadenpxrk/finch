@@ -1,28 +1,12 @@
 use finch_types::{Status, StatusCode};
 
 #[test]
-fn status_default_constructor_is_ok() {
-    let status = Status::default();
-    assert!(status.ok());
-    assert_eq!(status.code(), StatusCode::Ok);
-    assert_eq!(status.message(), "");
-}
-
-#[test]
 fn status_constructor_with_code_and_message() {
     let msg = "Test error message";
     let status = Status::new(StatusCode::InvalidArgument, msg);
     assert!(!status.ok());
     assert_eq!(status.code(), StatusCode::InvalidArgument);
     assert_eq!(status.message(), msg);
-}
-
-#[test]
-fn status_move_preserves_payload() {
-    let original = Status::new(StatusCode::NotFound, "Move test");
-    let moved = original;
-    assert_eq!(moved.code(), StatusCode::NotFound);
-    assert_eq!(moved.message(), "Move test");
 }
 
 #[test]

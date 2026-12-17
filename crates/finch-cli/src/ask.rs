@@ -358,7 +358,7 @@ fn run_tool_turn(
                             is_error: true,
                         },
                         trace_entry: None,
-                        inspected_ids: Vec::new(),
+                        inspected_id: None,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -378,7 +378,7 @@ fn run_tool_turn(
         {
             accum.facts_notes.push(outcome.item.content.clone());
         }
-        accum.inspected_ids.extend(outcome.inspected_ids);
+        accum.inspected_ids.extend(outcome.inspected_id);
         items.push(outcome.item);
     }
     let trailing = if uses.is_empty() {
@@ -394,21 +394,17 @@ fn run_tool_turn(
 struct ToolOutcome {
     item: ToolResultItem,
     trace_entry: Option<Value>,
-    inspected_ids: Vec<String>,
+    inspected_id: Option<String>,
 }
 
-fn extract_inspected_ids(tool: &str, input: &Value, _output: &str, is_error: bool) -> Vec<String> {
-    if is_error {
-        return Vec::new();
+fn extract_inspected_id(tool: &str, input: &Value, is_error: bool) -> Option<String> {
+    if is_error || !matches!(tool, "show" | "check") {
+        return None;
     }
-    match tool {
-        "show" | "check" => input["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .map(|id| vec![id.to_string()])
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    }
+    input["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize) -> ToolOutcome {
@@ -427,7 +423,7 @@ fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize)
                 is_error: true,
             },
             trace_entry: None,
-            inspected_ids: Vec::new(),
+            inspected_id: None,
         };
     }
     if step >= steps {
@@ -439,15 +435,15 @@ fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize)
                 is_error: true,
             },
             trace_entry: None,
-            inspected_ids: Vec::new(),
+            inspected_id: None,
         };
     }
     let (text, is_error) = match run_tool(memory, block) {
         Ok(text) => (text, false),
         Err(error) => (format!("error: {}", error.message()), true),
     };
-    let mut inspected_ids = extract_inspected_ids(&name, &block["input"], &text, is_error);
-    inspected_ids.retain(|id| memory.index.source_info(id).is_some());
+    let inspected_id = extract_inspected_id(&name, &block["input"], is_error)
+        .filter(|id| memory.index.source_info(id).is_some());
     let has_facts = name == "facts" && !is_error && !text.starts_with("0 facts");
     ToolOutcome {
         trace_entry: Some(json!({
@@ -464,7 +460,7 @@ fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize)
             content: text,
             is_error,
         },
-        inspected_ids,
+        inspected_id,
     }
 }
 

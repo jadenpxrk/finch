@@ -10,44 +10,16 @@ pub const MAX_DOC_COUNT_PER_SEGMENT: u64 = 10_000_000;
 /// Smallest `max_doc_count_per_segment` that validation accepts.
 pub const MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD: u64 = 1_000;
 
-const COLLECTION_NAME_MIN_LEN: usize = 3;
-const COLLECTION_NAME_MAX_LEN: usize = 64;
-const FIELD_NAME_MIN_LEN: usize = 1;
-const FIELD_NAME_MAX_LEN: usize = 32;
-
 const MAX_DENSE_DIM_SIZE: usize = 20_000;
 const MAX_SCALAR_FIELD_SIZE: usize = 1024;
 const MAX_VECTOR_FIELD_SIZE: usize = 5;
 
-fn is_valid_name_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-}
-
-fn is_valid_collection_name(name: &str) -> bool {
+fn is_valid_name(name: &str, min: usize, max: usize) -> bool {
     let bytes = name.as_bytes();
-    if bytes.len() < COLLECTION_NAME_MIN_LEN || bytes.len() > COLLECTION_NAME_MAX_LEN {
-        return false;
-    }
-    bytes.iter().copied().all(is_valid_name_char)
-}
-
-fn is_valid_field_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.len() < FIELD_NAME_MIN_LEN || bytes.len() > FIELD_NAME_MAX_LEN {
-        return false;
-    }
-    bytes.iter().copied().all(is_valid_name_char)
-}
-
-fn is_supported_dense_vector_type(dt: DataType) -> bool {
-    matches!(
-        dt,
-        DataType::VectorFp32 | DataType::VectorFp16 | DataType::VectorInt8
-    )
-}
-
-fn is_supported_sparse_vector_type(dt: DataType) -> bool {
-    matches!(dt, DataType::SparseFp32 | DataType::SparseFp16)
+    (min..=max).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Schema for a single document field
@@ -194,12 +166,7 @@ impl CollectionSchema {
 
     /// Checks the names and their uniqueness, field counts, segment size, vector types, dimensions, and index parameters.
     pub fn validate(&self) -> ZResult<()> {
-        if self.name.is_empty() {
-            return Err(Status::invalid_argument(
-                "schema validate failed: name is empty",
-            ));
-        }
-        if !is_valid_collection_name(&self.name) {
+        if !is_valid_name(&self.name, 3, 64) {
             return Err(Status::invalid_argument(format!(
                 "schema validate failed: collection[{}]'s name cannot pass the regex verification",
                 self.name
@@ -247,19 +214,13 @@ impl CollectionSchema {
 }
 
 fn validate_field_schema(field: &FieldSchema) -> ZResult<()> {
-    if field.name.is_empty() {
-        return Err(Status::invalid_argument(format!(
-            "schema validate failed: field[{}]'s name is empty",
-            field.name
-        )));
-    }
     if is_reserved_field_name(field.name.as_str()) {
         return Err(Status::invalid_argument(format!(
             "schema validate failed: field[{}]'s name is reserved",
             field.name
         )));
     }
-    if !is_valid_field_name(&field.name) {
+    if !is_valid_name(&field.name, 1, 32) {
         return Err(Status::invalid_argument(format!(
             "schema validate failed: field[{}]'s name cannot pass the regex verification",
             field.name
@@ -274,54 +235,49 @@ fn validate_field_schema(field: &FieldSchema) -> ZResult<()> {
 
     if field.is_vector() {
         validate_vector_field_schema(field)
+    } else if let Some(index_params) = field
+        .index_params
+        .as_ref()
+        .filter(|p| !matches!(p, IndexParams::Invert(_)))
+    {
+        Err(Status::invalid_argument(format!(
+            "schema validate failed: scalar_field's index_params only support INVERT index, but field[{}]'s index_params is {:?}",
+            field.name, index_params
+        )))
     } else {
-        validate_scalar_field_index(field)
+        Ok(())
     }
 }
 
 fn validate_vector_field_schema(field: &FieldSchema) -> ZResult<()> {
     let is_sparse = field.data_type.is_sparse();
     if is_sparse {
-        validate_sparse_vector_type(field)?;
+        if !matches!(field.data_type, DataType::SparseFp32 | DataType::SparseFp16) {
+            return Err(Status::invalid_argument(format!(
+                "schema validate failed: sparse_vector's data type only support FP32, but field[{}]'s data type is {:?}",
+                field.name, field.data_type
+            )));
+        }
     } else {
-        validate_dense_vector_type_and_dimension(field)?;
+        if !matches!(field.dimension, Some(1..=MAX_DENSE_DIM_SIZE)) {
+            return Err(Status::invalid_argument(format!(
+                "schema validate failed: field[{}]'s dimension must be in (0,20000]",
+                field.name
+            )));
+        }
+        if !matches!(
+            field.data_type,
+            DataType::VectorFp32 | DataType::VectorFp16 | DataType::VectorInt8
+        ) {
+            return Err(Status::invalid_argument(format!(
+                "schema validate failed: dense_vector's data type only support FP32, but field[{}]'s data type is {:?}",
+                field.name, field.data_type
+            )));
+        }
     }
 
     if let Some(index_params) = field.index_params.as_ref() {
         validate_vector_index_params(field, is_sparse, index_params)?;
-    }
-    Ok(())
-}
-
-fn validate_dense_vector_type_and_dimension(field: &FieldSchema) -> ZResult<()> {
-    let dim = field.dimension.ok_or_else(|| {
-        Status::invalid_argument(format!(
-            "schema validate failed: field[{}]'s dimension must be in (0,20000]",
-            field.name
-        ))
-    })?;
-    if dim == 0 || dim > MAX_DENSE_DIM_SIZE {
-        return Err(Status::invalid_argument(format!(
-            "schema validate failed: field[{}]'s dimension must be in (0,20000]",
-            field.name
-        )));
-    }
-
-    if !is_supported_dense_vector_type(field.data_type) {
-        return Err(Status::invalid_argument(format!(
-            "schema validate failed: dense_vector's data type only support FP32, but field[{}]'s data type is {:?}",
-            field.name, field.data_type
-        )));
-    }
-    Ok(())
-}
-
-fn validate_sparse_vector_type(field: &FieldSchema) -> ZResult<()> {
-    if !is_supported_sparse_vector_type(field.data_type) {
-        return Err(Status::invalid_argument(format!(
-            "schema validate failed: sparse_vector's data type only support FP32, but field[{}]'s data type is {:?}",
-            field.name, field.data_type
-        )));
     }
     Ok(())
 }
@@ -338,7 +294,15 @@ fn validate_vector_index_params(
 
     validate_vector_index_kind(field, is_sparse, index_params, metric)?;
     validate_vector_quantize(field, is_sparse, quantize)?;
-    validate_ivf_inner_product_dtype(field, index_params, metric)
+    if matches!(index_params, IndexParams::Ivf(_))
+        && metric == MetricType::InnerProduct
+        && !matches!(field.data_type, DataType::VectorFp16 | DataType::VectorFp32)
+    {
+        return Err(Status::invalid_argument(
+            "schema validate failed: IVF index only support FP32/FP16 data types according to the IP metric",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_hnsw_sizes(field: &FieldSchema, p: &HnswIndexParams) -> ZResult<()> {
@@ -476,34 +440,6 @@ fn validate_vector_quantize(
                 field.data_type,
                 field.name,
                 quantize
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_ivf_inner_product_dtype(
-    field: &FieldSchema,
-    index_params: &IndexParams,
-    metric: MetricType,
-) -> ZResult<()> {
-    if matches!(index_params, IndexParams::Ivf(_))
-        && metric == MetricType::InnerProduct
-        && !matches!(field.data_type, DataType::VectorFp16 | DataType::VectorFp32)
-    {
-        return Err(Status::invalid_argument(
-            "schema validate failed: IVF index only support FP32/FP16 data types according to the IP metric",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_scalar_field_index(field: &FieldSchema) -> ZResult<()> {
-    if let Some(index_params) = field.index_params.as_ref() {
-        if !matches!(index_params, IndexParams::Invert(_)) {
-            return Err(Status::invalid_argument(format!(
-                "schema validate failed: scalar_field's index_params only support INVERT index, but field[{}]'s index_params is {:?}",
-                field.name, index_params
             )));
         }
     }

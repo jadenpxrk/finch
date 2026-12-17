@@ -199,7 +199,14 @@ fn commit_store_changes(
     }
     let mut erase_ids = removed.to_vec();
     erase_ids.extend(std::mem::take(&mut outcome.cleared_ids));
-    erase_removed_sources(settings, store, &erase_ids)?;
+    if !erase_ids.is_empty() {
+        if store.is_none() {
+            *store = open_existing_store(settings)?;
+        }
+        if let Some(open_store) = store.as_ref() {
+            open_store.erase_episodes(&settings.scope, &erase_ids)?;
+        }
+    }
     let mut extract_stats = ExtractStats::default();
     if let Some(cfg) = extract_cfg {
         if !outcome.to_extract.is_empty() {
@@ -453,24 +460,6 @@ fn document_delta(
         return DocumentDelta::IndexOnly;
     }
     DocumentDelta::Unchanged
-}
-
-fn erase_removed_sources(
-    settings: &Settings,
-    store: &mut Option<MemoryStore>,
-    removed: &[String],
-) -> ZResult<()> {
-    if removed.is_empty() {
-        return Ok(());
-    }
-    if store.is_none() {
-        *store = open_existing_store(settings)?;
-    }
-    let Some(store) = store.as_ref() else {
-        return Ok(());
-    };
-    store.erase_episodes(&settings.scope, removed)?;
-    Ok(())
 }
 
 fn write_lexical_index(settings: &Settings, root: &Path) -> ZResult<()> {

@@ -24,7 +24,7 @@ use finch_types::{Status, ZResult};
 
 pub(crate) use commands::{
     best_line, check, clip, find, fuse_source_rankings, grep, list, show, similar, sort_by_date,
-    unique_source_ids, RankedDocs,
+    RankedDocs,
 };
 pub(crate) use context::{
     context, day_word_anchor_for_source, excerpt_query_terms, source_heading, window_around_match,
@@ -300,19 +300,10 @@ impl Settings {
             .take(3)
             .collect())
     }
-
-    /// Structured claims and corrections for one document from `FINCH_EXTRACT_COMMAND`.
-    fn extract<T: serde::de::DeserializeOwned>(
-        &self,
-        command: &str,
-        input: &serde_json::Value,
-    ) -> ZResult<T> {
-        json_command("extract", command, input)
-    }
 }
 
 /// Runs the shell command `command`, writes `input` as JSON to it, and parses the JSON it writes.
-fn json_command<T: serde::de::DeserializeOwned>(
+pub(crate) fn json_command<T: serde::de::DeserializeOwned>(
     name: &str,
     command: &str,
     input: &serde_json::Value,
@@ -466,14 +457,7 @@ impl Memory {
             _ => (Vec::new(), false),
         };
         let lexical_truncated = lexical_ids.len() >= scan_limit;
-        let dense_ids = unique_source_ids(&dense_hits, None)
-            .into_iter()
-            .filter(|id| {
-                self.index
-                    .source_info(id)
-                    .is_some_and(|info| filter.matches(info.directory, info.date_ms))
-            })
-            .collect::<Vec<_>>();
+        let dense_ids = context::filtered_dense_ids(self, &dense_hits, filter);
         let mut rrf_truncated = false;
         let ids = match mode {
             RankMode::Exact => lexical_ids.into_iter().take(k).collect(),
