@@ -21,6 +21,10 @@ fn postgres_store(
     store
 }
 
+fn f64s_to_f32s(values: Vec<f64>) -> Vec<f32> {
+    values.into_iter().map(|value| value as f32).collect()
+}
+
 #[napi]
 pub struct MemoryStore {
     inner: Option<Arc<RustMemoryStore>>,
@@ -31,6 +35,14 @@ impl MemoryStore {
         self.inner
             .as_ref()
             .ok_or_else(|| napi::Error::from_reason("MemoryStore is closed/destroyed"))
+    }
+
+    fn call(
+        &self,
+        env: &Env,
+        work: impl FnOnce(&RustMemoryStore) -> ZResult<String>,
+    ) -> Result<String> {
+        work(self.inner()?).map_err(|e| finch_err(env, e))
     }
 
     /// Runs `work` off the JS thread; the returned promise settles with its result.
@@ -99,9 +111,7 @@ impl MemoryStore {
         env: Env,
         request_json: String,
     ) -> Result<String> {
-        self.inner()?
-            .project_answer_ready_state_json(&request_json)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| m.project_answer_ready_state_json(&request_json))
     }
 
     #[napi]
@@ -184,9 +194,7 @@ impl MemoryStore {
 
     #[napi]
     pub fn extraction_backlog_json(&self, env: Env, scope_json: String) -> Result<String> {
-        self.inner()?
-            .extraction_backlog_json(&scope_json)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| m.extraction_backlog_json(&scope_json))
     }
 
     #[napi]
@@ -227,12 +235,7 @@ impl MemoryStore {
         input_json: String,
         embedding: Option<Vec<f64>>,
     ) -> Result<AsyncTask<BlockingTask<String>>> {
-        self.spawn(move |m| {
-            m.add_manual_claim_json(
-                &input_json,
-                embedding.map(|values| values.into_iter().map(|value| value as f32).collect()),
-            )
-        })
+        self.spawn(move |m| m.add_manual_claim_json(&input_json, embedding.map(f64s_to_f32s)))
     }
 
     #[napi]
@@ -246,12 +249,7 @@ impl MemoryStore {
         input_json: String,
         embedding: Option<Vec<f64>>,
     ) -> Result<AsyncTask<BlockingTask<String>>> {
-        self.spawn(move |m| {
-            m.add_entity_json(
-                &input_json,
-                embedding.map(|values| values.into_iter().map(|value| value as f32).collect()),
-            )
-        })
+        self.spawn(move |m| m.add_entity_json(&input_json, embedding.map(f64s_to_f32s)))
     }
 
     #[napi]
@@ -276,9 +274,9 @@ impl MemoryStore {
         limit: u32,
         at_ms: Option<i64>,
     ) -> Result<String> {
-        self.inner()?
-            .scan_slot_aliases_json(&scope_json, limit as usize, at_ms)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| {
+            m.scan_slot_aliases_json(&scope_json, limit as usize, at_ms)
+        })
     }
 
     #[napi]
@@ -290,17 +288,14 @@ impl MemoryStore {
         k: u32,
         at_ms: Option<i64>,
     ) -> Result<String> {
-        self.inner()?
-            .query_spans_json(
+        self.call(&env, |m| {
+            m.query_spans_json(
                 &scope_json,
-                query_embedding
-                    .into_iter()
-                    .map(|value| value as f32)
-                    .collect(),
+                f64s_to_f32s(query_embedding),
                 k as usize,
                 at_ms,
             )
-            .map_err(|e| finch_err(&env, e))
+        })
     }
 
     #[napi]
@@ -313,15 +308,15 @@ impl MemoryStore {
         scan_limit: u32,
         at_ms: Option<i64>,
     ) -> Result<String> {
-        self.inner()?
-            .keyword_search_spans_json(
+        self.call(&env, |m| {
+            m.keyword_search_spans_json(
                 &scope_json,
                 &query_text,
                 k as usize,
                 scan_limit as usize,
                 at_ms,
             )
-            .map_err(|e| finch_err(&env, e))
+        })
     }
 
     #[napi]
@@ -335,19 +330,16 @@ impl MemoryStore {
         scan_limit: u32,
         at_ms: Option<i64>,
     ) -> Result<String> {
-        self.inner()?
-            .hybrid_search_spans_json(
+        self.call(&env, |m| {
+            m.hybrid_search_spans_json(
                 &scope_json,
-                query_embedding
-                    .into_iter()
-                    .map(|value| value as f32)
-                    .collect(),
+                f64s_to_f32s(query_embedding),
                 &query_text,
                 k as usize,
                 scan_limit as usize,
                 at_ms,
             )
-            .map_err(|e| finch_err(&env, e))
+        })
     }
 
     #[napi]
@@ -361,19 +353,16 @@ impl MemoryStore {
         scan_limit: u32,
         at_ms: Option<i64>,
     ) -> Result<String> {
-        self.inner()?
-            .hybrid_search_spans_debug_json(
+        self.call(&env, |m| {
+            m.hybrid_search_spans_debug_json(
                 &scope_json,
-                query_embedding
-                    .into_iter()
-                    .map(|value| value as f32)
-                    .collect(),
+                f64s_to_f32s(query_embedding),
                 &query_text,
                 k as usize,
                 scan_limit as usize,
                 at_ms,
             )
-            .map_err(|e| finch_err(&env, e))
+        })
     }
 
     #[napi]
@@ -387,8 +376,8 @@ impl MemoryStore {
         scan_limit: u32,
         at_ms: Option<i64>,
     ) -> Result<String> {
-        self.inner()?
-            .complete_span_evidence_json(
+        self.call(&env, |m| {
+            m.complete_span_evidence_json(
                 &scope_json,
                 &hits_json,
                 before as usize,
@@ -396,7 +385,7 @@ impl MemoryStore {
                 scan_limit as usize,
                 at_ms,
             )
-            .map_err(|e| finch_err(&env, e))
+        })
     }
 
     #[napi]
@@ -409,15 +398,15 @@ impl MemoryStore {
         stale_or_inadmissible_span_ids_json: String,
         k: u32,
     ) -> Result<String> {
-        self.inner()?
-            .evaluate_span_hits_json(
+        self.call(&env, |m| {
+            m.evaluate_span_hits_json(
                 &hits_json,
                 &relevant_span_ids_json,
                 &required_exact_tokens_json,
                 &stale_or_inadmissible_span_ids_json,
                 k as usize,
             )
-            .map_err(|e| finch_err(&env, e))
+        })
     }
 
     #[napi]
@@ -426,9 +415,7 @@ impl MemoryStore {
         env: Env,
         request_json: String,
     ) -> Result<String> {
-        self.inner()?
-            .evaluate_retrieval_baseline_json(&request_json)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| m.evaluate_retrieval_baseline_json(&request_json))
     }
 
     #[napi]
@@ -438,9 +425,9 @@ impl MemoryStore {
         scope_json: String,
         limit: u32,
     ) -> Result<String> {
-        self.inner()?
-            .scan_corrections_json(&scope_json, limit as usize)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| {
+            m.scan_corrections_json(&scope_json, limit as usize)
+        })
     }
 
     #[napi]
@@ -451,9 +438,9 @@ impl MemoryStore {
         limit: u32,
         at_ms: Option<i64>,
     ) -> Result<String> {
-        self.inner()?
-            .scan_claims_json(&scope_json, limit as usize, at_ms)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| {
+            m.scan_claims_json(&scope_json, limit as usize, at_ms)
+        })
     }
 
     #[napi]
@@ -464,9 +451,7 @@ impl MemoryStore {
         id: String,
         at_ms: Option<i64>,
     ) -> Result<String> {
-        self.inner()?
-            .get_claim_json(&scope_json, &id, at_ms)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| m.get_claim_json(&scope_json, &id, at_ms))
     }
 
     #[napi]
@@ -477,9 +462,9 @@ impl MemoryStore {
         limit: u32,
         at_ms: Option<i64>,
     ) -> Result<String> {
-        self.inner()?
-            .scan_current_claims_json(&scope_json, limit as usize, at_ms)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| {
+            m.scan_current_claims_json(&scope_json, limit as usize, at_ms)
+        })
     }
 
     #[napi]
@@ -490,9 +475,9 @@ impl MemoryStore {
         limit: u32,
         at_ms: Option<i64>,
     ) -> Result<String> {
-        self.inner()?
-            .scan_artifacts_json(&scope_json, limit as usize, at_ms)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| {
+            m.scan_artifacts_json(&scope_json, limit as usize, at_ms)
+        })
     }
 
     #[napi]
@@ -503,16 +488,14 @@ impl MemoryStore {
         limit: u32,
         at_ms: Option<i64>,
     ) -> Result<String> {
-        self.inner()?
-            .scan_profiles_json(&scope_json, limit as usize, at_ms)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| {
+            m.scan_profiles_json(&scope_json, limit as usize, at_ms)
+        })
     }
 
     #[napi]
     pub fn scan_entities_json(&self, env: Env, scope_json: String, limit: u32) -> Result<String> {
-        self.inner()?
-            .scan_entities_json(&scope_json, limit as usize)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| m.scan_entities_json(&scope_json, limit as usize))
     }
 
     #[napi]
@@ -525,15 +508,15 @@ impl MemoryStore {
         limit: u32,
         at_ms: Option<i64>,
     ) -> Result<String> {
-        self.inner()?
-            .expand_edges_json(
+        self.call(&env, |m| {
+            m.expand_edges_json(
                 &scope_json,
                 &seed_entity_ids_json,
                 max_depth as usize,
                 limit as usize,
                 at_ms,
             )
-            .map_err(|e| finch_err(&env, e))
+        })
     }
 
     #[napi]
@@ -544,16 +527,14 @@ impl MemoryStore {
         token_budget: u32,
         include_provenance: bool,
     ) -> Result<String> {
-        self.inner()?
-            .build_context_json(&hits_json, token_budget as usize, include_provenance)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| {
+            m.build_context_json(&hits_json, token_budget as usize, include_provenance)
+        })
     }
 
     #[napi]
     pub fn build_memory_context_json(&self, env: Env, request_json: String) -> Result<String> {
-        self.inner()?
-            .build_memory_context_json(&request_json)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| m.build_memory_context_json(&request_json))
     }
 
     #[napi]
@@ -562,9 +543,7 @@ impl MemoryStore {
         env: Env,
         request_json: String,
     ) -> Result<String> {
-        self.inner()?
-            .build_answer_ready_context_json(&request_json)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| m.build_answer_ready_context_json(&request_json))
     }
 
     #[napi]
@@ -575,9 +554,9 @@ impl MemoryStore {
         support_json: String,
         emission_json: String,
     ) -> Result<String> {
-        self.inner()?
-            .validate_answer_emission_json(&scope_json, &support_json, &emission_json)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| {
+            m.validate_answer_emission_json(&scope_json, &support_json, &emission_json)
+        })
     }
 
     #[napi]
@@ -588,9 +567,9 @@ impl MemoryStore {
         context_json: String,
         emission_json: String,
     ) -> Result<String> {
-        self.inner()?
-            .validate_answer_context_json(&scope_json, &context_json, &emission_json)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| {
+            m.validate_answer_context_json(&scope_json, &context_json, &emission_json)
+        })
     }
 
     #[napi]
@@ -601,9 +580,9 @@ impl MemoryStore {
         context_json: String,
         emission_json: String,
     ) -> Result<String> {
-        self.inner()?
-            .finalize_answer_context_json(&scope_json, &context_json, &emission_json)
-            .map_err(|e| finch_err(&env, e))
+        self.call(&env, |m| {
+            m.finalize_answer_context_json(&scope_json, &context_json, &emission_json)
+        })
     }
 
     #[napi]

@@ -14,21 +14,9 @@ use pyo3::prelude::*;
 // signatures; a distinct error type keeps that conversion from being a no-op.
 pub(crate) struct BindingError(PyErr);
 
-impl From<PyErr> for BindingError {
-    fn from(err: PyErr) -> Self {
-        BindingError(err)
-    }
-}
-
 impl From<BindingError> for PyErr {
     fn from(err: BindingError) -> Self {
         err.0
-    }
-}
-
-impl From<pyo3::DowncastError<'_, '_>> for BindingError {
-    fn from(err: pyo3::DowncastError<'_, '_>) -> Self {
-        BindingError(err.into())
     }
 }
 

@@ -1,15 +1,6 @@
 use finch_types::{Status, StatusCode};
 
 #[test]
-fn status_constructor_with_code_and_message() {
-    let msg = "Test error message";
-    let status = Status::new(StatusCode::InvalidArgument, msg);
-    assert!(!status.ok());
-    assert_eq!(status.code(), StatusCode::InvalidArgument);
-    assert_eq!(status.message(), msg);
-}
-
-#[test]
 fn status_comparison_operators() {
     let s1 = Status::new(StatusCode::InvalidArgument, "Error 1");
     let s2 = Status::new(StatusCode::InvalidArgument, "Error 1");

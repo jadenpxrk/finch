@@ -1,10 +1,6 @@
 const native = require('./index.node');
 const crypto = require('crypto');
 
-function nowMs() {
-  return Date.now();
-}
-
 function toMs(value) {
   if (value == null) return undefined;
   if (value instanceof Date) {
@@ -51,10 +47,6 @@ function parse(raw) {
 
 function stableHash(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
-}
-
-function stableId(prefix, text) {
-  return `${prefix}_${stableHash(text).slice(0, 16)}`;
 }
 
 function normalizeStateSelections(selections = []) {
@@ -121,7 +113,7 @@ class FinchMemory {
   }
 
   async ingestEpisode(input) {
-    const at = toMs(input.eventTime) ?? nowMs();
+    const at = toMs(input.eventTime) ?? Date.now();
     const payload = {
       id: input.id ?? null,
       scope: scope(input.scope),
@@ -144,10 +136,10 @@ class FinchMemory {
 
   async ingestArtifact(input) {
     const text = input.text ?? '';
-    const at = toMs(input.eventTime) ?? nowMs();
+    const at = toMs(input.eventTime) ?? Date.now();
     const title = input.title ?? input.uri ?? 'artifact';
     const payload = {
-      id: input.id ?? stableId('artifact', `${title}:${text}`),
+      id: input.id ?? `artifact_${stableHash(`${title}:${text}`).slice(0, 16)}`,
       scope: scope(input.scope),
       status: 'active',
       visibility: input.visibility ?? 'private',
@@ -171,7 +163,6 @@ class FinchMemory {
   }
 
   async addClaim(input) {
-    const now = nowMs();
     const payload = {
       id: input.id ?? null,
       scope: scope(input.scope),
@@ -187,7 +178,7 @@ class FinchMemory {
       source_episode_ids: input.sourceEpisodeIds ?? [],
       asserted_by: input.assertedBy ?? 'user',
       confidence: input.confidence ?? null,
-      observed_at_ms: toMs(input.observedAt) ?? now,
+      observed_at_ms: toMs(input.observedAt) ?? Date.now(),
       valid_from_ms: toMs(input.validFrom),
       valid_to_ms: toMs(input.validTo),
     };
@@ -227,7 +218,7 @@ class FinchMemory {
       cascade_policy: input.cascadePolicy ?? null,
       metadata_json: JSON.stringify(input.metadata ?? {}),
     };
-    return this.store.addCorrectionJson(JSON.stringify(payload), nowMs()).then(parse);
+    return this.store.addCorrectionJson(JSON.stringify(payload), Date.now()).then(parse);
   }
 
   async tombstone(input) {
@@ -307,7 +298,7 @@ class FinchMemory {
       valid_from_ms: toMs(input.validFrom),
       valid_to_ms: toMs(input.validTo),
     };
-    return this.store.addSlotAliasJson(JSON.stringify(payload), nowMs()).then(parse);
+    return this.store.addSlotAliasJson(JSON.stringify(payload), Date.now()).then(parse);
   }
 
   async search(input) {
@@ -384,28 +375,24 @@ class FinchMemory {
     })));
   }
 
-  async validateAnswer(input) {
+  async _answerContext(name, method, input) {
     const scopeJson = JSON.stringify(scope(input.scope));
     if (!input.context) {
-      throw new TypeError('validateAnswer requires the packed context returned by packContext');
+      throw new TypeError(`${name} requires the packed context returned by packContext`);
     }
-    return parse(this.store.validateAnswerContextJson(
+    return parse(this.store[method](
       scopeJson,
       JSON.stringify(input.context),
       JSON.stringify(input.emission),
     ));
   }
 
+  async validateAnswer(input) {
+    return this._answerContext('validateAnswer', 'validateAnswerContextJson', input);
+  }
+
   async finalizeAnswer(input) {
-    const scopeJson = JSON.stringify(scope(input.scope));
-    if (!input.context) {
-      throw new TypeError('finalizeAnswer requires the packed context returned by packContext');
-    }
-    return parse(this.store.finalizeAnswerContextJson(
-      scopeJson,
-      JSON.stringify(input.context),
-      JSON.stringify(input.emission),
-    ));
+    return this._answerContext('finalizeAnswer', 'finalizeAnswerContextJson', input);
   }
 
   async compareSearchModes(input) {
