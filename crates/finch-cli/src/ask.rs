@@ -8,8 +8,8 @@ mod tests;
 use super::{check, context, facts, find, grep, links, list, show, similar, Memory, Options};
 use finch_types::{Status, ZResult};
 use providers::{
-    ask_model, build_request, call_turn, normalize_effort, provider_for, push_assistant_turn,
-    push_tool_turn, should_run_synthesis, synth_model, validated_auth, ApiTarget,
+    ask_model, build_request, call_turn, provider_for, push_assistant_turn, push_tool_turn,
+    synth_model, validated_auth, ApiTarget,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -158,7 +158,11 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
         synth_model(options),
     );
     let explicit_effort = options.flag("effort").is_some();
-    let effort = normalize_effort(options.flag("effort").unwrap_or(DEFAULT_EFFORT));
+    let effort = options
+        .flag("effort")
+        .unwrap_or(DEFAULT_EFFORT)
+        .trim()
+        .to_ascii_lowercase();
     let auth = validated_auth(&model, &effort, explicit_effort)?;
     let distinct_synth = s_model != model;
     let synth_auth = (verify || distinct_synth)
@@ -184,7 +188,7 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
             pass1.merge(pass2);
         }
     }
-    let do_synth = should_run_synthesis(verify, pass2_answer.is_some(), distinct_synth);
+    let do_synth = distinct_synth || (verify && pass2_answer.is_some());
     if let Some(ref s_auth) = synth_auth.filter(|_| do_synth) {
         let synth_target = ApiTarget {
             model: &s_model,

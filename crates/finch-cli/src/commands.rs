@@ -382,7 +382,7 @@ pub(crate) fn similar(memory: &Memory, options: &Options) -> ZResult<String> {
     let ids = if dense_ids.is_empty() {
         lexical_ids.into_iter().take(limit).collect()
     } else {
-        fuse_source_rankings(&dense_ids, &lexical_ids, limit)
+        crate::context::fuse_source_rankings(&[&dense_ids, &lexical_ids], limit)
     };
     Ok(format!(
         "documents like {}:\n{}",
@@ -429,17 +429,12 @@ pub(crate) fn mean_unit_vector(vectors: &[Vec<f32>]) -> Option<Vec<f32>> {
         return None;
     }
     let mut sum = vec![0.0f32; dim];
-    let mut count = 0usize;
     for vec in vectors {
         if vec.len() == dim {
             for (dst, src) in sum.iter_mut().zip(vec.iter()) {
                 *dst += *src;
             }
-            count += 1;
         }
-    }
-    if count == 0 {
-        return None;
     }
     let norm = sum.iter().map(|v| v * v).sum::<f32>().sqrt();
     if norm > 0.0 {
@@ -463,10 +458,6 @@ pub(crate) fn unique_source_ids(hits: &[SpanSearchHit], exclude: Option<&str>) -
         }
     }
     ids
-}
-
-pub(crate) fn fuse_source_rankings(first: &[String], second: &[String], k: usize) -> Vec<String> {
-    crate::context::fuse_weighted_rankings(&[(1.0, first), (1.0, second)], k)
 }
 
 pub(crate) fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
@@ -547,7 +538,7 @@ pub(crate) fn grep(memory: &Memory, options: &Options) -> ZResult<String> {
 pub(crate) struct GrepScan {
     candidates: Vec<String>,
     scanned_label: &'static str,
-    scope_total: Option<usize>,
+    scope_total: usize,
     full_scan: bool,
 }
 
@@ -555,7 +546,7 @@ pub(crate) fn grep_count_header(
     matched: usize,
     loaded: usize,
     scanned_label: &str,
-    scope_total: Option<usize>,
+    scope_total: usize,
     full_scan: bool,
     missing: usize,
 ) -> String {
@@ -565,24 +556,17 @@ pub(crate) fn grep_count_header(
         );
     }
     if full_scan {
-        return match scope_total {
-            Some(total) => format!(
-                "{matched} documents match, among {loaded} {scanned_label} (exhaustive across all {total} documents in scope)\n"
-            ),
-            None => {
-                format!("{matched} documents match, among {loaded} {scanned_label} (exhaustive)\n")
-            }
-        };
+        return format!(
+            "{matched} documents match, among {loaded} {scanned_label} (exhaustive across all {scope_total} documents in scope)\n"
+        );
     }
-    let scope_note =
-        scope_total.map_or_else(String::new, |total| format!("out of {total} in scope; "));
     if loaded >= GREP_CANDIDATES {
         format!(
-            "{matched} documents match, among {loaded} {scanned_label} ({scope_note}keyword-prefiltered cap reached; narrow with --source/--after/--before for an exhaustive scan)\n"
+            "{matched} documents match, among {loaded} {scanned_label} (out of {scope_total} in scope; keyword-prefiltered cap reached; narrow with --source/--after/--before for an exhaustive scan)\n"
         )
     } else {
         format!(
-            "{matched} documents match, among {loaded} {scanned_label} ({scope_note}keyword-prefiltered, not a full regex scan; narrow with --source/--after/--before for an exhaustive scan)\n"
+            "{matched} documents match, among {loaded} {scanned_label} (out of {scope_total} in scope; keyword-prefiltered, not a full regex scan; narrow with --source/--after/--before for an exhaustive scan)\n"
         )
     }
 }
@@ -620,7 +604,7 @@ fn grep_candidates(memory: &Memory, pattern: &str, filter: SourceFilter<'_>) -> 
         return Ok(GrepScan {
             candidates: bounded,
             scanned_label,
-            scope_total: Some(total),
+            scope_total: total,
             full_scan: true,
         });
     }
@@ -636,7 +620,7 @@ fn grep_candidates(memory: &Memory, pattern: &str, filter: SourceFilter<'_>) -> 
     Ok(GrepScan {
         candidates: ids,
         scanned_label: "best keyword matches",
-        scope_total: Some(total),
+        scope_total: total,
         full_scan: false,
     })
 }

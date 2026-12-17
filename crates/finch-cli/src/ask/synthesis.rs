@@ -649,22 +649,7 @@ pub(super) fn candidate_answer_terms(cand_a: &Value, cand_b: Option<&Value>) -> 
     };
     let terms_a = filtered(cand_a);
     let terms_b = cand_b.map(filtered).unwrap_or_default();
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    let max_len = terms_a.len().max(terms_b.len());
-    for idx in 0..max_len {
-        for list in [&terms_a, &terms_b] {
-            if let Some(term) = list.get(idx) {
-                if seen.insert(term.clone()) {
-                    out.push(term.clone());
-                    if out.len() >= 64 {
-                        return out;
-                    }
-                }
-            }
-        }
-    }
-    out
+    crate::links::interleave_unique_many(&[&terms_a, &terms_b], 64)
 }
 
 pub(super) fn rare_terms_undercovered(

@@ -23,11 +23,11 @@ use finch_memory::{
 use finch_types::{Status, ZResult};
 
 pub(crate) use commands::{
-    best_line, check, clip, find, fuse_source_rankings, grep, list, show, similar, sort_by_date,
-    RankedDocs,
+    best_line, check, clip, find, grep, list, show, similar, sort_by_date, RankedDocs,
 };
 pub(crate) use context::{
-    context, day_word_anchor_for_source, excerpt_query_terms, source_heading, window_around_match,
+    context, day_word_anchor_for_source, excerpt_query_terms, fuse_source_rankings, source_heading,
+    window_around_match,
 };
 use dates::parse_date_bound;
 use ingest::add;
@@ -470,7 +470,7 @@ impl Memory {
                     .collect::<BTreeSet<_>>()
                     .len();
                 rrf_truncated = unique_count > k;
-                fuse_source_rankings(&dense_ids, &lexical_ids, k)
+                fuse_source_rankings(&[&dense_ids, &lexical_ids], k)
             }
         };
         Ok(RankedDocs {

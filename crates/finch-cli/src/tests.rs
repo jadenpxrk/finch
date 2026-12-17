@@ -184,7 +184,7 @@ fn document_prefers_updated_date_and_preserves_extra_metadata() {
 fn fuse_source_rankings_combines_dense_and_lexical_deterministically() {
     let dense = ["a", "b", "c"].map(String::from);
     let lexical = ["b", "d", "a"].map(String::from);
-    let fused = fuse_source_rankings(&dense, &lexical, 3);
+    let fused = fuse_source_rankings(&[&dense, &lexical], 3);
     assert_eq!(fused, ["b", "a", "d"]);
 }
 
@@ -236,28 +236,20 @@ fn mean_unit_vector_averages_and_normalizes() {
 }
 
 #[test]
-fn fuse_weighted_rankings_respects_weights_and_ties() {
-    let primary = ["a", "b", "c"].map(String::from).to_vec();
-    let expanded = ["c", "d", "a"].map(String::from).to_vec();
-    let fused = fuse_weighted_rankings(&[(1.0, &primary), (0.6, &expanded)], 3);
-    assert_eq!(fused, ["a", "c", "b"]);
-}
-
-#[test]
 fn grep_count_header_marks_exhaustive_only_on_complete_full_scan() {
-    let full = grep_count_header(13, 180, "documents in folder", Some(180), true, 0);
+    let full = grep_count_header(13, 180, "documents in folder", 180, true, 0);
     assert!(full.contains("exhaustive across all 180 documents in scope"));
-    let incomplete = grep_count_header(13, 178, "documents in folder", Some(180), true, 2);
+    let incomplete = grep_count_header(13, 178, "documents in folder", 180, true, 2);
     assert!(!incomplete.contains("exhaustive"));
     assert!(incomplete.contains("2 candidate documents failed to load"));
-    let prefiltered = grep_count_header(13, 180, "best keyword matches", Some(15_000), false, 0);
+    let prefiltered = grep_count_header(13, 180, "best keyword matches", 15_000, false, 0);
     assert!(!prefiltered.contains("exhaustive across"));
     assert!(prefiltered.contains("keyword-prefiltered, not a full regex scan"));
     let capped = grep_count_header(
         420,
         GREP_CANDIDATES,
         "best keyword matches",
-        Some(15_000),
+        15_000,
         false,
         0,
     );
@@ -291,7 +283,7 @@ fn rerank_body_preserves_all_passages_and_interleaves_expansion_dense_hits() {
     let p2 = format!("{} SECOND_NEEDLE {}", "b ".repeat(450), "tail ".repeat(40));
     let p3 = format!("{} THIRD_NEEDLE {}", "c ".repeat(450), "tail ".repeat(40));
     let q_terms = lexical_terms("first_needle second_needle third_needle");
-    let rerank_body = format_rerank_body(&[&p1, &p2, &p3], &q_terms, None, RERANK_DOC_CHARS);
+    let rerank_body = format_rerank_body(&[&p1, &p2, &p3], &q_terms, None, RERANK_DOC_CHARS).0;
     assert!(rerank_body.chars().count() <= RERANK_DOC_CHARS);
     assert!(rerank_body.contains("FIRST_NEEDLE"), "got: {rerank_body}");
     assert!(rerank_body.contains("SECOND_NEEDLE"), "got: {rerank_body}");

@@ -521,15 +521,12 @@ fn build_one_correction(
     scope: &MemoryScope,
     doc: &Document,
     idx: usize,
+    key: (&str, &str),
     item: ExtractedCorrection,
     span_ids: Vec<String>,
     times: (i64, i64),
 ) -> ZResult<CorrectionRecord> {
-    let (subject, predicate) = validate_slot_parts(&item.subject, &item.predicate)?;
-    let (subj_key, pred_key) = (
-        canonical_slot_part(&subject),
-        canonical_slot_part(&predicate),
-    );
+    let (subj_key, pred_key) = key;
     let operation = parse_operation(&item.operation)?;
     let new_value = item
         .new_value
@@ -550,9 +547,9 @@ fn build_one_correction(
         stable_hash_hex(&[
             &doc.id,
             &idx.to_string(),
-            &subj_key,
-            &pred_key,
-            &item.operation
+            subj_key,
+            pred_key,
+            &item.operation,
         ])
     );
     let reason = item
@@ -584,8 +581,8 @@ fn build_one_correction(
         created_at_ms,
     );
     record.target_match = CorrectionTargetMatch::CanonicalSlot;
-    record.target_subject_key = Some(subj_key);
-    record.target_predicate_key = Some(pred_key);
+    record.target_subject_key = Some(subj_key.to_string());
+    record.target_predicate_key = Some(pred_key.to_string());
     record.source_span_ids = span_ids;
     record.source_episode_ids = vec![doc.id.clone()];
     Ok(record)
@@ -613,19 +610,20 @@ fn build_corrections_and_promotions(
     let mut corrections = Vec::with_capacity(raw.len());
     for (idx, item) in raw.into_iter().enumerate() {
         let (subject, predicate) = validate_slot_parts(&item.subject, &item.predicate)?;
+        let key = (
+            canonical_slot_part(&subject),
+            canonical_slot_part(&predicate),
+        );
         let span_ids = resolve_span_ids(&item.span_ids, valid_spans);
         let record = build_one_correction(
             scope,
             doc,
             idx,
+            (&key.0, &key.1),
             item,
             span_ids,
             (fallback_ms, created_at_ms),
         )?;
-        let key = (
-            record.target_subject_key.clone().unwrap_or_default(),
-            record.target_predicate_key.clone().unwrap_or_default(),
-        );
         let Some(&earliest_ms) = known_earliest.get(&key) else {
             if let Some(val) = record
                 .new_value

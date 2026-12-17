@@ -408,7 +408,6 @@ pub(crate) fn facts_from_store(
         &resolved,
         &source_claims,
         &history_lines,
-        include_history,
     ))
 }
 
@@ -585,7 +584,6 @@ fn format_facts(
     resolved: &[ResolvedAnswerSlot],
     source_claims: &BTreeMap<String, ClaimRecord>,
     history_lines: &BTreeMap<String, Vec<String>>,
-    include_history: bool,
 ) -> String {
     let resolved_by_slot: BTreeMap<&str, &ResolvedAnswerSlot> =
         resolved.iter().map(|r| (r.slot_id.as_str(), r)).collect();
@@ -594,11 +592,9 @@ fn format_facts(
         let slot_id: &str = &slot.slot_id;
         let line = format_slot_line(slot, resolved_by_slot.get(slot_id).copied(), source_claims);
         out.push_str(&format!("{:>3}. {line}\n", idx + 1));
-        if include_history {
-            if let Some(lines) = history_lines.get(slot_id) {
-                for hist_line in lines {
-                    out.push_str(hist_line);
-                }
+        if let Some(lines) = history_lines.get(slot_id) {
+            for hist_line in lines {
+                out.push_str(hist_line);
             }
         }
     }

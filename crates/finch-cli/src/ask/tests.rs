@@ -249,12 +249,6 @@ fn synth_model_prefers_explicit_flag_then_env_then_fallback() {
         ),
         "claude-opus-5-5"
     );
-    assert!(should_run_synthesis(true, false, true));
-    assert!(!should_run_synthesis(true, false, false));
-    assert!(should_run_synthesis(true, true, true));
-    assert!(should_run_synthesis(true, true, false));
-    assert!(should_run_synthesis(false, false, true));
-    assert!(!should_run_synthesis(false, false, false));
 }
 
 #[test]
@@ -556,13 +550,11 @@ fn validate_effort_and_empty_gemini_turn_reject_invalid_inputs() {
     ] {
         assert!(validate_effort(Provider::Anthropic, model, "xhigh", true).is_ok());
     }
-    let norm = normalize_effort(" HIGH ");
-    assert_eq!(norm, "high");
     let anth_req = build_request(
         Provider::Anthropic,
         "claude-haiku-5-5",
         "q",
-        &norm,
+        "high",
         "sys",
         &json!([]),
         false,

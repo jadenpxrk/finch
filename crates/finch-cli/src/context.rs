@@ -1,9 +1,9 @@
-use crate::commands::{apply_sort_flag, clip, fuse_source_rankings, unique_source_ids};
+use crate::commands::{apply_sort_flag, clip, unique_source_ids};
 use crate::dates::{first_date, format_date, parse_date_parts, DATE, DATE_FIELDS};
 use crate::links::interleave_unique_many;
 use crate::{
-    Memory, Options, RankMode, CONTEXT_CHARS, CONTEXT_POOL, CONTEXT_SOURCES,
-    CONTEXT_SPANS_PER_SOURCE, RERANK_BATCH_SIZE, RERANK_DOC_CHARS,
+    Memory, Options, CONTEXT_CHARS, CONTEXT_POOL, CONTEXT_SOURCES, CONTEXT_SPANS_PER_SOURCE,
+    RERANK_BATCH_SIZE, RERANK_DOC_CHARS,
 };
 use finch_memory::{
     date_day_words_in_text, lexical_terms, SourceFilter, SourceLexicalIndex, SourceSpanSelection,
@@ -24,14 +24,10 @@ pub(crate) fn context(memory: &Memory, options: &Options) -> ZResult<String> {
         Some(_) => options.number("pool", CONTEXT_POOL)?.max(sources),
         None => sources.saturating_mul(2).min(CONTEXT_POOL).max(sources),
     };
-    let mode = if options.flag("exact").is_some() {
-        RankMode::Exact
-    } else {
-        RankMode::Hybrid
-    };
+    let exact = options.flag("exact").is_some();
     let filter = memory.filter_from(options)?;
     let (candidate_ids, dense_hits, passage_query) =
-        context_candidates(memory, &question, pool, mode, rerank.is_some(), filter)?;
+        context_candidates(memory, &question, pool, exact, rerank.is_some(), filter)?;
     let selections = candidate_ids
         .into_iter()
         .map(|source_id| SourceSpanSelection {
@@ -176,8 +172,7 @@ pub(crate) fn build_rerank_views(
     } else {
         format!("{heading}\n{meta}")
     };
-    let (primary_body, losses) =
-        format_rerank_body_with_losses(passages, query_terms, rare_terms, budget);
+    let (primary_body, losses) = format_rerank_body(passages, query_terms, rare_terms, budget);
     let mut views = vec![format!("{prefix}\n{primary_body}")];
     if passages.len() <= 1 || budget == 0 {
         return views;
@@ -193,7 +188,7 @@ pub(crate) fn build_rerank_views(
         if views.len() >= MAX_RERANK_VIEWS_PER_DOC {
             break;
         }
-        let body = format_rerank_body(&[passage], query_terms, rare_terms, budget);
+        let body = format_rerank_body(&[passage], query_terms, rare_terms, budget).0;
         if seen_bodies.insert(body.clone()) {
             views.push(format!("{prefix}\n{body}"));
         }
@@ -376,30 +371,26 @@ fn context_candidates(
     memory: &Memory,
     question: &str,
     pool: usize,
-    mode: RankMode,
+    exact: bool,
     use_rerank: bool,
     filter: SourceFilter<'_>,
 ) -> ZResult<(Vec<String>, Vec<SpanSearchHit>, String)> {
     let scan_limit = pool.max(1_000);
-    let primary_lex = if mode == RankMode::Semantic {
-        Vec::new()
-    } else {
-        memory
-            .index
-            .search(question, scan_limit, 1.0, filter)?
-            .into_iter()
-            .map(|hit| hit.source_id)
-            .collect::<Vec<_>>()
-    };
-    let expansions = match (memory.settings.expand_command.as_deref(), mode) {
-        (Some(cmd), RankMode::Hybrid) => memory.settings.expand(cmd, question)?,
+    let primary_lex = memory
+        .index
+        .search(question, scan_limit, 1.0, filter)?
+        .into_iter()
+        .map(|hit| hit.source_id)
+        .collect::<Vec<_>>();
+    let expansions = match memory.settings.expand_command.as_deref() {
+        Some(cmd) if !exact => memory.settings.expand(cmd, question)?,
         _ => Vec::new(),
     };
     let mut queries = Vec::with_capacity(1 + expansions.len());
     queries.push(question.to_string());
     queries.extend(expansions);
     let passage_query = queries.join(" ");
-    let vectors = if memory.settings.embed_command.is_some() && mode != RankMode::Exact {
+    let vectors = if memory.settings.embed_command.is_some() && !exact {
         memory.settings.embed(&queries)?
     } else {
         Vec::new()
@@ -413,16 +404,16 @@ fn context_candidates(
         None => Vec::new(),
     };
     let primary_dense = filtered_dense_ids(memory, &primary_dense_hits, filter);
-    let primary_hybrid = if mode == RankMode::Exact || primary_dense.is_empty() {
+    let primary_hybrid = if exact || primary_dense.is_empty() {
         primary_lex
             .iter()
             .take(scan_limit)
             .cloned()
             .collect::<Vec<_>>()
     } else {
-        fuse_source_rankings(&primary_dense, &primary_lex, scan_limit)
+        fuse_source_rankings(&[&primary_dense, &primary_lex], scan_limit)
     };
-    let primary_ranked = if use_rerank && mode == RankMode::Hybrid && !primary_dense.is_empty() {
+    let primary_ranked = if use_rerank && !exact && !primary_dense.is_empty() {
         interleave_unique_many(&[&primary_hybrid, &primary_dense, &primary_lex], scan_limit)
     } else {
         primary_hybrid
@@ -582,15 +573,6 @@ pub(crate) fn format_rerank_body(
     query_terms: &[String],
     rare_terms: Option<&BTreeSet<String>>,
     budget: usize,
-) -> String {
-    format_rerank_body_with_losses(passages, query_terms, rare_terms, budget).0
-}
-
-fn format_rerank_body_with_losses(
-    passages: &[&str],
-    query_terms: &[String],
-    rare_terms: Option<&BTreeSet<String>>,
-    budget: usize,
 ) -> (String, Vec<(usize, usize)>) {
     if passages.is_empty() || budget == 0 {
         return (String::new(), Vec::new());
@@ -677,18 +659,15 @@ fn expand_candidate_pool(
             dense_lists.push(hits);
         }
     }
-    let all_refs: Vec<(f32, &[String])> = exp_lex
+    let all_refs: Vec<&[String]> = exp_lex
         .iter()
         .chain(&exp_dense)
-        .map(|l| (1.0, l.as_slice()))
+        .map(Vec::as_slice)
         .collect();
-    let exp_fused = fuse_weighted_rankings(&all_refs, scan_limit);
+    let exp_fused = fuse_source_rankings(&all_refs, scan_limit);
     let exp_ranked = if !exp_dense.is_empty() {
-        let dense_refs: Vec<(f32, &[String])> =
-            exp_dense.iter().map(|l| (1.0, l.as_slice())).collect();
-        let lex_refs: Vec<(f32, &[String])> = exp_lex.iter().map(|l| (1.0, l.as_slice())).collect();
-        let dense_fused = fuse_weighted_rankings(&dense_refs, scan_limit);
-        let lex_fused = fuse_weighted_rankings(&lex_refs, scan_limit);
+        let dense_fused = fuse_source_rankings(&all_refs[exp_lex.len()..], scan_limit);
+        let lex_fused = fuse_source_rankings(&all_refs[..exp_lex.len()], scan_limit);
         interleave_unique_many(&[&exp_fused, &dense_fused, &lex_fused], scan_limit)
     } else {
         exp_fused
@@ -696,11 +675,11 @@ fn expand_candidate_pool(
     Ok(diversify_candidate_pool(&memory.index, &exp_ranked, pool))
 }
 
-pub(crate) fn fuse_weighted_rankings(rankings: &[(f32, &[String])], k: usize) -> Vec<String> {
+pub(crate) fn fuse_source_rankings(rankings: &[&[String]], k: usize) -> Vec<String> {
     let mut scores = BTreeMap::<&str, f32>::new();
-    for (weight, list) in rankings {
+    for list in rankings {
         for (rank, id) in list.iter().enumerate() {
-            *scores.entry(id.as_str()).or_insert(0.0) += *weight / (60.0 + rank as f32 + 1.0);
+            *scores.entry(id.as_str()).or_insert(0.0) += 1.0 / (60.0 + rank as f32 + 1.0);
         }
     }
     let mut fused = scores.into_iter().collect::<Vec<_>>();
@@ -955,11 +934,7 @@ pub(crate) fn jaccard_similarity(a: &BTreeSet<String>, b: &BTreeSet<String>) -> 
     }
     let inter = a.intersection(b).count();
     let union = a.len() + b.len() - inter;
-    if union == 0 {
-        0.0
-    } else {
-        inter as f32 / union as f32
-    }
+    inter as f32 / union as f32
 }
 
 pub(crate) fn mmr_select_indices(

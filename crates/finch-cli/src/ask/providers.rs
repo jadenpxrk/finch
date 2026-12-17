@@ -282,10 +282,6 @@ pub(super) fn resolve_synth_model(
         .to_string()
 }
 
-pub(super) fn should_run_synthesis(verify: bool, has_pass2: bool, distinct_synth: bool) -> bool {
-    distinct_synth || (verify && has_pass2)
-}
-
 pub(super) fn synth_model(options: &Options) -> String {
     let env_synth = env_nonempty("FINCH_SYNTH_MODEL");
     let fallback = ask_model(options);
@@ -361,10 +357,6 @@ pub(crate) fn build_request(
 fn gemini_supports_thinking_level(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     !lower.starts_with("gemini-1") && !lower.starts_with("gemini-2")
-}
-
-pub(super) fn normalize_effort(effort: &str) -> String {
-    effort.trim().to_ascii_lowercase()
 }
 
 fn supports_xhigh(provider: Provider, model: &str) -> bool {
@@ -560,7 +552,11 @@ pub(crate) fn push_tool_turn(
             if let Some(text) = trailing_text {
                 results.push(json!({"type": "text", "text": text}));
             }
-            push_message(request, "user", json!(results))
+            request["messages"]
+                .as_array_mut()
+                .ok_or_else(|| Status::internal("request has no messages"))?
+                .push(json!({"role": "user", "content": results}));
+            Ok(())
         }
         Provider::Gemini => {
             let mut parts = items
@@ -614,14 +610,6 @@ pub(crate) fn push_tool_turn(
             Ok(())
         }
     }
-}
-
-pub(super) fn push_message(request: &mut Value, role: &str, content: Value) -> ZResult<()> {
-    request["messages"]
-        .as_array_mut()
-        .ok_or_else(|| Status::internal("request has no messages"))?
-        .push(json!({"role": role, "content": content}));
-    Ok(())
 }
 
 pub(super) fn tool_uses(content: &Value) -> Vec<Value> {
