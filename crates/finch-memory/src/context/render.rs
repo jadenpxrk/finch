@@ -528,8 +528,13 @@ pub(super) fn render_resolved_answer_slot(
     let current_value = slot.current_value.as_deref().unwrap_or("null");
     let members = serde_json::to_string(&slot.members).unwrap_or_else(|_| "[]".to_string());
     let authoritative_value = matches!(slot.support_state, crate::AnswerSupportState::Supported)
-        && matches!(slot.read_view, crate::StateReadView::Current)
-        && (slot.facets.len() <= 1 || slot.current_value.is_some());
+        && match slot.read_view {
+            crate::StateReadView::Current => {
+                slot.facets.len() <= 1 || slot.current_value.is_some()
+            }
+            crate::StateReadView::Set => !slot.members.is_empty(),
+            crate::StateReadView::Timeline => false,
+        };
     let mut rendered = format!(
         "### ResolvedAnswerState {}\nslot: {rendered_slot}\nread_view: {read_view}\nsupport_state: {support_state}\nanswer_disposition: {answer_disposition}\nstate_kind: {state_kind}\nauthoritative_state: true\nauthoritative_current_value: {authoritative_value}\ncurrent_value: {current_value}\nmembers: {members}\nvalid_from_ms: {}\nvalid_to_ms: {}\n",
         slot.slot_id,

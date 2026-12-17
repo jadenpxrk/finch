@@ -1123,6 +1123,67 @@ fn several_answer_targets_pack_their_values_as_one_list() {
 }
 
 #[test]
+fn supported_set_target_is_authoritative_while_empty_unsupported_and_timeline_are_not() {
+    let slot = |read_view: crate::StateReadView,
+                support_state: crate::AnswerSupportState,
+                members: &[&str]| ResolvedAnswerSlot {
+        slot_id: "slot_channels".to_string(),
+        read_view,
+        support_state,
+        state_kind: Some(crate::StateRecordKind::Set),
+        subject: Some("team".to_string()),
+        predicate: Some("discussion_channel".to_string()),
+        current_value: None,
+        members: members.iter().map(|m| m.to_string()).collect(),
+        facets: Vec::new(),
+        source_claim_ids: Vec::new(),
+        source_span_ids: Vec::new(),
+        dependency_rule_ids: Vec::new(),
+        dependency_trigger_slot_ids: Vec::new(),
+        valid_from_ms: None,
+        valid_to_ms: None,
+    };
+
+    let supported_set = render_resolved_answer_slot(
+        &slot(
+            crate::StateReadView::Set,
+            crate::AnswerSupportState::Supported,
+            &["#platform-dev"],
+        ),
+        false,
+    );
+    assert!(supported_set.contains("read_view: set"));
+    assert!(supported_set.contains("authoritative_current_value: true"));
+    assert!(supported_set.contains("members: [\"#platform-dev\"]"));
+
+    for inactive in [
+        slot(
+            crate::StateReadView::Set,
+            crate::AnswerSupportState::Supported,
+            &[],
+        ),
+        slot(
+            crate::StateReadView::Set,
+            crate::AnswerSupportState::Unsupported,
+            &["#platform-dev"],
+        ),
+        slot(
+            crate::StateReadView::Set,
+            crate::AnswerSupportState::Deleted,
+            &["#platform-dev"],
+        ),
+        slot(
+            crate::StateReadView::Timeline,
+            crate::AnswerSupportState::Supported,
+            &["#platform-dev"],
+        ),
+    ] {
+        let rendered = render_resolved_answer_slot(&inactive, false);
+        assert!(rendered.contains("authoritative_current_value: false"));
+    }
+}
+
+#[test]
 fn preference_claims_of_one_slot_render_as_one_set_state() {
     let allergy = |id: &str, value: &str, at_ms: i64| {
         let text = format!("User is allergic to {value}.");
