@@ -232,34 +232,17 @@ fn migrate_to_7(session: &Arc<PgSession>, embedding_dim: usize) -> ZResult<()> {
 }
 
 pub(super) fn execute_with_hnsw_work_mem(session: &Arc<PgSession>, ddl: &str) -> ZResult<()> {
-    let in_tx = session.in_transaction();
     session.with_client(|client| {
-        let prev = client
+        let current_bytes = client
             .query_opt(
-                "SELECT current_setting('maintenance_work_mem'), \
-                        pg_size_bytes(current_setting('maintenance_work_mem'))",
+                "SELECT pg_size_bytes(current_setting('maintenance_work_mem'))",
                 &[],
             )?
-            .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)));
-        let raised = match &prev {
-            Some((_, bytes)) if *bytes < HNSW_BUILD_WORK_MEM_BYTES => {
-                let stmt = if in_tx {
-                    "SET LOCAL maintenance_work_mem = '512MB'"
-                } else {
-                    "SET maintenance_work_mem = '512MB'"
-                };
-                client.batch_execute(stmt).is_ok()
-            }
-            _ => false,
-        };
-        let result = client.batch_execute(ddl);
-        if raised && !in_tx {
-            if let Some((orig, _)) = &prev {
-                let escaped = orig.replace('\'', "''");
-                let _ = client.batch_execute(&format!("SET maintenance_work_mem = '{escaped}'"));
-            }
+            .map(|row| row.get::<_, i64>(0));
+        if current_bytes.is_some_and(|bytes| bytes < HNSW_BUILD_WORK_MEM_BYTES) {
+            let _ = client.batch_execute("SET LOCAL maintenance_work_mem = '512MB'");
         }
-        result
+        client.batch_execute(ddl)
     })
 }
 

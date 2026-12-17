@@ -931,26 +931,6 @@ fn closure_candidates(
         .collect()
 }
 
-/// Whether an active, bound rule in force at `at_ms` targets `slot`, exactly or subject-wide.
-#[cfg(test)]
-pub(super) fn rule_governs_target_slot(
-    rule: &RuleRecord,
-    scope: &MemoryScope,
-    slot: &CanonicalSlot,
-    at_ms: Option<i64>,
-) -> bool {
-    let subject_wide_match = matches!(rule.target_match, RuleTargetMatch::AnyActiveSlotForSubject)
-        && rule
-            .target_subject_entity_id
-            .as_deref()
-            .unwrap_or(&rule.target_subject_key)
-            == slot.subject_key;
-    rule.scope.matches_filter(scope)
-        && matches!(rule.status, MemoryStatus::Active)
-        && rule_bound_and_in_force(rule, at_ms)
-        && (rule_target_slot(rule) == *slot || subject_wide_match)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

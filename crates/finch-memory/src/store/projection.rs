@@ -161,8 +161,7 @@ impl MemoryStore {
         if persisted_states.is_empty() {
             return Ok(empty_read_projection(request, &plan, selection_views));
         }
-        let states =
-            self.select_read_states(scope, request, &plan, selection_views, persisted_states)?;
+        let states = self.select_read_states(scope, request, &plan, persisted_states)?;
         let roots = resolution_root_slot_ids(&plan, &states);
         let selected =
             self.close_state_dependencies(scope, &plan, request.temporal, &roots, states)?;
@@ -365,21 +364,6 @@ fn support_contract_for_target_slots(
         .collect::<Vec<_>>();
     support.slots.append(&mut missing_slots);
     sort_support_slots_by_selection_rank(&mut support.slots, request);
-    support.state = aggregate_support_state(&support.slots);
-    support.source_claim_ids = support
-        .slots
-        .iter()
-        .flat_map(|slot| slot.source_claim_ids.iter().cloned())
-        .collect();
-    support.source_claim_ids.sort();
-    support.source_claim_ids.dedup();
-    support.source_span_ids = support
-        .slots
-        .iter()
-        .flat_map(|slot| slot.source_span_ids.iter().cloned())
-        .collect();
-    support.source_span_ids.sort();
-    support.source_span_ids.dedup();
     support
 }
 
@@ -484,28 +468,24 @@ fn apply_read_views_to_support(
         }
         if found_supported {
             slot.state = AnswerSupportState::Supported;
-            slot.source_claim_ids.sort();
-            slot.source_claim_ids.dedup();
-            slot.source_span_ids.sort();
-            slot.source_span_ids.dedup();
+            slot.source_claim_ids = sorted_unique_ids(&slot.source_claim_ids);
+            slot.source_span_ids = sorted_unique_ids(&slot.source_span_ids);
         }
     }
 
     support.state = aggregate_support_state(&support.slots);
-    support.source_claim_ids = support
-        .slots
-        .iter()
-        .flat_map(|slot| slot.source_claim_ids.iter().cloned())
-        .collect();
-    support.source_claim_ids.sort();
-    support.source_claim_ids.dedup();
-    support.source_span_ids = support
-        .slots
-        .iter()
-        .flat_map(|slot| slot.source_span_ids.iter().cloned())
-        .collect();
-    support.source_span_ids.sort();
-    support.source_span_ids.dedup();
+    support.source_claim_ids = sorted_unique_ids(
+        support
+            .slots
+            .iter()
+            .flat_map(|slot| slot.source_claim_ids.iter()),
+    );
+    support.source_span_ids = sorted_unique_ids(
+        support
+            .slots
+            .iter()
+            .flat_map(|slot| slot.source_span_ids.iter()),
+    );
 }
 
 /// The slots one projector run covers. `claims` defaults to the current claims of those slots;

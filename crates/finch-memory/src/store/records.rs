@@ -217,13 +217,11 @@ impl MemoryStore {
         self.write_claim(&create_manual_claim(input), embedding)
     }
 
-    pub(crate) fn append_profile(&self, record: &ProfileRecord) -> ZResult<()> {
-        insert_one(&self.profiles, profile_doc(record).map_err(json_error)?)
-    }
-
     pub(crate) fn add_profile(&self, input: ProfileInput) -> ZResult<ProfileRecord> {
         let profile = crate::ingest::create_profile(input);
-        self.with_write_transaction(&[&profile.scope], || self.append_profile(&profile))?;
+        self.with_write_transaction(&[&profile.scope], || {
+            insert_one(&self.profiles, profile_doc(&profile).map_err(json_error)?)
+        })?;
         Ok(profile)
     }
 
@@ -281,13 +279,11 @@ impl MemoryStore {
         self.append_entity(&create_entity(input), embedding)
     }
 
-    pub(crate) fn append_edge(&self, record: &EdgeRecord) -> ZResult<()> {
-        insert_one(&self.edges, edge_doc(record).map_err(json_error)?)
-    }
-
     pub(crate) fn add_edge(&self, input: EdgeInput) -> ZResult<EdgeRecord> {
         let edge = create_edge(input);
-        self.with_write_transaction(&[&edge.scope], || self.append_edge(&edge))?;
+        self.with_write_transaction(&[&edge.scope], || {
+            insert_one(&self.edges, edge_doc(&edge).map_err(json_error)?)
+        })?;
         Ok(edge)
     }
 }

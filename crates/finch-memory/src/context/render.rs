@@ -381,14 +381,6 @@ pub(super) fn append_card_section(out: &mut String, title: &str, lines: &[String
 }
 
 pub(super) fn render_hit(hit: &SpanSearchHit, include_provenance: bool) -> String {
-    render_span_text(hit, Cow::Borrowed(&hit.span.text), include_provenance)
-}
-
-pub(super) fn render_span_text(
-    hit: &SpanSearchHit,
-    text: Cow<'_, str>,
-    include_provenance: bool,
-) -> String {
     let span = &hit.span;
     if include_provenance {
         let source_actor = span
@@ -407,10 +399,10 @@ pub(super) fn render_span_text(
             hit.score,
             display_time(span.valid_from_ms),
             display_time(span.valid_to_ms),
-            text
+            span.text
         )
     } else {
-        format!("### Memory {}\n{}\n", span.id, text)
+        format!("### Memory {}\n{}\n", span.id, span.text)
     }
 }
 
@@ -587,7 +579,7 @@ pub(super) fn render_resolved_answer_slot(
 pub(super) fn render_claim(claim: &ClaimRecord, include_provenance: bool) -> String {
     let title = claim_context_title(claim);
     let slot = render_slot(claim.subject.as_deref(), claim.predicate.as_deref());
-    if !matches!(claim.status, MemoryStatus::Active)
+    let mut out = if !matches!(claim.status, MemoryStatus::Active)
         || matches!(claim_context_kind(claim), "state_unsupported")
     {
         let support_state = if matches!(
@@ -598,35 +590,24 @@ pub(super) fn render_claim(claim: &ClaimRecord, include_provenance: bool) -> Str
         } else {
             "unsupported"
         };
-        return if include_provenance {
-            format!(
-                "### {title} {}\nslot: {slot}\nsupport_state: {support_state}\ncurrent_value: null\nhistorical_evidence_is_current: false\nvalid_from_ms: {}\nvalid_to_ms: {}\nsource_span_ids: {}\nsource_episode_ids: {}\n",
-                claim.id,
-                display_i64(claim.valid_from_ms),
-                display_i64(claim.valid_to_ms),
-                claim.source_span_ids.join(", "),
-                claim.source_episode_ids.join(", "),
-            )
-        } else {
-            format!(
-                "### {title} {}\nslot: {slot}\nsupport_state: {support_state}\ncurrent_value: null\nhistorical_evidence_is_current: false\n",
-                claim.id
-            )
-        };
-    }
-    let value = claim.object_value.as_deref().unwrap_or_default();
-    if include_provenance {
         format!(
-            "### {title} {}\nslot: {slot}\nvalue: {value}\nvalid_from_ms: {}\nvalid_to_ms: {}\nsource_span_ids: {}\nsource_episode_ids: {}\n",
-            claim.id,
+            "### {title} {}\nslot: {slot}\nsupport_state: {support_state}\ncurrent_value: null\nhistorical_evidence_is_current: false\n",
+            claim.id
+        )
+    } else {
+        let value = claim.object_value.as_deref().unwrap_or_default();
+        format!("### {title} {}\nslot: {slot}\nvalue: {value}\n", claim.id)
+    };
+    if include_provenance {
+        out.push_str(&format!(
+            "valid_from_ms: {}\nvalid_to_ms: {}\nsource_span_ids: {}\nsource_episode_ids: {}\n",
             display_i64(claim.valid_from_ms),
             display_i64(claim.valid_to_ms),
             claim.source_span_ids.join(", "),
             claim.source_episode_ids.join(", "),
-        )
-    } else {
-        format!("### {title} {}\nslot: {slot}\nvalue: {value}\n", claim.id)
+        ));
     }
+    out
 }
 
 pub(super) fn render_rule(
@@ -654,22 +635,19 @@ pub(super) fn render_rule(
         rule.target_predicate.as_deref(),
     );
     let resolved_claim_id = outcome.resolved_claim_id.as_deref().unwrap_or_default();
+    let mut out = format!(
+        "### DependencyProof {}\ntrigger_slot: {trigger}\ntarget_slot: {target}\nactivation: {}\naction: {}\nresolution_status: {resolution_status}\nresolved_claim_id: {resolved_claim_id}\nauthoritative_current_value: false\n",
+        rule.id,
+        rule.activation.as_str(),
+        rule.action.as_str(),
+    );
     if include_provenance {
-        Some(format!(
-            "### DependencyProof {}\ntrigger_slot: {trigger}\ntarget_slot: {target}\nactivation: {}\naction: {}\nresolution_status: {resolution_status}\nresolved_claim_id: {resolved_claim_id}\nauthoritative_current_value: false\nsource_span_ids: {}\n",
-            rule.id,
-            rule.activation.as_str(),
-            rule.action.as_str(),
-            rule.source_span_ids.join(", "),
-        ))
-    } else {
-        Some(format!(
-            "### DependencyProof {}\ntrigger_slot: {trigger}\ntarget_slot: {target}\nactivation: {}\naction: {}\nresolution_status: {resolution_status}\nresolved_claim_id: {resolved_claim_id}\nauthoritative_current_value: false\n",
-            rule.id,
-            rule.activation.as_str(),
-            rule.action.as_str(),
-        ))
+        out.push_str(&format!(
+            "source_span_ids: {}\n",
+            rule.source_span_ids.join(", ")
+        ));
     }
+    Some(out)
 }
 
 pub(super) fn render_set_claims(claims: &[&ClaimRecord], include_provenance: bool) -> String {
@@ -678,60 +656,54 @@ pub(super) fn render_set_claims(claims: &[&ClaimRecord], include_provenance: boo
         .iter()
         .filter_map(|claim| claim.object_value.as_deref())
         .collect::<Vec<_>>();
-    let claim_ids = claims
-        .iter()
-        .map(|claim| claim.id.as_str())
-        .collect::<Vec<_>>();
-    let source_span_ids = claims
-        .iter()
-        .flat_map(|claim| claim.source_span_ids.iter())
-        .collect::<Vec<_>>();
-    let source_episode_ids = claims
-        .iter()
-        .flat_map(|claim| claim.source_episode_ids.iter())
-        .collect::<Vec<_>>();
     let id = set_state_id(
         first.subject.as_deref(),
         first.predicate.as_deref(),
         first.claim_kind,
     );
     let slot = render_slot(first.subject.as_deref(), first.predicate.as_deref());
+    let mut out = format!(
+        "### SetState {id}\nslot: {slot}\nmembers: {}\n",
+        members.join(", ")
+    );
     if include_provenance {
-        format!(
-            "### SetState {id}\nslot: {slot}\nmembers: {}\nclaim_ids: {}\nsource_span_ids: {}\nsource_episode_ids: {}\n",
-            members.join(", "),
+        let claim_ids: Vec<&str> = claims.iter().map(|claim| claim.id.as_str()).collect();
+        let source_span_ids: Vec<&str> = claims
+            .iter()
+            .flat_map(|claim| claim.source_span_ids.iter().map(String::as_str))
+            .collect();
+        let source_episode_ids: Vec<&str> = claims
+            .iter()
+            .flat_map(|claim| claim.source_episode_ids.iter().map(String::as_str))
+            .collect();
+        out.push_str(&format!(
+            "claim_ids: {}\nsource_span_ids: {}\nsource_episode_ids: {}\n",
             claim_ids.join(", "),
-            source_span_ids.into_iter().map(String::as_str).collect::<Vec<_>>().join(", "),
-            source_episode_ids.into_iter().map(String::as_str).collect::<Vec<_>>().join(", "),
-        )
-    } else {
-        format!(
-            "### SetState {id}\nslot: {slot}\nmembers: {}\n",
-            members.join(", ")
-        )
+            source_span_ids.join(", "),
+            source_episode_ids.join(", "),
+        ));
     }
+    out
 }
 
 pub(super) fn render_set_state(state: &SetStateRecord, include_provenance: bool) -> String {
     let slot = render_slot(state.subject.as_deref(), state.predicate.as_deref());
+    let mut out = format!(
+        "### SetState {}\nslot: {slot}\nmembers: {}\n",
+        state.id,
+        state.members.join(", ")
+    );
     if include_provenance {
-        format!(
-            "### SetState {}\nslot: {slot}\nmembers: {}\nvalid_from_ms: {}\nvalid_to_ms: {}\nclaim_ids: {}\nsource_span_ids: {}\nsource_episode_ids: {}\n",
-            state.id,
-            state.members.join(", "),
+        out.push_str(&format!(
+            "valid_from_ms: {}\nvalid_to_ms: {}\nclaim_ids: {}\nsource_span_ids: {}\nsource_episode_ids: {}\n",
             display_time(state.valid_from_ms),
             display_time(state.valid_to_ms),
             state.claim_ids.join(", "),
             state.source_span_ids.join(", "),
             state.source_episode_ids.join(", "),
-        )
-    } else {
-        format!(
-            "### SetState {}\nslot: {slot}\nmembers: {}\n",
-            state.id,
-            state.members.join(", "),
-        )
+        ));
     }
+    out
 }
 
 pub(super) fn render_slot_history(history: &SlotHistoryRecord, include_provenance: bool) -> String {

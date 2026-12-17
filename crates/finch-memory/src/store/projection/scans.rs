@@ -402,30 +402,20 @@ impl MemoryStore {
         if slot_keys.is_empty() {
             return Ok(Vec::new());
         }
-        let mut records = Vec::new();
-        let slot_keys = slot_keys.iter().cloned().collect::<Vec<_>>();
-        for chunk in slot_keys.chunks(MAX_CONTAINS_FILTER_VALUES) {
-            let filter = format!(
-                "{} AND ({})",
-                scope_filter(scope),
-                sql_or_eq_list("slot_key", chunk.iter().map(String::as_str)),
-            );
-            let query = VectorQuery::new("", Vec::new(), usize::MAX)
-                .with_filter(filter)
-                .with_output_fields(output_fields(SLOT_OUTPUT_FIELDS));
-            for record in self
-                .slots
-                .scan_filter_only(query)?
-                .into_iter()
-                .map(|doc| slot_from_doc(&doc))
-                .collect::<ZResult<Vec<_>>>()?
-            {
-                // Writes merge and bind these identities, so a narrower scope's must not reach them.
-                if record.scope == *scope && slot_keys.contains(&record.slot_key) {
-                    records.push(record);
-                }
-            }
-        }
+        let keys: Vec<&str> = slot_keys.iter().map(String::as_str).collect();
+        let records = scan_in_chunks(
+            &self.slots,
+            &keys,
+            usize::MAX,
+            SLOT_OUTPUT_FIELDS,
+            |chunk| scoped_field_in(scope, "slot_key", chunk),
+        )?
+        .into_iter()
+        .map(|doc| slot_from_doc(&doc))
+        .collect::<ZResult<Vec<_>>>()?
+        .into_iter()
+        .filter(|record| record.scope == *scope && slot_keys.contains(&record.slot_key))
+        .collect::<Vec<_>>();
         let mut identities = Vec::new();
         merge_slot_identity_records(&mut identities, records);
         Ok(identities)

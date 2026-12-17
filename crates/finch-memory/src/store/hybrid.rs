@@ -12,25 +12,11 @@ impl MemoryStore {
         at_ms: Option<i64>,
     ) -> ZResult<Vec<SpanSearchHit>> {
         let _state_guard = self.lock_state_read(scope)?;
-        if query_text.trim().is_empty() || k == 0 {
+        if k == 0 {
             return Ok(Vec::new());
         }
-        let mut hits =
-            self.keyword_candidates_from_terms(scope, query_text, k, scan_limit, at_ms)?;
-        hits.truncate(k);
-        self.mask_forgotten(scope, hits, at_ms)
-    }
-
-    /// Top active spans that hold query terms, ranked by BM25.
-    fn keyword_candidates_from_terms(
-        &self,
-        scope: &MemoryScope,
-        query_text: &str,
-        k: usize,
-        scan_limit: usize,
-        at_ms: Option<i64>,
-    ) -> ZResult<Vec<SpanSearchHit>> {
-        let query_terms = unique_strings(lexical_terms(query_text));
+        let mut query_terms = lexical_terms(query_text);
+        retain_first_by_id(&mut query_terms, String::as_str);
         if query_terms.is_empty() {
             return Ok(Vec::new());
         }
@@ -57,8 +43,7 @@ impl MemoryStore {
         if postings.is_empty() {
             return Ok(Vec::new());
         }
-        let scores = bm25_posting_scores(&query_terms, &postings);
-        let mut hits = scores
+        let mut hits = bm25_posting_scores(&query_terms, &postings)
             .into_iter()
             .filter_map(|(span_id, score)| {
                 by_id
@@ -73,7 +58,8 @@ impl MemoryStore {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.span.id.cmp(&b.span.id))
         });
-        Ok(hits)
+        hits.truncate(k);
+        self.mask_forgotten(scope, hits, at_ms)
     }
 
     /// Active, uncorrected candidate spans for `query_terms`. Postgres ranks candidates by term

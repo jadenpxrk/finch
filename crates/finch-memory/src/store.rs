@@ -622,19 +622,11 @@ const CORRECTION_OUTPUT_FIELDS: &[&str] = &[
 
 const MAX_VECTOR_QUERY_TOPK: usize = 1024;
 const MAX_CONTAINS_FILTER_VALUES: usize = 1024;
-const SPAN_VECTOR_FETCH_MULTIPLIER: usize = 8;
-const CLAIM_SLOT_VECTOR_FETCH_MULTIPLIER: usize = 8;
+const VECTOR_FETCH_MULTIPLIER: usize = 8;
 pub(crate) const MAX_RULE_HOPS: usize = 8;
 
-fn expanded_span_vector_fetch_k(k: usize) -> usize {
-    k.saturating_mul(SPAN_VECTOR_FETCH_MULTIPLIER)
-        .max(k)
-        .min(MAX_VECTOR_QUERY_TOPK)
-}
-
-fn expanded_claim_slot_vector_fetch_k(k: usize) -> usize {
-    k.saturating_mul(CLAIM_SLOT_VECTOR_FETCH_MULTIPLIER)
-        .max(k)
+fn expanded_vector_fetch_k(k: usize) -> usize {
+    k.saturating_mul(VECTOR_FETCH_MULTIPLIER)
         .min(MAX_VECTOR_QUERY_TOPK)
 }
 
@@ -1098,7 +1090,8 @@ impl MemoryStore {
             if record.target_type != "claim" {
                 return Ok(());
             }
-            let affected_slot_ids = self.correction_target_slot_ids_of(&record)?;
+            let affected_slot_ids =
+                self.correction_target_slot_ids(&record.scope, std::slice::from_ref(&record))?;
             if affected_slot_ids.is_empty() {
                 if record.target_selector.is_some() {
                     self.rebuild_state_projection(
@@ -1116,26 +1109,6 @@ impl MemoryStore {
             }
             self.project_correction(&record, affected_slot_ids)
         })
-    }
-
-    /// The slot a stored claim correction names plus the slots of the claims it targets.
-    fn correction_target_slot_ids_of(
-        &self,
-        record: &CorrectionRecord,
-    ) -> ZResult<BTreeSet<MemoryId>> {
-        let mut slot_ids = record
-            .target_slot_id
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if !record.target_ids.is_empty() {
-            slot_ids.extend(
-                self.claims_by_ids(&record.scope, &record.target_ids)?
-                    .into_iter()
-                    .filter_map(|claim| claim.slot_id),
-            );
-        }
-        Ok(slot_ids)
     }
 
     /// Re-evaluates the rules over the corrected slots' current claims and projects the slots
@@ -1232,37 +1205,30 @@ impl MemoryStore {
     }
 }
 
-fn insert_one(collection: &dyn MemoryTable, doc: Doc) -> ZResult<()> {
-    let statuses = collection.insert(vec![doc])?;
-    match statuses.into_iter().next() {
-        Some(status) if status.ok() => Ok(()),
-        Some(status) => Err(status),
-        None => Err(Status::internal("insert returned no status")),
+fn write_many(
+    docs: Vec<Doc>,
+    mut write_chunk: impl FnMut(Vec<Doc>) -> ZResult<Vec<Status>>,
+) -> ZResult<()> {
+    for chunk in docs.chunks(1024) {
+        for status in write_chunk(chunk.to_vec())? {
+            if !status.ok() {
+                return Err(status);
+            }
+        }
     }
+    Ok(())
+}
+
+fn insert_one(collection: &dyn MemoryTable, doc: Doc) -> ZResult<()> {
+    insert_many(collection, vec![doc])
 }
 
 pub(crate) fn insert_many(collection: &dyn MemoryTable, docs: Vec<Doc>) -> ZResult<()> {
-    for chunk in docs.chunks(1024) {
-        let statuses = collection.insert(chunk.to_vec())?;
-        for status in statuses {
-            if !status.ok() {
-                return Err(status);
-            }
-        }
-    }
-    Ok(())
+    write_many(docs, |chunk| collection.insert(chunk))
 }
 
 pub(crate) fn upsert_many(collection: &dyn MemoryTable, docs: Vec<Doc>) -> ZResult<()> {
-    for chunk in docs.chunks(1024) {
-        let statuses = collection.upsert(chunk.to_vec())?;
-        for status in statuses {
-            if !status.ok() {
-                return Err(status);
-            }
-        }
-    }
-    Ok(())
+    write_many(docs, |chunk| collection.upsert(chunk))
 }
 
 /// Each term of the span's lexical text with its count, and the text's length in terms.
@@ -1339,17 +1305,6 @@ pub(crate) fn retain_first_by_id<T>(items: &mut Vec<T>, id: impl Fn(&T) -> &str)
     };
     let mut first_of_id = first_of_id.into_iter();
     items.retain(|_| first_of_id.next().unwrap_or(false));
-}
-
-fn unique_strings(items: Vec<String>) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for item in items {
-        if seen.insert(item.clone()) {
-            out.push(item);
-        }
-    }
-    out
 }
 
 // The state tables change only under the write lock, so a read may cache them.

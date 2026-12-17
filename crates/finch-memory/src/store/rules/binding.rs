@@ -6,7 +6,6 @@ impl MemoryStore {
     pub(super) fn sequence_and_bind_rule(&self, mut record: RuleRecord) -> ZResult<RuleRecord> {
         record.source_sequence_no =
             self.source_sequence_no_for_episode_ids(&record.scope, &record.source_episode_ids)?;
-        let record = self.canonicalize_rule_at(record, None)?;
         let claims = self.scope_claims(&record.scope)?;
         let rules = self.scan_rules(&record.scope, usize::MAX, None)?;
         self.bind_rule_endpoints(record, &claims, &rules)
@@ -17,19 +16,6 @@ impl MemoryStore {
         let mut claims = self.scan_claims(scope, usize::MAX, None)?;
         claims.retain(|claim| claim.scope == *scope);
         Ok(claims)
-    }
-
-    fn canonicalize_rule_at(&self, rule: RuleRecord, at_ms: Option<i64>) -> ZResult<RuleRecord> {
-        let endpoint_subjects = [
-            rule.trigger_subject.as_deref(),
-            rule.target_subject.as_deref(),
-        ];
-        let registry = self.canonical_registry_for_names_at(
-            &rule.scope,
-            endpoint_subjects.into_iter().flatten(),
-            at_ms,
-        )?;
-        Ok(canonicalize_rule(rule, &registry))
     }
 
     /// Binds the rule's endpoints against `claims`, the claims of its scope. `rules` are the

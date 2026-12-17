@@ -31,36 +31,6 @@ pub(super) enum Cell {
     Vector(Option<Vector>),
 }
 
-impl Cell {
-    fn into_text(self) -> Option<String> {
-        match self {
-            Cell::Text(v) => v,
-            _ => None,
-        }
-    }
-
-    fn into_i64(self) -> Option<i64> {
-        match self {
-            Cell::BigInt(v) => v,
-            _ => None,
-        }
-    }
-
-    fn into_f32(self) -> Option<f32> {
-        match self {
-            Cell::Real(v) => v,
-            _ => None,
-        }
-    }
-
-    fn into_vector(self) -> Option<Vector> {
-        match self {
-            Cell::Vector(v) => v,
-            _ => None,
-        }
-    }
-}
-
 impl<'a> WriteBatch<'a> {
     pub(super) fn new(columns: &'a [Column]) -> Self {
         Self {
@@ -95,12 +65,38 @@ impl<'a> WriteBatch<'a> {
         for (column, cells) in self.columns.iter().zip(self.cells) {
             let cells = kept(cells, &keep).into_iter();
             params.push(match column.kind {
-                ColumnKind::BigInt => Box::new(cells.map(Cell::into_i64).collect::<Vec<_>>()),
-                ColumnKind::Real => Box::new(cells.map(Cell::into_f32).collect::<Vec<_>>()),
-                ColumnKind::Vector => Box::new(cells.map(Cell::into_vector).collect::<Vec<_>>()),
-                ColumnKind::Text | ColumnKind::TextArray => {
-                    Box::new(cells.map(Cell::into_text).collect::<Vec<_>>())
-                }
+                ColumnKind::BigInt => Box::new(
+                    cells
+                        .map(|c| match c {
+                            Cell::BigInt(v) => v,
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                ColumnKind::Real => Box::new(
+                    cells
+                        .map(|c| match c {
+                            Cell::Real(v) => v,
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                ColumnKind::Vector => Box::new(
+                    cells
+                        .map(|c| match c {
+                            Cell::Vector(v) => v,
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                ColumnKind::Text | ColumnKind::TextArray => Box::new(
+                    cells
+                        .map(|c| match c {
+                            Cell::Text(v) => v,
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
             });
         }
         (self.indexes.into_iter().flatten().collect(), params)

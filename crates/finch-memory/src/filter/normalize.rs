@@ -162,27 +162,10 @@ pub(super) fn reject_unsupported_syntax(sql: &str) -> ZResult<()> {
 fn reject_word_syntax(chars: &[char], start: usize) -> ZResult<usize> {
     let end = scan_while(chars, start + 1, |c| c.is_ascii_alphanumeric() || c == '_');
     let word: String = chars[start..end].iter().collect();
-    let word = word.to_ascii_lowercase();
-    if word == "in" {
-        reject_empty_in_list(chars, end)?;
-    }
-    if word == "contain_any" || word == "contain_all" {
+    if word.eq_ignore_ascii_case("contain_any") || word.eq_ignore_ascii_case("contain_all") {
         reject_contain_function_call(chars, start, end)?;
     }
     Ok(end)
-}
-
-/// `IN ()` is a syntax error (in_value_expr_list is non-empty; sqlparser may accept empty lists).
-fn reject_empty_in_list(chars: &[char], word_end: usize) -> ZResult<()> {
-    let k = skip_whitespace(chars, word_end);
-    if chars.get(k) != Some(&'(') {
-        return Ok(());
-    }
-    let k = skip_whitespace(chars, k + 1);
-    if chars.get(k) == Some(&')') {
-        return Err(syntax_error());
-    }
-    Ok(())
 }
 
 /// CONTAIN_* is an infix operator (`<ident> CONTAIN_ANY (...)`), not a function call.
@@ -232,17 +215,9 @@ pub(super) fn rewrite_contain_ops(input: &str) -> String {
             i += 1;
         }
         let is_empty_list = i < input.len() && input.as_bytes()[i] == b')';
-        if has_not {
-            if is_empty_list {
-                format!("NOT {}({}", func, field)
-            } else {
-                format!("NOT {}({}, ", func, field)
-            }
-        } else if is_empty_list {
-            format!("{}({}", func, field)
-        } else {
-            format!("{}({}, ", func, field)
-        }
+        let prefix = if has_not { "NOT " } else { "" };
+        let sep = if is_empty_list { "" } else { ", " };
+        format!("{prefix}{func}({field}{sep}")
     })
     .to_string()
 }

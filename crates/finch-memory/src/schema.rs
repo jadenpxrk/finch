@@ -47,14 +47,10 @@ fn array_string_field(name: &str) -> FieldSchema {
 }
 
 fn vector_field(name: &str, dim: usize) -> FieldSchema {
-    vector_field_with_hnsw(name, dim, HnswIndexParams::new(MetricType::Cosine))
-}
-
-fn vector_field_with_hnsw(name: &str, dim: usize, params: HnswIndexParams) -> FieldSchema {
     FieldSchema::new(name, DataType::VectorFp32)
         .nullable()
         .with_dimension(dim)
-        .with_index(IndexParams::Hnsw(params))
+        .with_index(IndexParams::Hnsw(HnswIndexParams::new(MetricType::Cosine)))
 }
 
 fn add_scope_fields(schema: CollectionSchema) -> CollectionSchema {
@@ -110,13 +106,6 @@ pub(crate) fn artifact_schema() -> CollectionSchema {
 }
 
 pub(crate) fn span_schema(embedding_dim: usize) -> CollectionSchema {
-    span_schema_with_hnsw(embedding_dim, HnswIndexParams::new(MetricType::Cosine))
-}
-
-pub(crate) fn span_schema_with_hnsw(
-    embedding_dim: usize,
-    hnsw_params: HnswIndexParams,
-) -> CollectionSchema {
     add_scope_fields(CollectionSchema::new(SPANS_COLLECTION))
         .with_field(string_field("id"))
         .with_field(string_field("status"))
@@ -140,11 +129,7 @@ pub(crate) fn span_schema_with_hnsw(
         .with_field(i64_field("valid_from_ms"))
         .with_field(i64_field("valid_to_ms"))
         .with_field(string_field("provenance_json"))
-        .with_field(vector_field_with_hnsw(
-            "embedding",
-            embedding_dim,
-            hnsw_params,
-        ))
+        .with_field(vector_field("embedding", embedding_dim))
 }
 
 pub(crate) fn correction_schema() -> CollectionSchema {

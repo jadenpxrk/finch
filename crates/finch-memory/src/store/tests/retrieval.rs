@@ -350,30 +350,6 @@ fn memory_store_completes_span_evidence_with_neighbors() {
 }
 
 #[test]
-fn memory_store_source_diverse_search_limits_repeated_documents() {
-    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let dir = temp_dir("source_diverse_search");
-    let store = crate::test_store(&dir, 3).unwrap();
-
-    for (id, source_id, embedding) in [
-        ("alpha_0", "document_alpha", [1.0, 0.0, 0.0]),
-        ("alpha_1", "document_alpha", [0.99, 0.01, 0.0]),
-        ("beta_0", "document_beta", [0.98, 0.02, 0.0]),
-        ("gamma_0", "document_gamma", [0.97, 0.03, 0.0]),
-    ] {
-        let mut span = span_record(id, MemoryStatus::Active, Some(1));
-        span.source_id = source_id.to_string();
-        store.append_span(&span, Some(&embedding)).unwrap();
-    }
-
-    let hits = store
-        .query_source_diverse_spans(&scope(), vec![1.0, 0.0, 0.0], 4, 2, 1, Some(2))
-        .unwrap();
-    assert_eq!(hits.len(), 2);
-    assert_ne!(hits[0].span.source_id, hits[1].span.source_id);
-}
-
-#[test]
 fn memory_store_hybrid_source_diverse_search_fuses_lexical_sources_and_hydrates_spans() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("hybrid_source_diverse_search");
@@ -1179,17 +1155,6 @@ fn memory_store_queries_persisted_spans_and_applies_corrections() {
         .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(12), None)
         .unwrap()
         .hits;
-    assert!(hits.is_empty());
-
-    let hits = reopened
-        .query_spans_with_corrections(
-            &query_scope,
-            vec![1.0, 0.0, 0.0],
-            10,
-            Some(12),
-            &[correction],
-        )
-        .unwrap();
     assert!(hits.is_empty());
 }
 

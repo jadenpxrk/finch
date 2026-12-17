@@ -9,7 +9,6 @@ use crate::{
 };
 use finch_types::{Status, ZResult};
 use serde::Deserialize;
-use std::collections::HashSet;
 
 impl MemoryStore {
     /// Validates a JSON answer emission against a JSON support contract. Returns the result as
@@ -637,9 +636,9 @@ impl MemoryStore {
             context_hits = date_day_words(&context_hits, limits.day_words_utc_offset_minutes);
         }
         let profiles = self.scan_profiles(scope, limits.profile_limit, limits.at_ms)?;
-        let terms = unique_terms(lexical_terms(query_text));
+        let terms = crate::retrieval::unique_terms(lexical_terms(query_text));
         let artifacts = filter_artifacts_by_query(
-            self.scan_artifacts(scope, expanded_limit(limits.artifact_limit), limits.at_ms)?,
+            self.scan_artifacts(scope, limits.artifact_limit.saturating_mul(8), limits.at_ms)?,
             &terms,
             limits.artifact_limit,
         );
@@ -802,66 +801,41 @@ fn json_status(err: serde_json::Error) -> Status {
     Status::invalid_argument(format!("memory JSON API error: {err}"))
 }
 
-fn expanded_limit(limit: usize) -> usize {
-    limit.saturating_mul(8).max(limit)
-}
-
 fn filter_artifacts_by_query(
     artifacts: Vec<ArtifactRecord>,
     terms: &[String],
     limit: usize,
 ) -> Vec<ArtifactRecord> {
-    rank_and_filter(artifacts, terms, limit, |artifact| {
-        format!(
-            "{} {} {} {}",
-            artifact.title,
-            artifact.uri.as_deref().unwrap_or(""),
-            artifact.blob_ref.as_deref().unwrap_or(""),
-            artifact.metadata_json.as_deref().unwrap_or("")
-        )
-    })
-}
-
-fn rank_and_filter<T>(
-    records: Vec<T>,
-    terms: &[String],
-    limit: usize,
-    text: impl Fn(&T) -> String,
-) -> Vec<T> {
     if limit == 0 {
         return Vec::new();
     }
     if terms.is_empty() {
-        return records.into_iter().take(limit).collect();
+        return artifacts.into_iter().take(limit).collect();
     }
-    let mut scored = records
+    let mut scored = artifacts
         .into_iter()
-        .filter_map(|record| {
-            let haystack = text(&record).to_lowercase();
+        .filter_map(|artifact| {
+            let haystack = format!(
+                "{} {} {} {}",
+                artifact.title,
+                artifact.uri.as_deref().unwrap_or(""),
+                artifact.blob_ref.as_deref().unwrap_or(""),
+                artifact.metadata_json.as_deref().unwrap_or("")
+            )
+            .to_lowercase();
             let score = terms
                 .iter()
                 .filter(|term| haystack.contains(term.as_str()))
                 .count();
-            (score > 0).then_some((record, score))
+            (score > 0).then_some((artifact, score))
         })
         .collect::<Vec<_>>();
     scored.sort_by(|(_, a), (_, b)| b.cmp(a));
     scored
         .into_iter()
         .take(limit)
-        .map(|(record, _)| record)
+        .map(|(artifact, _)| artifact)
         .collect()
-}
-
-fn unique_terms(terms: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut unique = Vec::new();
-    for term in terms {
-        if seen.insert(term.clone()) {
-            unique.push(term);
-        }
-    }
-    unique
 }
 
 #[cfg(test)]

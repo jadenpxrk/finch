@@ -370,11 +370,6 @@ pub struct RuleResolutionOutcome {
 }
 
 impl MemoryStatus {
-    #[cfg(test)]
-    pub(crate) fn is_active_for_default_retrieval(self) -> bool {
-        matches!(self, MemoryStatus::Active)
-    }
-
     /// Returns the snake_case name of the value.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -1688,11 +1683,6 @@ impl EdgeInput {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn active_at(status: MemoryStatus, temporal: &TemporalFields, at_ms: i64) -> bool {
-    status.is_active_for_default_retrieval() && temporal.valid_at(at_ms)
-}
-
 /// Normalizes text into a slot key: lowercase alphanumeric words with one space between them.
 pub fn canonical_slot_part(value: &str) -> String {
     let mut out = String::new();
@@ -1716,14 +1706,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_retrieval_only_accepts_active_status() {
-        assert!(MemoryStatus::Active.is_active_for_default_retrieval());
-        assert!(!MemoryStatus::Superseded.is_active_for_default_retrieval());
-        assert!(!MemoryStatus::Tombstoned.is_active_for_default_retrieval());
-        assert!(!MemoryStatus::Redacted.is_active_for_default_retrieval());
-    }
-
-    #[test]
     fn temporal_validity_is_inclusive_exclusive() {
         let temporal = TemporalFields {
             created_at_ms: 0,
@@ -1736,20 +1718,6 @@ mod tests {
         assert!(temporal.valid_at(10));
         assert!(temporal.valid_at(19));
         assert!(!temporal.valid_at(20));
-    }
-
-    #[test]
-    fn active_filter_combines_status_and_time() {
-        let temporal = TemporalFields {
-            created_at_ms: 0,
-            ingested_at_ms: 0,
-            event_time_ms: None,
-            valid_from_ms: Some(10),
-            valid_to_ms: None,
-        };
-        assert!(active_at(MemoryStatus::Active, &temporal, 10));
-        assert!(!active_at(MemoryStatus::Superseded, &temporal, 10));
-        assert!(!active_at(MemoryStatus::Active, &temporal, 9));
     }
 
     #[test]

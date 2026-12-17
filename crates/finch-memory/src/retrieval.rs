@@ -4,19 +4,10 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
-#[cfg(test)]
-pub(crate) struct SpanSearchCandidate<'a> {
-    pub span: &'a SpanRecord,
-    pub embedding: &'a [f32],
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct SpanSearchOptions {
     pub k: usize,
     pub scope: Option<MemoryScope>,
     pub at_ms: Option<i64>,
-    pub include_historical: bool,
-    pub include_inactive: bool,
 }
 
 impl Default for SpanSearchOptions {
@@ -25,8 +16,6 @@ impl Default for SpanSearchOptions {
             k: 10,
             scope: None,
             at_ms: None,
-            include_historical: false,
-            include_inactive: false,
         }
     }
 }
@@ -51,42 +40,6 @@ pub(crate) fn span_active_at(span: &SpanRecord, at_ms: Option<i64>) -> bool {
         && span.valid_to_ms.is_none_or(|to| at_ms < to)
 }
 
-#[cfg(test)]
-pub(crate) fn search_spans<'a>(
-    query_embedding: &[f32],
-    candidates: impl IntoIterator<Item = SpanSearchCandidate<'a>>,
-    options: SpanSearchOptions,
-) -> Vec<SpanSearchHit> {
-    if query_embedding.is_empty() || options.k == 0 {
-        return Vec::new();
-    }
-    let mut hits: Vec<SpanSearchHit> = candidates
-        .into_iter()
-        .filter(|candidate| {
-            (options.include_inactive || matches!(candidate.span.status, MemoryStatus::Active))
-                && (options.include_historical || span_active_at(candidate.span, options.at_ms))
-                && options
-                    .scope
-                    .as_ref()
-                    .is_none_or(|scope| candidate.span.scope.matches_filter(scope))
-        })
-        .filter_map(|candidate| {
-            cosine_similarity(query_embedding, candidate.embedding).map(|score| SpanSearchHit {
-                span: candidate.span.clone(),
-                score,
-            })
-        })
-        .collect();
-    hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| a.span.id.cmp(&b.span.id))
-    });
-    hits.truncate(options.k);
-    hits
-}
-
 pub(crate) fn search_spans_keyword<'a>(
     query_text: &str,
     spans: impl IntoIterator<Item = &'a SpanRecord>,
@@ -103,8 +56,7 @@ pub(crate) fn search_spans_keyword<'a>(
     let docs = spans
         .into_iter()
         .filter(|span| {
-            (options.include_inactive || matches!(span.status, MemoryStatus::Active))
-                && (options.include_historical || span_active_at(span, options.at_ms))
+            span_active_at(span, options.at_ms)
                 && options
                     .scope
                     .as_ref()
@@ -328,7 +280,7 @@ pub fn lexical_terms(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn unique_terms(terms: Vec<String>) -> Vec<String> {
+pub(crate) fn unique_terms(terms: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut unique = Vec::new();
     for term in terms {
@@ -337,28 +289,6 @@ fn unique_terms(terms: Vec<String>) -> Vec<String> {
         }
     }
     unique
-}
-
-#[cfg(test)]
-fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f32> {
-    if a.len() != b.len() || a.is_empty() {
-        return None;
-    }
-    let mut dot = 0.0f32;
-    let mut norm_a = 0.0f32;
-    let mut norm_b = 0.0f32;
-    for (x, y) in a.iter().zip(b.iter()) {
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        dot += x * y;
-        norm_a += x * x;
-        norm_b += y * y;
-    }
-    if norm_a == 0.0 || norm_b == 0.0 {
-        return None;
-    }
-    Some(dot / (norm_a.sqrt() * norm_b.sqrt()))
 }
 
 #[cfg(test)]
@@ -395,86 +325,6 @@ mod tests {
             valid_to_ms: None,
             provenance: Vec::new(),
         }
-    }
-
-    #[test]
-    fn search_spans_filters_inactive_and_future_spans() {
-        let active = span("active", MemoryStatus::Active, Some(1));
-        let future = span("future", MemoryStatus::Active, Some(10));
-        let tombstoned = span("gone", MemoryStatus::Tombstoned, Some(1));
-        let candidates = [
-            SpanSearchCandidate {
-                span: &active,
-                embedding: &[1.0, 0.0],
-            },
-            SpanSearchCandidate {
-                span: &future,
-                embedding: &[1.0, 0.0],
-            },
-            SpanSearchCandidate {
-                span: &tombstoned,
-                embedding: &[1.0, 0.0],
-            },
-        ];
-        let hits = search_spans(
-            &[1.0, 0.0],
-            candidates,
-            SpanSearchOptions {
-                k: 10,
-                at_ms: Some(5),
-                ..SpanSearchOptions::default()
-            },
-        );
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].span.id, "active");
-    }
-
-    #[test]
-    fn search_spans_scores_by_cosine() {
-        let close = span("close", MemoryStatus::Active, None);
-        let far = span("far", MemoryStatus::Active, None);
-        let candidates = [
-            SpanSearchCandidate {
-                span: &far,
-                embedding: &[0.0, 1.0],
-            },
-            SpanSearchCandidate {
-                span: &close,
-                embedding: &[1.0, 0.0],
-            },
-        ];
-        let hits = search_spans(&[1.0, 0.0], candidates, SpanSearchOptions::default());
-        assert_eq!(hits[0].span.id, "close");
-        assert!(hits[0].score > hits[1].score);
-    }
-
-    #[test]
-    fn search_spans_filters_by_scope() {
-        let mut wanted = span("wanted", MemoryStatus::Active, None);
-        wanted.scope.user_id = Some("user_1".to_string());
-        let mut other = span("other", MemoryStatus::Active, None);
-        other.scope.user_id = Some("user_2".to_string());
-        let mut scope = MemoryScope::new("default");
-        scope.user_id = Some("user_1".to_string());
-        let hits = search_spans(
-            &[1.0, 0.0],
-            [
-                SpanSearchCandidate {
-                    span: &wanted,
-                    embedding: &[1.0, 0.0],
-                },
-                SpanSearchCandidate {
-                    span: &other,
-                    embedding: &[1.0, 0.0],
-                },
-            ],
-            SpanSearchOptions {
-                scope: Some(scope),
-                ..SpanSearchOptions::default()
-            },
-        );
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].span.id, "wanted");
     }
 
     #[test]

@@ -124,7 +124,7 @@ impl MemoryStore {
     }
 
     /// Slots the corrections target directly or through the claims they target.
-    pub(super) fn correction_target_slot_ids(
+    pub(crate) fn correction_target_slot_ids(
         &self,
         scope: &MemoryScope,
         corrections: &[CorrectionRecord],
@@ -133,8 +133,11 @@ impl MemoryStore {
             .iter()
             .flat_map(|correction| correction.target_ids.iter().cloned())
             .collect::<BTreeSet<_>>();
-        let target_claims =
-            self.claims_by_ids(scope, &target_ids.into_iter().collect::<Vec<_>>())?;
+        let target_claims = if target_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.claims_by_ids(scope, &target_ids.into_iter().collect::<Vec<_>>())?
+        };
         Ok(corrections
             .iter()
             .filter_map(|correction| correction.target_slot_id.clone())

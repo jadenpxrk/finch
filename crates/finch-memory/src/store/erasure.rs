@@ -702,15 +702,15 @@ impl MemoryStore {
         correction: &CorrectionRecord,
         restores: &[CorrectionRecord],
     ) -> ZResult<Vec<ClaimRecord>> {
-        let claims = if correction.target_ids.is_empty() {
+        let mut claims = if correction.target_ids.is_empty() {
             named_slot_targets(correction, self.forget_targets(correction)?)
         } else {
             let mut claims = self.claims_by_ids(&correction.scope, &correction.target_ids)?;
-            // As a purge reads it: a named claim outside the forget's slot or window stays shown.
             claims.retain(|claim| correction_targets_claim(correction, claim));
             claims
         };
-        Ok(without_restored(correction, claims, restores))
+        claims.retain(|claim| !restored_after(correction, claim, restores));
+        Ok(claims)
     }
 
     /// `records` without the values that an active forget correction hides at `at_ms`: a version
@@ -1448,18 +1448,6 @@ fn extend_unique(list: &mut Vec<MemoryId>, ids: Vec<MemoryId>) {
             list.push(id);
         }
     }
-}
-
-/// The `targets` of `forget` that no restore in `restores` brought back after the forget.
-fn without_restored(
-    forget: &CorrectionRecord,
-    targets: Vec<ClaimRecord>,
-    restores: &[CorrectionRecord],
-) -> Vec<ClaimRecord> {
-    targets
-        .into_iter()
-        .filter(|claim| !restored_after(forget, claim, restores))
-        .collect()
 }
 
 /// Whether one of `restores` brings `claim` back after `forget` took effect.

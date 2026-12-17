@@ -113,11 +113,14 @@ impl<T: MemoryTable + ?Sized> MemoryTable for Arc<T> {
 
 type RareTermsEntry = (Vec<String>, Vec<Arc<Doc>>);
 
+#[derive(Default)]
+struct ReadCache {
+    rows: HashMap<String, Vec<Arc<Doc>>>,
+    rare_terms: HashMap<String, RareTermsEntry>,
+}
+
 thread_local! {
-    // Rows of state-table reads made while this thread holds the outermost read of a store.
-    static READ_CACHE: std::cell::RefCell<Option<HashMap<String, Vec<Arc<Doc>>>>> =
-        const { std::cell::RefCell::new(None) };
-    static RARE_TERMS_CACHE: std::cell::RefCell<Option<HashMap<String, RareTermsEntry>>> =
+    static READ_CACHE: std::cell::RefCell<Option<ReadCache>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -127,8 +130,7 @@ pub(crate) fn begin_read_cache() -> bool {
         let mut cache = cache.borrow_mut();
         let starts = cache.is_none();
         if starts {
-            *cache = Some(HashMap::new());
-            RARE_TERMS_CACHE.with(|rare| *rare.borrow_mut() = Some(HashMap::new()));
+            *cache = Some(ReadCache::default());
         }
         starts
     })
@@ -136,7 +138,6 @@ pub(crate) fn begin_read_cache() -> bool {
 
 pub(crate) fn end_read_cache() {
     READ_CACHE.with(|cache| cache.borrow_mut().take());
-    RARE_TERMS_CACHE.with(|rare| rare.borrow_mut().take());
 }
 
 /// A state table whose repeated identical reads during one store read come from memory. State
@@ -155,42 +156,48 @@ impl ReadCachedTable {
         }
     }
 
+    fn cached_in<V: Clone>(
+        &self,
+        operation: &str,
+        request: &impl serde::Serialize,
+        map: impl Fn(&mut ReadCache) -> &mut HashMap<String, V>,
+        read: impl FnOnce() -> ZResult<V>,
+    ) -> ZResult<V> {
+        let key = match serde_json::to_string(request) {
+            Ok(request) => format!("{}/{operation}/{request}", self.key),
+            Err(_) => return read(),
+        };
+        if let Some(value) = READ_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .as_mut()
+                .and_then(|c| map(c).get(&key).cloned())
+        }) {
+            return Ok(value);
+        }
+        let value = read()?;
+        READ_CACHE.with(|cache| {
+            if let Some(c) = cache.borrow_mut().as_mut() {
+                map(c).insert(key, value.clone());
+            }
+        });
+        Ok(value)
+    }
+
     fn cached(
         &self,
         operation: &str,
         request: &impl serde::Serialize,
         read: impl FnOnce() -> ZResult<Vec<Arc<Doc>>>,
     ) -> ZResult<Vec<Arc<Doc>>> {
-        let key = match serde_json::to_string(request) {
-            Ok(request) => format!("{}/{operation}/{request}", self.key),
-            Err(_) => return read(),
-        };
-        if let Some(rows) = READ_CACHE.with(|cache| {
-            cache
-                .borrow()
-                .as_ref()
-                .and_then(|rows| rows.get(&key).cloned())
-        }) {
-            return Ok(rows);
-        }
-        let rows = read()?;
-        READ_CACHE.with(|cache| {
-            if let Some(cache) = cache.borrow_mut().as_mut() {
-                cache.insert(key, rows.clone());
-            }
-        });
-        Ok(rows)
+        self.cached_in(operation, request, |c| &mut c.rows, read)
     }
 
     fn clear() {
         READ_CACHE.with(|cache| {
-            if let Some(cache) = cache.borrow_mut().as_mut() {
-                cache.clear();
-            }
-        });
-        RARE_TERMS_CACHE.with(|rare| {
-            if let Some(cache) = rare.borrow_mut().as_mut() {
-                cache.clear();
+            if let Some(c) = cache.borrow_mut().as_mut() {
+                c.rows.clear();
+                c.rare_terms.clear();
             }
         });
     }
@@ -272,27 +279,15 @@ impl MemoryTable for ReadCachedTable {
         terms: &[String],
         max_rows_per_term: usize,
     ) -> ZResult<(Vec<String>, Vec<Arc<Doc>>)> {
-        let key = match serde_json::to_string(&(&query, terms, max_rows_per_term)) {
-            Ok(request) => format!("{}/rare_terms/{request}", self.key),
-            Err(_) => return self.inner.scan_rare_terms(query, terms, max_rows_per_term),
-        };
-        if let Some(entry) = RARE_TERMS_CACHE.with(|cache| {
-            cache
-                .borrow()
-                .as_ref()
-                .and_then(|entries| entries.get(&key).cloned())
-        }) {
-            return Ok(entry);
-        }
-        let entry = self
-            .inner
-            .scan_rare_terms(query, terms, max_rows_per_term)?;
-        RARE_TERMS_CACHE.with(|cache| {
-            if let Some(cache) = cache.borrow_mut().as_mut() {
-                cache.insert(key, entry.clone());
-            }
-        });
-        Ok(entry)
+        self.cached_in(
+            "rare_terms",
+            &(&query, terms, max_rows_per_term),
+            |c| &mut c.rare_terms,
+            || {
+                self.inner
+                    .scan_rare_terms(query.clone(), terms, max_rows_per_term)
+            },
+        )
     }
 
     fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {

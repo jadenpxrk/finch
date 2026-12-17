@@ -7,8 +7,6 @@ mod propagation;
 use activation::*;
 pub(crate) use binding::RuleBindingChanges;
 use binding::*;
-#[cfg(test)]
-use outcomes::rule_governs_target_slot;
 use propagation::*;
 
 /// Stored rules that fire at their start, by start and id. Each reads its trigger's claims only
@@ -217,98 +215,6 @@ impl MemoryStore {
         Ok(rules)
     }
 
-    #[cfg(test)]
-    pub(crate) fn rules_for_target_slot(
-        &self,
-        scope: &MemoryScope,
-        slot: &CanonicalSlot,
-        limit: usize,
-        at_ms: Option<i64>,
-    ) -> ZResult<Vec<RuleRecord>> {
-        let _state_guard = self.lock_state_read(scope)?;
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let target_subject_key = canonical_slot_part(&slot.subject_key);
-        let target_predicate_key = canonical_slot_part(&slot.predicate_key);
-        let target_slot_id = canonical_slot_id(None, &target_subject_key, &target_predicate_key);
-        let target_entity = self
-            .entities_by_ids(scope, std::slice::from_ref(&slot.subject_key))?
-            .into_iter()
-            .next();
-        let mut subject_keys = target_entity
-            .iter()
-            .flat_map(entity_names)
-            .map(canonical_slot_part)
-            .chain(std::iter::once(target_subject_key))
-            .filter(|key| !key.is_empty())
-            .collect::<Vec<_>>();
-        subject_keys.sort();
-        subject_keys.dedup();
-        let surfaces =
-            self.target_alias_surfaces(scope, target_slot_id, target_predicate_key, at_ms)?;
-        let filter = format!(
-            "{} AND status = 'active' AND (({}) OR (({}) AND (({}) OR target_match = 'any_active_slot_for_subject')))",
-            scope_filter(scope),
-            sql_or_eq_list("target_slot_id", surfaces.slot_ids.iter().map(String::as_str)),
-            sql_or_eq_list("target_subject_key", subject_keys.iter().map(String::as_str)),
-            sql_or_eq_list(
-                "target_predicate_key",
-                surfaces.predicate_keys.iter().map(String::as_str)
-            ),
-        );
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(filter)
-            .with_output_fields(output_fields(RULE_OUTPUT_FIELDS));
-        let rules = self
-            .rules
-            .scan_filter_only(query)?
-            .into_iter()
-            .map(|doc| rule_from_doc(&doc))
-            .collect::<ZResult<Vec<_>>>()?;
-        let mut rules = self
-            .canonicalize_rules_at(scope, rules, None, at_ms)?
-            .into_iter()
-            .filter(|rule| rule_governs_target_slot(rule, scope, slot, at_ms))
-            .collect::<Vec<_>>();
-        rules.sort_by(|a, b| a.id.cmp(&b.id));
-        rules.truncate(limit);
-        Ok(rules)
-    }
-
-    /// Alias surfaces are the same slot under another name: a rule bound to an alias surface
-    /// governs the canonical slot and vice versa, so both directions join the target filter.
-    #[cfg(test)]
-    fn target_alias_surfaces(
-        &self,
-        scope: &MemoryScope,
-        target_slot_id: MemoryId,
-        target_predicate_key: String,
-        at_ms: Option<i64>,
-    ) -> ZResult<AliasSurfaces> {
-        let mut slot_ids = Vec::new();
-        let mut predicate_keys = vec![target_predicate_key];
-        for alias in self.scan_slot_aliases(scope, usize::MAX, at_ms)? {
-            let alias_surface_id =
-                canonical_slot_id(None, &alias.alias_subject_key, &alias.alias_predicate_key);
-            if alias.canonical_slot_id == target_slot_id {
-                slot_ids.push(alias_surface_id);
-                predicate_keys.push(alias.alias_predicate_key);
-            } else if alias_surface_id == target_slot_id {
-                slot_ids.push(alias.canonical_slot_id);
-            }
-        }
-        slot_ids.push(target_slot_id);
-        slot_ids.sort();
-        slot_ids.dedup();
-        predicate_keys.sort();
-        predicate_keys.dedup();
-        Ok(AliasSurfaces {
-            slot_ids,
-            predicate_keys,
-        })
-    }
-
     pub(super) fn rules_for_trigger_claim(
         &self,
         scope: &MemoryScope,
@@ -396,13 +302,6 @@ fn rule_triggered_by(
     rule.trigger_slot_id.as_ref() == trigger.slot_id.as_ref()
         || (rule.trigger_subject_key == trigger_slot.subject_key
             && rule.trigger_predicate_key == trigger_slot.predicate_key)
-}
-
-/// Slot ids and predicate keys a target slot goes by, its alias surfaces included.
-#[cfg(test)]
-struct AliasSurfaces {
-    slot_ids: Vec<MemoryId>,
-    predicate_keys: Vec<String>,
 }
 
 fn rule_in_force_at(rule: &RuleRecord, at_ms: Option<i64>) -> bool {

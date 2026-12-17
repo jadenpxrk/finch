@@ -201,7 +201,7 @@ fn build_typed_context_packs_state_before_evidence() {
         extracted_text_ref: Some("span_1".to_string()),
         metadata_json: None,
     };
-    let compiled = build_state_context(
+    let compiled = build_query_state_context(
         &ContextInput {
             profiles: &[profile],
             claims: &[claim],
@@ -219,74 +219,13 @@ fn build_typed_context_packs_state_before_evidence() {
             < compiled.body.find("Use exact IDs").unwrap()
     );
     assert!(
-        compiled.body.find("runbook.md").unwrap() < compiled.body.find("Raw evidence").unwrap()
+        compiled.body.find("Raw evidence").unwrap() < compiled.body.find("runbook.md").unwrap()
     );
     assert_eq!(compiled.included.len(), 4);
     assert_eq!(compiled.included[0].kind, "state_current");
-    assert_eq!(compiled.included[1].kind, "profile");
-    assert_eq!(compiled.included[2].kind, "artifact");
-    assert_eq!(compiled.included[3].kind, "span");
-}
-
-#[test]
-fn sourced_state_without_retrieved_evidence_does_not_crowd_out_hits() {
-    let relevant = ClaimRecord {
-        id: "claim_relevant".to_string(),
-        scope: MemoryScope::new("default"),
-        status: MemoryStatus::Active,
-        visibility: Visibility::Private,
-        policy_tags: Vec::new(),
-        claim_text: "Project status is green.".to_string(),
-        subject: Some("project".to_string()),
-        predicate: Some("status".to_string()),
-        object_value: Some("green".to_string()),
-        subject_entity_id: None,
-        slot_id: None,
-        slot_facet: None,
-        claim_kind: ClaimKind::Fact,
-        cardinality: None,
-        polarity: ClaimPolarity::Affirmative,
-        source_span_ids: vec!["span_hit".to_string()],
-        source_episode_ids: vec!["episode_project".to_string()],
-        source_sequence_no: None,
-        asserted_by: "extractor".to_string(),
-        extractor_version: None,
-        confidence: Some(1.0),
-        observed_at_ms: 10,
-        valid_from_ms: Some(10),
-        valid_to_ms: None,
-        correction_ids: Vec::new(),
-    };
-    let mut unrelated = relevant.clone();
-    unrelated.id = "claim_unrelated".to_string();
-    unrelated.claim_text =
-        "Unrelated preferences about office snacks, meeting rooms, and parking passes.".to_string();
-    unrelated.subject = Some("office".to_string());
-    unrelated.predicate = Some("preferences".to_string());
-    unrelated.object_value = Some("snacks rooms parking".to_string());
-    unrelated.source_span_ids = vec!["span_other".to_string()];
-    unrelated.source_episode_ids = vec!["episode_office".to_string()];
-
-    let compiled = build_state_context(
-        &ContextInput {
-            claims: &[relevant, unrelated],
-            hits: &[hit("span_hit", 0.9, "Raw project evidence.")],
-            ..Default::default()
-        },
-        ContextOptions {
-            token_budget: 32,
-            include_provenance: false,
-        },
-    );
-
-    let ids = compiled
-        .included
-        .iter()
-        .map(|item| item.id.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(ids, vec!["claim_relevant", "span_hit"]);
-    assert!(!compiled.truncated);
-    assert!(!compiled.body.contains("office snacks"));
+    assert_eq!(compiled.included[1].kind, "span");
+    assert_eq!(compiled.included[2].kind, "profile");
+    assert_eq!(compiled.included[3].kind, "artifact");
 }
 
 #[test]
@@ -622,26 +561,33 @@ fn short_budget_admits_evidence_by_retrieval_rank_and_shows_it_in_time_order() {
     assert!(compiled.truncated);
 }
 
+fn supported_slot_fixture(
+    slot_id: &str,
+    claim_id: &str,
+    pred: &str,
+    val: &str,
+    span_id: &str,
+) -> (ClaimRecord, crate::state::AnswerSlotSupport) {
+    let mut c = claim(claim_id, "user", pred, Some(val), val, 10);
+    c.slot_id = Some(slot_id.to_string());
+    c.source_span_ids = vec![span_id.to_string()];
+    let s = crate::state::AnswerSlotSupport {
+        slot_id: slot_id.to_string(),
+        subject: Some("user".to_string()),
+        predicate: Some(pred.to_string()),
+        view: crate::StateReadView::Current,
+        state: crate::AnswerSupportState::Supported,
+        source_claim_ids: vec![claim_id.to_string()],
+        source_span_ids: vec![span_id.to_string()],
+    };
+    (c, s)
+}
+
 #[test]
 fn ranked_targets_admit_with_paired_proof_and_answer_values_matches_support() {
-    let make_slot = |slot_id: &str, claim_id: &str, pred: &str, val: &str, span_id: &str| {
-        let mut c = claim(claim_id, "user", pred, Some(val), val, 10);
-        c.slot_id = Some(slot_id.to_string());
-        c.source_span_ids = vec![span_id.to_string()];
-        let s = crate::state::AnswerSlotSupport {
-            slot_id: slot_id.to_string(),
-            subject: Some("user".to_string()),
-            predicate: Some(pred.to_string()),
-            view: crate::StateReadView::Current,
-            state: crate::AnswerSupportState::Supported,
-            source_claim_ids: vec![claim_id.to_string()],
-            source_span_ids: vec![span_id.to_string()],
-        };
-        (c, s)
-    };
-    let (cz, sz) = make_slot("slot_z_top", "c_z", "z_item", "Zebra", "span_z");
-    let (cm, sm) = make_slot("slot_m_mid", "c_m", "m_item", "Mango", "span_m");
-    let (ca, sa) = make_slot("slot_a_low", "c_a", "a_item", "Apple", "span_a");
+    let (cz, sz) = supported_slot_fixture("slot_z_top", "c_z", "z_item", "Zebra", "span_z");
+    let (cm, sm) = supported_slot_fixture("slot_m_mid", "c_m", "m_item", "Mango", "span_m");
+    let (ca, sa) = supported_slot_fixture("slot_a_low", "c_a", "a_item", "Apple", "span_a");
     let projection = AnswerReadyStateProjection {
         claims: vec![cz, cm, ca],
         support: crate::state::AnswerSupportContract {
@@ -719,24 +665,9 @@ fn ranked_targets_admit_with_paired_proof_and_answer_values_matches_support() {
 
 #[test]
 fn answer_values_repacks_when_admitted_slot_ids_change_at_same_count() {
-    let make_slot = |slot_id: &str, claim_id: &str, pred: &str, val: &str, span_id: &str| {
-        let mut c = claim(claim_id, "user", pred, Some(val), val, 10);
-        c.slot_id = Some(slot_id.to_string());
-        c.source_span_ids = vec![span_id.to_string()];
-        let s = crate::state::AnswerSlotSupport {
-            slot_id: slot_id.to_string(),
-            subject: Some("user".to_string()),
-            predicate: Some(pred.to_string()),
-            view: crate::StateReadView::Current,
-            state: crate::AnswerSupportState::Supported,
-            source_claim_ids: vec![claim_id.to_string()],
-            source_span_ids: vec![span_id.to_string()],
-        };
-        (c, s)
-    };
-    let (c1, s1) = make_slot("slot_1", "c_1", "item_one", "Alpha", "span_1");
-    let (c2, s2) = make_slot("slot_2", "c_2", "item_two", "BetaLarge", "span_2");
-    let (c3, s3) = make_slot("slot_3", "c_3", "item_three", "GammaTiny", "span_3");
+    let (c1, s1) = supported_slot_fixture("slot_1", "c_1", "item_one", "Alpha", "span_1");
+    let (c2, s2) = supported_slot_fixture("slot_2", "c_2", "item_two", "BetaLarge", "span_2");
+    let (c3, s3) = supported_slot_fixture("slot_3", "c_3", "item_three", "GammaTiny", "span_3");
     let projection = AnswerReadyStateProjection {
         claims: vec![c1, c2, c3],
         support: crate::state::AnswerSupportContract {

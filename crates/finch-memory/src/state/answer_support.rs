@@ -155,75 +155,40 @@ fn validate_answer_support(
         .map(|slot| (slot.slot_id.as_str(), slot))
         .collect::<BTreeMap<_, _>>();
     for claim in &emission.claims {
-        validate_claim_grounding(support, &slot_support, claim)?;
+        let slot = select_claim_slot(support, &slot_support, claim).map_err(|_| {
+            Status::invalid_argument("answer claims must identify one projected canonical slot")
+        })?;
+        if let Some(reason) = claim_support_rejection(support, slot, claim) {
+            let msg = match reason {
+                AnswerClaimRejectionReason::MissingText
+                | AnswerClaimRejectionReason::MissingEvidence => {
+                    "every answer claim requires text and source evidence"
+                }
+                AnswerClaimRejectionReason::EvidenceOutsideSupport => {
+                    if slot.is_some() {
+                        "answer claim evidence is outside its canonical slot support"
+                    } else {
+                        "answer claims must cite spans from the answer support contract"
+                    }
+                }
+                _ => "answer claims cannot use an unsupported, deleted, or absent slot",
+            };
+            return Err(Status::invalid_argument(msg));
+        }
     }
-    let requested = emission
+    let source_span_ids = emission
         .claims
         .iter()
         .flat_map(|claim| claim.evidence.iter().map(|evidence| &evidence.span_id))
-        .collect::<BTreeSet<_>>();
-    if requested.is_empty() {
-        return Err(Status::invalid_argument(
-            "answer claims must cite spans from the answer support contract",
-        ));
-    }
-    if emission
-        .claims
-        .iter()
-        .any(|claim| claim.text.trim().is_empty() || claim.evidence.is_empty())
-    {
-        return Err(Status::invalid_argument(
-            "every answer claim requires text and source evidence",
-        ));
-    }
-    let source_span_ids = requested.into_iter().cloned().collect::<Vec<_>>();
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
     Ok(ValidatedAnswerEmission {
         disposition: AnswerDisposition::Answer,
         claims: emission.claims,
         source_span_ids,
     })
-}
-
-/// Checks that an answer claim cites only spans its support allows: the contract's spans when
-/// it has no slots, otherwise the spans of the one supported slot the claim identifies.
-fn validate_claim_grounding(
-    support: &AnswerSupportContract,
-    slot_support: &BTreeMap<&str, &AnswerSlotSupport>,
-    claim: &GroundedAnswerClaim,
-) -> ZResult<()> {
-    let cites_outside = |allowed: &[MemoryId]| {
-        claim
-            .evidence
-            .iter()
-            .any(|evidence| !allowed.contains(&evidence.span_id))
-    };
-    if support.slots.is_empty() {
-        if cites_outside(&support.source_span_ids) {
-            return Err(Status::invalid_argument(
-                "answer claims must cite spans from the answer support contract",
-            ));
-        }
-        return Ok(());
-    }
-    let selected = match claim.slot_id.as_deref() {
-        Some(slot_id) => slot_support.get(slot_id).copied(),
-        None if support.slots.len() == 1 => support.slots.first(),
-        None => None,
-    }
-    .ok_or_else(|| {
-        Status::invalid_argument("answer claims must identify one projected canonical slot")
-    })?;
-    if !matches!(selected.state, AnswerSupportState::Supported) {
-        return Err(Status::invalid_argument(
-            "answer claims cannot use an unsupported, deleted, or absent slot",
-        ));
-    }
-    if cites_outside(&selected.source_span_ids) {
-        return Err(Status::invalid_argument(
-            "answer claim evidence is outside its canonical slot support",
-        ));
-    }
-    Ok(())
 }
 
 fn finalize_answer_support<'a>(
@@ -356,12 +321,10 @@ fn select_claim_slot<'s>(
     }
 }
 
-/// Why a claim answering from `slot` (or the whole support) cannot be emitted, if it cannot.
-fn answer_claim_rejection<'a>(
+fn claim_support_rejection(
     support: &AnswerSupportContract,
     slot: Option<&AnswerSlotSupport>,
     claim: &GroundedAnswerClaim,
-    source_text: &mut impl FnMut(&str) -> Option<QuotedSpan<'a>>,
 ) -> Option<AnswerClaimRejectionReason> {
     let support_state = slot.map_or(support.state, |slot| slot.state);
     if let Some(reason) = answer_claim_rejection_for_support_state(support_state) {
@@ -376,12 +339,22 @@ fn answer_claim_rejection<'a>(
     let allowed_span_ids = slot.map_or(support.source_span_ids.as_slice(), |slot| {
         slot.source_span_ids.as_slice()
     });
-    if claim
+    claim
         .evidence
         .iter()
         .any(|evidence| !allowed_span_ids.contains(&evidence.span_id))
-    {
-        return Some(AnswerClaimRejectionReason::EvidenceOutsideSupport);
+        .then_some(AnswerClaimRejectionReason::EvidenceOutsideSupport)
+}
+
+/// Why a claim answering from `slot` (or the whole support) cannot be emitted, if it cannot.
+fn answer_claim_rejection<'a>(
+    support: &AnswerSupportContract,
+    slot: Option<&AnswerSlotSupport>,
+    claim: &GroundedAnswerClaim,
+    source_text: &mut impl FnMut(&str) -> Option<QuotedSpan<'a>>,
+) -> Option<AnswerClaimRejectionReason> {
+    if let Some(reason) = claim_support_rejection(support, slot, claim) {
+        return Some(reason);
     }
     claim.evidence.iter().find_map(|evidence| {
         let Some(span) = source_text(&evidence.span_id) else {

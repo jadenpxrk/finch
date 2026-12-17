@@ -270,28 +270,6 @@ pub(crate) fn chunk_artifact_text(
     )
 }
 
-#[cfg(test)]
-pub(crate) fn chunk_episode(
-    episode: &EpisodeRecord,
-    chunk_options: &ChunkOptions,
-) -> Vec<SpanRecord> {
-    chunk_text(
-        &ChunkSource {
-            source_type: SourceType::Episode,
-            source_id: &episode.id,
-            source_actor: Some(episode.actor),
-            scope: &episode.scope,
-            visibility: episode.visibility,
-            policy_tags: &episode.policy_tags,
-            valid_from_ms: episode.temporal.valid_from_ms,
-            valid_to_ms: episode.temporal.valid_to_ms,
-            created_at_ms: episode.temporal.ingested_at_ms,
-        },
-        &episode.raw_text,
-        chunk_options,
-    )
-}
-
 /// Makes a correction record from the input. It writes nothing.
 pub fn add_correction(input: CorrectionInput, created_at_ms: i64) -> CorrectionRecord {
     let target_hash = stable_hash_hex(
@@ -611,11 +589,6 @@ mod tests {
         assert_eq!(first.spans[2].text, "ef");
         assert_eq!(first.spans[0].valid_from_ms, Some(100));
         assert_eq!(first.spans[0].provenance[0].actor, Some(ActorKind::User));
-        assert_eq!(
-            chunk_episode(&first.episode, &options),
-            first.spans,
-            "explicit chunk_episode helper should match ingest output"
-        );
     }
 
     #[test]

@@ -89,85 +89,24 @@ pub(super) fn json_vec<T: serde::de::DeserializeOwned>(doc: &Doc, field: &str) -
     serde_json::from_str(&text).map_err(|err| row_error(format!("`{field}` JSON: {err}")))
 }
 
-pub(super) fn parse_status(value: &str) -> ZResult<MemoryStatus> {
-    match value {
-        "active" => Ok(MemoryStatus::Active),
-        "superseded" => Ok(MemoryStatus::Superseded),
-        "retracted" => Ok(MemoryStatus::Retracted),
-        "tombstoned" => Ok(MemoryStatus::Tombstoned),
-        "expired" => Ok(MemoryStatus::Expired),
-        "redacted" => Ok(MemoryStatus::Redacted),
-        other => Err(row_error(format!("unknown status `{other}`"))),
-    }
-}
-
-pub(super) fn parse_rule_action(value: &str) -> ZResult<RuleAction> {
-    match value {
-        "derive_value" => Ok(RuleAction::DeriveValue),
-        "mark_unsupported" => Ok(RuleAction::MarkUnsupported),
-        other => Err(row_error(format!("unknown rule action `{other}`"))),
-    }
-}
-
-pub(super) fn parse_rule_activation(value: &str) -> ZResult<RuleActivation> {
-    match value {
-        "continuous_projection" => Ok(RuleActivation::ContinuousProjection),
-        "on_change" => Ok(RuleActivation::OnChange),
-        other => Err(row_error(format!("unknown rule activation `{other}`"))),
-    }
-}
-
-pub(super) fn parse_rule_target_match(value: &str) -> ZResult<RuleTargetMatch> {
-    match value {
-        "exact_slot" => Ok(RuleTargetMatch::ExactSlot),
-        "any_active_slot_for_subject" => Ok(RuleTargetMatch::AnyActiveSlotForSubject),
-        other => Err(row_error(format!("unknown rule target_match `{other}`"))),
-    }
-}
-
-pub(super) fn parse_rule_binding_status(value: &str) -> ZResult<RuleBindingStatus> {
-    match value {
-        "pending" => Ok(RuleBindingStatus::Pending),
-        "bound" => Ok(RuleBindingStatus::Bound),
-        "ambiguous" => Ok(RuleBindingStatus::Ambiguous),
-        "invalid" => Ok(RuleBindingStatus::Invalid),
-        other => Err(row_error(format!("unknown rule binding status `{other}`"))),
-    }
-}
-
-pub(super) fn parse_state_record_kind(value: &str) -> ZResult<StateRecordKind> {
-    match value {
-        "current" => Ok(StateRecordKind::Current),
-        "set" => Ok(StateRecordKind::Set),
-        "tombstone" => Ok(StateRecordKind::Tombstone),
-        "unsupported" => Ok(StateRecordKind::Unsupported),
-        "derived" => Ok(StateRecordKind::Derived),
-        "rule" => Ok(StateRecordKind::Rule),
-        other => Err(row_error(format!("unknown state kind `{other}`"))),
-    }
-}
-
-pub(super) fn parse_visibility(value: &str) -> ZResult<Visibility> {
-    match value {
-        "private" => Ok(Visibility::Private),
-        "shared" => Ok(Visibility::Shared),
-        "system" => Ok(Visibility::System),
-        "tool" => Ok(Visibility::Tool),
-        other => Err(row_error(format!("unknown visibility `{other}`"))),
-    }
-}
-
-pub(super) fn parse_source_type(value: &str) -> ZResult<SourceType> {
-    match value {
-        "episode" => Ok(SourceType::Episode),
-        "artifact" => Ok(SourceType::Artifact),
-        other => Err(row_error(format!("unknown source_type `{other}`"))),
-    }
-}
-
 pub(super) fn parse_enum<T: serde::de::DeserializeOwned>(field: &str, value: &str) -> ZResult<T> {
     serde_json::from_value(serde_json::Value::String(value.to_string()))
         .map_err(|err| row_error(format!("`{field}` enum: {err}")))
+}
+
+pub(super) fn required_enum<T: serde::de::DeserializeOwned>(doc: &Doc, field: &str) -> ZResult<T> {
+    parse_enum(field, &required_string(doc, field)?)
+}
+
+pub(super) fn parse_scope(doc: &Doc) -> ZResult<MemoryScope> {
+    Ok(MemoryScope {
+        space_id: required_string(doc, "space_id")?,
+        tenant_id: optional_string(doc, "tenant_id")?,
+        user_id: optional_string(doc, "user_id")?,
+        agent_id: optional_string(doc, "agent_id")?,
+        project_id: optional_string(doc, "project_id")?,
+        thread_id: optional_string(doc, "thread_id")?,
+    })
 }
 
 pub(super) fn optional_enum<T: serde::de::DeserializeOwned>(

@@ -237,18 +237,9 @@ fn resolved_slot_facets(claims: &[&ClaimRecord]) -> Vec<ResolvedSlotFacet> {
         .filter_map(|group| {
             let newest = newest_claim(group.iter().copied())?;
             let support_state = support_state_for_claim_refs(&group, false);
-            let mut claim_ids = group
-                .iter()
-                .map(|claim| claim.id.clone())
-                .collect::<Vec<_>>();
-            claim_ids.sort();
-            claim_ids.dedup();
-            let mut source_span_ids = group
-                .iter()
-                .flat_map(|claim| claim.source_span_ids.iter().cloned())
-                .collect::<Vec<_>>();
-            source_span_ids.sort();
-            source_span_ids.dedup();
+            let claim_ids = sorted_unique_ids(group.iter().map(|claim| &claim.id));
+            let source_span_ids =
+                sorted_unique_ids(group.iter().flat_map(|claim| claim.source_span_ids.iter()));
             Some(ResolvedSlotFacet {
                 subject: newest.subject.clone(),
                 predicate: newest.predicate.clone(),

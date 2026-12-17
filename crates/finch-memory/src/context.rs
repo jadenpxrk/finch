@@ -8,7 +8,6 @@ use crate::types::{
     StateRecordKind,
 };
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 mod render;
@@ -130,71 +129,6 @@ pub(crate) struct ContextInput<'a> {
     pub corrections: &'a [CorrectionRecord],
     pub artifacts: &'a [ArtifactRecord],
     pub hits: &'a [SpanSearchHit],
-}
-
-/// Packs claims grounded in the retrieved hits, corrections, profiles, artifacts, and hits.
-#[cfg(test)]
-pub(crate) fn build_state_context(
-    input: &ContextInput<'_>,
-    options: ContextOptions,
-) -> CompiledMemoryContext {
-    let mut items = Vec::<RenderedContextItem>::new();
-    let hit_ids = input
-        .hits
-        .iter()
-        .map(|hit| hit.span.id.as_str())
-        .collect::<HashSet<_>>();
-    for claim in input.claims {
-        if claim_is_grounded_in_hits(claim, &hit_ids) {
-            items.push(
-                (
-                    claim.id.clone(),
-                    claim_context_kind(claim),
-                    render_claim(claim, options.include_provenance),
-                )
-                    .into(),
-            );
-        }
-    }
-    for correction in input.corrections {
-        if matches!(correction.status, MemoryStatus::Active) {
-            items.push(
-                (
-                    correction.id.clone(),
-                    correction_context_kind(correction),
-                    render_correction(correction, options.include_provenance),
-                )
-                    .into(),
-            );
-        }
-    }
-    for profile in input.profiles {
-        items.push(
-            (
-                profile.id.clone(),
-                "profile",
-                render_profile(profile, options.include_provenance),
-            )
-                .into(),
-        );
-    }
-    for artifact in input.artifacts {
-        items.push(
-            (
-                artifact.id.clone(),
-                "artifact",
-                render_artifact(artifact, options.include_provenance),
-            )
-                .into(),
-        );
-    }
-    items.extend(
-        input
-            .hits
-            .iter()
-            .map(|hit| span_item(hit, options.include_provenance)),
-    );
-    build_rendered_context(items, options.token_budget)
 }
 
 /// Packs state first, then raw evidence, with no answer targets.
@@ -406,35 +340,35 @@ struct AnswerTargets<'a> {
 impl<'a> AnswerTargets<'a> {
     fn new(slots: &'a [ResolvedAnswerSlot]) -> Self {
         let mut primary_proof_admit = BTreeMap::new();
+        let mut withheld_raw_span_ids = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut proof_span_ids = Vec::new();
         for (rank, slot) in slots.iter().enumerate() {
             if current_target_withholds_competing_raw(slot) {
+                withheld_raw_span_ids.extend(slot.source_span_ids.iter().map(String::as_str));
                 continue;
             }
             if let Some(first_span) = slot.source_span_ids.first() {
                 primary_proof_admit
                     .entry(first_span.as_str())
                     .or_insert(target_state_admit(rank) + 1);
+                if seen.insert(first_span.as_str()) {
+                    proof_span_ids.push(first_span.clone());
+                }
             }
         }
-        let proving_slots = slots
+        let required_proof_count = proof_span_ids.len();
+        for slot in slots
             .iter()
             .filter(|slot| !current_target_withholds_competing_raw(slot))
-            .collect::<Vec<_>>();
-        let mut seen = HashSet::new();
-        let mut proof_span_ids = proving_slots
-            .iter()
-            .filter_map(|slot| slot.source_span_ids.first())
-            .filter(|span_id| seen.insert(span_id.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        let required_proof_count = proof_span_ids.len();
-        let rest = proving_slots
-            .iter()
-            .flat_map(|slot| slot.source_span_ids.iter())
-            .filter(|span_id| seen.insert(span_id.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        proof_span_ids.extend(rest);
+        {
+            proof_span_ids.extend(
+                slot.source_span_ids
+                    .iter()
+                    .filter(|span_id| seen.insert(span_id.as_str()))
+                    .cloned(),
+            );
+        }
         Self {
             slots,
             slot_ids: slots.iter().map(|slot| slot.slot_id.clone()).collect(),
@@ -448,11 +382,7 @@ impl<'a> AnswerTargets<'a> {
                 .collect(),
             fail_closed_current_read: !slots.is_empty()
                 && slots.iter().all(current_target_hides_other_evidence),
-            withheld_raw_span_ids: slots
-                .iter()
-                .filter(|slot| current_target_withholds_competing_raw(slot))
-                .flat_map(|slot| slot.source_span_ids.iter().map(String::as_str))
-                .collect(),
+            withheld_raw_span_ids,
             proof_span_ids,
             primary_proof_admit,
             required_proof_count,
@@ -976,15 +906,6 @@ fn chronological(a: &SpanSearchHit, b: &SpanSearchHit) -> std::cmp::Ordering {
         .then_with(|| a.span.source_id.cmp(&b.span.source_id))
         .then_with(|| a.span.span_index.cmp(&b.span.span_index))
         .then_with(|| a.span.id.cmp(&b.span.id))
-}
-
-#[cfg(test)]
-fn claim_is_grounded_in_hits(claim: &ClaimRecord, hit_ids: &HashSet<&str>) -> bool {
-    claim.source_span_ids.is_empty()
-        || claim
-            .source_span_ids
-            .iter()
-            .any(|source_span_id| hit_ids.contains(source_span_id.as_str()))
 }
 
 fn claim_subject_key(

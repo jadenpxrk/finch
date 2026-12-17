@@ -328,17 +328,10 @@ impl MemoryStore {
             .collect::<BTreeMap<_, _>>();
         let mut off_trigger_ids = BTreeSet::new();
         if !trigger_slots.is_empty() {
-            let query = VectorQuery::new("", Vec::new(), usize::MAX)
-                .with_filter(scope_filter(scope))
-                .with_output_fields(output_fields(DEPENDENCY_TRACE_OUTPUT_FIELDS));
             let traces = self
-                .dependency_traces
-                .scan_filter_only(query)?
-                .iter()
-                .map(|doc| dependency_trace_from_doc(doc))
-                .collect::<ZResult<Vec<_>>>()?
+                .scope_dependency_traces(scope)?
                 .into_iter()
-                .filter(|trace| trace.scope == *scope && trigger_slots.contains_key(&trace.rule_id))
+                .filter(|trace| trigger_slots.contains_key(&trace.rule_id))
                 .collect::<Vec<_>>();
             let trigger_ids = traces
                 .iter()
@@ -365,6 +358,21 @@ impl MemoryStore {
         self.retire_derived_claims(scope, &changes.unbound_rule_ids, &off_trigger_ids)
     }
 
+    fn scope_dependency_traces(&self, scope: &MemoryScope) -> ZResult<Vec<DependencyTraceRecord>> {
+        let query = VectorQuery::new("", Vec::new(), usize::MAX)
+            .with_filter(scope_filter(scope))
+            .with_output_fields(output_fields(DEPENDENCY_TRACE_OUTPUT_FIELDS));
+        Ok(self
+            .dependency_traces
+            .scan_filter_only(query)?
+            .iter()
+            .map(|doc| dependency_trace_from_doc(doc))
+            .collect::<ZResult<Vec<_>>>()?
+            .into_iter()
+            .filter(|trace| trace.scope == *scope)
+            .collect())
+    }
+
     /// Retires the active claims that the given rules derived, the given derived claims, and the
     /// claims derived from those, because a rule that does not bind derives nothing. Returns the
     /// retired claims; the caller projects them at their starts, as it does a retracted claim.
@@ -379,18 +387,7 @@ impl MemoryStore {
         }
         // Superseded traces count too: a rebuild of the projection can supersede the trace of a
         // derived claim that is still active.
-        let query = VectorQuery::new("", Vec::new(), usize::MAX)
-            .with_filter(scope_filter(scope))
-            .with_output_fields(output_fields(DEPENDENCY_TRACE_OUTPUT_FIELDS));
-        let traces = self
-            .dependency_traces
-            .scan_filter_only(query)?
-            .iter()
-            .map(|doc| dependency_trace_from_doc(doc))
-            .collect::<ZResult<Vec<_>>>()?
-            .into_iter()
-            .filter(|trace| trace.scope == *scope)
-            .collect::<Vec<_>>();
+        let traces = self.scope_dependency_traces(scope)?;
         let mut derived_ids = traces
             .iter()
             .filter(|trace| rule_ids.contains(&trace.rule_id))

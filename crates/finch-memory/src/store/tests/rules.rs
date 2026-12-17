@@ -1632,17 +1632,6 @@ fn memory_store_rules_for_trigger_slot_and_scope_time_filtering() {
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].id, "rule_trigger_exact".to_string());
 
-    let by_target = store
-        .rules_for_target_slot(
-            &base_scope,
-            &CanonicalSlot::new("project", "reviewer"),
-            10,
-            Some(50),
-        )
-        .unwrap();
-    assert_eq!(by_target.len(), 1);
-    assert_eq!(by_target[0].id, "rule_trigger_exact");
-
     let scoped_all = store.scan_rules(&base_scope, 10, Some(200)).unwrap();
     assert_eq!(scoped_all.len(), 2);
     assert!(scoped_all

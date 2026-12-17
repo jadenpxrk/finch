@@ -297,28 +297,6 @@ pub(super) fn compare_expr(left: &Expr, right: &Expr, op: CompareOp) -> ZResult<
         }
     };
 
-    match right {
-        Expr::Identifier(_) => return Err(Status::invalid_argument("syntax error")),
-        Expr::Function(func) => {
-            return Err(Status::invalid_argument(format!(
-                "Function is not supported. {}",
-                func.name
-            )));
-        }
-        Expr::Value(_) => {}
-        Expr::UnaryOp {
-            op: UnaryOperator::Minus,
-            expr,
-        } => {
-            // numeric tokens can include a leading '-' (INTEGER/FLOAT). sqlparser
-            // represents `-1` as a unary op, so accept `-(number)` as a numeric literal.
-            let Expr::Value(SqlValue::Number(_, _)) = expr.as_ref() else {
-                return Err(Status::invalid_argument("syntax error"));
-            };
-        }
-        _ => return Err(Status::invalid_argument("syntax error")),
-    }
-
     let value = convert_value(right)?;
 
     Ok(FilterExpr::Compare { field, op, value })
@@ -368,10 +346,7 @@ pub(super) fn convert_value(expr: &Expr) -> ZResult<Value> {
                 "negation only valid for numeric literals",
             )),
         },
-        _ => Err(Status::invalid_argument(format!(
-            "expected literal value, got: {:?}",
-            expr
-        ))),
+        _ => Err(Status::invalid_argument("syntax error")),
     }
 }
 

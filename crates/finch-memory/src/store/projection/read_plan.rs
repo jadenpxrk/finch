@@ -59,32 +59,6 @@ pub(super) fn answer_ready_read_plan(
     }
 }
 
-fn state_record_visible_for_read_view(kind: StateRecordKind, view: StateReadView) -> bool {
-    match view {
-        StateReadView::Current | StateReadView::Timeline => true,
-        StateReadView::Set => matches!(
-            kind,
-            StateRecordKind::Set
-                | StateRecordKind::Current
-                | StateRecordKind::Derived
-                | StateRecordKind::Tombstone
-                | StateRecordKind::Unsupported
-                | StateRecordKind::Rule
-        ),
-    }
-}
-
-fn state_visible_in_selection(
-    state: &StateRecord,
-    selection_views: &BTreeMap<MemoryId, StateReadView>,
-) -> bool {
-    state.slot_id.as_ref().is_some_and(|slot_id| {
-        selection_views
-            .get(slot_id)
-            .is_none_or(|view| state_record_visible_for_read_view(state.state_kind, *view))
-    })
-}
-
 impl MemoryStore {
     fn derived_consequences_of_selected_targets_in_read_set(
         &self,
@@ -459,14 +433,13 @@ impl MemoryStore {
         Ok(states)
     }
 
-    /// The candidate states the read's signals select, limited to what each selected slot's view
-    /// shows, with the rule ids of their dependency traces attached.
+    /// The candidate states the read's signals select, with the rule ids of their dependency
+    /// traces attached.
     pub(super) fn select_read_states(
         &self,
         scope: &MemoryScope,
         request: &AnswerReadyStateRequest<'_>,
         plan: &StateReadPlan,
-        selection_views: &BTreeMap<MemoryId, StateReadView>,
         persisted_states: Vec<StateRecord>,
     ) -> ZResult<Vec<StateRecord>> {
         let selection_signal_slot_ids = if plan.explicit_selection {
@@ -482,9 +455,6 @@ impl MemoryStore {
             evidence_slot_ids: &plan.evidence_slot_ids,
         };
         let mut states = select_state_records(persisted_states, &query, request.claim_limit);
-        if plan.explicit_selection {
-            states.retain(|state| state_visible_in_selection(state, selection_views));
-        }
         let traces = self.scan_dependency_traces_bitemporal(scope, usize::MAX, request.temporal)?;
         merge_trace_rule_ids(&mut states, &traces);
         Ok(states)

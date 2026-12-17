@@ -236,7 +236,7 @@ impl PgSession {
         if self.in_transaction() {
             return Err(Status::internal("a postgres transaction is already open"));
         }
-        let mut client = self.checkout_open()?;
+        let client = self.checkout_open()?;
         let start = |client: &mut Client| {
             client.batch_execute(statement)?;
             for (shared, exclusive) in locks {
@@ -254,6 +254,24 @@ impl PgSession {
             }
             Ok(())
         };
+        let client = self.start_tx_on_client(client, start)?;
+        self.bound.lock().insert(
+            thread::current().id(),
+            BoundTx {
+                client,
+                read_only,
+                exported_snapshot: SnapshotExport::Unchecked,
+                tenant: tenant.map(str::to_string),
+            },
+        );
+        Ok(())
+    }
+
+    fn start_tx_on_client(
+        &self,
+        mut client: Client,
+        start: impl Fn(&mut Client) -> Result<(), postgres::Error>,
+    ) -> ZResult<Client> {
         let mut started = start(&mut client);
         if started.as_ref().is_err_and(connection_lost) {
             client = self.reopen(client)?;
@@ -266,16 +284,7 @@ impl PgSession {
             }
             return Err(pg_error(error));
         }
-        self.bound.lock().insert(
-            thread::current().id(),
-            BoundTx {
-                client,
-                read_only,
-                exported_snapshot: SnapshotExport::Unchecked,
-                tenant: tenant.map(str::to_string),
-            },
-        );
-        Ok(())
+        Ok(client)
     }
 
     pub(crate) fn parallel_read_pair<A, B>(
@@ -292,10 +301,10 @@ impl PgSession {
         let Some((snapshot_id, tenant)) = self.export_active_read_snapshot()? else {
             return Ok((left()?, right()?));
         };
-        let Some(mut worker_client) = self.try_checkout_open()? else {
+        let Some(worker_client) = self.try_checkout_open()? else {
             return Ok((left()?, right()?));
         };
-        let attach = |client: &mut Client| {
+        let worker_client = self.start_tx_on_client(worker_client, |client| {
             let escaped = snapshot_id.replace('\'', "''");
             client.batch_execute(&format!(
                 "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
@@ -304,20 +313,8 @@ impl PgSession {
             if let Some(tenant) = tenant.as_deref() {
                 client.execute("SELECT set_config('finch.tenant_id', $1, true)", &[&tenant])?;
             }
-            Ok::<_, postgres::Error>(())
-        };
-        let mut attached = attach(&mut worker_client);
-        if attached.as_ref().is_err_and(connection_lost) {
-            worker_client = self.reopen(worker_client)?;
-            attached = attach(&mut worker_client);
-        }
-        if let Err(error) = attached {
-            match worker_client.batch_execute("ROLLBACK") {
-                Ok(()) => self.checkin(worker_client),
-                Err(_) => self.discard(worker_client),
-            }
-            return Err(pg_error(error));
-        }
+            Ok(())
+        })?;
         std::thread::scope(|s| {
             let right_task = s.spawn(move || {
                 struct WorkerCleanup<'a> {

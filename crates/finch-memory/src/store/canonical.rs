@@ -568,44 +568,34 @@ pub(crate) fn canonicalize_claim(
     let predicate_key = canonical_slot_part(predicate);
     let resolved_entity_id = registry.subject_entity_id(Some(subject));
     let entity_newly_resolved = claim.subject_entity_id.is_none() && resolved_entity_id.is_some();
-    let subject_entity_id = claim
-        .subject_entity_id
-        .take()
-        .or_else(|| resolved_entity_id.clone());
-    let aliased_slot_id =
-        registry.slot_id(subject_entity_id.as_deref(), &subject_key, &predicate_key);
+    claim.subject_entity_id = claim.subject_entity_id.take().or(resolved_entity_id);
+    let own_slot_id = canonical_slot_id(
+        claim.subject_entity_id.as_deref(),
+        &subject_key,
+        &predicate_key,
+    );
+    let aliased_slot_id = registry.slot_id(
+        claim.subject_entity_id.as_deref(),
+        &subject_key,
+        &predicate_key,
+    );
     let alias_resolved = aliased_slot_id.is_some();
-    let slot_id = if alias_resolved {
+    claim.slot_id = if alias_resolved {
         aliased_slot_id
     } else if entity_newly_resolved {
-        Some(canonical_slot_id(
-            resolved_entity_id.as_deref(),
-            &subject_key,
-            &predicate_key,
-        ))
+        Some(own_slot_id.clone())
     } else {
-        claim.slot_id.take().or_else(|| {
-            Some(canonical_slot_id(
-                subject_entity_id.as_deref(),
-                &subject_key,
-                &predicate_key,
-            ))
-        })
+        claim.slot_id.take().or_else(|| Some(own_slot_id.clone()))
     };
-    let own_slot_id = canonical_slot_id(subject_entity_id.as_deref(), &subject_key, &predicate_key);
-    // An alias-resolved binding is evidence-backed identity; any other preset slot that differs
-    // from the claim's own surface slot is a proposed merge and stays a co-current facet.
-    let slot_facet = if alias_resolved {
+    claim.slot_facet = if alias_resolved {
         None
     } else {
-        slot_id
+        claim
+            .slot_id
             .as_deref()
             .filter(|bound| *bound != own_slot_id)
             .map(|_| own_slot_id)
     };
-    claim.subject_entity_id = subject_entity_id;
-    claim.slot_id = slot_id;
-    claim.slot_facet = slot_facet;
     claim
 }
 

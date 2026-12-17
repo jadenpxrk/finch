@@ -640,7 +640,7 @@ fn inactive_claim_context_hides_stale_value() {
         valid_to_ms: None,
         correction_ids: Vec::new(),
     };
-    let compiled = build_state_context(
+    let compiled = build_query_state_context(
         &ContextInput {
             claims: &[claim],
             ..Default::default()
@@ -683,7 +683,7 @@ fn forget_context_names_its_slot_and_not_its_value() {
     forget.target_subject_key = Some("user".to_string());
     forget.target_predicate_key = Some("social_meetup".to_string());
     for include_provenance in [true, false] {
-        let compiled = build_state_context(
+        let compiled = build_query_state_context(
             &ContextInput {
                 corrections: std::slice::from_ref(&forget),
                 ..Default::default()
@@ -731,7 +731,7 @@ fn derived_claim_context_is_labeled() {
         valid_to_ms: None,
         correction_ids: Vec::new(),
     };
-    let compiled = build_state_context(
+    let compiled = build_query_state_context(
         &ContextInput {
             claims: &[claim],
             ..Default::default()

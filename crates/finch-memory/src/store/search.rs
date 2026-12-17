@@ -266,24 +266,6 @@ fn neighbor_fill_ids(
         .collect()
 }
 
-/// The source's leading span ids not already in `spans`, up to `span_cap` spans in total.
-fn leading_fill_ids(
-    spans: &[SpanSearchHit],
-    span_ids: &[String],
-    span_cap: usize,
-) -> Vec<MemoryId> {
-    let present = spans
-        .iter()
-        .map(|hit| hit.span.id.as_str())
-        .collect::<BTreeSet<_>>();
-    span_ids
-        .iter()
-        .filter(|span_id| !present.contains(span_id.as_str()))
-        .take(span_cap.saturating_sub(spans.len()))
-        .cloned()
-        .collect()
-}
-
 /// Dense hits grouped by source, with the sources in first-hit order.
 fn group_hits_by_source(
     hits: Vec<SpanSearchHit>,
@@ -504,22 +486,37 @@ impl MemoryStore {
         filter: Option<SpanQueryFilter<'_>>,
     ) -> ZResult<SpanQueryResult> {
         let _state_guard = self.lock_state_read(scope)?;
-        if k == 0 || filter.is_some_and(|f| f.is_empty_source_set()) {
+        if query_embedding.is_empty() || k == 0 || filter.is_some_and(|f| f.is_empty_source_set()) {
             return Ok(SpanQueryResult::default());
         }
-        // A source search passes its scan limit as k, so the hits stop at the vector fetch cap.
         let k = k.min(MAX_VECTOR_QUERY_TOPK);
-        let mut window = expanded_span_vector_fetch_k(k);
+        let extra_clause = filter.map_or_else(String::new, |f| f.sql_clause());
+        let sql_filter = format!(
+            "{} AND status = 'active'{}{extra_clause}",
+            scope_filter(scope),
+            interval_filter_clause(at_ms)
+        );
+        let mut window = expanded_vector_fetch_k(k);
         loop {
-            let candidates = self.query_span_candidates_with_corrections(
-                scope,
-                query_embedding.clone(),
-                window,
-                window,
-                at_ms,
-                filter,
-                &[],
-            )?;
+            let query = VectorQuery::new("embedding", query_embedding.clone(), window)
+                .with_filter(sql_filter.clone())
+                .with_output_fields(output_fields(SPAN_OUTPUT_FIELDS));
+            let mut candidates = self
+                .spans
+                .query(query)?
+                .into_iter()
+                .map(|doc| {
+                    Ok(SpanSearchHit {
+                        span: span_from_doc(&doc)?,
+                        score: doc.score,
+                    })
+                })
+                .collect::<ZResult<Vec<_>>>()?;
+            candidates.retain(|hit| {
+                hit.span.scope.matches_filter(scope)
+                    && span_active_at(&hit.span, at_ms)
+                    && filter.is_none_or(|f| f.matches(&hit.span))
+            });
             let corrections = self.scan_span_corrections_for_hits(scope, &candidates, at_ms)?;
             let mut hits = apply_corrections_to_span_hits_at(&candidates, &corrections, at_ms);
             let exhausted = candidates.len() < window;
@@ -529,33 +526,8 @@ impl MemoryStore {
                 let hits = self.mask_forgotten(scope, hits, at_ms)?;
                 return Ok(SpanQueryResult { hits, truncated });
             }
-            // Hidden spans filled the window, so a wider one, up to the cap, reaches the spans behind.
             window = window.saturating_mul(2).min(MAX_VECTOR_QUERY_TOPK);
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn query_source_diverse_spans(
-        &self,
-        scope: &MemoryScope,
-        query_embedding: Vec<f32>,
-        candidate_k: usize,
-        max_sources: usize,
-        max_spans_per_source: usize,
-        at_ms: Option<i64>,
-    ) -> ZResult<Vec<SpanSearchHit>> {
-        let _state_guard = self.lock_state_read(scope)?;
-        if candidate_k == 0 || max_sources == 0 || max_spans_per_source == 0 {
-            return Ok(Vec::new());
-        }
-        let candidates = self
-            .query_spans(scope, query_embedding, candidate_k, at_ms, None)?
-            .hits;
-        Ok(source_diverse_span_hits(
-            candidates,
-            max_sources,
-            max_spans_per_source,
-        ))
     }
 
     /// Select matching passages within already ranked sources, retaining dense
@@ -594,7 +566,6 @@ impl MemoryStore {
                 k: spans.len(),
                 scope: Some(scope.clone()),
                 at_ms,
-                ..Default::default()
             },
         );
         let ranked = hybrid_fuse_rrf(&dense_hits, &lexical_hits, spans.len());
@@ -611,19 +582,6 @@ impl MemoryStore {
         at_ms: Option<i64>,
     ) -> ZResult<Vec<SpanSearchHit>> {
         let _state_guard = self.lock_state_read(scope)?;
-        let hits = self.selected_source_hits(scope, selections, prior_hits, index, at_ms)?;
-        self.mask_forgotten(scope, hits, at_ms)
-    }
-
-    /// The hits of `hydrate_selected_sources` with their stored text.
-    fn selected_source_hits(
-        &self,
-        scope: &MemoryScope,
-        selections: &[SourceSpanSelection],
-        prior_hits: &[SpanSearchHit],
-        index: &SourceLexicalIndex,
-        at_ms: Option<i64>,
-    ) -> ZResult<Vec<SpanSearchHit>> {
         let plans = selections
             .iter()
             .map(|selection| selected_source_plan(selection, prior_hits, index))
@@ -642,7 +600,8 @@ impl MemoryStore {
             .map(|plan| plan.into_hits(|span_id| hydrated_by_id.get(span_id).cloned()))
             .collect::<Vec<_>>();
         let max_spans = per_source.iter().map(Vec::len).max().unwrap_or(0);
-        Ok(interleave_by_rank(per_source, max_spans))
+        let hits = interleave_by_rank(per_source, max_spans);
+        self.mask_forgotten(scope, hits, at_ms)
     }
 
     /// Sources ranked by reciprocal-rank fusion of the keyword and dense rankings, best first.
@@ -884,7 +843,7 @@ impl MemoryStore {
                 let fill_ids = search
                     .index
                     .span_ids_for_source(&source_id)
-                    .map(|span_ids| leading_fill_ids(&spans, span_ids, span_cap))
+                    .map(|span_ids| neighbor_fill_ids(&spans, span_ids, 0, span_cap))
                     .unwrap_or_default();
                 SourcePlan {
                     score,
@@ -993,16 +952,12 @@ impl MemoryStore {
         let valid_from_clause = at_ms.map_or_else(String::new, |at| {
             format!(" AND (valid_from_ms IS NULL OR valid_from_ms <= {at})")
         });
-        let query = VectorQuery::new(
-            "embedding",
-            query_embedding,
-            expanded_claim_slot_vector_fetch_k(k),
-        )
-        .with_filter(format!(
-            "{} AND status = 'active'{valid_from_clause}",
-            scope_filter(scope)
-        ))
-        .with_output_fields(output_fields(CLAIM_OUTPUT_FIELDS));
+        let query = VectorQuery::new("embedding", query_embedding, expanded_vector_fetch_k(k))
+            .with_filter(format!(
+                "{} AND status = 'active'{valid_from_clause}",
+                scope_filter(scope)
+            ))
+            .with_output_fields(output_fields(CLAIM_OUTPUT_FIELDS));
         let hits = self
             .claims
             .query(query)?
@@ -1039,7 +994,7 @@ impl MemoryStore {
         if normalized_query.is_empty() || k == 0 {
             return Ok(Vec::new());
         }
-        let fetch_k = expanded_claim_slot_vector_fetch_k(k);
+        let fetch_k = expanded_vector_fetch_k(k);
         let temporal = BiTemporalQuery {
             valid_at_ms: at_ms,
             transaction_at_ms: None,
@@ -1066,80 +1021,6 @@ impl MemoryStore {
             .filter_map(|(_, slot_id, _)| seen.insert(slot_id.clone()).then_some(slot_id))
             .take(fetch_k)
             .collect())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn query_spans_with_corrections(
-        &self,
-        scope: &MemoryScope,
-        query_embedding: Vec<f32>,
-        k: usize,
-        at_ms: Option<i64>,
-        corrections: &[CorrectionRecord],
-    ) -> ZResult<Vec<SpanSearchHit>> {
-        let _state_guard = self.lock_state_read(scope)?;
-        let fetch_k = expanded_span_vector_fetch_k(k);
-        self.query_span_candidates_with_corrections(
-            scope,
-            query_embedding,
-            fetch_k,
-            k,
-            at_ms,
-            None,
-            corrections,
-        )
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal span candidate query combines scope, window, time, and filter bounds"
-    )]
-    fn query_span_candidates_with_corrections(
-        &self,
-        scope: &MemoryScope,
-        query_embedding: Vec<f32>,
-        fetch_k: usize,
-        output_k: usize,
-        at_ms: Option<i64>,
-        span_filter: Option<SpanQueryFilter<'_>>,
-        corrections: &[CorrectionRecord],
-    ) -> ZResult<Vec<SpanSearchHit>> {
-        if query_embedding.is_empty()
-            || fetch_k == 0
-            || output_k == 0
-            || span_filter.is_some_and(|f| f.is_empty_source_set())
-        {
-            return Ok(Vec::new());
-        }
-        let extra_clause = span_filter.map_or_else(String::new, |f| f.sql_clause());
-        let filter = format!(
-            "{} AND status = 'active'{}{extra_clause}",
-            scope_filter(scope),
-            interval_filter_clause(at_ms)
-        );
-        let query = VectorQuery::new("embedding", query_embedding, fetch_k)
-            .with_filter(filter)
-            .with_output_fields(output_fields(SPAN_OUTPUT_FIELDS));
-        let mut hits = self
-            .spans
-            .query(query)?
-            .into_iter()
-            .map(|doc| {
-                let span = span_from_doc(&doc)?;
-                Ok(SpanSearchHit {
-                    span,
-                    score: doc.score,
-                })
-            })
-            .collect::<ZResult<Vec<_>>>()?;
-        hits.retain(|hit| {
-            hit.span.scope.matches_filter(scope)
-                && span_active_at(&hit.span, at_ms)
-                && span_filter.is_none_or(|f| f.matches(&hit.span))
-        });
-        hits = apply_corrections_to_span_hits_at(&hits, corrections, at_ms);
-        hits.truncate(output_k);
-        Ok(hits)
     }
 
     /// Returns up to `limit` active spans valid at `at_ms`.
@@ -1896,27 +1777,18 @@ fn rule_targets_claim(rule: &RuleRecord, claim: &ClaimRecord) -> bool {
 }
 
 fn fuse_ranked_slot_ids(vector: &[MemoryId], lexical: &[MemoryId], k: usize) -> Vec<MemoryId> {
-    const RRF_K: f32 = 60.0;
-    if k == 0 {
-        return Vec::new();
-    }
     let mut scores = BTreeMap::<MemoryId, f32>::new();
-    for (rank, slot_id) in vector.iter().enumerate() {
-        *scores.entry(slot_id.clone()).or_default() += 1.0 / (RRF_K + rank as f32 + 1.0);
-    }
-    for (rank, slot_id) in lexical.iter().enumerate() {
-        *scores.entry(slot_id.clone()).or_default() += 1.0 / (RRF_K + rank as f32 + 1.0);
+    for list in [vector, lexical] {
+        for (rank, slot_id) in list.iter().enumerate() {
+            *scores.entry(slot_id.clone()).or_default() += rrf_share(1.0, rank);
+        }
     }
     let mut ranked = scores.into_iter().collect::<Vec<_>>();
-    ranked.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    sort_fused_sources(&mut ranked);
     ranked
         .into_iter()
-        .map(|(slot_id, _)| slot_id)
         .take(k)
+        .map(|(slot_id, _)| slot_id)
         .collect()
 }
 
@@ -1939,39 +1811,4 @@ fn collect_hit_threads(
         }
     }
     threads
-}
-
-#[cfg(test)]
-fn source_diverse_span_hits(
-    hits: Vec<SpanSearchHit>,
-    max_sources: usize,
-    max_spans_per_source: usize,
-) -> Vec<SpanSearchHit> {
-    let mut source_order = Vec::new();
-    let mut by_source = BTreeMap::<String, Vec<SpanSearchHit>>::new();
-    for hit in hits {
-        if !by_source.contains_key(&hit.span.source_id) {
-            if source_order.len() >= max_sources {
-                continue;
-            }
-            source_order.push(hit.span.source_id.clone());
-        }
-        let source_hits = by_source.entry(hit.span.source_id.clone()).or_default();
-        if source_hits.len() < max_spans_per_source {
-            source_hits.push(hit);
-        }
-    }
-
-    let mut output = Vec::new();
-    for rank_within_source in 0..max_spans_per_source {
-        for source_id in &source_order {
-            if let Some(hit) = by_source
-                .get(source_id)
-                .and_then(|hits| hits.get(rank_within_source))
-            {
-                output.push(hit.clone());
-            }
-        }
-    }
-    output
 }
