@@ -14,7 +14,7 @@ Finch is a memory layer for language-model agents, written in Rust. It does thes
 | `crates/finch-types` | Value and error types |
 | `crates/finch-memory` | The memory layer, stored in Postgres with pgvector |
 | `crates/finch-cli` | The `finch` command for agent search over documents |
-| `crates/finch-mcp` | Isolated stdio MCP server wrapping read-only `finch` search tools |
+| `crates/finch-mcp` | Isolated stdio MCP server wrapping `finch` search tools and optional fact writes |
 | `finch-py`, `finch-node` | Python and Node.js bindings |
 
 ## Postgres
@@ -70,32 +70,36 @@ name, question id, label, or gold answer.
 
 MEME tests whether an agent's memory keeps up with facts that change. Each of its 100 episodes
 is a conversation with 32k tokens of filler text, followed by questions in six task types.
-Finch extracted and selected with `gpt-6-luna`, answered with either `gpt-6-luna` or
-`gpt-4.1-mini` using the official answer prompt, and judged with the official MEME evaluator
-(`gpt-4o`).
+Finch extracted and selected with `gpt-6-luna`, answered with `gpt-6-luna`,
+`deepseek-v4p1-flash-1214`, or `gpt-4.1-mini` using the official answer prompt, and judged with
+the official MEME evaluator (`gpt-4o`).
 
-| Task | `gpt-6-luna` | `gpt-4.1-mini` | What the task checks |
-|---|---:|---:|---|
-| All | 586 / 694 (84.4%) | 536 / 694 (77.2%) | |
-| Exact recall | 100 / 100 | 99 / 100 | The agent recalls a stated entity fact verbatim. |
-| Deletion | 94 / 100 | 94 / 100 | The agent drops a fact the user retracted. |
-| Absence | 109 / 130 | 98 / 130 | The agent says a fact was never stated. |
-| Tracking | 90 / 100 | 85 / 100 | The agent reports the current value after many updates. |
-| Cascade | 141 / 164 | 140 / 164 | A changed fact updates the facts that depend on it. |
-| Aggregation | 52 / 100 | 20 / 100 | The agent combines several remembered items into one answer. |
+| Task | `gpt-6-luna` | `deepseek-v4p1-flash-1214` | `gpt-4.1-mini` | What the task checks |
+|---|---:|---:|---:|---|
+| All | 586 / 694 (84.4%) | 564 / 694 (81.3%) | 536 / 694 (77.2%) | |
+| Exact recall | 100 / 100 | 100 / 100 | 99 / 100 | The agent recalls a stated entity fact verbatim. |
+| Deletion | 94 / 100 | 93 / 100 | 94 / 100 | The agent drops a fact the user retracted. |
+| Absence | 109 / 130 | 110 / 130 | 98 / 130 | The agent says a fact was never stated. |
+| Tracking | 90 / 100 | 84 / 100 | 85 / 100 | The agent reports the current value after many updates. |
+| Cascade | 141 / 164 | 141 / 164 | 140 / 164 | A changed fact updates the facts that depend on it. |
+| Aggregation | 52 / 100 | 36 / 100 | 20 / 100 | The agent combines several remembered items into one answer. |
 
 ### EnterpriseRAG-Bench
 
 EnterpriseRAG-Bench tests retrieval and answering across 500 questions over a 512k-document
-enterprise corpus. `finch ask --verify` searched, reranked, and answered with `claude-haiku-5-5`.
-The official EnterpriseRAG-Bench evaluator judged the answers with `claude-opus-5-5`.
+enterprise corpus. The official EnterpriseRAG-Bench evaluator judged every run below with
+`claude-opus-5-5`.
 
-| Metric | Score |
-|---|---:|
-| Combined (headline) | 91.21 |
-| Correct | 92.2% |
-| Completeness | 93.4% |
-| Recall | 93.74% |
+| Run | Scope | Combined | Correct | Completeness | Recall |
+|---|---|---:|---:|---:|---:|
+| `finch ask --verify` (`claude-haiku-5-5`) | All 500 | 91.21 | 92.2% | 93.4% | 93.74% |
+| `finch ask --verify` (`deepseek-v4p1-flash-1214`) | Stratified 50 | 89.30 | 90.0% | 94.63% | 95.74% |
+| `finch ask --verify` (`claude-haiku-5-5`, same slice) | Stratified 50 | 89.64 | 90.0% | 93.47% | 93.62% |
+
+Re-running the 39 Haiku misses with `claude-opus-5-5` driving the `finch` CLI (after pool
+diversification, metadata headers, and `grep --count`) solved 26 of the 39 misses, projecting
+96.11 combined (97.4% correct, 96.34% recall) across the 500 questions assuming the 461 Haiku
+passes hold.
 
 ### BEAM
 
