@@ -1,13 +1,19 @@
+use crate::ask::providers::{
+    build_request, call_turn, env_nonempty, provider_for, push_assistant_turn, push_tool_turn,
+    validated_auth, ProviderAuth, TurnResponse,
+};
+use crate::ask::{ToolResultItem, DEFAULT_MODEL};
+use crate::commands::clip;
 use crate::dates::{format_date, now_ms, parse_date_bound};
 use crate::facts::validate_slot_parts;
 use crate::ingest::{embed_for_store, open_existing_store, open_or_create_store, Document};
-use crate::Settings;
+use crate::{Options, Settings};
 use finch_memory::{
     add_correction, canonical_slot_part, create_manual_claim, lexical_terms, stable_hash_hex,
     ActorKind, ClaimKind, ClaimPolarity, ClaimRecord, CorrectionAuthority, CorrectionInput,
     CorrectionOperation, CorrectionRecord, CorrectionTargetMatch, ExtractionJobCompletion,
     ExtractionLeaseRequest, IngestedEpisode, ManualClaimInput, MemoryId, MemoryScope, MemoryStore,
-    SlotCardinality, StateMutationBatch, StateRecordKind, Visibility,
+    SlotCardinality, SpanRecord, StateMutationBatch, StateRecordKind, Visibility,
 };
 use finch_types::{Status, ZResult};
 use serde::Deserialize;
@@ -15,7 +21,229 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CONTEXT_SLOTS: usize = 50;
+const MAX_EXTRACT_CHARS: usize = 48_000;
 const DAY_MS: i64 = 86_400_000;
+
+const EXTRACT_SYSTEM_PROMPT: &str = "\
+Extract durable factual claims and updates from one document into Finch memory.
+Always finish by calling the record_extractions tool.
+
+Rules:
+- Extract concrete, durable facts as (subject, predicate, value) triples. Skip transient chatter, opinions, or vague commentary.
+- Set multi=true only when the predicate naturally holds multiple simultaneous values (for example team members or tags). Leave multi=false for scalar attributes (owner, deadline, status, policy limit).
+- Include the exact span_ids (shown in [span_id] headers) that directly support each claim or correction.
+- Check existing_slots before emitting a claim. If this document supersedes, retracts, marks stale, or forgets an existing slot, emit a correction using the same subject and predicate instead of a duplicate claim.
+- Use YYYY-MM-DD for date only when the fact or change has a different explicit date from the document date; otherwise omit date.
+- If the document contains no durable facts or corrections, call record_extractions with empty claims and corrections arrays.";
+
+pub(crate) enum Extractor {
+    Command(String),
+    Model { model: String, auth: ProviderAuth },
+}
+
+pub(crate) fn resolve_extract_model(env_extract: Option<&str>, env_ask: Option<&str>) -> String {
+    env_extract
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_ask.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(DEFAULT_MODEL)
+        .to_string()
+}
+
+pub(crate) fn resolve_extractor(settings: &Settings, options: &Options) -> ZResult<Extractor> {
+    if let Some(raw) = options.flag("extract-model") {
+        let model = raw.trim();
+        if model.is_empty() {
+            return Err(Status::invalid_argument(
+                "--extract-model needs a non-empty model name",
+            ));
+        }
+        let auth = validated_auth(model, "low", false)?;
+        return Ok(Extractor::Model {
+            model: model.to_string(),
+            auth,
+        });
+    }
+    if let Some(command) = settings.extract_command.as_deref() {
+        return Ok(Extractor::Command(command.to_string()));
+    }
+    let model = resolve_extract_model(
+        env_nonempty("FINCH_EXTRACT_MODEL").as_deref(),
+        env_nonempty("FINCH_ASK_MODEL").as_deref(),
+    );
+    let auth = validated_auth(&model, "low", false)?;
+    Ok(Extractor::Model { model, auth })
+}
+
+pub(crate) fn extract_tool_def() -> Value {
+    json!([{
+        "name": "record_extractions",
+        "description": "Record all durable claims and corrections extracted from the document.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "claims": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "subject": { "type": "string" },
+                            "predicate": { "type": "string" },
+                            "value": { "type": "string" },
+                            "multi": { "type": "boolean" },
+                            "date": { "type": "string", "description": "Optional YYYY-MM-DD" },
+                            "span_ids": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["subject", "predicate", "value"]
+                    }
+                },
+                "corrections": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "subject": { "type": "string" },
+                            "predicate": { "type": "string" },
+                            "operation": {
+                                "type": "string",
+                                "enum": ["replace", "retract", "stale", "forget"]
+                            },
+                            "new_value": { "type": "string" },
+                            "reason": { "type": "string" },
+                            "date": { "type": "string", "description": "Optional YYYY-MM-DD" },
+                            "span_ids": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["subject", "predicate", "operation"]
+                    }
+                }
+            },
+            "required": ["claims", "corrections"]
+        }
+    }])
+}
+
+pub(crate) fn parse_extract_turn(
+    turn: &TurnResponse,
+    doc_id: &str,
+) -> ZResult<Option<ExtractPayload>> {
+    if turn.refusal {
+        return Err(Status::invalid_argument(format!(
+            "extractor model refused to extract {doc_id}"
+        )));
+    }
+    let calls: Vec<&Value> = turn
+        .uses
+        .iter()
+        .filter(|u| u["name"] == "record_extractions")
+        .collect();
+    if calls.is_empty() {
+        return Ok(None);
+    }
+    let mut merged = ExtractPayload::default();
+    for call in calls {
+        let Some(obj) = call["input"].as_object() else {
+            return Err(Status::invalid_argument(format!(
+                "extractor returned non-object record_extractions payload for {doc_id}"
+            )));
+        };
+        if !obj.get("claims").is_some_and(Value::is_array)
+            || !obj.get("corrections").is_some_and(Value::is_array)
+        {
+            return Err(Status::invalid_argument(format!(
+                "record_extractions for {doc_id} must include both 'claims' and 'corrections' arrays"
+            )));
+        }
+        let part: ExtractPayload =
+            serde_json::from_value(call["input"].clone()).map_err(|err| {
+                Status::invalid_argument(format!(
+                    "extractor returned invalid record_extractions payload for {doc_id}: {err}"
+                ))
+            })?;
+        merged.claims.extend(part.claims);
+        merged.corrections.extend(part.corrections);
+    }
+    Ok(Some(merged))
+}
+
+fn format_extract_prompt(doc: &Document, spans: &[SpanRecord], existing_slots: &[Value]) -> String {
+    let mut out = format!("source_id: {}\ntitle: {}\n", doc.id, doc.title);
+    if !doc.directory.is_empty() {
+        out.push_str(&format!("directory: {}\n", doc.directory));
+    }
+    if let Some(date_ms) = doc.date_ms {
+        out.push_str(&format!("date: {}\n", format_date(date_ms)));
+    }
+    if !existing_slots.is_empty() {
+        out.push_str("existing_slots: ");
+        out.push_str(&Value::Array(existing_slots.to_vec()).to_string());
+        out.push('\n');
+    }
+    let body = spans
+        .iter()
+        .map(|s| format!("[{}]\n{}", s.id, s.text))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    out.push_str("\nDocument spans:\n");
+    out.push_str(clip(&body, MAX_EXTRACT_CHARS));
+    out
+}
+
+fn run_builtin_extractor(
+    model: &str,
+    auth: &ProviderAuth,
+    doc: &Document,
+    spans: &[SpanRecord],
+    existing_slots: &[Value],
+) -> ZResult<ExtractPayload> {
+    let provider = provider_for(model);
+    let user_text = format_extract_prompt(doc, spans, existing_slots);
+    let tools = extract_tool_def();
+    let mut request = build_request(
+        provider,
+        model,
+        &user_text,
+        "low",
+        EXTRACT_SYSTEM_PROMPT,
+        &tools,
+        false,
+    );
+    for attempt in 0..2 {
+        let turn = call_turn(provider, model, auth, &request)?;
+        let retry_feedback = match parse_extract_turn(&turn, &doc.id) {
+            Ok(Some(payload)) => return Ok(payload),
+            Ok(None) => "Call the record_extractions tool now with both claims and corrections arrays (use [] if none).".to_string(),
+            Err(err) if turn.refusal || attempt > 0 => return Err(err),
+            Err(err) => format!("Fix your record_extractions arguments and call it again: {}", err.message()),
+        };
+        if attempt == 0 {
+            let results: Vec<ToolResultItem> = turn
+                .uses
+                .iter()
+                .map(|u| {
+                    let name = u["name"].as_str().unwrap_or("").to_string();
+                    let content = if name == "record_extractions" {
+                        retry_feedback.clone()
+                    } else {
+                        "unknown tool; call record_extractions".to_string()
+                    };
+                    ToolResultItem {
+                        id: u["id"].clone(),
+                        name,
+                        content,
+                        is_error: true,
+                    }
+                })
+                .collect();
+            let trailing = results.is_empty().then_some(retry_feedback.as_str());
+            push_assistant_turn(provider, &mut request, turn.assistant_payload)?;
+            push_tool_turn(provider, &mut request, &results, trailing)?;
+        }
+    }
+    Err(Status::internal(format!(
+        "extractor model did not call record_extractions for {}",
+        doc.id
+    )))
+}
 
 pub(crate) struct ExtractCandidate {
     pub(crate) document: Document,
@@ -30,40 +258,48 @@ pub(crate) struct ExtractStats {
     pub(crate) corrections: usize,
 }
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Default, Deserialize)]
-struct ExtractPayload {
-    #[serde(default)]
-    claims: Vec<ExtractedClaim>,
-    #[serde(default)]
-    corrections: Vec<ExtractedCorrection>,
+pub(crate) struct ExtractPayload {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub(crate) claims: Vec<ExtractedClaim>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub(crate) corrections: Vec<ExtractedCorrection>,
 }
 
 #[derive(Deserialize)]
-struct ExtractedClaim {
-    subject: String,
-    predicate: String,
-    value: String,
+pub(crate) struct ExtractedClaim {
+    pub(crate) subject: String,
+    pub(crate) predicate: String,
+    pub(crate) value: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub(crate) multi: bool,
     #[serde(default)]
-    multi: bool,
-    #[serde(default)]
-    date: Option<String>,
-    #[serde(default)]
-    span_ids: Vec<String>,
+    pub(crate) date: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub(crate) span_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
-struct ExtractedCorrection {
-    subject: String,
-    predicate: String,
-    operation: String,
+pub(crate) struct ExtractedCorrection {
+    pub(crate) subject: String,
+    pub(crate) predicate: String,
+    pub(crate) operation: String,
     #[serde(default)]
-    new_value: Option<String>,
+    pub(crate) new_value: Option<String>,
     #[serde(default)]
-    reason: Option<String>,
+    pub(crate) reason: Option<String>,
     #[serde(default)]
-    date: Option<String>,
-    #[serde(default)]
-    span_ids: Vec<String>,
+    pub(crate) date: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub(crate) span_ids: Vec<String>,
 }
 
 fn parse_operation(raw: &str) -> ZResult<CorrectionOperation> {
@@ -260,7 +496,7 @@ fn build_claims(
         let value = item.value.trim();
         if value.is_empty() {
             return Err(Status::invalid_argument(format!(
-                "extract command returned blank claim value for {}",
+                "extractor returned blank claim value for {}",
                 doc.id
             )));
         }
@@ -447,7 +683,7 @@ fn lease_job_for_episode(
 
 pub(crate) fn extract_documents(
     settings: &Settings,
-    command: &str,
+    extractor: &Extractor,
     store: &mut Option<MemoryStore>,
     mut candidates: Vec<ExtractCandidate>,
 ) -> ZResult<ExtractStats> {
@@ -465,7 +701,7 @@ pub(crate) fn extract_documents(
     let mut stats = ExtractStats::default();
     for (idx, mut item) in candidates.into_iter().enumerate() {
         item.ingested.episode.sequence_no = seq_base.saturating_add(idx as i64);
-        let (claims_count, corrections_count) = extract_one(settings, command, store, item)?;
+        let (claims_count, corrections_count) = extract_one(settings, extractor, store, item)?;
         stats.docs += 1;
         stats.claims += claims_count;
         stats.corrections += corrections_count;
@@ -546,7 +782,7 @@ fn persist_extracted_episode(
 
 fn extract_one(
     settings: &Settings,
-    command: &str,
+    extractor: &Extractor,
     store: &mut Option<MemoryStore>,
     item: ExtractCandidate,
 ) -> ZResult<(usize, usize)> {
@@ -559,23 +795,34 @@ fn extract_one(
         &item.document.text,
         &existing.slot_ids,
     )?;
-    let spans_json: Vec<Value> = item
-        .ingested
-        .spans
-        .iter()
-        .map(|s| json!({ "id": s.id, "text": s.text }))
-        .collect();
-    let input = json!({
-        "source_id": item.document.id,
-        "title": item.document.title,
-        "directory": item.document.directory,
-        "date": item.document.date_ms.map(format_date),
-        "date_ms": item.document.date_ms,
-        "text": item.document.text,
-        "spans": spans_json,
-        "existing_slots": existing_slots,
-    });
-    let payload: ExtractPayload = settings.extract(command, &input)?;
+    let payload: ExtractPayload = match extractor {
+        Extractor::Command(command) => {
+            let spans_json: Vec<Value> = item
+                .ingested
+                .spans
+                .iter()
+                .map(|s| json!({ "id": s.id, "text": s.text }))
+                .collect();
+            let input = json!({
+                "source_id": item.document.id,
+                "title": item.document.title,
+                "directory": item.document.directory,
+                "date": item.document.date_ms.map(format_date),
+                "date_ms": item.document.date_ms,
+                "text": item.document.text,
+                "spans": spans_json,
+                "existing_slots": existing_slots,
+            });
+            settings.extract(command, &input)?
+        }
+        Extractor::Model { model, auth } => run_builtin_extractor(
+            model,
+            auth,
+            &item.document,
+            &item.ingested.spans,
+            &existing_slots,
+        )?,
+    };
     let created_ms = now_ms();
     let mut claims = build_claims(
         &settings.scope,

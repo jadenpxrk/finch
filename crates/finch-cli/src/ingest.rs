@@ -1,6 +1,8 @@
 use crate::commands::clip;
 use crate::dates::{first_date, now_ms, DATE_FIELDS};
-use crate::extract::{extract_documents, ExtractCandidate, ExtractStats};
+use crate::extract::{
+    extract_documents, resolve_extractor, ExtractCandidate, ExtractStats, Extractor,
+};
 use crate::{Options, Settings, EMBED_BATCH, STORE_BATCH_DOCUMENTS, TITLE_CHARS};
 use finch_memory::{
     ingest_episode, ActorKind, ChunkOptions, EpisodeInput, IndexedSource, IngestedEpisode,
@@ -28,7 +30,7 @@ enum DocumentDelta {
 }
 
 struct ExtractConfig<'a> {
-    command: &'a str,
+    extractor: Extractor,
     filter: SourceFilter<'a>,
     existing_episodes: BTreeSet<String>,
 }
@@ -115,7 +117,9 @@ fn build_extract_config<'a>(
         }
         None => None,
     };
-    let enabled = options.flag("extract").is_some() || extract_source.is_some();
+    let enabled = options.flag("extract").is_some()
+        || extract_source.is_some()
+        || options.flag("extract-model").is_some();
     if !enabled {
         return Ok(None);
     }
@@ -124,10 +128,7 @@ fn build_extract_config<'a>(
             "--extract cannot be combined with --index-only",
         ));
     }
-    let command = settings
-        .extract_command
-        .as_deref()
-        .ok_or_else(|| Status::invalid_argument("set FINCH_EXTRACT_COMMAND to use --extract"))?;
+    let extractor = resolve_extractor(settings, options)?;
     let filter = SourceFilter {
         directory_prefix: extract_source,
         after_ms: None,
@@ -154,7 +155,7 @@ fn build_extract_config<'a>(
         }
     }
     Ok(Some(ExtractConfig {
-        command,
+        extractor,
         filter,
         existing_episodes,
     }))
@@ -204,7 +205,7 @@ fn commit_store_changes(
         if !outcome.to_extract.is_empty() {
             extract_stats = extract_documents(
                 settings,
-                cfg.command,
+                &cfg.extractor,
                 store,
                 std::mem::take(&mut outcome.to_extract),
             )?;

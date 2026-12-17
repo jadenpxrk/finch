@@ -36,13 +36,14 @@ pub(crate) use links::{links, resolve_backlinks_and_shared};
 const HELP: &str = "\
 finch: search and read a store of documents.
 
-  finch add DIR [--index-only | --sync] [--extract] [--extract-source PREFIX]
+  finch add DIR [--index-only | --sync] [--extract] [--extract-source PREFIX] [--extract-model M]
       Adds each text file under DIR as one document and writes the keyword index.
       --index-only writes only the index, for documents that the store holds.
       --sync updates only new or changed documents, erases removed ones, and skips
       Postgres and index writes when nothing changed.
-      --extract (or --extract-source PREFIX) runs FINCH_EXTRACT_COMMAND on added, updated,
-      or unextracted matching documents and writes claims and corrections into finch-memory.
+      --extract (or --extract-source PREFIX / --extract-model M) extracts structured claims and
+      corrections into finch-memory using --extract-model M when passed, FINCH_EXTRACT_COMMAND
+      when set, or the built-in LLM extractor (FINCH_EXTRACT_MODEL / FINCH_ASK_MODEL) otherwise.
   finch ask \"QUESTION\" [--model M] [--synth-model M] [--effort E] [--steps N] [--verify] [--json]
       Answers QUESTION with an LLM agent that uses the commands below, and cites documents.
       The defaults are claude-opus-5-5, medium effort, and 20 steps. --verify runs a second
@@ -88,8 +89,9 @@ Settings:
   FINCH_EMBED_COMMAND  Shell command that embeds text. It reads a JSON array of strings
                        and writes a JSON array of vectors. Without it, add stores text
                        without vectors and searches use keywords only.
-  ANTHROPIC_API_KEY    Claude API key for finch ask. FINCH_ASK_MODEL / FINCH_SYNTH_MODEL set models.
-  GEMINI_API_KEY       Gemini API key when --model or --synth-model starts with gemini-.
+  ANTHROPIC_API_KEY    Claude API key for finch ask and built-in --extract.
+                       FINCH_ASK_MODEL / FINCH_SYNTH_MODEL / FINCH_EXTRACT_MODEL set models.
+  GEMINI_API_KEY       Gemini API key when --model, --synth-model, or --extract-model starts with gemini-.
                        Set FINCH_GEMINI_VERTEX=1 (or FINCH_VERTEX_PROJECT / FINCH_VERTEX_LOCATION)
                        to route gemini- models through Vertex AI (prefers authorized_user ADC from
                        gcloud auth application-default login, falling back to GEMINI_API_KEY).
@@ -100,9 +102,11 @@ Settings:
                        Large pools may run concurrently in batches of up to 60 documents.
   FINCH_EXPAND_COMMAND Optional shell command that expands a query into alternate phrasings for
                        context. It reads {\"query\": Q} and writes a JSON array of strings.
-  FINCH_EXTRACT_COMMAND Optional shell command used by finch add --extract. It reads one document
-                       JSON object (with spans and relevant existing_slots) and writes
-                       {\"claims\": [...], \"corrections\": [...]}.
+  FINCH_EXTRACT_COMMAND Optional shell command used by finch add --extract (overridden by
+                       --extract-model). It reads one document JSON object (with spans and relevant
+                       existing_slots) and writes {\"claims\": [...], \"corrections\": [...]}. When
+                       unset, --extract uses the built-in LLM extractor (FINCH_EXTRACT_MODEL /
+                       FINCH_ASK_MODEL).
 ";
 
 const CONTEXT_SOURCES: usize = 20;

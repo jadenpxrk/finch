@@ -150,9 +150,49 @@ const SPECS: &[ToolSpec] = &[
     },
 ];
 
-pub(crate) fn build_cli_args(name: &str, arguments: &Value) -> Result<Vec<String>, String> {
+const WRITE_SPECS: &[ToolSpec] = &[
+    ToolSpec {
+        mcp_name: "finch_remember",
+        subcommand: "remember",
+        description: "Stores a durable structured fact in finch-memory (superseding prior scalar values, or adding a set member with multi: true).",
+        params: &[
+            param("subject", ParamKind::String, false, true, "Fact subject or entity name."),
+            param("predicate", ParamKind::String, false, true, "Fact attribute or relation name."),
+            param("value", ParamKind::String, true, true, "Fact value to store."),
+            param("source", ParamKind::String, false, false, "Optional provenance source document ID."),
+            param("date", ParamKind::String, false, false, "Optional effective date (YYYY-MM-DD or ISO-8601)."),
+            param("multi", ParamKind::Bool, false, false, "Store as a multi-valued set member instead of replacing scalar state."),
+        ],
+    },
+    ToolSpec {
+        mcp_name: "finch_resolve",
+        subcommand: "resolve",
+        description: "Records a correction (replace, retract, stale, or forget) against a stored fact slot and updates projected state.",
+        params: &[
+            param("subject", ParamKind::String, false, true, "Fact subject or entity name."),
+            param("predicate", ParamKind::String, false, true, "Fact attribute or relation name."),
+            param("replace", ParamKind::String, false, false, "Replacement value for the slot."),
+            param("retract", ParamKind::Bool, false, false, "Retract the slot value."),
+            param("stale", ParamKind::Bool, false, false, "Mark the slot value as stale."),
+            param("forget", ParamKind::Bool, false, false, "Forget and hide the slot value."),
+            param("reason", ParamKind::String, false, false, "Optional explanation for the correction."),
+            param("date", ParamKind::String, false, false, "Optional effective date (YYYY-MM-DD or ISO-8601)."),
+        ],
+    },
+];
+
+pub(crate) fn build_cli_args(
+    name: &str,
+    arguments: &Value,
+    allow_writes: bool,
+) -> Result<Vec<String>, String> {
     let spec = SPECS
         .iter()
+        .chain(if allow_writes {
+            WRITE_SPECS.iter()
+        } else {
+            [].iter()
+        })
         .find(|spec| spec.mcp_name == name)
         .ok_or_else(|| format!("unknown tool: {name}"))?;
     let obj = match arguments {
@@ -175,6 +215,16 @@ pub(crate) fn build_cli_args(name: &str, arguments: &Value) -> Result<Vec<String
             continue;
         }
         push_flag(&mut args, key, value, p.kind)?;
+    }
+    for p in spec.params.iter().filter(|p| !p.positional && p.required) {
+        let present = match obj.get(p.name) {
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(v) => !v.is_null(),
+            None => false,
+        };
+        if !present {
+            return Err(format!("missing required argument '{}'", p.name));
+        }
     }
     let mut positionals = Vec::new();
     for p in spec.params.iter().filter(|p| p.positional) {
@@ -229,10 +279,15 @@ fn push_flag(
     Ok(())
 }
 
-pub(crate) fn tool_definitions() -> Value {
-    let tools = SPECS
+pub(crate) fn tool_definitions(allow_writes: bool) -> Value {
+    let read_only = SPECS.iter().map(|spec| (spec, true, false));
+    let writable = WRITE_SPECS
         .iter()
-        .map(|spec| {
+        .take(if allow_writes { WRITE_SPECS.len() } else { 0 })
+        .map(|spec| (spec, false, spec.mcp_name == "finch_resolve"));
+    let tools = read_only
+        .chain(writable)
+        .map(|(spec, is_read_only, is_destructive)| {
             let mut properties = Map::new();
             let mut required = Vec::new();
             for p in spec.params {
@@ -263,9 +318,9 @@ pub(crate) fn tool_definitions() -> Value {
                     "additionalProperties": false
                 },
                 "annotations": {
-                    "readOnlyHint": true,
-                    "destructiveHint": false,
-                    "idempotentHint": true,
+                    "readOnlyHint": is_read_only,
+                    "destructiveHint": is_destructive,
+                    "idempotentHint": is_read_only,
                     "openWorldHint": false
                 }
             })

@@ -1,6 +1,6 @@
 //! `finch ask`: an agent loop over Anthropic or Gemini that answers a question with the search commands.
 
-mod providers;
+pub(crate) mod providers;
 mod synthesis;
 #[cfg(test)]
 mod tests;
@@ -20,7 +20,7 @@ const GEMINI_URL_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/
 const VERTEX_URL_BASE: &str = "https://aiplatform.googleapis.com/v1/publishers/google/models";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const BETAS: &str = "context-management-2025-06-27,server-side-fallback-2026-07-01";
-const DEFAULT_MODEL: &str = "claude-opus-5-5";
+pub(crate) const DEFAULT_MODEL: &str = "claude-opus-5-5";
 const DEFAULT_EFFORT: &str = "medium";
 const DEFAULT_STEPS: usize = 20;
 const MAX_TOKENS: u64 = 16_000;
@@ -299,11 +299,11 @@ fn run_pass(
     )))
 }
 
-struct ToolResultItem {
-    id: Value,
-    name: String,
-    content: String,
-    is_error: bool,
+pub(crate) struct ToolResultItem {
+    pub(crate) id: Value,
+    pub(crate) name: String,
+    pub(crate) content: String,
+    pub(crate) is_error: bool,
 }
 
 fn skipped_answer_items(uses: &[Value], answer_idx: usize, message: &str) -> Vec<ToolResultItem> {

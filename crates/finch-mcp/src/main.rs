@@ -11,21 +11,26 @@ const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const SERVER_INSTRUCTIONS: &str = "\
 Search and read documents from Finch. Start with finch_context for a question, \
 inspect candidate documents with finch_show, check related documents with finch_links \
-and finch_similar, and use finch_grep (with count: true for exact totals) or finch_list \
-for exact lookups and folder browsing.";
+and finch_similar, use finch_facts for resolved structured facts and history, and use \
+finch_grep (with count: true for exact totals) or finch_list for exact lookups and folder browsing.";
+const WRITE_INSTRUCTIONS_SUFFIX: &str =
+    " Use finch_remember and finch_resolve to record durable facts or corrections.";
 
 const HELP: &str = "\
-finch-mcp: stdio MCP server exposing read-only Finch search tools.
+finch-mcp: stdio MCP server exposing Finch search tools (and optional memory write tools).
 
-  finch-mcp [--bin PATH]
+  finch-mcp [--bin PATH] [--allow-writes]
 
 Settings:
-  FINCH_MCP_BIN   Finch executable or wrapper script to invoke (default: finch).
-                  All FINCH_* environment variables are inherited by the child process.
+  FINCH_MCP_BIN           Finch executable or wrapper script to invoke (default: finch).
+                          All FINCH_* environment variables are inherited by the child process.
+  FINCH_MCP_ALLOW_WRITES  Set to 1/true/yes (or pass --allow-writes) to also expose
+                          finch_remember and finch_resolve.
 ";
 
 struct Config {
     bin: String,
+    allow_writes: bool,
 }
 
 fn parse_config(args: &[String]) -> Result<Option<Config>, String> {
@@ -33,6 +38,9 @@ fn parse_config(args: &[String]) -> Result<Option<Config>, String> {
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "finch".to_string());
+    let mut allow_writes = std::env::var("FINCH_MCP_ALLOW_WRITES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -50,10 +58,11 @@ fn parse_config(args: &[String]) -> Result<Option<Config>, String> {
                     .ok_or_else(|| "--bin requires a path".to_string())?;
                 bin = value.clone();
             }
+            "--allow-writes" => allow_writes = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    Ok(Some(Config { bin }))
+    Ok(Some(Config { bin, allow_writes }))
 }
 
 fn main() {
@@ -68,13 +77,23 @@ fn main() {
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
-    if let Err(err) = serve(stdin.lock(), stdout.lock(), &config.bin) {
+    if let Err(err) = serve(
+        stdin.lock(),
+        stdout.lock(),
+        &config.bin,
+        config.allow_writes,
+    ) {
         eprintln!("finch-mcp: {err}");
         std::process::exit(1);
     }
 }
 
-fn serve<R: BufRead, W: Write>(reader: R, mut writer: W, bin: &str) -> io::Result<()> {
+fn serve<R: BufRead, W: Write>(
+    reader: R,
+    mut writer: W,
+    bin: &str,
+    allow_writes: bool,
+) -> io::Result<()> {
     for line in reader.lines() {
         let line = line?;
         let trimmed = line.trim();
@@ -82,7 +101,9 @@ fn serve<R: BufRead, W: Write>(reader: R, mut writer: W, bin: &str) -> io::Resul
             continue;
         }
         let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(message) => handle_message(&message, |cli_args| run_finch(bin, cli_args)),
+            Ok(message) => {
+                handle_message(&message, allow_writes, |cli_args| run_finch(bin, cli_args))
+            }
             Err(err) => Some(json_error(
                 Value::Null,
                 -32700,
@@ -98,7 +119,7 @@ fn serve<R: BufRead, W: Write>(reader: R, mut writer: W, bin: &str) -> io::Resul
     Ok(())
 }
 
-fn handle_message<F>(message: &Value, run_cmd: F) -> Option<Value>
+fn handle_message<F>(message: &Value, allow_writes: bool, run_cmd: F) -> Option<Value>
 where
     F: FnOnce(&[String]) -> Result<String, String>,
 {
@@ -116,13 +137,13 @@ where
     let req_id = id?;
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
     match method {
-        "initialize" => Some(handle_initialize(req_id, &params)),
+        "initialize" => Some(handle_initialize(req_id, &params, allow_writes)),
         "ping" => Some(json_result(req_id, json!({}))),
         "tools/list" => Some(json_result(
             req_id,
-            json!({ "tools": tools::tool_definitions() }),
+            json!({ "tools": tools::tool_definitions(allow_writes) }),
         )),
-        "tools/call" => Some(handle_tool_call(req_id, &params, run_cmd)),
+        "tools/call" => Some(handle_tool_call(req_id, &params, allow_writes, run_cmd)),
         _ => Some(json_error(
             req_id,
             -32601,
@@ -131,7 +152,7 @@ where
     }
 }
 
-fn handle_initialize(id: Value, params: &Value) -> Value {
+fn handle_initialize(id: Value, params: &Value, allow_writes: bool) -> Value {
     let requested = params
         .get("protocolVersion")
         .and_then(Value::as_str)
@@ -140,6 +161,11 @@ fn handle_initialize(id: Value, params: &Value) -> Value {
         requested
     } else {
         DEFAULT_PROTOCOL_VERSION
+    };
+    let instructions = if allow_writes {
+        format!("{SERVER_INSTRUCTIONS}{WRITE_INSTRUCTIONS_SUFFIX}")
+    } else {
+        SERVER_INSTRUCTIONS.to_string()
     };
     json_result(
         id,
@@ -152,12 +178,12 @@ fn handle_initialize(id: Value, params: &Value) -> Value {
                 "name": "finch-mcp",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": SERVER_INSTRUCTIONS
+            "instructions": instructions
         }),
     )
 }
 
-fn handle_tool_call<F>(id: Value, params: &Value, run_cmd: F) -> Value
+fn handle_tool_call<F>(id: Value, params: &Value, allow_writes: bool, run_cmd: F) -> Value
 where
     F: FnOnce(&[String]) -> Result<String, String>,
 {
@@ -165,7 +191,7 @@ where
         return json_error(id, -32602, "invalid params: missing tool name");
     };
     let arguments = params.get("arguments").unwrap_or(&Value::Null);
-    let cli_args = match tools::build_cli_args(name, arguments) {
+    let cli_args = match tools::build_cli_args(name, arguments, allow_writes) {
         Ok(args) => args,
         Err(err) => return json_error(id, -32602, &err),
     };

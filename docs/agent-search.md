@@ -15,11 +15,14 @@ the agent system instructions used by `finch ask` (one source of truth in `crate
   documents skip Postgres writes and embeddings, removed or renamed documents are erased from
   Postgres, and a no-op sync skips both Postgres and index rewrites. `--sync` cannot be combined
   with `--index-only`.
-- Pass `--extract` (or `--extract-source PREFIX`) to `finch add DIR` with `FINCH_EXTRACT_COMMAND`
-  set to extract structured claims and corrections from added, updated, or unextracted matching
-  documents into `finch-memory` (in chronological order, with document and span provenance).
-  Subsequent edits or deletions via `finch add --sync` automatically cascade-erase extracted
-  records for changed or removed documents while preserving manual `finch remember` facts.
+- Pass `--extract` (or `--extract-source PREFIX` / `--extract-model M`) to `finch add DIR` to
+  extract structured claims and corrections from added, updated, or unextracted matching documents
+  into `finch-memory` (in chronological order, with document and span provenance). Uses
+  `FINCH_EXTRACT_COMMAND` when set (unless `--extract-model` is passed), or falls back to the
+  built-in LLM extractor over the configured provider (`FINCH_EXTRACT_MODEL`, `FINCH_ASK_MODEL`,
+  or `--extract-model`). Subsequent edits or deletions via `finch add --sync` automatically
+  cascade-erase extracted records for changed or removed documents while preserving manual
+  `finch remember` facts.
 - `finch ask "QUESTION"` runs the built-in agent loop (Anthropic, Gemini/Vertex, Fireworks, or any
   OpenAI-compatible endpoint) over the search commands in the same process (default 20 steps; pass
   `--model`, `--synth-model`, `--effort`, `--steps`, `--verify`, and `--json` to customize).
@@ -32,7 +35,8 @@ the agent system instructions used by `finch ask` (one source of truth in `crate
 `finch-mcp` (`crates/finch-mcp`) is an isolated stdio MCP server that exposes the nine read-only
 search tools (`finch_context`, `finch_find`, `finch_list`, `finch_show`, `finch_links`,
 `finch_similar`, `finch_grep`, `finch_check`, `finch_facts`) by invoking `finch` (or a wrapper
-script set via `FINCH_MCP_BIN` or `--bin PATH`).
+script set via `FINCH_MCP_BIN` or `--bin PATH`). Pass `--allow-writes` (or set
+`FINCH_MCP_ALLOW_WRITES=1`) to also expose `finch_remember` and `finch_resolve`.
 
 ```bash
 cargo build --release -p finch-mcp

@@ -13,13 +13,13 @@ const FIREWORKS_URL_BASE: &str = "https://api.fireworks.ai/inference/v1";
 const OPENAI_URL_BASE: &str = "https://api.openai.com/v1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Provider {
+pub(crate) enum Provider {
     Anthropic,
     Gemini,
     OpenAiCompat,
 }
 
-pub(super) fn provider_for(model: &str) -> Provider {
+pub(crate) fn provider_for(model: &str) -> Provider {
     if model.starts_with("gemini-") {
         Provider::Gemini
     } else if model.starts_with("claude-") {
@@ -30,7 +30,7 @@ pub(super) fn provider_for(model: &str) -> Provider {
 }
 
 #[derive(Clone)]
-pub(super) enum ProviderAuth {
+pub(crate) enum ProviderAuth {
     AnthropicKey(String),
     GeminiApiKey {
         key: String,
@@ -49,7 +49,7 @@ pub(super) enum ProviderAuth {
     },
 }
 
-pub(super) fn env_nonempty(name: &str) -> Option<String> {
+pub(crate) fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
@@ -253,7 +253,7 @@ pub(super) struct ApiTarget<'a> {
     pub(super) effort: &'a str,
 }
 
-pub(super) fn validated_auth(
+pub(crate) fn validated_auth(
     model: &str,
     effort: &str,
     explicit_effort: bool,
@@ -292,14 +292,14 @@ pub(super) fn synth_model(options: &Options) -> String {
     resolve_synth_model(options.flag("synth-model"), env_synth.as_deref(), &fallback)
 }
 
-pub(super) struct TurnResponse {
-    pub(super) usage: Value,
-    pub(super) refusal: bool,
-    pub(super) assistant_payload: Value,
-    pub(super) uses: Vec<Value>,
+pub(crate) struct TurnResponse {
+    pub(crate) usage: Value,
+    pub(crate) refusal: bool,
+    pub(crate) assistant_payload: Value,
+    pub(crate) uses: Vec<Value>,
 }
 
-pub(super) fn build_request(
+pub(crate) fn build_request(
     provider: Provider,
     model: &str,
     user_text: &str,
@@ -521,7 +521,7 @@ fn to_gemini_schema(schema: &Value) -> Value {
     Value::Object(out)
 }
 
-pub(super) fn push_assistant_turn(
+pub(crate) fn push_assistant_turn(
     provider: Provider,
     request: &mut Value,
     payload: Value,
@@ -545,7 +545,7 @@ pub(super) fn push_assistant_turn(
     }
 }
 
-pub(super) fn push_tool_turn(
+pub(crate) fn push_tool_turn(
     provider: Provider,
     request: &mut Value,
     items: &[ToolResultItem],
@@ -675,7 +675,7 @@ pub(super) fn gemini_usage(meta: &Value) -> Value {
     })
 }
 
-pub(super) fn call_turn(
+pub(crate) fn call_turn(
     provider: Provider,
     model: &str,
     auth: &ProviderAuth,

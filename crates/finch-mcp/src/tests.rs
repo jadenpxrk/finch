@@ -10,10 +10,21 @@ fn initialize_negotiates_version_and_notifications_produce_no_response() {
         "method": "initialize",
         "params": { "protocolVersion": "2024-11-05" }
     });
-    let resp = handle_message(&init, |_| Ok(String::new())).expect("initialize response");
+    let resp = handle_message(&init, false, |_| Ok(String::new())).expect("initialize response");
     assert_eq!(resp["id"], 1);
     assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(resp["result"]["serverInfo"]["name"], "finch-mcp");
+    assert!(!resp["result"]["instructions"]
+        .as_str()
+        .expect("instructions")
+        .contains("finch_remember"));
+
+    let write_init =
+        handle_message(&init, true, |_| Ok(String::new())).expect("initialize with writes");
+    assert!(write_init["result"]["instructions"]
+        .as_str()
+        .expect("write instructions")
+        .contains("finch_remember"));
 
     let unknown_ver = json!({
         "jsonrpc": "2.0",
@@ -21,20 +32,21 @@ fn initialize_negotiates_version_and_notifications_produce_no_response() {
         "method": "initialize",
         "params": { "protocolVersion": "2099-01-01" }
     });
-    let resp2 = handle_message(&unknown_ver, |_| Ok(String::new())).expect("fallback response");
+    let resp2 =
+        handle_message(&unknown_ver, false, |_| Ok(String::new())).expect("fallback response");
     assert_eq!(resp2["result"]["protocolVersion"], DEFAULT_PROTOCOL_VERSION);
 
     let notif = json!({
         "jsonrpc": "2.0",
         "method": "notifications/initialized"
     });
-    assert!(handle_message(&notif, |_| Ok(String::new())).is_none());
+    assert!(handle_message(&notif, false, |_| Ok(String::new())).is_none());
 }
 
 #[test]
-fn tools_list_exposes_all_read_only_tools() {
+fn tools_list_gates_write_tools_behind_allow_writes() {
     let req = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
-    let resp = handle_message(&req, |_| Ok(String::new())).expect("tools/list response");
+    let resp = handle_message(&req, false, |_| Ok(String::new())).expect("tools/list response");
     let list = resp["result"]["tools"]
         .as_array()
         .expect("tools array in response");
@@ -60,6 +72,19 @@ fn tools_list_exposes_all_read_only_tools() {
         assert_eq!(item["annotations"]["readOnlyHint"], true);
         assert_eq!(item["inputSchema"]["additionalProperties"], false);
     }
+
+    let write_resp =
+        handle_message(&req, true, |_| Ok(String::new())).expect("tools/list with writes");
+    let write_list = write_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    assert_eq!(write_list.len(), 11);
+    assert_eq!(write_list[9]["name"], "finch_remember");
+    assert_eq!(write_list[9]["annotations"]["readOnlyHint"], false);
+    assert_eq!(write_list[9]["annotations"]["destructiveHint"], false);
+    assert_eq!(write_list[10]["name"], "finch_resolve");
+    assert_eq!(write_list[10]["annotations"]["readOnlyHint"], false);
+    assert_eq!(write_list[10]["annotations"]["destructiveHint"], true);
 }
 
 #[test]
@@ -67,6 +92,7 @@ fn build_cli_args_validates_strictly_and_isolates_positionals() {
     let args = tools::build_cli_args(
         "finch_grep",
         &json!({ "regex": "--force", "source": "docs/adr", "count": true, "limit": 10 }),
+        false,
     )
     .expect("valid grep args");
     assert_eq!(
@@ -74,16 +100,22 @@ fn build_cli_args_validates_strictly_and_isolates_positionals() {
         vec!["grep", "--count", "--limit", "10", "--source", "docs/adr", "--", "--force"]
     );
 
-    let list_root = tools::build_cli_args("finch_list", &json!({})).expect("empty list args");
+    let list_root =
+        tools::build_cli_args("finch_list", &json!({}), false).expect("empty list args");
     assert_eq!(list_root, vec!["list"]);
 
-    let check = tools::build_cli_args("finch_check", &json!({ "id": "doc_1", "text": "v2" }))
-        .expect("valid check args");
+    let check = tools::build_cli_args(
+        "finch_check",
+        &json!({ "id": "doc_1", "text": "v2" }),
+        false,
+    )
+    .expect("valid check args");
     assert_eq!(check, vec!["check", "--", "doc_1", "v2"]);
 
     let facts = tools::build_cli_args(
         "finch_facts",
         &json!({ "query": "expiry", "subject": "contractor", "history": true, "limit": 5 }),
+        false,
     )
     .expect("valid facts args");
     assert_eq!(
@@ -99,16 +131,89 @@ fn build_cli_args_validates_strictly_and_isolates_positionals() {
             "expiry",
         ]
     );
-    let empty_q_facts =
-        tools::build_cli_args("finch_facts", &json!({ "query": "  ", "subject": "alice" }))
-            .expect("empty optional query allowed");
+    let empty_q_facts = tools::build_cli_args(
+        "finch_facts",
+        &json!({ "query": "  ", "subject": "alice" }),
+        false,
+    )
+    .expect("empty optional query allowed");
     assert_eq!(empty_q_facts, vec!["facts", "--subject", "alice"]);
 
-    assert!(tools::build_cli_args("finch_add", &json!({})).is_err());
-    assert!(tools::build_cli_args("finch_show", &json!({})).is_err());
-    assert!(tools::build_cli_args("finch_show", &json!({ "id": "a", "bogus": true })).is_err());
-    assert!(tools::build_cli_args("finch_find", &json!({ "query": "x", "limit": "ten" })).is_err());
-    assert!(tools::build_cli_args("finch_grep", &json!({ "regex": "x", "count": "yes" })).is_err());
+    assert!(tools::build_cli_args("finch_add", &json!({}), true).is_err());
+    assert!(tools::build_cli_args("finch_show", &json!({}), false).is_err());
+    assert!(
+        tools::build_cli_args("finch_show", &json!({ "id": "a", "bogus": true }), false).is_err()
+    );
+    assert!(tools::build_cli_args(
+        "finch_find",
+        &json!({ "query": "x", "limit": "ten" }),
+        false
+    )
+    .is_err());
+    assert!(tools::build_cli_args(
+        "finch_grep",
+        &json!({ "regex": "x", "count": "yes" }),
+        false
+    )
+    .is_err());
+}
+
+#[test]
+fn build_cli_args_gates_and_validates_write_tools() {
+    let rem_args = json!({
+        "subject": "billing",
+        "predicate": "owner",
+        "value": "Alice",
+        "source": "doc_1",
+        "date": "2026-04-01",
+        "multi": false
+    });
+    assert!(tools::build_cli_args("finch_remember", &rem_args, false).is_err());
+    assert_eq!(
+        tools::build_cli_args("finch_remember", &rem_args, true).expect("remember args"),
+        vec![
+            "remember",
+            "--date",
+            "2026-04-01",
+            "--predicate",
+            "owner",
+            "--source",
+            "doc_1",
+            "--subject",
+            "billing",
+            "--",
+            "Alice",
+        ]
+    );
+    assert!(tools::build_cli_args(
+        "finch_remember",
+        &json!({ "subject": "  ", "predicate": "owner", "value": "Alice" }),
+        true,
+    )
+    .is_err());
+    assert!(tools::build_cli_args(
+        "finch_resolve",
+        &json!({ "subject": "billing", "predicate": "owner", "replace": "Bob" }),
+        false,
+    )
+    .is_err());
+    assert_eq!(
+        tools::build_cli_args(
+            "finch_resolve",
+            &json!({ "subject": "billing", "predicate": "owner", "replace": "Bob" }),
+            true,
+        )
+        .expect("resolve args"),
+        vec![
+            "resolve",
+            "--predicate",
+            "owner",
+            "--replace",
+            "Bob",
+            "--subject",
+            "billing",
+        ]
+    );
 }
 
 #[test]
@@ -149,6 +254,7 @@ fn serve_round_trips_stdio_requests_and_surfaces_tool_errors() {
         Cursor::new(input.as_bytes()),
         &mut out,
         fake_bin.to_str().expect("utf8 path"),
+        false,
     )
     .expect("serve succeeds");
     let stdout = String::from_utf8(out).expect("utf8 stdout");

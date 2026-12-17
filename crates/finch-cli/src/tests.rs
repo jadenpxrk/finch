@@ -1482,7 +1482,7 @@ fn facts_forget_hides_history_limit_zero_and_resolve_edge_cases() {
 }
 
 #[test]
-fn add_extract_rejects_index_only_and_missing_command() {
+fn add_extract_validates_flags() {
     let dir = std::env::temp_dir().join(format!("finch_cli_extract_val_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1494,27 +1494,115 @@ fn add_extract_rejects_index_only_and_missing_command() {
         embed_command: None,
         rerank_command: None,
         expand_command: None,
-        extract_command: None,
+        extract_command: Some("true".to_string()),
     };
     let dir_arg = dir.to_string_lossy().to_string();
-    assert!(add(&settings, &parse_opts(&["--extract", &dir_arg])).is_err());
     assert!(add(
         &settings,
-        &parse_opts(&["--extract-source", "decisions", &dir_arg])
-    )
-    .is_err());
-    let with_cmd = Settings {
-        extract_command: Some("true".to_string()),
-        ..settings
-    };
-    assert!(add(
-        &with_cmd,
         &parse_opts(&["--index-only", "--extract", &dir_arg])
     )
     .is_err());
-    assert!(add(&with_cmd, &parse_opts(&["--extract-source", "", &dir_arg])).is_err());
-    assert!(add(&with_cmd, &parse_opts(&["--extract-source", "/", &dir_arg])).is_err());
+    assert!(add(
+        &settings,
+        &parse_opts(&[
+            "--index-only",
+            "--extract-model",
+            "claude-haiku-5-5",
+            &dir_arg
+        ])
+    )
+    .is_err());
+    assert!(add(&settings, &parse_opts(&["--extract-source", "", &dir_arg])).is_err());
+    assert!(add(&settings, &parse_opts(&["--extract-source", "/", &dir_arg])).is_err());
+    assert!(add(&settings, &parse_opts(&["--extract-model", "", &dir_arg])).is_err());
+    assert!(add(
+        &settings,
+        &parse_opts(&["--extract-model", "   ", &dir_arg])
+    )
+    .is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn builtin_extractor_model_precedence_schema_and_turn_parsing() {
+    assert_eq!(
+        extract::resolve_extract_model(Some("claude-haiku-5-5"), Some("m2")),
+        "claude-haiku-5-5"
+    );
+    assert_eq!(
+        extract::resolve_extract_model(Some("  "), Some("gpt-4.1-mini")),
+        "gpt-4.1-mini"
+    );
+    assert_eq!(
+        extract::resolve_extract_model(None, None),
+        ask::DEFAULT_MODEL
+    );
+    let cmd_settings = Settings {
+        store: PostgresStore::new("postgres://127.0.0.1:1/unused", "t_unused"),
+        index_dir: PathBuf::from("unused"),
+        scope: MemoryScope::new("extract_prec"),
+        embed_command: None,
+        rerank_command: None,
+        expand_command: None,
+        extract_command: Some("echo {}".to_string()),
+    };
+    assert!(matches!(
+        extract::resolve_extractor(&cmd_settings, &parse_opts(&["--extract"])).unwrap(),
+        extract::Extractor::Command(ref c) if c == "echo {}"
+    ));
+    assert!(
+        extract::resolve_extractor(&cmd_settings, &parse_opts(&["--extract-model", "  "])).is_err()
+    );
+
+    let tools = extract::extract_tool_def();
+    assert_eq!(tools[0]["name"], "record_extractions");
+
+    let mk_turn = |uses, refusal| ask::providers::TurnResponse {
+        usage: serde_json::json!({}),
+        refusal,
+        assistant_payload: serde_json::json!([]),
+        uses,
+    };
+    let turn = mk_turn(
+        vec![
+            serde_json::json!({
+                "id": "call_1",
+                "name": "record_extractions",
+                "input": {
+                    "claims": [{"subject": "billing", "predicate": "owner", "value": "Alice", "multi": null, "span_ids": null}],
+                    "corrections": []
+                }
+            }),
+            serde_json::json!({
+                "id": "call_2",
+                "name": "record_extractions",
+                "input": {
+                    "claims": [],
+                    "corrections": [{"subject": "sla", "predicate": "tier", "operation": "retract", "span_ids": null}]
+                }
+            }),
+        ],
+        false,
+    );
+    let parsed = extract::parse_extract_turn(&turn, "doc/1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed.claims.len(), 1);
+    assert_eq!(parsed.claims[0].value, "Alice");
+    assert_eq!(parsed.corrections.len(), 1);
+    assert_eq!(parsed.corrections[0].operation, "retract");
+
+    let empty_obj = mk_turn(
+        vec![serde_json::json!({"id": "c", "name": "record_extractions", "input": {}})],
+        false,
+    );
+    assert!(extract::parse_extract_turn(&empty_obj, "doc/1").is_err());
+    assert!(
+        extract::parse_extract_turn(&mk_turn(Vec::new(), false), "doc/1")
+            .unwrap()
+            .is_none()
+    );
+    assert!(extract::parse_extract_turn(&mk_turn(Vec::new(), true), "doc/1").is_err());
 }
 
 fn write_test_extractor(script_path: &Path, log_path: &Path) {
