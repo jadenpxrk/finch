@@ -954,7 +954,7 @@ fn on_change_unsupported_rule_finds_prior_value_through_later_entity_alias() {
         (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let registry = store
-        .canonical_registry_for_names(&scope, changed.subject.iter())
+        .canonical_registry_for_names_at(&scope, changed.subject.iter(), None)
         .unwrap();
     let changed = canonicalize_claim(changed, &registry);
     let applications = store
@@ -2394,7 +2394,15 @@ fn a_derived_value_stops_being_current_when_its_trigger_subject_becomes_ambiguou
     store.add_entity(project("entity_project_a"), None).unwrap();
     store.add_entity(project("entity_project_b"), None).unwrap();
 
-    assert_eq!(rule_trigger_binding(&store), RuleBindingStatus::Ambiguous);
+    let rule = stored_rule(&store, "rule_owner_reviewer");
+    assert_eq!(rule.trigger_binding_status, RuleBindingStatus::Ambiguous);
+    assert_eq!(
+        (
+            rule.trigger_subject_entity_id,
+            rule.target_subject_entity_id
+        ),
+        (None, None)
+    );
     assert_eq!(
         current_reviewer_values(&store),
         Vec::<Option<String>>::new()
@@ -3144,42 +3152,6 @@ fn a_slot_alias_rebuild_corrects_the_claims_on_their_aliased_slots() {
             "at {at_ms:?}"
         );
     }
-}
-
-#[test]
-fn an_ambiguous_rule_endpoint_names_no_entity() {
-    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let store = store_with_derived_reviewer("ambiguous_endpoint_entity");
-    let project = |id: &str| EntityInput {
-        id: Some(id.to_string()),
-        scope: scope(),
-        visibility: Visibility::Private,
-        policy_tags: Vec::new(),
-        entity_type: "project".to_string(),
-        canonical_name: "project".to_string(),
-        aliases: Vec::new(),
-        source_claim_ids: vec!["claim_owner".to_string()],
-        merge_parent_ids: Vec::new(),
-        split_from_id: None,
-        confidence: Some(1.0),
-    };
-    store.add_entity(project("entity_project_a"), None).unwrap();
-    store.add_entity(project("entity_project_b"), None).unwrap();
-
-    let rule = store
-        .scan_rules(&scope(), usize::MAX, None)
-        .unwrap()
-        .into_iter()
-        .find(|rule| rule.id == "rule_owner_reviewer")
-        .unwrap();
-    assert_eq!(rule.trigger_binding_status, RuleBindingStatus::Ambiguous);
-    assert_eq!(
-        (
-            rule.trigger_subject_entity_id,
-            rule.target_subject_entity_id
-        ),
-        (None, None)
-    );
 }
 
 #[test]

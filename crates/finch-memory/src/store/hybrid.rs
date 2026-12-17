@@ -103,7 +103,6 @@ impl MemoryStore {
             let exhausted = spans.len() < min_results;
             let active = spans
                 .into_iter()
-                .filter(|span| span.scope.matches_filter(scope) && span_active_at(span, at_ms))
                 .map(|span| SpanSearchHit { span, score: 0.0 })
                 .collect::<Vec<_>>();
             let corrections = self.scan_span_corrections_for_hits(scope, &active, at_ms)?;
@@ -258,7 +257,8 @@ impl MemoryStore {
                 .with_filter(filter)
                 .with_output_fields(output_fields(CORRECTION_OUTPUT_FIELDS));
             for doc in self.corrections.scan_filter_only(query)? {
-                insert_scoped_correction(&mut corrections, scope, correction_from_doc(&doc)?);
+                let correction = correction_from_doc(&doc)?;
+                corrections.insert(correction.id.clone(), correction);
             }
         }
         let selector_filter =
@@ -266,9 +266,7 @@ impl MemoryStore {
         for correction in
             self.scan_corrections_with_filter(scope, usize::MAX, Some(selector_filter))?
         {
-            if correction.target_type == "span" && correction.target_selector.is_some() {
-                corrections.insert(correction.id.clone(), correction);
-            }
+            corrections.insert(correction.id.clone(), correction);
         }
         let mut corrections = corrections.into_values().collect::<Vec<_>>();
         sort_corrections_by_effect(&mut corrections);

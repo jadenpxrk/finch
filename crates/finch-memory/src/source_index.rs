@@ -138,16 +138,6 @@ pub struct SourceLexicalHit {
     pub score: f32,
 }
 
-struct SourceEntry {
-    id: String,
-    directory: String,
-    doc_len: u32,
-    span_ids: Vec<String>,
-    title: String,
-    metadata: String,
-    date_ms: Option<i64>,
-}
-
 #[derive(Clone, Copy)]
 struct TermEntry {
     offset: u64,
@@ -307,7 +297,7 @@ fn staging_dir(dir: &Path) -> ZResult<PathBuf> {
 
 /// Read handle over a written source lexical index.
 pub struct SourceLexicalIndex {
-    sources: Vec<SourceEntry>,
+    sources: Vec<SourceRow>,
     ordinal_by_source: HashMap<String, u32>,
     ordinals_by_directory: BTreeMap<String, Vec<u32>>,
     terms: HashMap<String, TermEntry>,
@@ -370,15 +360,7 @@ impl SourceLexicalIndex {
                 .entry(row.directory.clone())
                 .or_default()
                 .push(ordinal);
-            sources.push(SourceEntry {
-                id: row.id,
-                directory: row.directory,
-                doc_len: row.len,
-                span_ids: row.spans,
-                title: row.title,
-                metadata: row.metadata,
-                date_ms: row.date_ms,
-            });
+            sources.push(row);
         }
         if sources.len() != manifest.source_count {
             return Err(Status::invalid_argument(format!(
@@ -432,7 +414,7 @@ impl SourceLexicalIndex {
     /// Ordered span ids for one source, if the source is indexed.
     pub fn span_ids_for_source(&self, source_id: &str) -> Option<&[String]> {
         let ordinal = *self.ordinal_by_source.get(source_id)?;
-        Some(&self.sources[ordinal as usize].span_ids)
+        Some(&self.sources[ordinal as usize].spans)
     }
 
     /// Directory recorded for one source, if the source is indexed.
@@ -539,7 +521,7 @@ impl SourceLexicalIndex {
                     continue;
                 }
                 let tf = f32::from(tf);
-                let doc_len = source.doc_len as f32;
+                let doc_len = source.len as f32;
                 let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * doc_len / avg_len);
                 *scores.entry(ordinal).or_insert(0.0) += idf * (tf * (BM25_K1 + 1.0)) / denom;
             }
@@ -660,7 +642,7 @@ impl SourceLexicalIndex {
         if unique_needles.is_empty() {
             return Ok(Vec::new());
         }
-        let mut stats = BTreeMap::<u32, (usize, usize)>::new();
+        let mut stats = BTreeMap::<u32, usize>::new();
         for needle in &unique_needles {
             let mut exact = Vec::new();
             let mut prefix = Vec::new();
@@ -694,13 +676,11 @@ impl SourceLexicalIndex {
                 }
             }
             for ordinal in needle_docs {
-                let entry = stats.entry(ordinal).or_insert((0, 0));
-                entry.0 += 1;
-                entry.1 += 1;
+                *stats.entry(ordinal).or_insert(0) += 1;
             }
         }
         let mut ranked = stats.into_iter().collect::<Vec<_>>();
-        ranked.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(k);
         Ok(ranked
             .into_iter()

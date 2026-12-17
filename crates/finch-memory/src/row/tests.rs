@@ -6,8 +6,9 @@ use crate::schema::{
 };
 use crate::types::{
     ActorKind, ArtifactKind, ClaimKind, ClaimPolarity, CorrectionAuthority, CorrectionOperation,
-    MemoryStatus, RuleAction, RuleActivation, RuleBindingStatus, RuleTargetMatch, SourceKind,
-    SourceType, StateRecordKind, TemporalFields,
+    CorrectionTargetMatch, MemoryScope, MemoryStatus, RuleAction, RuleActivation,
+    RuleBindingStatus, RuleTargetMatch, SourceKind, SourceType, StateRecordKind, TemporalFields,
+    Visibility,
 };
 
 fn scope() -> MemoryScope {

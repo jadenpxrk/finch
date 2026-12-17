@@ -72,9 +72,7 @@ impl MemoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(scope_filter(scope))
-            .with_output_fields(output_fields(RULE_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(scope_filter(scope));
         let mut rules = self
             .rules
             .scan_filter_only(query)?
@@ -194,9 +192,7 @@ impl MemoryStore {
             sql_escape(&trigger_subject_key),
             sql_escape(&trigger_predicate_key),
         );
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(filter)
-            .with_output_fields(output_fields(RULE_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(filter);
         let mut rules = self
             .rules
             .scan_filter_only(query)?
@@ -234,8 +230,7 @@ impl MemoryStore {
         }
         // One read of the scope's active rules, which a store read caches across its triggers.
         let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(format!("{} AND status = 'active'", scope_filter(scope)))
-            .with_output_fields(output_fields(RULE_OUTPUT_FIELDS));
+            .with_filter(format!("{} AND status = 'active'", scope_filter(scope)));
         let rules = self
             .rules
             .scan_filter_only(query)?

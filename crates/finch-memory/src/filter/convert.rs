@@ -56,9 +56,9 @@ pub(super) fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
             expr,
         } => convert_not_expr(expr),
         // only permits `ID IS NULL`.
-        Expr::IsNull(e) => Ok(FilterExpr::IsNull(extract_identifier_operand(e)?)),
+        Expr::IsNull(e) => Ok(FilterExpr::IsNull(extract_field_name(e)?)),
         // only permits `ID IS NOT NULL`.
-        Expr::IsNotNull(e) => Ok(FilterExpr::IsNotNull(extract_identifier_operand(e)?)),
+        Expr::IsNotNull(e) => Ok(FilterExpr::IsNotNull(extract_field_name(e)?)),
         Expr::Like {
             expr,
             pattern,
@@ -75,14 +75,6 @@ pub(super) fn convert_expr(expr: &Expr) -> ZResult<FilterExpr> {
         Expr::Nested(inner) => convert_expr(inner),
         _ => Err(Status::invalid_argument("syntax error")),
     }
-}
-
-/// Field name of an operand that must be a bare identifier.
-fn extract_identifier_operand(expr: &Expr) -> ZResult<String> {
-    let Expr::Identifier(_) = expr else {
-        return Err(Status::invalid_argument("syntax error"));
-    };
-    extract_field_name(expr)
 }
 
 fn convert_not_expr(expr: &Expr) -> ZResult<FilterExpr> {
@@ -116,7 +108,7 @@ fn convert_like_expr(
     }
     // treat non-identifier LIKE operands as syntax errors.
     // Example: `array_length(tags) like '%'`.
-    let field = extract_identifier_operand(expr)?;
+    let field = extract_field_name(expr)?;
     let pat = match pattern {
         Expr::Value(SqlValue::SingleQuotedString(p))
         | Expr::Value(SqlValue::DoubleQuotedString(p)) => p.clone(),
@@ -167,7 +159,7 @@ fn rewrite_like_escape(pattern: &str, escape: Option<&str>) -> ZResult<String> {
 
 fn convert_in_list_expr(expr: &Expr, list: &[Expr], negated: bool) -> ZResult<FilterExpr> {
     // only permits `ID [NOT] IN (...)`.
-    let field = extract_identifier_operand(expr)?;
+    let field = extract_field_name(expr)?;
     // `IN ()` is a syntax error (in_value_expr_list is non-empty).
     if list.is_empty() {
         return Err(Status::invalid_argument("syntax error"));
@@ -254,12 +246,8 @@ pub(super) fn parse_array_length_rhs_u32(expr: &Expr) -> Option<u32> {
     // array_length RHS must be an integer literal token.
     // Treat everything else (floats, functions, identifiers, negative numbers) as invalid.
     match expr {
-        Expr::Value(SqlValue::Number(raw, _)) => {
-            if raw.chars().all(|c| c.is_ascii_digit()) {
-                raw.parse::<u64>().ok().and_then(|v| u32::try_from(v).ok())
-            } else {
-                None
-            }
+        Expr::Value(SqlValue::Number(raw, _)) if raw.chars().all(|c| c.is_ascii_digit()) => {
+            raw.parse::<u32>().ok()
         }
         _ => None,
     }

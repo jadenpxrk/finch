@@ -82,7 +82,7 @@ use lifecycle::{
     active_correction_filter, apply_corrections_to_claims, claim_facet_lifecycle_key,
     claim_is_newer, claim_matches_selector, claim_slot, claim_slot_lifecycle_key,
     corrected_versions_at, correction_already_projected, correction_applies_to_claim_time,
-    correction_targets_claim, insert_scoped_correction, interval_filter_clause, interval_holds_at,
+    correction_targets_claim, interval_filter_clause, interval_holds_at,
     materialize_rule_application, newest_claim, resolve_current_claims, rule_target_matches_claim,
     rule_trigger_interval, rule_trigger_matches_claim, sort_corrections_by_effect,
     temporal_position_is_after,
@@ -95,7 +95,7 @@ use state_records::{
     claim_state_record_kind, current_state_query_overlap, dependency_trace_from_application,
     dependency_trace_id, lexical_query_terms, mentioned_entity_ids, merge_slot_identity_records,
     merge_trace_rule_ids, multi_valued_slot_keys, normalized_phrase_present,
-    normalized_query_ngrams, prepare_slot_identity_revisions, proof_span_ids_for_claims,
+    normalized_query_ngrams, prepare_slot_identity_revisions,
     reconcile_set_states_with_slot_lifecycle, same_instant_predecessors, select_state_records,
     slot_records_from_projection, sorted_unique_ids, start_set_states_after_member_ends,
     state_lexical_fields, state_record_from_claim, state_record_priority, state_record_recorded_at,
@@ -475,66 +475,6 @@ pub struct AnswerReadyStateProjectionTrace {
     pub projected_rule_ids: Vec<MemoryId>,
 }
 
-const RULE_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "trigger_subject_key",
-    "trigger_predicate_key",
-    "target_subject_key",
-    "target_predicate_key",
-    "trigger_subject_entity_id",
-    "target_subject_entity_id",
-    "trigger_slot_id",
-    "target_slot_id",
-    "trigger_binding_status",
-    "target_binding_status",
-    "trigger_subject",
-    "trigger_predicate",
-    "target_subject",
-    "target_predicate",
-    "target_match",
-    "activation",
-    "action",
-    "value_template",
-    "value",
-    "source_span_ids_json",
-    "source_eps_json",
-    "source_sequence_no",
-    "valid_from_ms",
-    "valid_to_ms",
-    "confidence",
-];
-
-const SLOT_ALIAS_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "alias_subject_key",
-    "alias_predicate_key",
-    "alias_subject_entity_id",
-    "canonical_slot_id",
-    "source_claims_json",
-    "valid_from_ms",
-    "valid_to_ms",
-    "recorded_at_ms",
-    "superseded_at_ms",
-];
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GraphExpansionHit {
     pub edge: EdgeRecord,
@@ -630,33 +570,6 @@ fn expanded_vector_fetch_k(k: usize) -> usize {
         .min(MAX_VECTOR_QUERY_TOPK)
 }
 
-const ARTIFACT_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "artifact_kind",
-    "title",
-    "uri",
-    "blob_ref",
-    "mime_type",
-    "content_hash",
-    "source_created_ms",
-    "source_modified_ms",
-    "created_at_ms",
-    "ingested_at_ms",
-    "valid_from_ms",
-    "valid_to_ms",
-    "extracted_text_ref",
-    "metadata_json",
-];
-
 const CLAIM_OUTPUT_FIELDS: &[&str] = &[
     "id",
     "space_id",
@@ -690,90 +603,6 @@ const CLAIM_OUTPUT_FIELDS: &[&str] = &[
     "correction_ids_json",
 ];
 
-const PROFILE_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "subject_id",
-    "profile_key",
-    "profile_text",
-    "value_json",
-    "evidence_claims_json",
-    "source_spans_json",
-    "generated_at_ms",
-    "generator_version",
-    "valid_from_ms",
-    "valid_to_ms",
-    "correction_watermark",
-];
-
-const ENTITY_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "entity_type",
-    "canonical_name",
-    "aliases_json",
-    "source_claims_json",
-    "merge_parents_json",
-    "split_from_id",
-    "confidence",
-];
-
-const ENTITY_ALIAS_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "alias_key",
-    "entity_id",
-    "entity_type",
-    "source_claims_json",
-    "recorded_at_ms",
-    "superseded_at_ms",
-];
-
-const EDGE_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "src_entity_id",
-    "dst_entity_id",
-    "relation_type",
-    "claim_id",
-    "source_spans_json",
-    "valid_from_ms",
-    "valid_to_ms",
-    "confidence",
-];
-
 const STATE_RECORD_OUTPUT_FIELDS: &[&str] = &[
     "id",
     "state_key",
@@ -803,70 +632,6 @@ const STATE_RECORD_OUTPUT_FIELDS: &[&str] = &[
     "source_spans_json",
     "source_eps_json",
     "source_sequence_no",
-    "observed_at_ms",
-    "valid_from_ms",
-    "valid_to_ms",
-    "projected_at_ms",
-    "recorded_at_ms",
-    "superseded_at_ms",
-];
-
-const DEPENDENCY_TRACE_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "trace_key",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "rule_id",
-    "trigger_claim_id",
-    "prior_trigger_claim_id",
-    "derived_claim_id",
-    "target_subject_key",
-    "target_predicate_key",
-    "target_subject_entity_id",
-    "target_slot_id",
-    "target_subject",
-    "target_predicate",
-    "state_kind",
-    "hop",
-    "parent_trace_ids_json",
-    "source_spans_json",
-    "source_eps_json",
-    "observed_at_ms",
-    "valid_from_ms",
-    "valid_to_ms",
-    "projected_at_ms",
-    "recorded_at_ms",
-    "superseded_at_ms",
-];
-
-const SLOT_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "slot_key",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "subject_key",
-    "predicate_key",
-    "subject_entity_id",
-    "subject",
-    "predicate",
-    "cardinality",
-    "source_claim_ids_json",
-    "source_rule_ids_json",
-    "source_entity_ids_json",
     "observed_at_ms",
     "valid_from_ms",
     "valid_to_ms",
@@ -912,7 +677,7 @@ impl MemoryStore {
             &self.episodes,
             &ids,
             usize::MAX,
-            erasure::SCOPE_FIELDS,
+            Some(erasure::SCOPE_FIELDS),
             |chunk| scoped_field_in(scope, "id", chunk),
         )?;
         Ok(docs
@@ -1082,9 +847,7 @@ impl MemoryStore {
                     "non-user corrections require source evidence",
                 ));
             }
-            let mut record = self.resolve_existing_correction_target(record)?;
-            record.source_sequence_no =
-                self.source_sequence_no_for_episode_ids(&record.scope, &record.source_episode_ids)?;
+            let record = self.resolve_correction_target_with_pending_claims(record, &[])?;
             let correction_docs = vec![correction_doc(&record).map_err(json_error)?];
             insert_many(&self.corrections, correction_docs)?;
             if record.target_type != "claim" {
@@ -1219,15 +982,15 @@ fn write_many(
     Ok(())
 }
 
-fn insert_one(collection: &dyn MemoryTable, doc: Doc) -> ZResult<()> {
+fn insert_one(collection: &Arc<dyn MemoryTable>, doc: Doc) -> ZResult<()> {
     insert_many(collection, vec![doc])
 }
 
-pub(crate) fn insert_many(collection: &dyn MemoryTable, docs: Vec<Doc>) -> ZResult<()> {
+pub(crate) fn insert_many(collection: &Arc<dyn MemoryTable>, docs: Vec<Doc>) -> ZResult<()> {
     write_many(docs, |chunk| collection.insert(chunk))
 }
 
-pub(crate) fn upsert_many(collection: &dyn MemoryTable, docs: Vec<Doc>) -> ZResult<()> {
+pub(crate) fn upsert_many(collection: &Arc<dyn MemoryTable>, docs: Vec<Doc>) -> ZResult<()> {
     write_many(docs, |chunk| collection.upsert(chunk))
 }
 
@@ -1340,17 +1103,18 @@ fn output_fields(fields: &[&str]) -> Vec<String> {
 
 /// Scans `collection` once per chunk of `values`, each chunk small enough for one filter.
 fn scan_in_chunks<T>(
-    collection: &dyn MemoryTable,
+    collection: &Arc<dyn MemoryTable>,
     values: &[T],
     limit: usize,
-    fields: &[&str],
+    fields: Option<&[&str]>,
     chunk_filter: impl Fn(&[T]) -> String,
 ) -> ZResult<Vec<Arc<Doc>>> {
     let mut docs = Vec::new();
     for chunk in values.chunks(MAX_CONTAINS_FILTER_VALUES) {
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(chunk_filter(chunk))
-            .with_output_fields(output_fields(fields));
+        let mut query = VectorQuery::new("", Vec::new(), limit).with_filter(chunk_filter(chunk));
+        if let Some(fields) = fields {
+            query = query.with_output_fields(output_fields(fields));
+        }
         docs.extend(collection.scan_filter_only(query)?);
     }
     Ok(docs)

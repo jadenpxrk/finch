@@ -403,10 +403,6 @@ struct EscapeRewriter<'a> {
 }
 
 impl EscapeRewriter<'_> {
-    fn next_is(&self, i: usize, want: char) -> bool {
-        next_is(self.chars, i, want)
-    }
-
     /// A backslash run that reaches `quote` reads in pairs like the lexer, so a literal can end in a backslash.
     fn step_backslash_run_before_quote(&mut self, i: usize, quote: char) -> Option<usize> {
         let end = scan_while(self.chars, i, |c| c == '\\');
@@ -446,14 +442,14 @@ impl EscapeRewriter<'_> {
             if let Some(next) = self.step_backslash_run_before_quote(i, '\'') {
                 return next;
             }
-            if self.next_is(i, '\'') {
+            if next_is(self.chars, i, '\'') {
                 self.out.push_str("''");
                 return i + 2;
             }
             // preserve backslashes in string values (except for explicit quote escapes).
             // MySqlDialect will unescape backslashes in string literals, so emit `\\` to keep a
             // literal `\` in the parsed value; `\"` stays `\"` so it unescapes to `"`.
-            if self.next_is(i, '"') {
+            if next_is(self.chars, i, '"') {
                 self.out.push('\\');
             } else {
                 self.out.push_str("\\\\");
@@ -461,10 +457,6 @@ impl EscapeRewriter<'_> {
             return i + 1;
         }
         if c == '\'' {
-            if self.next_is(i, '\'') {
-                self.out.push_str("''");
-                return i + 2;
-            }
             self.out.push('\'');
             self.mode = EscapeMode::Normal;
             return i + 1;
@@ -480,11 +472,11 @@ impl EscapeRewriter<'_> {
             if let Some(next) = self.step_backslash_run_before_quote(i, '"') {
                 return next;
             }
-            if self.next_is(i, '"') {
+            if next_is(self.chars, i, '"') {
                 self.out.push('"');
                 return i + 2;
             }
-            if self.next_is(i, '\'') {
+            if next_is(self.chars, i, '\'') {
                 // `\'` is a literal `'` in the source; escape it for single-quoted output.
                 self.out.push_str("''");
                 return i + 2;
@@ -499,11 +491,6 @@ impl EscapeRewriter<'_> {
             return i + 1;
         }
         if c == '"' {
-            if self.next_is(i, '"') {
-                // `""` inside a `"`-quoted string means a literal `"`.
-                self.out.push('"');
-                return i + 2;
-            }
             // End of original double-quoted literal.
             self.out.push('\'');
             self.mode = EscapeMode::Normal;
@@ -544,63 +531,58 @@ pub(super) fn normalize_string_escapes(sql: &str) -> String {
 /// - FLOAT:   MINUS_SIGN? FLOAT_FRAGMENT ('E' ('+'|'-')? (FLOAT_FRAGMENT | UNSIGNED_INTEGER_FRAGMENT))? ('D' | 'F')?
 ///
 /// REGULAR_ID wins on the longer match, so a token followed by a REGULAR_ID char is not numeric.
-fn scan_numeric_token<T: Copy + Into<char>>(input: &[T], start: usize) -> Option<usize> {
-    let at = |i: usize| input.get(i).map(|&c| c.into());
+fn scan_numeric_token(chars: &[char], start: usize) -> Option<usize> {
     let mut i = start;
-    if at(i) == Some('-') {
+    if chars.get(i) == Some(&'-') {
         i += 1;
     }
-    if i >= input.len() {
+    if i >= chars.len() {
         return None;
     }
 
     // Base FLOAT_FRAGMENT: UNSIGNED_INTEGER* '.'? UNSIGNED_INTEGER+
-    let int_end = scan_digits(input, i);
+    let int_end = scan_while(chars, i, |c| c.is_ascii_digit());
     let saw_leading_digits = int_end > i;
-    let mantissa_end = scan_fraction(input, int_end)?;
+    let mantissa_end = scan_fraction(chars, int_end)?;
     let saw_dot = mantissa_end > int_end;
     if !saw_dot && !saw_leading_digits {
         return None;
     }
 
-    let mut end = scan_exponent(input, mantissa_end)?;
-    if matches!(at(end), Some('d' | 'D' | 'f' | 'F')) {
+    let mut end = scan_exponent(chars, mantissa_end)?;
+    if matches!(chars.get(end), Some('d' | 'D' | 'f' | 'F')) {
         end += 1;
     }
 
-    if at(end).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+    if chars
+        .get(end)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+    {
         return None;
     }
 
     Some(end)
 }
 
-fn scan_digits<T: Copy + Into<char>>(input: &[T], mut i: usize) -> usize {
-    while i < input.len() && input[i].into().is_ascii_digit() {
-        i += 1;
-    }
-    i
-}
-
 /// Optional `'.' digits+`; `None` when a dot has no digits after it (`1.`, `-.`).
-fn scan_fraction<T: Copy + Into<char>>(input: &[T], i: usize) -> Option<usize> {
-    if input.get(i).map(|&c| c.into()) != Some('.') {
+fn scan_fraction(chars: &[char], i: usize) -> Option<usize> {
+    if chars.get(i) != Some(&'.') {
         return Some(i);
     }
-    let end = scan_digits(input, i + 1);
+    let end = scan_while(chars, i + 1, |c| c.is_ascii_digit());
     (end > i + 1).then_some(end)
 }
 
 /// Optional exponent: `e[+-]?` then FLOAT_FRAGMENT or UNSIGNED_INTEGER_FRAGMENT.
-fn scan_exponent<T: Copy + Into<char>>(input: &[T], i: usize) -> Option<usize> {
-    if !matches!(input.get(i).map(|&c| c.into()), Some('e' | 'E')) {
+fn scan_exponent(chars: &[char], i: usize) -> Option<usize> {
+    if !matches!(chars.get(i), Some('e' | 'E')) {
         return Some(i);
     }
     let mut exp_start = i + 1;
-    if matches!(input.get(exp_start).map(|&c| c.into()), Some('+' | '-')) {
+    if matches!(chars.get(exp_start), Some('+' | '-')) {
         exp_start += 1;
     }
-    let end = scan_fraction(input, scan_digits(input, exp_start))?;
+    let end = scan_fraction(chars, scan_while(chars, exp_start, |c| c.is_ascii_digit()))?;
     (end > exp_start).then_some(end)
 }
 

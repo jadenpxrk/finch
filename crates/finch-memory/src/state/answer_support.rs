@@ -144,7 +144,7 @@ fn validate_answer_support(
             "unsupported, deleted, or absent state requires a structured refusal",
         ));
     }
-    if !matches!(emission.disposition, AnswerDisposition::Answer) || emission.claims.is_empty() {
+    if emission.claims.is_empty() {
         return Err(Status::invalid_argument(
             "supported state requires at least one grounded answer claim",
         ));

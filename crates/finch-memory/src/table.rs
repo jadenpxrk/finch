@@ -49,68 +49,6 @@ pub(crate) trait MemoryTable: Send + Sync {
     ) -> ZResult<()>;
 }
 
-impl<T: MemoryTable + ?Sized> MemoryTable for Arc<T> {
-    fn insert(&self, docs: Vec<Doc>) -> ZResult<Vec<Status>> {
-        (**self).insert(docs)
-    }
-
-    fn upsert(&self, docs: Vec<Doc>) -> ZResult<Vec<Status>> {
-        (**self).upsert(docs)
-    }
-
-    fn fetch(&self, pks: Vec<String>) -> ZResult<HashMap<String, Arc<Doc>>> {
-        (**self).fetch(pks)
-    }
-
-    fn scan_filter_only(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
-        (**self).scan_filter_only(query)
-    }
-
-    fn scan_prefix(&self, query: VectorQuery, limit: usize) -> ZResult<Vec<Arc<Doc>>> {
-        (**self).scan_prefix(query, limit)
-    }
-
-    fn count_up_to(&self, query: VectorQuery, limit: usize) -> ZResult<usize> {
-        (**self).count_up_to(query, limit)
-    }
-
-    fn search_lexical(
-        &self,
-        query: VectorQuery,
-        terms: &[String],
-        min_results: usize,
-        limit: usize,
-    ) -> ZResult<Vec<Arc<Doc>>> {
-        (**self).search_lexical(query, terms, min_results, limit)
-    }
-
-    fn scan_rare_terms(
-        &self,
-        query: VectorQuery,
-        terms: &[String],
-        max_rows_per_term: usize,
-    ) -> ZResult<(Vec<String>, Vec<Arc<Doc>>)> {
-        (**self).scan_rare_terms(query, terms, max_rows_per_term)
-    }
-
-    fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
-        (**self).query(query)
-    }
-
-    fn delete(&self, filter: &str) -> ZResult<usize> {
-        (**self).delete(filter)
-    }
-
-    fn create_hnsw_index(
-        &self,
-        field: &str,
-        params: HnswIndexParams,
-        concurrency: Option<usize>,
-    ) -> ZResult<()> {
-        (**self).create_hnsw_index(field, params, concurrency)
-    }
-}
-
 type RareTermsEntry = (Vec<String>, Vec<Arc<Doc>>);
 
 #[derive(Default)]

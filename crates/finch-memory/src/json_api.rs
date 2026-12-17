@@ -578,7 +578,10 @@ impl MemoryStore {
                 )
                 .map(|debug| debug.fused_hits)
             },
-            || self.query_current_state_slot_ids(scope, slot_emb, query_text, k, at_ms),
+            || {
+                self.query_current_state_slot_rankings(scope, slot_emb, query_text, k, at_ms)
+                    .map(|rankings| rankings.fused)
+            },
         )?;
         let hits = self.complete_span_evidence(scope, &fused_hits, 2, 2, scan_limit, at_ms)?;
         let hits = self.complete_small_thread_updates(scope, hits, at_ms)?;

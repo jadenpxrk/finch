@@ -1,9 +1,8 @@
 use crate::types::{
-    canonical_slot_part, ActorKind, ArtifactKind, ArtifactRecord, CanonicalSlotRecord, ClaimKind,
-    ClaimPolarity, ClaimRecord, CorrectionAuthority, CorrectionOperation, CorrectionRecord,
-    CorrectionTargetMatch, DependencyTraceRecord, EdgeRecord, EntityAliasRecord, EntityRecord,
-    EpisodeRecord, MemoryScope, MemoryStatus, ProfileRecord, ProvenanceRef, RuleRecord,
-    SlotAliasRecord, SlotCardinality, SpanRecord, StateRecord, Visibility,
+    canonical_slot_part, ArtifactRecord, CanonicalSlotRecord, ClaimRecord, CorrectionRecord,
+    DependencyTraceRecord, EdgeRecord, EntityAliasRecord, EntityRecord, EpisodeRecord,
+    ProfileRecord, ProvenanceRef, RuleRecord, SlotAliasRecord, SlotCardinality, SpanRecord,
+    StateRecord,
 };
 use finch_types::{Doc, Status, Value, ZResult};
 use serde::Serialize;
@@ -14,7 +13,7 @@ use helpers::*;
 
 pub(crate) fn state_record_doc(record: &StateRecord) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -55,7 +54,6 @@ pub(crate) fn state_record_doc(record: &StateRecord) -> Result<Doc, serde_json::
 
 pub(crate) fn state_record_from_doc(doc: &Doc) -> ZResult<StateRecord> {
     let scope = parse_scope(doc)?;
-    let claim_kind = required_string(doc, "claim_kind")?;
     let id = required_string(doc, "id")?;
     let projected_at_ms = required_i64(doc, "projected_at_ms")?;
     Ok(StateRecord {
@@ -66,7 +64,7 @@ pub(crate) fn state_record_from_doc(doc: &Doc) -> ZResult<StateRecord> {
         visibility: required_enum(doc, "visibility")?,
         policy_tags: json_vec(doc, "policy_tags_json")?,
         state_kind: required_enum(doc, "state_kind")?,
-        claim_kind: parse_enum::<ClaimKind>("claim_kind", &claim_kind)?,
+        claim_kind: required_enum(doc, "claim_kind")?,
         cardinality: optional_enum::<SlotCardinality>(doc, "cardinality")?,
         subject: optional_string(doc, "subject")?,
         predicate: optional_string(doc, "predicate")?,
@@ -95,7 +93,7 @@ pub(crate) fn dependency_trace_doc(
     record: &DependencyTraceRecord,
 ) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -190,7 +188,7 @@ pub(crate) fn dependency_trace_from_doc(doc: &Doc) -> ZResult<DependencyTraceRec
 
 pub(crate) fn slot_doc(record: &CanonicalSlotRecord) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -254,7 +252,7 @@ pub(crate) fn slot_from_doc(doc: &Doc) -> ZResult<CanonicalSlotRecord> {
 
 pub(crate) fn episode_doc(record: &EpisodeRecord) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -279,12 +277,7 @@ pub(crate) fn episode_doc(record: &EpisodeRecord) -> Result<Doc, serde_json::Err
 /// The pending extraction job of `record`, ordered by the episode's sequence number.
 pub(crate) fn extraction_job_doc(record: &EpisodeRecord) -> Result<Doc, serde_json::Error> {
     let id = format!("xjob_{}", record.id);
-    let doc = set_scope(
-        Doc::new(id.clone()).set("id", Value::String(id)),
-        &record.scope,
-        record.visibility,
-        &record.policy_tags,
-    )?;
+    let doc = set_scope(&id, &record.scope, record.visibility, &record.policy_tags)?;
     Ok(doc
         .set("episode_id", Value::String(record.id.clone()))
         .set("sequence_no", Value::I64(record.sequence_no))
@@ -300,7 +293,7 @@ pub(crate) fn extraction_job_doc(record: &EpisodeRecord) -> Result<Doc, serde_js
 
 pub(crate) fn artifact_doc(record: &ArtifactRecord) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -327,14 +320,13 @@ pub(crate) fn artifact_doc(record: &ArtifactRecord) -> Result<Doc, serde_json::E
 
 pub(crate) fn artifact_from_doc(doc: &Doc) -> ZResult<ArtifactRecord> {
     let scope = parse_scope(doc)?;
-    let artifact_kind = required_string(doc, "artifact_kind")?;
     Ok(ArtifactRecord {
         id: required_string(doc, "id")?,
         scope,
         status: required_enum(doc, "status")?,
         visibility: required_enum(doc, "visibility")?,
         policy_tags: json_vec(doc, "policy_tags_json")?,
-        artifact_kind: parse_enum::<ArtifactKind>("artifact_kind", &artifact_kind)?,
+        artifact_kind: required_enum(doc, "artifact_kind")?,
         title: required_string(doc, "title")?,
         uri: optional_string(doc, "uri")?,
         blob_ref: optional_string(doc, "blob_ref")?,
@@ -358,7 +350,7 @@ pub(crate) fn span_doc(
     keyword_indexed: bool,
 ) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -433,7 +425,7 @@ pub(crate) fn span_from_doc(doc: &Doc) -> ZResult<SpanRecord> {
 
 pub(crate) fn correction_doc(record: &CorrectionRecord) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -484,7 +476,7 @@ pub(crate) fn claim_doc(
     explicit_subject_entity: bool,
 ) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -555,8 +547,6 @@ pub(crate) fn has_explicit_subject_entity(doc: &Doc) -> bool {
 
 pub(crate) fn claim_from_doc(doc: &Doc) -> ZResult<ClaimRecord> {
     let scope = parse_scope(doc)?;
-    let claim_kind = required_string(doc, "claim_kind")?;
-    let polarity = required_string(doc, "polarity")?;
     Ok(ClaimRecord {
         id: required_string(doc, "id")?,
         scope,
@@ -570,9 +560,9 @@ pub(crate) fn claim_from_doc(doc: &Doc) -> ZResult<ClaimRecord> {
         subject_entity_id: optional_string(doc, "subject_entity_id")?,
         slot_id: optional_string(doc, "slot_id")?,
         slot_facet: optional_string(doc, "slot_facet")?,
-        claim_kind: parse_enum::<ClaimKind>("claim_kind", &claim_kind)?,
+        claim_kind: required_enum(doc, "claim_kind")?,
         cardinality: optional_enum::<SlotCardinality>(doc, "cardinality")?,
-        polarity: parse_enum::<ClaimPolarity>("polarity", &polarity)?,
+        polarity: required_enum(doc, "polarity")?,
         source_span_ids: json_vec(doc, "source_spans_json")?,
         source_episode_ids: json_vec(doc, "source_eps_json")?,
         source_sequence_no: optional_i64(doc, "source_sequence_no")?,
@@ -588,7 +578,7 @@ pub(crate) fn claim_from_doc(doc: &Doc) -> ZResult<ClaimRecord> {
 
 pub(crate) fn rule_doc(record: &RuleRecord) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -693,7 +683,7 @@ pub(crate) fn rule_from_doc(doc: &Doc) -> ZResult<RuleRecord> {
 
 pub(crate) fn profile_doc(record: &ProfileRecord) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -748,7 +738,7 @@ pub(crate) fn entity_doc(
     embedding: Option<&[f32]>,
 ) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -790,7 +780,7 @@ pub(crate) fn entity_from_doc(doc: &Doc) -> ZResult<EntityRecord> {
 
 pub(crate) fn entity_alias_doc(record: &EntityAliasRecord) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -822,7 +812,7 @@ pub(crate) fn entity_alias_from_doc(doc: &Doc) -> ZResult<EntityAliasRecord> {
 
 pub(crate) fn slot_alias_doc(record: &SlotAliasRecord) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -872,7 +862,7 @@ pub(crate) fn slot_alias_from_doc(doc: &Doc) -> ZResult<SlotAliasRecord> {
 
 pub(crate) fn edge_doc(record: &EdgeRecord) -> Result<Doc, serde_json::Error> {
     let doc = set_scope(
-        Doc::new(record.id.clone()).set("id", Value::String(record.id.clone())),
+        &record.id,
         &record.scope,
         record.visibility,
         &record.policy_tags,
@@ -909,19 +899,15 @@ pub(crate) fn edge_from_doc(doc: &Doc) -> ZResult<EdgeRecord> {
 
 pub(crate) fn correction_from_doc(doc: &Doc) -> ZResult<CorrectionRecord> {
     let scope = parse_scope(doc)?;
-    let operation = required_string(doc, "operation")?;
-    let target_match = required_string(doc, "target_match")?;
-    let actor = required_string(doc, "actor_kind")?;
-    let authority = required_string(doc, "authority")?;
     Ok(CorrectionRecord {
         id: required_string(doc, "id")?,
         scope,
         status: required_enum(doc, "status")?,
         visibility: required_enum(doc, "visibility")?,
         policy_tags: json_vec(doc, "policy_tags_json")?,
-        operation: parse_enum::<CorrectionOperation>("operation", &operation)?,
+        operation: required_enum(doc, "operation")?,
         target_type: required_string(doc, "target_type")?,
-        target_match: parse_enum::<CorrectionTargetMatch>("target_match", &target_match)?,
+        target_match: required_enum(doc, "target_match")?,
         target_ids: json_vec(doc, "target_ids_json")?,
         target_selector: optional_string(doc, "target_selector")?,
         target_subject_key: optional_string(doc, "target_subject_key")?,
@@ -930,8 +916,8 @@ pub(crate) fn correction_from_doc(doc: &Doc) -> ZResult<CorrectionRecord> {
         target_slot_id: optional_string(doc, "target_slot_id")?,
         new_value: optional_string(doc, "new_value")?,
         reason: optional_string(doc, "reason")?,
-        actor: parse_enum::<ActorKind>("actor_kind", &actor)?,
-        authority: parse_enum::<CorrectionAuthority>("authority", &authority)?,
+        actor: required_enum(doc, "actor_kind")?,
+        authority: required_enum(doc, "authority")?,
         created_at_ms: required_i64(doc, "created_at_ms")?,
         effective_at_ms: required_i64(doc, "effective_at_ms")?,
         applies_valid_from_ms: optional_i64(doc, "applies_from_ms")?,

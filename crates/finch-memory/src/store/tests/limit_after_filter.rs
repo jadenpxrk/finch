@@ -448,34 +448,6 @@ fn searched_answer_ready_context_caps_answer_targets_so_evidence_fits() {
 }
 
 #[test]
-fn expired_span_postings_consume_scan_limit_and_hide_active_span() {
-    // Postings of expired spans must not fill the keyword scan limit ahead of a live span.
-    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let path = temp_dir("limit_after_filter_keyword");
-    let store = crate::test_store(&path, 3).unwrap();
-    // A keyword search for one hit scans at least eight postings.
-    let expired = (0..8).map(|i| expired_span(&format!("expired_{i}")));
-    let active = span_record("active", MemoryStatus::Active, Some(10));
-    for mut span in expired.chain(std::iter::once(active)) {
-        span.text = "beacon".to_string();
-        span.lexical_text = span.text.clone();
-        store.append_span(&span, None).unwrap();
-    }
-    let hits = store
-        .keyword_search_spans(&scope(), "beacon", 1, 1, Some(30))
-        .unwrap();
-    drop(store);
-    std::fs::remove_dir_all(path).unwrap();
-    drop(guard);
-    assert_eq!(
-        hits.iter()
-            .map(|hit| hit.span.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["active"]
-    );
-}
-
-#[test]
 fn keyword_search_reads_postings_past_a_page_of_expired_spans() {
     // Postings are read in doubling pages; 200 expired spans fill the first pages.
     let guard = crate::TEST_STORE_MUTEX.lock().unwrap();

@@ -111,11 +111,6 @@ pub(super) fn kept<T>(items: Vec<T>, keep: &[bool]) -> Vec<T> {
         .collect()
 }
 
-pub(super) fn sorted(mut values: Vec<i64>) -> Vec<i64> {
-    values.sort_unstable();
-    values
-}
-
 pub(super) fn array_param_type(column: &Column) -> &'static str {
     match column.kind {
         ColumnKind::Text | ColumnKind::TextArray => "text[]",

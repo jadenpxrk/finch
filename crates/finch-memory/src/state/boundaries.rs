@@ -397,11 +397,10 @@ impl MemoryStore {
         &self,
         scope: &MemoryScope,
         affected_slot_ids: &BTreeSet<MemoryId>,
-        valid_boundaries: &[i64],
         propagation: &BatchPropagation,
         write: ProjectionWrite<'_>,
     ) -> ZResult<Vec<StateRecord>> {
-        if valid_boundaries.is_empty() {
+        if propagation.boundary_application_ranges.is_empty() {
             return self.project_state_slots(
                 scope,
                 StateProjectionFrontier {
@@ -414,18 +413,13 @@ impl MemoryStore {
             );
         }
         let mut state_records = Vec::new();
-        for &boundary in valid_boundaries {
-            let applications = propagation
-                .boundary_application_ranges
-                .get(&boundary)
-                .and_then(|&(start, end)| propagation.rule_applications.get(start..end))
-                .unwrap_or_default();
+        for (&boundary, &(start, end)) in &propagation.boundary_application_ranges {
             state_records.extend(self.project_state_slots(
                 scope,
                 StateProjectionFrontier {
                     slot_ids: affected_slot_ids,
                     claims: None,
-                    applications,
+                    applications: &propagation.rule_applications[start..end],
                     valid_at_ms: Some(boundary),
                     write,
                 },
@@ -480,14 +474,18 @@ pub(super) fn batch_affected_slot_ids(
         .iter()
         .chain(derived_claims)
         .filter_map(|claim| claim.slot_id.clone())
-        .chain(rule_endpoint_slot_ids(inputs.rules))
+        .chain(
+            inputs
+                .rules
+                .iter()
+                .filter_map(|rule| rule.trigger_slot_id.clone()),
+        )
+        .chain(
+            inputs
+                .rules
+                .iter()
+                .filter_map(|rule| rule.target_slot_id.clone()),
+        )
         .chain(inputs.plan.rescanned_slot_ids.iter().cloned())
         .collect()
-}
-
-fn rule_endpoint_slot_ids(rules: &[RuleRecord]) -> impl Iterator<Item = MemoryId> + '_ {
-    rules
-        .iter()
-        .filter_map(|rule| rule.trigger_slot_id.clone())
-        .chain(rules.iter().filter_map(|rule| rule.target_slot_id.clone()))
 }

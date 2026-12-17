@@ -168,7 +168,6 @@ pub(super) fn slot_records_from_projection(
     rules: &[RuleRecord],
     applications: &[ResolvedRuleApplication],
     projected_at_ms: i64,
-    _valid_at_ms: Option<i64>,
 ) -> Vec<CanonicalSlotRecord> {
     let removals = SetMemberRemovals::from_claims(claims);
     let mut by_id = BTreeMap::<MemoryId, CanonicalSlotRecord>::new();
@@ -570,15 +569,7 @@ pub(super) fn claim_state_record_kind(claim: &ClaimRecord) -> StateRecordKind {
 }
 
 pub(super) fn scalar_state_record_id(claim: &ClaimRecord, state_kind: StateRecordKind) -> MemoryId {
-    let slot_key = claim.slot_id.clone().unwrap_or_else(|| {
-        let subject_key = canonical_slot_part(claim.subject.as_deref().unwrap_or_default());
-        let predicate_key = canonical_slot_part(claim.predicate.as_deref().unwrap_or_default());
-        canonical_slot_id(
-            claim.subject_entity_id.as_deref(),
-            &subject_key,
-            &predicate_key,
-        )
-    });
+    let slot_key = claim_slot_lifecycle_key(claim);
     let slot_hash = match claim.slot_facet.as_deref() {
         Some(facet) => stable_hash_hex(&[&slot_key, state_kind.as_str(), facet]),
         None => stable_hash_hex(&[&slot_key, state_kind.as_str()]),
@@ -837,9 +828,7 @@ pub(super) fn mentioned_entity_ids(
     entities
         .iter()
         .filter(|entity| {
-            std::iter::once(entity.canonical_name.as_str())
-                .chain(entity.aliases.iter().map(String::as_str))
-                .any(|alias| normalized_phrase_present(&normalized_query, alias))
+            entity_names(entity).any(|alias| normalized_phrase_present(&normalized_query, alias))
         })
         .map(|entity| entity.id.clone())
         .collect()
@@ -1089,7 +1078,7 @@ pub(super) fn state_records_to_projection(records: Vec<StateRecord>) -> AnswerRe
             claims.push(claim_from_state_record(record));
         }
     }
-    let proof_span_ids = proof_span_ids_for_claims(&claims);
+    let proof_span_ids = sorted_unique_ids(claims.iter().flat_map(|claim| &claim.source_span_ids));
     AnswerReadyStateProjection {
         claims,
         set_states,
@@ -1178,20 +1167,13 @@ pub(super) fn support_contract_for_state_records(records: &[StateRecord]) -> Ans
         .iter()
         .filter(|record| !matches!(record.state_kind, StateRecordKind::Rule))
         .collect::<Vec<_>>();
-    let mut source_claim_ids = records
-        .iter()
-        .filter(|record| !matches!(record.state_kind, StateRecordKind::Rule))
-        .flat_map(|record| record.claim_ids.iter().cloned())
-        .collect::<Vec<_>>();
-    let mut source_span_ids = records
-        .iter()
-        .filter(|record| !matches!(record.state_kind, StateRecordKind::Rule))
-        .flat_map(|record| record.source_span_ids.iter().cloned())
-        .collect::<Vec<_>>();
-    source_claim_ids.sort();
-    source_claim_ids.dedup();
-    source_span_ids.sort();
-    source_span_ids.dedup();
+    let source_claim_ids =
+        sorted_unique_ids(visible_records.iter().flat_map(|record| &record.claim_ids));
+    let source_span_ids = sorted_unique_ids(
+        visible_records
+            .iter()
+            .flat_map(|record| &record.source_span_ids),
+    );
     let mut by_slot = BTreeMap::<MemoryId, Vec<&StateRecord>>::new();
     for record in &visible_records {
         if let Some(slot_id) = record.slot_id.as_ref() {
@@ -1201,18 +1183,10 @@ pub(super) fn support_contract_for_state_records(records: &[StateRecord]) -> Ans
     let slots = by_slot
         .into_iter()
         .map(|(slot_id, records)| {
-            let mut source_claim_ids = records
-                .iter()
-                .flat_map(|record| record.claim_ids.iter().cloned())
-                .collect::<Vec<_>>();
-            let mut source_span_ids = records
-                .iter()
-                .flat_map(|record| record.source_span_ids.iter().cloned())
-                .collect::<Vec<_>>();
-            source_claim_ids.sort();
-            source_claim_ids.dedup();
-            source_span_ids.sort();
-            source_span_ids.dedup();
+            let source_claim_ids =
+                sorted_unique_ids(records.iter().flat_map(|record| &record.claim_ids));
+            let source_span_ids =
+                sorted_unique_ids(records.iter().flat_map(|record| &record.source_span_ids));
             let subject = records.iter().find_map(|record| record.subject.clone());
             let predicate = records.iter().find_map(|record| record.predicate.clone());
             AnswerSlotSupport {
@@ -1745,16 +1719,6 @@ pub(super) fn set_claim_kind_key(claim_kind: ClaimKind) -> u8 {
         ClaimKind::Preference => 2,
         _ => 3,
     }
-}
-
-pub(super) fn proof_span_ids_for_claims(claims: &[ClaimRecord]) -> Vec<MemoryId> {
-    let mut ids = claims
-        .iter()
-        .flat_map(|claim| claim.source_span_ids.iter().cloned())
-        .collect::<Vec<_>>();
-    ids.sort();
-    ids.dedup();
-    ids
 }
 
 #[cfg(test)]

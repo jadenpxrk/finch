@@ -339,8 +339,7 @@ pub(super) fn materialize_rule_application(
     trigger: &ClaimRecord,
     rule: &RuleRecord,
     force_unsupported: bool,
-    known_ids: &BTreeSet<String>,
-) -> ZResult<Option<ClaimRecord>> {
+) -> Option<ClaimRecord> {
     let trigger_from_ms = trigger.valid_from_ms.unwrap_or(trigger.observed_at_ms);
     let (valid_from_ms, valid_to_ms) = if force_unsupported {
         // A mark takes effect no earlier than its rule, as a derivation does.
@@ -349,16 +348,10 @@ pub(super) fn materialize_rule_application(
             None,
         )
     } else {
-        let Some(interval) = rule_trigger_interval(rule, trigger) else {
-            return Ok(None);
-        };
-        interval
+        rule_trigger_interval(rule, trigger)?
     };
-    let Some((object_value, polarity, claim_text)) =
-        materialized_rule_value(rule, trigger, force_unsupported)?
-    else {
-        return Ok(None);
-    };
+    let (object_value, polarity, claim_text) =
+        materialized_rule_value(rule, trigger, force_unsupported)?;
     let target_subject = rule.target_subject.clone().unwrap_or_default();
     let target_predicate = rule.target_predicate.clone().unwrap_or_default();
     let trigger_subject = trigger.subject.clone().unwrap_or_default();
@@ -374,18 +367,15 @@ pub(super) fn materialize_rule_application(
             object_value.as_deref().unwrap_or("")
         ])
     );
-    if known_ids.contains(&id) {
-        return Ok(None);
-    }
-    let mut source_span_ids = trigger.source_span_ids.clone();
-    source_span_ids.extend(rule.source_span_ids.iter().cloned());
-    source_span_ids.sort();
-    source_span_ids.dedup();
-    let mut source_episode_ids = trigger.source_episode_ids.clone();
-    source_episode_ids.extend(rule.source_episode_ids.iter().cloned());
-    source_episode_ids.sort();
-    source_episode_ids.dedup();
-    Ok(Some(ClaimRecord {
+    let source_span_ids =
+        sorted_unique_ids(trigger.source_span_ids.iter().chain(&rule.source_span_ids));
+    let source_episode_ids = sorted_unique_ids(
+        trigger
+            .source_episode_ids
+            .iter()
+            .chain(&rule.source_episode_ids),
+    );
+    Some(ClaimRecord {
         id,
         scope: trigger.scope.clone(),
         status: MemoryStatus::Active,
@@ -422,7 +412,7 @@ pub(super) fn materialize_rule_application(
         valid_from_ms: Some(valid_from_ms),
         valid_to_ms,
         correction_ids: Vec::new(),
-    }))
+    })
 }
 
 pub(super) fn claim_slot(claim: &ClaimRecord) -> Option<CanonicalSlot> {
@@ -513,9 +503,9 @@ pub(super) fn materialized_rule_value(
     rule: &RuleRecord,
     trigger: &ClaimRecord,
     force_unsupported: bool,
-) -> ZResult<Option<(Option<String>, ClaimPolarity, String)>> {
+) -> Option<(Option<String>, ClaimPolarity, String)> {
     if force_unsupported || matches!(rule.action, RuleAction::MarkUnsupported) {
-        return Ok(Some((
+        return Some((
             None,
             ClaimPolarity::Uncertain,
             serde_json::json!({
@@ -526,19 +516,13 @@ pub(super) fn materialized_rule_value(
                 "trigger_predicate": rule.trigger_predicate,
             })
             .to_string(),
-        )));
+        ));
     }
-    let trigger_value = match trigger.object_value.as_deref() {
-        Some(value) => value,
-        None => return Ok(None),
-    };
+    let trigger_value = trigger.object_value.as_deref()?;
     let target_subject = rule.target_subject.clone().unwrap_or_default();
     let target_predicate = rule.target_predicate.clone().unwrap_or_default();
-    if target_subject.trim().is_empty() {
-        return Ok(None);
-    }
-    if target_predicate.trim().is_empty() {
-        return Ok(None);
+    if target_subject.trim().is_empty() || target_predicate.trim().is_empty() {
+        return None;
     }
     let value = rule
         .value
@@ -553,7 +537,7 @@ pub(super) fn materialized_rule_value(
             })
         })
         .unwrap_or_else(|| trigger_value.to_string());
-    Ok(Some((
+    Some((
         Some(value.clone()),
         ClaimPolarity::Affirmative,
         serde_json::json!({
@@ -562,23 +546,13 @@ pub(super) fn materialized_rule_value(
             "value": value,
         })
         .to_string(),
-    )))
+    ))
 }
 
 pub(super) fn active_correction_filter(at_ms: Option<i64>) -> String {
     match at_ms {
         Some(at) => format!("status = 'active' AND effective_at_ms <= {at}"),
         None => "status = 'active'".to_string(),
-    }
-}
-
-pub(super) fn insert_scoped_correction(
-    corrections: &mut BTreeMap<String, CorrectionRecord>,
-    scope: &MemoryScope,
-    correction: CorrectionRecord,
-) {
-    if correction.scope.matches_filter(scope) {
-        corrections.insert(correction.id.clone(), correction);
     }
 }
 

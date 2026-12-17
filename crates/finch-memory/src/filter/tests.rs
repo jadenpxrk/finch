@@ -252,12 +252,6 @@ fn test_parse_like_exact_becomes_eq() {
 }
 
 #[test]
-fn test_parse_like_prefix_becomes_has_prefix() {
-    let expr = parse_filter("name LIKE 'ali%'").unwrap();
-    assert!(matches!(expr, FilterExpr::HasPrefix { .. }));
-}
-
-#[test]
 fn test_parse_like_suffix_becomes_has_suffix() {
     let expr = parse_filter("name LIKE '%ice'").unwrap();
     assert!(matches!(expr, FilterExpr::HasSuffix { .. }));

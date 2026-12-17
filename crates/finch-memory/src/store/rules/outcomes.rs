@@ -258,17 +258,13 @@ impl<'r> ChainCompletion<'r> {
             .claims
             .iter()
             .find(|claim| rule_target_matches_claim(rule, claim));
-        let (activated, prior_trigger, block_reason) = store
-            .rule_activation_evidence_with_reason_for_target(
-                rule,
-                &trigger,
-                target.map(claim_effective_from_ms),
-            )?;
+        let (activated, prior_trigger, block_reason) =
+            store.rule_activation_evidence(rule, &trigger, target.map(claim_effective_from_ms))?;
         if !activated {
             self.record_unresolved(outcome_key, rule, block_reason);
             return Ok(false);
         }
-        let firing = RuleFiring::new(rule, &trigger, target).materialize(&self.known_ids)?;
+        let firing = RuleFiring::new(rule, &trigger, target).materialize(&self.known_ids);
         let mut claim = match firing {
             Ok(Some(claim)) => claim,
             Ok(None) => return Ok(false),
@@ -500,17 +496,11 @@ impl<'r> ChainCompletion<'r> {
                     unresolved_rule_outcome(rule, RuleResolutionStatus::NotApplicable)
                 });
         }
-        let mut outcomes = self.outcomes.into_values().collect::<Vec<_>>();
-        outcomes.sort_by(|a, b| {
-            a.rule_id
-                .cmp(&b.rule_id)
-                .then_with(|| a.target_slot_id.cmp(&b.target_slot_id))
-        });
         DependencyChainResolution {
             applications: self.applications,
             projected_claims: self.unresolved_claims,
             suppressed_claim_ids: self.suppressed_claim_ids,
-            outcomes,
+            outcomes: self.outcomes.into_values().collect(),
         }
     }
 }
@@ -572,7 +562,7 @@ impl<'a> RuleFiring<'a> {
         }
     }
 
-    fn materialize(&self, known_ids: &BTreeSet<MemoryId>) -> ZResult<RuleFiringResult> {
+    fn materialize(&self, known_ids: &BTreeSet<MemoryId>) -> RuleFiringResult {
         let trigger_supports_value = matches!(self.trigger.status, MemoryStatus::Active)
             && matches!(self.trigger.polarity, ClaimPolarity::Affirmative)
             && self.trigger.object_value.is_some();
@@ -583,21 +573,16 @@ impl<'a> RuleFiring<'a> {
         }
     }
 
-    fn derive_from_value(&self) -> ZResult<RuleFiringResult> {
+    fn derive_from_value(&self) -> RuleFiringResult {
         if rule_trigger_interval(self.rule, self.trigger).is_none() {
-            return Ok(Err(RuleResolutionStatus::OutsideValidityWindow));
+            return Err(RuleResolutionStatus::OutsideValidityWindow);
         }
-        Ok(Ok(materialize_rule_application(
-            self.trigger,
-            self.rule,
-            false,
-            &BTreeSet::new(),
-        )?))
+        Ok(materialize_rule_application(self.trigger, self.rule, false))
     }
 
     /// A trigger with no value leaves the target unsupported, unless the target was
     /// independently re-asserted after the value was lost or the rule does not govern.
-    fn derive_without_value(&self) -> ZResult<RuleFiringResult> {
+    fn derive_without_value(&self) -> RuleFiringResult {
         let (boundary_ms, boundary_sequence_no) = if matches!(
             (self.trigger.status, self.trigger.polarity),
             (MemoryStatus::Active, ClaimPolarity::Affirmative)
@@ -610,26 +595,20 @@ impl<'a> RuleFiring<'a> {
             independently_supports_slot_after(claim, boundary_ms, boundary_sequence_no)
         });
         if independently_reasserted || !self.governs {
-            return Ok(Err(RuleResolutionStatus::MissingTriggerValue));
+            return Err(RuleResolutionStatus::MissingTriggerValue);
         }
-        Ok(Ok(materialize_rule_application(
-            self.trigger,
-            self.rule,
-            true,
-            &BTreeSet::new(),
-        )?))
+        Ok(materialize_rule_application(self.trigger, self.rule, true))
     }
 
     /// An unsupported mark already applied stands; otherwise it applies only over a target
     /// the trigger's transition made stale.
-    fn mark_unsupported(&self, known_ids: &BTreeSet<MemoryId>) -> ZResult<RuleFiringResult> {
-        let materialized =
-            materialize_rule_application(self.trigger, self.rule, true, &BTreeSet::new())?;
+    fn mark_unsupported(&self, known_ids: &BTreeSet<MemoryId>) -> RuleFiringResult {
+        let materialized = materialize_rule_application(self.trigger, self.rule, true);
         if materialized
             .as_ref()
             .is_some_and(|claim| known_ids.contains(&claim.id))
         {
-            return Ok(Ok(materialized));
+            return Ok(materialized);
         }
         let stale_target = self.target.is_some_and(|claim| {
             matches!(claim.status, MemoryStatus::Active)
@@ -642,9 +621,9 @@ impl<'a> RuleFiring<'a> {
                 )
         });
         if stale_target && self.governs {
-            Ok(Ok(materialized))
+            Ok(materialized)
         } else {
-            Ok(Err(RuleResolutionStatus::NotApplicable))
+            Err(RuleResolutionStatus::NotApplicable)
         }
     }
 }

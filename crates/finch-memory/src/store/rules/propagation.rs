@@ -106,13 +106,11 @@ impl MemoryStore {
             .into_iter()
             .collect::<Vec<_>>();
         for chunk in slot_ids.chunks(MAX_CONTAINS_FILTER_VALUES) {
-            let query = VectorQuery::new("", Vec::new(), usize::MAX)
-                .with_filter(format!(
-                    "{} AND status = 'active' AND ({})",
-                    scope_filter(scope),
-                    sql_or_eq_list("trigger_slot_id", chunk.iter().copied()),
-                ))
-                .with_output_fields(output_fields(RULE_OUTPUT_FIELDS));
+            let query = VectorQuery::new("", Vec::new(), usize::MAX).with_filter(format!(
+                "{} AND status = 'active' AND ({})",
+                scope_filter(scope),
+                sql_or_eq_list("trigger_slot_id", chunk.iter().copied()),
+            ));
             for doc in self.rules.scan_filter_only(query)? {
                 let rule = rule_from_doc(&doc)?;
                 if rule.scope != *scope
@@ -359,9 +357,7 @@ impl MemoryStore {
     }
 
     fn scope_dependency_traces(&self, scope: &MemoryScope) -> ZResult<Vec<DependencyTraceRecord>> {
-        let query = VectorQuery::new("", Vec::new(), usize::MAX)
-            .with_filter(scope_filter(scope))
-            .with_output_fields(output_fields(DEPENDENCY_TRACE_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), usize::MAX).with_filter(scope_filter(scope));
         Ok(self
             .dependency_traces
             .scan_filter_only(query)?
@@ -600,13 +596,12 @@ impl MemoryStore {
             .iter()
             .filter(|rule| matches!(rule.action, RuleAction::DeriveValue))
         {
-            let (activated, prior_trigger) =
-                self.rule_activation_evidence(rule, &trigger.step.trigger)?;
+            let (activated, prior_trigger, _) =
+                self.rule_activation_evidence(rule, &trigger.step.trigger, None)?;
             if !activated || !trigger.trigger_supports_value {
                 continue;
             }
-            let Some(mut record) =
-                materialize_rule_application(&trigger.step.trigger, rule, false, &BTreeSet::new())?
+            let Some(mut record) = materialize_rule_application(&trigger.step.trigger, rule, false)
             else {
                 continue;
             };
@@ -666,8 +661,8 @@ impl MemoryStore {
             if stale_slots.is_empty() {
                 continue;
             }
-            let (activated, prior_trigger) =
-                self.rule_activation_evidence(rule, &trigger.step.trigger)?;
+            let (activated, prior_trigger, _) =
+                self.rule_activation_evidence(rule, &trigger.step.trigger, None)?;
             if activated {
                 marking = Some((rule, stale_slots, prior_trigger));
                 break;
@@ -682,12 +677,9 @@ impl MemoryStore {
             } else {
                 rule.clone()
             };
-            let Some(mut record) = materialize_rule_application(
-                &trigger.step.trigger,
-                &concrete_rule,
-                true,
-                &propagation.known_ids,
-            )?
+            let Some(mut record) =
+                materialize_rule_application(&trigger.step.trigger, &concrete_rule, true)
+                    .filter(|claim| !propagation.known_ids.contains(&claim.id))
             else {
                 continue;
             };

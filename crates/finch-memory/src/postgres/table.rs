@@ -2,7 +2,7 @@ use super::migrations::{execute_with_hnsw_work_mem, schema_ddl_lock_key};
 use super::session::PgSession;
 use super::sql::{
     array_param_type, column_type, compare_sql, compared_column, list_param, push_param, quote,
-    row_doc, scalar_param, sorted, string_list, Param, WriteBatch,
+    row_doc, scalar_param, string_list, Param, WriteBatch,
 };
 use crate::filter::{parse_filter, FilterExpr};
 use crate::schema::{SPANS_COLLECTION, STATE_RECORDS_COLLECTION};
@@ -260,7 +260,7 @@ impl PgTable {
         let sql = self.write_sql(replace);
         let written = self.session.with_client(|client| {
             let count = i64::try_from(indexes.len()).unwrap_or(i64::MAX);
-            let seqs = client
+            let mut seqs = client
                 .query(
                     "SELECT nextval('write_seq') FROM generate_series(1, $1::bigint)",
                     &[&count],
@@ -268,7 +268,8 @@ impl PgTable {
                 .iter()
                 .map(|row| row.get::<_, i64>(0))
                 .collect::<Vec<_>>();
-            params.insert(1, Box::new(sorted(seqs)));
+            seqs.sort_unstable();
+            params.insert(1, Box::new(seqs));
             let refs = params.iter().map(|p| p.as_ref()).collect::<Vec<_>>();
             client.query(&sql, &refs)
         })?;

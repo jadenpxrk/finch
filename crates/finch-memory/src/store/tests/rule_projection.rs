@@ -922,9 +922,7 @@ fn dependency_completion_validates_an_existing_materialized_claim() {
         (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let rule = store.add_rule(make_derived_rule_inputs()).unwrap();
-    let materialized = materialize_rule_application(&trigger, &rule, false, &BTreeSet::new())
-        .unwrap()
-        .unwrap();
+    let materialized = materialize_rule_application(&trigger, &rule, false).unwrap();
 
     let completion = store
         .complete_target_dependency_chains(
@@ -964,9 +962,7 @@ fn answer_context_only_emits_proof_for_the_projected_rule_result() {
         (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let rule = store.add_rule(make_derived_rule_inputs()).unwrap();
-    let materialized = materialize_rule_application(&trigger, &rule, false, &BTreeSet::new())
-        .unwrap()
-        .unwrap();
+    let materialized = materialize_rule_application(&trigger, &rule, false).unwrap();
     let outcome = RuleResolutionOutcome {
         rule_id: rule.id.clone(),
         trigger_slot_id: rule.trigger_slot_id.clone(),
@@ -1051,9 +1047,7 @@ fn dependency_completion_validates_an_existing_unsupported_claim() {
     input.action = RuleAction::MarkUnsupported;
     input.value_template = None;
     let rule = store.add_rule(input).unwrap();
-    let unsupported = materialize_rule_application(&trigger, &rule, true, &BTreeSet::new())
-        .unwrap()
-        .unwrap();
+    let unsupported = materialize_rule_application(&trigger, &rule, true).unwrap();
 
     let completion = store
         .complete_target_dependency_chains(
@@ -1507,15 +1501,11 @@ fn dependency_rule_projects_from_current_and_later_trigger_versions() {
     );
 
     assert_eq!(
-        materialize_rule_application(&baseline, &rule, false, &BTreeSet::new(),)
-            .unwrap()
-            .and_then(|claim| claim.object_value),
+        materialize_rule_application(&baseline, &rule, false).and_then(|claim| claim.object_value),
         Some("Mina".to_string())
     );
     assert_eq!(
-        materialize_rule_application(&changed, &rule, false, &BTreeSet::new(),)
-            .unwrap()
-            .and_then(|claim| claim.object_value),
+        materialize_rule_application(&changed, &rule, false).and_then(|claim| claim.object_value),
         Some("Mina".to_string())
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -2803,10 +2793,7 @@ fn write_time_resolution_does_not_invalidate_an_already_known_derivation() {
         vec![rule_doc(&derive).unwrap(), rule_doc(&invalidate).unwrap()],
     )
     .unwrap();
-    let known_derived =
-        materialize_rule_application(&current_trigger, &derive, false, &BTreeSet::new())
-            .unwrap()
-            .unwrap();
+    let known_derived = materialize_rule_application(&current_trigger, &derive, false).unwrap();
     let existing_ids = BTreeSet::from([
         previous_trigger.id.clone(),
         stale_target.id.clone(),

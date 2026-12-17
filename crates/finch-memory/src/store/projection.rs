@@ -56,23 +56,25 @@ fn empty_read_projection(
 
 /// Source spans proving the projection's claims, set states, and slot histories.
 fn projection_proof_span_ids(projection: &AnswerReadyStateProjection) -> Vec<MemoryId> {
-    let mut span_ids = proof_span_ids_for_claims(&projection.claims);
-    span_ids.extend(
+    sorted_unique_ids(
         projection
-            .set_states
+            .claims
             .iter()
-            .flat_map(|state| state.source_span_ids.iter().cloned()),
-    );
-    span_ids.extend(
-        projection
-            .slot_histories
-            .iter()
-            .flat_map(|history| history.versions.iter())
-            .flat_map(|version| version.source_span_ids.iter().cloned()),
-    );
-    span_ids.sort();
-    span_ids.dedup();
-    span_ids
+            .flat_map(|claim| &claim.source_span_ids)
+            .chain(
+                projection
+                    .set_states
+                    .iter()
+                    .flat_map(|state| &state.source_span_ids),
+            )
+            .chain(
+                projection
+                    .slot_histories
+                    .iter()
+                    .flat_map(|history| &history.versions)
+                    .flat_map(|version| &version.source_span_ids),
+            ),
+    )
 }
 
 impl MemoryStore {
@@ -138,36 +140,22 @@ impl MemoryStore {
     ) -> ZResult<AnswerReadyStateProjection> {
         let _state_guard = self.lock_state_read(scope)?;
         let (selection_views, answer_target_slot_ids) = answer_ready_read_plan(request)?;
-        self.project_answer_ready_state_from_views(
-            scope,
-            request,
-            &selection_views,
-            &answer_target_slot_ids,
-        )
-    }
-
-    fn project_answer_ready_state_from_views(
-        &self,
-        scope: &MemoryScope,
-        request: &AnswerReadyStateRequest<'_>,
-        selection_views: &BTreeMap<MemoryId, StateReadView>,
-        answer_target_slot_ids: &BTreeSet<MemoryId>,
-    ) -> ZResult<AnswerReadyStateProjection> {
         if request.claim_limit == 0 {
             return Ok(AnswerReadyStateProjection::default());
         }
-        let plan = self.plan_state_read(scope, request, selection_views, answer_target_slot_ids)?;
+        let plan =
+            self.plan_state_read(scope, request, &selection_views, &answer_target_slot_ids)?;
         let persisted_states = self.load_candidate_states(scope, &plan, request.temporal)?;
         if persisted_states.is_empty() {
-            return Ok(empty_read_projection(request, &plan, selection_views));
+            return Ok(empty_read_projection(request, &plan, &selection_views));
         }
         let states = self.select_read_states(scope, request, &plan, persisted_states)?;
         let roots = resolution_root_slot_ids(&plan, &states);
         let selected =
             self.close_state_dependencies(scope, &plan, request.temporal, &roots, states)?;
         let projection =
-            self.project_selected_states(scope, request, &plan, selection_views, selected)?;
-        self.attach_answer_support(scope, request, plan, selection_views, &roots, projection)
+            self.project_selected_states(scope, request, &plan, &selection_views, selected)?;
+        self.attach_answer_support(scope, request, plan, &selection_views, &roots, projection)
     }
 
     /// The selected states as a projection with their histories, the claims their dependency

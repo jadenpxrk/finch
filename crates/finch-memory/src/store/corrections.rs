@@ -1,13 +1,6 @@
 use super::*;
 
 impl MemoryStore {
-    pub(crate) fn resolve_existing_correction_target(
-        &self,
-        correction: &CorrectionRecord,
-    ) -> ZResult<CorrectionRecord> {
-        self.resolve_correction_target_with_pending_claims(correction, &[])
-    }
-
     /// Binds a correction to its target slot and claims, including claims not yet written.
     pub fn resolve_correction_target_with_pending_claims(
         &self,
@@ -251,11 +244,7 @@ fn bind_correction_to_slot(
     identities: &[CanonicalSlotRecord],
     pending_claims: &[ClaimRecord],
 ) {
-    let identity_by_id = identities
-        .iter()
-        .map(|slot| (slot.slot_key.as_str(), slot))
-        .collect::<BTreeMap<_, _>>();
-    if let Some(slot) = identity_by_id.get(slot_id.as_str()) {
+    if let Some(slot) = identities.iter().find(|slot| slot.slot_key == slot_id) {
         correction.target_subject_key = Some(slot.subject_key.clone());
         correction.target_predicate_key = Some(slot.predicate_key.clone());
         correction.target_subject_entity_id = slot.subject_entity_id.clone();

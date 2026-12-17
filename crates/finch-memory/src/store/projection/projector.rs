@@ -270,14 +270,8 @@ impl MemoryStore {
                 .map(|claim| state_record_from_claim(claim, &rule_ids_by_claim, write.time_ms))
                 .map(|record| versioned_state_record(record, write)),
         );
-        let mut slots = slot_records_from_projection(
-            scope,
-            &claims,
-            &rules,
-            applications,
-            write.time_ms,
-            valid_at_ms,
-        );
+        let mut slots =
+            slot_records_from_projection(scope, &claims, &rules, applications, write.time_ms);
         self.write_slot_identities(scope, slot_ids, &mut slots, write)?;
 
         let active_records = self.current_state_records_for_slot_ids(scope, slot_ids)?;
@@ -366,7 +360,13 @@ impl MemoryStore {
         claims: &[ClaimRecord],
         applications: &[ResolvedRuleApplication],
     ) -> ZResult<BTreeMap<MemoryId, Vec<MemoryId>>> {
-        let mut rule_ids_by_claim = rule_ids_by_claim(applications);
+        let mut rule_ids_by_claim = BTreeMap::<MemoryId, Vec<MemoryId>>::new();
+        for application in applications {
+            rule_ids_by_claim
+                .entry(application.claim.id.clone())
+                .or_default()
+                .push(application.rule_id.clone());
+        }
         // An active derived claim that no application of this projection derives keeps the rules
         // of its traces.
         let underived_ids = claims
@@ -516,19 +516,6 @@ fn rebuild_write_key(
         &claim_ids.join("\u{0}"),
         &prior_ids.join("\u{0}"),
     ])
-}
-
-fn rule_ids_by_claim(
-    applications: &[ResolvedRuleApplication],
-) -> BTreeMap<MemoryId, Vec<MemoryId>> {
-    let mut rule_ids = BTreeMap::<MemoryId, Vec<MemoryId>>::new();
-    for application in applications {
-        rule_ids
-            .entry(application.claim.id.clone())
-            .or_default()
-            .push(application.rule_id.clone());
-    }
-    rule_ids
 }
 
 /// State records of `claims` as new versions of this write, sorted by id. A set starts no

@@ -1,4 +1,5 @@
 use super::*;
+use crate::types::{MemoryScope, MemoryStatus, Visibility};
 
 pub(super) fn enum_name<T: Serialize>(value: T) -> Result<String, serde_json::Error> {
     let value = serde_json::to_value(value)?;
@@ -89,7 +90,7 @@ pub(super) fn json_vec<T: serde::de::DeserializeOwned>(doc: &Doc, field: &str) -
     serde_json::from_str(&text).map_err(|err| row_error(format!("`{field}` JSON: {err}")))
 }
 
-pub(super) fn parse_enum<T: serde::de::DeserializeOwned>(field: &str, value: &str) -> ZResult<T> {
+fn parse_enum<T: serde::de::DeserializeOwned>(field: &str, value: &str) -> ZResult<T> {
     serde_json::from_value(serde_json::Value::String(value.to_string()))
         .map_err(|err| row_error(format!("`{field}` enum: {err}")))
 }
@@ -119,12 +120,13 @@ pub(super) fn optional_enum<T: serde::de::DeserializeOwned>(
 }
 
 pub(super) fn set_scope(
-    doc: Doc,
+    id: &str,
     scope: &MemoryScope,
     visibility: Visibility,
     policy_tags: &[String],
 ) -> Result<Doc, serde_json::Error> {
-    Ok(doc
+    Ok(Doc::new(id)
+        .set("id", Value::String(id.to_string()))
         .set("space_id", Value::String(scope.space_id.clone()))
         .set("tenant_id", opt_string(&scope.tenant_id))
         .set("user_id", opt_string(&scope.user_id))

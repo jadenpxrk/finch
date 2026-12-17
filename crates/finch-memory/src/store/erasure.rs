@@ -106,10 +106,13 @@ impl MemoryStore {
     ) -> ZResult<ErasureReport> {
         self.with_state_mutation(scope, true, || {
             let ids = episode_ids.iter().map(String::as_str).collect::<Vec<_>>();
-            let episodes =
-                scan_in_chunks(&self.episodes, &ids, usize::MAX, SCOPE_FIELDS, |chunk| {
-                    scoped_field_in(scope, "id", chunk)
-                })?;
+            let episodes = scan_in_chunks(
+                &self.episodes,
+                &ids,
+                usize::MAX,
+                Some(SCOPE_FIELDS),
+                |chunk| scoped_field_in(scope, "id", chunk),
+            )?;
             let mut erased = ErasedIds::default();
             let mut scopes = BTreeSet::new();
             for doc in &episodes {
@@ -117,12 +120,13 @@ impl MemoryStore {
                 scopes.insert(doc_scope(doc));
             }
             // A document written as spans alone has no episode row, so the ids find its spans.
-            let spans = scan_in_chunks(&self.spans, &ids, usize::MAX, SCOPE_FIELDS, |chunk| {
-                format!(
-                    "{} AND source_type = 'episode'",
-                    scoped_field_in(scope, "source_id", chunk)
-                )
-            })?;
+            let spans =
+                scan_in_chunks(&self.spans, &ids, usize::MAX, Some(SCOPE_FIELDS), |chunk| {
+                    format!(
+                        "{} AND source_type = 'episode'",
+                        scoped_field_in(scope, "source_id", chunk)
+                    )
+                })?;
             for doc in &spans {
                 erased.insert(SPANS_COLLECTION, doc.pk.clone());
                 scopes.insert(doc_scope(doc));
@@ -131,7 +135,7 @@ impl MemoryStore {
                 &self.extraction_jobs,
                 &ids,
                 usize::MAX,
-                &["episode_id"],
+                Some(&["episode_id"]),
                 |chunk| scoped_field_in(scope, "episode_id", chunk),
             )?;
             for doc in jobs {
@@ -160,7 +164,7 @@ impl MemoryStore {
         self.with_state_mutation(scope, true, || {
             // Every target is read before the first delete, so each forget sees all of its claims.
             let snapshot = self.forget_snapshot(scope)?;
-            let purged = self.purged_claim_ids(&snapshot, before_ms)?;
+            let purged = purged_claim_ids(&snapshot, before_ms);
             if purged.is_empty() {
                 return Ok(PurgeReport::default());
             }
@@ -243,31 +247,6 @@ impl MemoryStore {
         })
     }
 
-    /// The claims that a forget of `snapshot` hides and that took effect before `before_ms`, with
-    /// every claim that a rule derived from them.
-    fn purged_claim_ids(
-        &self,
-        snapshot: &ForgetSnapshot,
-        before_ms: i64,
-    ) -> ZResult<BTreeSet<MemoryId>> {
-        let mut purged = ErasedIds::default();
-        for forget in snapshot.forgets() {
-            if forget.effective_at_ms >= before_ms {
-                continue;
-            }
-            for claim in snapshot.hidden_by(forget) {
-                if !restored_after(forget, claim, &snapshot.restores) {
-                    purged.insert(CLAIMS_COLLECTION, claim.id.clone());
-                }
-            }
-        }
-        if purged.is_empty() {
-            return Ok(BTreeSet::new());
-        }
-        self.add_derived_claims(&snapshot.traces, &mut purged)?;
-        Ok(purged.of(CLAIMS_COLLECTION).clone())
-    }
-
     /// Writes each forget that names a `purged` claim without the text of the purged values.
     /// Returns the plan that deletes the purged claims and the values to redact, by scope. Only a
     /// forget that took effect before `before_ms` writes markers.
@@ -314,7 +293,7 @@ impl MemoryStore {
             // the claim before it, so a marker would show a tombstone that the slot did not hold.
             let forget_names_none = targets.is_empty();
             let tombstoned =
-                self.collect_tombstoned_targets(snapshot, forget, purged, before_ms, &mut targets)?;
+                collect_tombstoned_targets(snapshot, forget, purged, before_ms, &mut targets);
             let explicit_subject_entities = targets
                 .iter()
                 .filter(|claim| snapshot.explicit_subject_entities.contains(&claim.id))
@@ -364,43 +343,6 @@ impl MemoryStore {
             upsert_many(&self.corrections, docs)?;
         }
         Ok((plans, values))
-    }
-
-    fn collect_tombstoned_targets<'a>(
-        &self,
-        snapshot: &'a ForgetSnapshot,
-        forget: &CorrectionRecord,
-        purged: &BTreeSet<MemoryId>,
-        before_ms: i64,
-        targets: &mut Vec<&'a ClaimRecord>,
-    ) -> ZResult<BTreeSet<MemoryId>> {
-        let mut tombstoned = targets
-            .iter()
-            .filter(|claim| {
-                let key = (claim.id.clone(), forget.id.clone());
-                forget.effective_at_ms < before_ms
-                    && snapshot.lifecycle.contains(&key)
-                    && !restored_after(forget, claim, &snapshot.restores)
-            })
-            .map(|claim| claim.id.clone())
-            .collect::<BTreeSet<_>>();
-        // A claim that a rule derived from a tombstoned claim goes with it, so its slot keeps
-        // a tombstone too and an older derived value does not become current.
-        let mut derived = ErasedIds::default();
-        for id in &tombstoned {
-            derived.insert(CLAIMS_COLLECTION, id.clone());
-        }
-        self.add_derived_claims(&snapshot.traces, &mut derived)?;
-        for claim in &snapshot.claims {
-            if derived.of(CLAIMS_COLLECTION).contains(&claim.id)
-                && purged.contains(&claim.id)
-                && claim.scope == forget.scope
-                && tombstoned.insert(claim.id.clone())
-            {
-                targets.push(claim);
-            }
-        }
-        Ok(tombstoned)
     }
 
     fn resolve_marker_forget_id(
@@ -625,10 +567,10 @@ impl MemoryStore {
         for (scope, source_ids) in sources {
             let source_ids = source_ids.into_iter().collect::<Vec<_>>();
             let docs = scan_in_chunks(
-                self.spans.as_ref(),
+                &self.spans,
                 &source_ids,
                 usize::MAX,
-                &fields,
+                Some(&fields),
                 |chunk| {
                     format!(
                         "{} AND {}",
@@ -924,7 +866,7 @@ impl MemoryStore {
         }
 
         let traces = self.scope_rows(&self.dependency_traces, scope)?;
-        self.add_derived_claims(&traces, &mut erased)?;
+        add_derived_claims(&traces, &mut erased);
         for doc in traces.iter() {
             let cites_claim = [
                 "trigger_claim_id",
@@ -1022,29 +964,9 @@ impl MemoryStore {
             }
         }
         for (rows, docs) in rewrites {
-            upsert_many(rows.as_ref(), docs)?;
+            upsert_many(rows, docs)?;
         }
         Ok(erased)
-    }
-
-    /// Adds each claim that a rule derived from an erased claim or an erased rule, transitively.
-    fn add_derived_claims(&self, traces: &[Arc<Doc>], erased: &mut ErasedIds) -> ZResult<()> {
-        loop {
-            let mut grew = false;
-            for doc in traces {
-                let from_erased = string_in(doc, "trigger_claim_id", erased.of(CLAIMS_COLLECTION))
-                    || string_in(doc, "rule_id", erased.of(RULES_COLLECTION));
-                if let Some(derived) = from_erased
-                    .then(|| doc.fields.get("derived_claim_id").and_then(Value::as_str))
-                    .flatten()
-                {
-                    grew |= erased.insert(CLAIMS_COLLECTION, derived.to_string());
-                }
-            }
-            if !grew {
-                return Ok(());
-            }
-        }
     }
 
     /// Removes the erased ids from the id lists of each row of `rows` that cites one. A row left
@@ -1123,6 +1045,81 @@ impl MemoryStore {
             (SLOT_ALIASES_COLLECTION, &self.slot_aliases),
             (EXTRACTION_JOBS_COLLECTION, &self.extraction_jobs),
         ]
+    }
+}
+
+/// The claims that a forget of `snapshot` hides and that took effect before `before_ms`, with
+/// every claim that a rule derived from them.
+fn purged_claim_ids(snapshot: &ForgetSnapshot, before_ms: i64) -> BTreeSet<MemoryId> {
+    let mut purged = ErasedIds::default();
+    for forget in snapshot.forgets() {
+        if forget.effective_at_ms >= before_ms {
+            continue;
+        }
+        for claim in snapshot.hidden_by(forget) {
+            if !restored_after(forget, claim, &snapshot.restores) {
+                purged.insert(CLAIMS_COLLECTION, claim.id.clone());
+            }
+        }
+    }
+    if purged.is_empty() {
+        return BTreeSet::new();
+    }
+    add_derived_claims(&snapshot.traces, &mut purged);
+    purged.of(CLAIMS_COLLECTION).clone()
+}
+
+fn collect_tombstoned_targets<'a>(
+    snapshot: &'a ForgetSnapshot,
+    forget: &CorrectionRecord,
+    purged: &BTreeSet<MemoryId>,
+    before_ms: i64,
+    targets: &mut Vec<&'a ClaimRecord>,
+) -> BTreeSet<MemoryId> {
+    let mut tombstoned = targets
+        .iter()
+        .filter(|claim| {
+            let key = (claim.id.clone(), forget.id.clone());
+            forget.effective_at_ms < before_ms
+                && snapshot.lifecycle.contains(&key)
+                && !restored_after(forget, claim, &snapshot.restores)
+        })
+        .map(|claim| claim.id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut derived = ErasedIds::default();
+    for id in &tombstoned {
+        derived.insert(CLAIMS_COLLECTION, id.clone());
+    }
+    add_derived_claims(&snapshot.traces, &mut derived);
+    for claim in &snapshot.claims {
+        if derived.of(CLAIMS_COLLECTION).contains(&claim.id)
+            && purged.contains(&claim.id)
+            && claim.scope == forget.scope
+            && tombstoned.insert(claim.id.clone())
+        {
+            targets.push(claim);
+        }
+    }
+    tombstoned
+}
+
+/// Adds each claim that a rule derived from an erased claim or an erased rule, transitively.
+fn add_derived_claims(traces: &[Arc<Doc>], erased: &mut ErasedIds) {
+    loop {
+        let mut grew = false;
+        for doc in traces {
+            let from_erased = string_in(doc, "trigger_claim_id", erased.of(CLAIMS_COLLECTION))
+                || string_in(doc, "rule_id", erased.of(RULES_COLLECTION));
+            if let Some(derived) = from_erased
+                .then(|| doc.fields.get("derived_claim_id").and_then(Value::as_str))
+                .flatten()
+            {
+                grew |= erased.insert(CLAIMS_COLLECTION, derived.to_string());
+            }
+        }
+        if !grew {
+            return;
+        }
     }
 }
 

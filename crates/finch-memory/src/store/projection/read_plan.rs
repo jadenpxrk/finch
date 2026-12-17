@@ -151,7 +151,7 @@ impl MemoryStore {
         temporal: BiTemporalQuery,
     ) -> ZResult<BTreeMap<(MemoryId, MemoryScope), StateRecordKind>> {
         let records =
-            self.scan_state_records_bitemporal_for_slot_ids(scope, slot_ids, usize::MAX, temporal)?;
+            self.scan_visible_state_records_where_in(scope, "slot_id", slot_ids, temporal)?;
         let mut kinds = BTreeMap::<(MemoryId, MemoryScope), StateRecordKind>::new();
         for record in records {
             let Some(slot_id) = record.slot_id else {
@@ -407,18 +407,18 @@ impl MemoryStore {
         plan: &StateReadPlan,
         temporal: BiTemporalQuery,
     ) -> ZResult<Vec<StateRecord>> {
-        let mut states = self.scan_state_records_bitemporal_for_slot_ids(
+        let mut states = self.scan_visible_state_records_where_in(
             scope,
+            "slot_id",
             &plan.candidate_slot_ids,
-            usize::MAX,
             temporal,
         )?;
         if !plan.explicit_selection {
             let entity_ids = read_entity_ids(plan, &states);
-            states.extend(self.scan_state_records_bitemporal_for_subject_entity_ids(
+            states.extend(self.scan_visible_state_records_where_in(
                 scope,
+                "subject_entity_id",
                 &entity_ids,
-                usize::MAX,
                 temporal,
             )?);
         }

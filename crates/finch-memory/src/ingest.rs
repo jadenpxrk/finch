@@ -429,9 +429,6 @@ fn chunk_text(source: &ChunkSource<'_>, text: &str, options: &ChunkOptions) -> V
     let options = options.normalized();
     let char_starts: Vec<usize> = text.char_indices().map(|(idx, _)| idx).collect();
     let total_chars = char_starts.len();
-    if total_chars == 0 {
-        return Vec::new();
-    }
     let mut spans = Vec::new();
     let mut char_start = 0usize;
     while char_start < total_chars {
@@ -447,12 +444,7 @@ fn chunk_text(source: &ChunkSource<'_>, text: &str, options: &ChunkOptions) -> V
         if char_end == total_chars {
             break;
         }
-        let next_start = char_end.saturating_sub(options.overlap_chars);
-        char_start = if next_start <= char_start {
-            char_end
-        } else {
-            next_start
-        };
+        char_start = char_end - options.overlap_chars;
     }
     spans
 }

@@ -23,9 +23,7 @@ fn fixed_rule_value_takes_precedence_over_copy_template() {
         (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
 
-    let (value, polarity, _) = materialized_rule_value(&rule, &trigger, false)
-        .unwrap()
-        .unwrap();
+    let (value, polarity, _) = materialized_rule_value(&rule, &trigger, false).unwrap();
     assert_eq!(value.as_deref(), Some("resultado fijo"));
     assert_eq!(polarity, ClaimPolarity::Affirmative);
 
@@ -318,7 +316,7 @@ fn structured_correction_binds_to_a_grounded_claim_in_the_same_batch() {
     correction.source_span_ids = vec!["span_remove_sleep_schedule".to_string()];
 
     assert!(store
-        .resolve_existing_correction_target(&correction)
+        .resolve_correction_target_with_pending_claims(&correction, &[])
         .is_err());
     let resolved = store
         .resolve_correction_target_with_pending_claims(&correction, &[pending])
@@ -699,14 +697,15 @@ fn current_state_retrieval_admits_unembedded_derived_slots_by_slot_identity() {
         .query_claim_slot_ids(&scope, vec![1.0, 0.0, 0.0], 2, Some(20))
         .unwrap();
     let current = store
-        .query_current_state_slot_ids(
+        .query_current_state_slot_rankings(
             &scope,
             vec![1.0, 0.0, 0.0],
             "quién es el revisor",
             2,
             Some(20),
         )
-        .unwrap();
+        .unwrap()
+        .fused;
     let slot_predicate = |slot_id: &str| {
         store
             .scan_slots(&scope, usize::MAX, Some(20))
@@ -761,14 +760,15 @@ fn current_state_retrieval_ranks_paraphrased_value_over_vector_neighbor() {
         .query_claim_slot_ids(&scope, vec![1.0, 0.0, 0.0], 1, Some(20))
         .unwrap();
     let current = store
-        .query_current_state_slot_ids(
+        .query_current_state_slot_rankings(
             &scope,
             vec![1.0, 0.0, 0.0],
             "cómo mejoré la seguridad de las contraseñas",
             2,
             Some(20),
         )
-        .unwrap();
+        .unwrap()
+        .fused;
     let slot_value = |slot_id: &str| {
         store
             .scan_state_records(&scope, state_scan(usize::MAX, Some(20)))

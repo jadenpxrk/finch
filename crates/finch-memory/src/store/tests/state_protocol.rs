@@ -3269,7 +3269,7 @@ fn store_with_derived_state(name: &str) -> (EvidencedStore, MemoryScope) {
     (store, scope)
 }
 
-fn corrupt_stored_row(collection: &dyn MemoryTable, pk: &str) {
+fn corrupt_stored_row(collection: &Arc<dyn MemoryTable>, pk: &str) {
     let stored = collection.fetch(vec![pk.to_string()]).unwrap()[pk].clone();
     let corrupt = (*stored).clone().set("status", "not_a_status");
     assert!(collection.upsert(vec![corrupt]).unwrap()[0].is_ok());
@@ -3291,7 +3291,7 @@ fn state_record_scans_fail_on_undecodable_row() {
 
     let temporal = BiTemporalQuery::default();
     assert!(store
-        .scan_state_records_bitemporal_for_slot_ids(&scope, &slot_ids, 10, temporal)
+        .scan_visible_state_records_where_in(&scope, "slot_id", &slot_ids, temporal)
         .is_err());
     assert!(store
         .slot_state_version_count(&scope, &slot_id, None)

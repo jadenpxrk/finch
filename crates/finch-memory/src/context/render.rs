@@ -496,16 +496,20 @@ pub(super) fn render_answer_values(slots: &[ResolvedAnswerSlot]) -> Option<Strin
     (lines.len() > 1).then(|| format!("### AnswerValues\n{}", lines.concat()))
 }
 
-pub(super) fn render_resolved_answer_slot(
-    slot: &ResolvedAnswerSlot,
-    include_provenance: bool,
-) -> String {
-    let support_state = match slot.support_state {
+fn support_state_label(state: crate::AnswerSupportState) -> &'static str {
+    match state {
         crate::AnswerSupportState::Supported => "supported",
         crate::AnswerSupportState::Unsupported => "unsupported",
         crate::AnswerSupportState::Deleted => "deleted",
         crate::AnswerSupportState::NoEvidence => "no_evidence",
-    };
+    }
+}
+
+pub(super) fn render_resolved_answer_slot(
+    slot: &ResolvedAnswerSlot,
+    include_provenance: bool,
+) -> String {
+    let support_state = support_state_label(slot.support_state);
     let state_kind = slot
         .state_kind
         .map(StateRecordKind::as_str)
@@ -522,11 +526,7 @@ pub(super) fn render_resolved_answer_slot(
     };
     let rendered_slot = render_slot(slot.subject.as_deref(), slot.predicate.as_deref());
     let current_value = slot.current_value.as_deref().unwrap_or("null");
-    let members = if slot.members.is_empty() {
-        "[]".to_string()
-    } else {
-        serde_json::to_string(&slot.members).unwrap_or_else(|_| "[]".to_string())
-    };
+    let members = serde_json::to_string(&slot.members).unwrap_or_else(|_| "[]".to_string());
     let authoritative_value = matches!(slot.support_state, crate::AnswerSupportState::Supported)
         && matches!(slot.read_view, crate::StateReadView::Current)
         && (slot.facets.len() <= 1 || slot.current_value.is_some());
@@ -539,12 +539,7 @@ pub(super) fn render_resolved_answer_slot(
     if slot.facets.len() > 1 {
         rendered.push_str(&format!("co_current_facets: {}\n", slot.facets.len()));
         for facet in &slot.facets {
-            let facet_state = match facet.support_state {
-                crate::AnswerSupportState::Supported => "supported",
-                crate::AnswerSupportState::Unsupported => "unsupported",
-                crate::AnswerSupportState::Deleted => "deleted",
-                crate::AnswerSupportState::NoEvidence => "no_evidence",
-            };
+            let facet_state = support_state_label(facet.support_state);
             rendered.push_str(&format!(
                 "- facet: {} | support_state: {facet_state} | value: {} | valid_from_ms: {} | valid_to_ms: {}\n",
                 render_slot(facet.subject.as_deref(), facet.predicate.as_deref()),
@@ -871,10 +866,9 @@ pub(super) fn state_context_priority(kind: &str) -> u8 {
         "state_derived" => 3,
         "state_current" => 4,
         "state_set" => 5,
-        "state_history" => 6,
-        "state_entity_card" => 7,
-        "state_rule" => 8,
-        _ => 9,
+        "state_entity_card" => 6,
+        "state_rule" => 7,
+        _ => 8,
     }
 }
 

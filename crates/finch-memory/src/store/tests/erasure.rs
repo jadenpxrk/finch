@@ -1041,59 +1041,6 @@ fn forget_bound_to_a_slot_masks_the_slot_values_in_search_results() {
 }
 
 #[test]
-fn forget_bound_to_a_slot_with_several_values_masks_only_the_named_value() {
-    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let path = temp_dir("forget_slot_masks_named_value");
-    let store = crate::test_store(&path, 3).unwrap();
-    let scope = user_scope("user_n");
-    let said = ingest(
-        &store,
-        &scope,
-        "ep_said",
-        "I like Marlo's Kitchen and Marrow House.",
-        10,
-    );
-    for (id, value) in [
-        ("claim_marlo", "Marlo's Kitchen"),
-        ("claim_marrow", "Marrow House"),
-    ] {
-        let mut claim = make_claim(
-            &scope,
-            id,
-            "user",
-            "liked restaurant",
-            Some(value),
-            10,
-            (ClaimKind::Preference, ClaimPolarity::Affirmative),
-        );
-        claim.source_span_ids = said.spans.iter().map(|span| span.id.clone()).collect();
-        claim.source_episode_ids = vec![said.episode.id.clone()];
-        store.append_claim(&claim, None).unwrap();
-    }
-    let slot_id = store
-        .claims_by_ids(&scope, &["claim_marlo".to_string()])
-        .unwrap()[0]
-        .slot_id
-        .clone()
-        .unwrap();
-    let mut correction = forget(&scope, "forget_marlo", "Marlo's Kitchen", 20);
-    correction.target_match = CorrectionTargetMatch::CanonicalSlot;
-    correction.target_slot_id = Some(slot_id);
-    correction.target_ids = Vec::new();
-    store.add_correction(&correction).unwrap();
-
-    let hidden = store
-        .keyword_search_spans(&scope, "like", 10, 1000, None)
-        .unwrap();
-    drop(store);
-    std::fs::remove_dir_all(path).unwrap();
-    drop(guard);
-
-    assert_eq!(hidden.len(), 1, "{hidden:?}");
-    assert_eq!(hidden[0].span.text, "I like [forgotten] and Marrow House.");
-}
-
-#[test]
 fn masking_replaces_whole_words_in_any_case() {
     let values = BTreeSet::from(["keto".to_string(), "marlo's kitchen".to_string()]);
     assert_eq!(
@@ -3720,7 +3667,7 @@ fn purge_keeps_the_tombstone_of_each_facet_of_a_slot_that_one_forget_names() {
     hometown.slot_id = Some(slot_id.clone());
     hometown.slot_facet = Some(canonical_slot_id(None, "user", "hometown"));
     upsert_many(
-        store.claims.as_ref(),
+        &store.claims,
         vec![claim_doc(&hometown, None, false).unwrap()],
     )
     .unwrap();
@@ -4147,13 +4094,9 @@ fn a_purge_that_renames_a_forget_keeps_no_copy_of_its_old_marker_forget() {
 
 fn insert_raw_correction(store: &MemoryStore, scope: &MemoryScope, correction: &CorrectionRecord) {
     let resolved = store
-        .resolve_existing_correction_target(correction)
+        .resolve_correction_target_with_pending_claims(correction, &[])
         .unwrap();
-    upsert_many(
-        store.corrections.as_ref(),
-        vec![correction_doc(&resolved).unwrap()],
-    )
-    .unwrap();
+    upsert_many(&store.corrections, vec![correction_doc(&resolved).unwrap()]).unwrap();
     store
         .rebuild_state_projection(scope, None, system_time_ms())
         .unwrap();

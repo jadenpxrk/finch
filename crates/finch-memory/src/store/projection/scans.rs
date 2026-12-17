@@ -7,27 +7,12 @@ impl MemoryStore {
         scope: &MemoryScope,
         scan: StateRecordScan,
     ) -> ZResult<Vec<StateRecord>> {
-        self.scan_state_records_as_given(
-            scope,
-            StateRecordScan {
-                temporal: at_read_time(scan.temporal),
-                ..scan
-            },
-        )
-    }
-
-    /// The scan with its times as given: without a valid time it returns the records that have
-    /// no end time, so a projection write that calls it does not depend on the clock.
-    pub(super) fn scan_state_records_as_given(
-        &self,
-        scope: &MemoryScope,
-        scan: StateRecordScan,
-    ) -> ZResult<Vec<StateRecord>> {
         let _state_guard = self.lock_state_read(scope)?;
         let StateRecordScan { limit, temporal } = scan;
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let temporal = at_read_time(temporal);
         let query = VectorQuery::new("", Vec::new(), limit)
             .with_filter(scope_filter(scope))
             .with_output_fields(output_fields(STATE_RECORD_OUTPUT_FIELDS));
@@ -100,42 +85,15 @@ impl MemoryStore {
         Ok((rare, records))
     }
 
-    pub(crate) fn scan_state_records_bitemporal_for_slot_ids(
-        &self,
-        scope: &MemoryScope,
-        slot_ids: &BTreeSet<MemoryId>,
-        limit: usize,
-        temporal: BiTemporalQuery,
-    ) -> ZResult<Vec<StateRecord>> {
-        self.scan_visible_state_records_where_in(scope, "slot_id", slot_ids, limit, temporal)
-    }
-
-    pub(super) fn scan_state_records_bitemporal_for_subject_entity_ids(
-        &self,
-        scope: &MemoryScope,
-        subject_entity_ids: &BTreeSet<MemoryId>,
-        limit: usize,
-        temporal: BiTemporalQuery,
-    ) -> ZResult<Vec<StateRecord>> {
-        self.scan_visible_state_records_where_in(
-            scope,
-            "subject_entity_id",
-            subject_entity_ids,
-            limit,
-            temporal,
-        )
-    }
-
     /// Visible states whose `field` is one of `values`, highest priority first.
-    fn scan_visible_state_records_where_in(
+    pub(crate) fn scan_visible_state_records_where_in(
         &self,
         scope: &MemoryScope,
         field: &str,
         values: &BTreeSet<MemoryId>,
-        limit: usize,
         temporal: BiTemporalQuery,
     ) -> ZResult<Vec<StateRecord>> {
-        if values.is_empty() || limit == 0 {
+        if values.is_empty() {
             return Ok(Vec::new());
         }
         let temporal = at_read_time(temporal);
@@ -143,8 +101,8 @@ impl MemoryStore {
         let docs = scan_in_chunks(
             &self.state_records,
             &values,
-            limit,
-            STATE_RECORD_OUTPUT_FIELDS,
+            usize::MAX,
+            Some(STATE_RECORD_OUTPUT_FIELDS),
             |chunk| scoped_field_in(scope, field, chunk),
         )?;
         let by_id = docs
@@ -157,7 +115,6 @@ impl MemoryStore {
             .collect::<BTreeMap<_, _>>();
         let mut records = by_id.into_values().collect::<Vec<_>>();
         sort_by_state_priority(&mut records);
-        records.truncate(limit);
         Ok(records)
     }
 
@@ -208,7 +165,7 @@ impl MemoryStore {
             &self.state_records,
             &slot_ids,
             usize::MAX,
-            STATE_RECORD_OUTPUT_FIELDS,
+            Some(STATE_RECORD_OUTPUT_FIELDS),
             |chunk| scoped_field_in(scope, "slot_id", chunk),
         )?;
         let by_id = docs
@@ -242,7 +199,7 @@ impl MemoryStore {
             &self.state_records,
             &values,
             usize::MAX,
-            STATE_RECORD_OUTPUT_FIELDS,
+            Some(STATE_RECORD_OUTPUT_FIELDS),
             |chunk| scoped_field_in(scope, "slot_id", chunk),
         )?;
         let by_id = docs
@@ -282,9 +239,7 @@ impl MemoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(scope_filter(scope))
-            .with_output_fields(output_fields(DEPENDENCY_TRACE_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(scope_filter(scope));
         let mut records = self
             .dependency_traces
             .scan_filter_only(query)?
@@ -319,7 +274,7 @@ impl MemoryStore {
             &self.dependency_traces,
             &values,
             usize::MAX,
-            DEPENDENCY_TRACE_OUTPUT_FIELDS,
+            None,
             |chunk| scoped_field_in(scope, link.field(), chunk),
         )?;
         let by_id = docs
@@ -367,9 +322,7 @@ impl MemoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let query = VectorQuery::new("", Vec::new(), usize::MAX)
-            .with_filter(scope_filter(scope))
-            .with_output_fields(output_fields(SLOT_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), usize::MAX).with_filter(scope_filter(scope));
         let docs = self.slots.scan_filter_only(query)?;
         merge_visible_slot_docs(docs, scope, temporal, limit)
     }
@@ -384,13 +337,9 @@ impl MemoryStore {
         if values.is_empty() {
             return Ok(Vec::new());
         }
-        let docs = scan_in_chunks(
-            &self.slots,
-            values,
-            usize::MAX,
-            SLOT_OUTPUT_FIELDS,
-            |chunk| scoped_field_in(scope, field, chunk),
-        )?;
+        let docs = scan_in_chunks(&self.slots, values, usize::MAX, None, |chunk| {
+            scoped_field_in(scope, field, chunk)
+        })?;
         merge_visible_slot_docs(docs, scope, temporal, usize::MAX)
     }
 
@@ -403,13 +352,9 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
         let keys: Vec<&str> = slot_keys.iter().map(String::as_str).collect();
-        let records = scan_in_chunks(
-            &self.slots,
-            &keys,
-            usize::MAX,
-            SLOT_OUTPUT_FIELDS,
-            |chunk| scoped_field_in(scope, "slot_key", chunk),
-        )?
+        let records = scan_in_chunks(&self.slots, &keys, usize::MAX, None, |chunk| {
+            scoped_field_in(scope, "slot_key", chunk)
+        })?
         .into_iter()
         .map(|doc| slot_from_doc(&doc))
         .collect::<ZResult<Vec<_>>>()?
@@ -419,18 +364,6 @@ impl MemoryStore {
         let mut identities = Vec::new();
         merge_slot_identity_records(&mut identities, records);
         Ok(identities)
-    }
-
-    pub(crate) fn canonical_registry_for_names<I, S>(
-        &self,
-        scope: &MemoryScope,
-        names: I,
-    ) -> ZResult<CanonicalRegistry>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        self.canonical_registry_for_names_at(scope, names, None)
     }
 
     pub(crate) fn canonical_registry_for_names_at<I, S>(

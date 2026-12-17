@@ -145,9 +145,7 @@ impl MemoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(scope_filter(scope))
-            .with_output_fields(output_fields(SLOT_ALIAS_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(scope_filter(scope));
         let mut aliases = self
             .slot_aliases
             .scan_filter_only(query)?
@@ -170,18 +168,14 @@ impl MemoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(scope_filter(scope))
-            .with_output_fields(output_fields(ENTITY_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(scope_filter(scope));
         let mut entities = self
             .entities
             .scan_filter_only(query)?
             .into_iter()
             .map(|doc| entity_from_doc(&doc))
             .collect::<ZResult<Vec<_>>>()?;
-        entities.retain(|entity| {
-            matches!(entity.status, MemoryStatus::Active) && entity.scope.matches_filter(scope)
-        });
+        entities.retain(|entity| matches!(entity.status, MemoryStatus::Active));
         entities.sort_by(|a, b| a.id.cmp(&b.id));
         entities.truncate(limit);
         Ok(entities)
@@ -196,8 +190,7 @@ impl MemoryStore {
     ) -> ZResult<EntityMoves> {
         let mut aliases = Vec::new();
         for entity in entities {
-            let mut alias_keys = std::iter::once(entity.canonical_name.as_str())
-                .chain(entity.aliases.iter().map(String::as_str))
+            let mut alias_keys = entity_names(entity)
                 .map(canonical_slot_part)
                 .filter(|alias| !alias.is_empty())
                 .collect::<Vec<_>>();
@@ -244,15 +237,13 @@ impl MemoryStore {
         let mut moved_corrections = BTreeMap::new();
         let mut vacated_slot_ids = BTreeSet::new();
         for entity in entities {
-            let names = std::iter::once(entity.canonical_name.as_str())
-                .chain(entity.aliases.iter().map(String::as_str));
-            let registry = self.canonical_registry_for_names(&entity.scope, names.clone())?;
-            let own_names = names
-                .clone()
+            let registry =
+                self.canonical_registry_for_names_at(&entity.scope, entity_names(entity), None)?;
+            let own_names = entity_names(entity)
                 .filter(|name| registry.subject_entity_id(Some(name)).as_ref() == Some(&entity.id))
                 .map(canonical_slot_part)
                 .collect::<BTreeSet<_>>();
-            let shared_names = names
+            let shared_names = entity_names(entity)
                 .filter(|name| registry.subject_is_ambiguous(Some(name)))
                 .map(canonical_slot_part)
                 .collect::<BTreeSet<_>>();
@@ -422,13 +413,11 @@ impl MemoryStore {
         }
         let mut by_id = BTreeMap::new();
         for chunk in alias_keys.chunks(MAX_CONTAINS_FILTER_VALUES) {
-            let query = VectorQuery::new("", Vec::new(), usize::MAX)
-                .with_filter(format!(
-                    "{} AND status = 'active' AND ({})",
-                    scope_filter(scope),
-                    sql_or_eq_list("alias_key", chunk.iter().map(String::as_str)),
-                ))
-                .with_output_fields(output_fields(ENTITY_ALIAS_OUTPUT_FIELDS));
+            let query = VectorQuery::new("", Vec::new(), usize::MAX).with_filter(format!(
+                "{} AND status = 'active' AND ({})",
+                scope_filter(scope),
+                sql_or_eq_list("alias_key", chunk.iter().map(String::as_str)),
+            ));
             for record in self
                 .entity_aliases
                 .scan_filter_only(query)?
@@ -501,20 +490,13 @@ impl MemoryStore {
             scope_filter(scope),
             interval_filter_clause(at_ms)
         );
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(filter)
-            .with_output_fields(output_fields(EDGE_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(filter);
         let mut edges = self
             .edges
             .scan_filter_only(query)?
             .into_iter()
             .map(|doc| edge_from_doc(&doc))
             .collect::<ZResult<Vec<_>>>()?;
-        edges.retain(|edge| {
-            matches!(edge.status, MemoryStatus::Active)
-                && edge.scope.matches_filter(scope)
-                && interval_holds_at(edge.valid_from_ms, edge.valid_to_ms, at_ms)
-        });
         edges.truncate(limit);
         Ok(edges)
     }
@@ -545,8 +527,11 @@ impl MemoryStore {
                 if !seen_edges.insert(edge.id.clone()) {
                     continue;
                 }
-                let endpoints = [&edge.src_entity_id, &edge.dst_entity_id];
-                frontier.extend(unseen_entity_ids(endpoints, &mut seen_entities));
+                for entity_id in [&edge.src_entity_id, &edge.dst_entity_id] {
+                    if seen_entities.insert(entity_id.clone()) {
+                        frontier.push(entity_id.clone());
+                    }
+                }
                 let score = edge.confidence.unwrap_or(1.0).max(0.0) / depth as f32;
                 hits.push(GraphExpansionHit { edge, depth, score });
             }
@@ -565,15 +550,6 @@ impl MemoryStore {
         hits.truncate(limit);
         Ok(hits)
     }
-}
-
-/// The endpoint ids not seen before, recording them as seen.
-fn unseen_entity_ids(endpoints: [&String; 2], seen: &mut BTreeSet<String>) -> Vec<String> {
-    endpoints
-        .into_iter()
-        .filter(|entity_id| seen.insert((*entity_id).clone()))
-        .cloned()
-        .collect()
 }
 
 /// The claims that an entity write moved to other slots, and the slots they left.

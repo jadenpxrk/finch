@@ -13,18 +13,10 @@ impl MemoryStore {
     /// changes.
     pub fn apply_state_mutation_batch_with_claim_embeddings(
         &self,
-        batch: StateMutationBatch,
-        claim_embeddings: BTreeMap<MemoryId, Vec<f32>>,
-    ) -> ZResult<StateMutationResult> {
-        validate_batch_scope(&batch)?;
-        self.apply_validated_state_mutation_batch(batch, claim_embeddings)
-    }
-
-    fn apply_validated_state_mutation_batch(
-        &self,
         mut batch: StateMutationBatch,
         claim_embeddings: BTreeMap<MemoryId, Vec<f32>>,
     ) -> ZResult<StateMutationResult> {
+        validate_batch_scope(&batch)?;
         let scope = batch.scope.clone();
         self.with_state_mutation(&scope, false, || {
             if let Some(completion) = &batch.extraction_job {
@@ -381,16 +373,9 @@ impl MemoryStore {
             None,
             projection_write,
         )?;
-        // The propagation can add boundaries to the plan's.
-        let valid_boundaries = propagation
-            .boundary_application_ranges
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
         let state_records = self.project_batch_boundaries(
             scope,
             &affected_slot_ids,
-            &valid_boundaries,
             &propagation,
             projection_write,
         )?;
@@ -493,7 +478,7 @@ impl MemoryStore {
             std::iter::once(input.canonical_name.as_str())
                 .chain(input.aliases.iter().map(String::as_str))
         };
-        let registry = self.canonical_registry_for_names(scope, names())?;
+        let registry = self.canonical_registry_for_names_at(scope, names(), None)?;
         let resolved_ids = names()
             .filter_map(|name| registry.subject_entity_id(Some(name)))
             .collect::<BTreeSet<_>>();
@@ -610,7 +595,9 @@ impl MemoryStore {
             .iter()
             .filter(|rule| {
                 incoming_rule_ids.contains(rule.id.as_str())
-                    || rebind_changed_binding(rules_before, rule)
+                    || rules_before
+                        .get(&rule.id)
+                        .is_some_and(|before| rule_binding_changed(before, rule))
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -700,9 +687,6 @@ impl MemoryStore {
                     *sum += value;
                 }
                 count += 1;
-            }
-            if count == 0 {
-                continue;
             }
             for value in &mut mean {
                 *value /= count as f32;
@@ -807,15 +791,6 @@ fn validate_batch_scope(batch: &StateMutationBatch) -> ZResult<()> {
         ));
     }
     batch.corrections.iter().try_for_each(check_correction_id)
-}
-
-fn rebind_changed_binding(
-    before_rebind: &BTreeMap<MemoryId, RuleRecord>,
-    rule: &RuleRecord,
-) -> bool {
-    before_rebind
-        .get(&rule.id)
-        .is_some_and(|before| rule_binding_changed(before, rule))
 }
 
 /// The rows of `claims`. `explicit_subject_entities` names the claims whose writer named the

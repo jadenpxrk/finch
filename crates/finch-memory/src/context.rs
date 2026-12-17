@@ -492,8 +492,7 @@ fn claim_state_items(
     include_provenance: bool,
 ) -> Vec<StateItem> {
     let mut items = Vec::new();
-    let mut set_claims =
-        BTreeMap::<(Option<String>, Option<String>, u8), Vec<(usize, &ClaimRecord)>>::new();
+    let mut set_claims = BTreeMap::<(String, String, u8), Vec<(usize, &ClaimRecord)>>::new();
     for (order, claim) in input.claims.iter().enumerate() {
         if targets.has_slot(claim.slot_id.as_ref()) || targets.claim_ids.contains(claim.id.as_str())
         {
@@ -532,30 +531,22 @@ fn claim_state_items(
     items
 }
 
-fn set_claim_group_key(claim: &ClaimRecord) -> (Option<String>, Option<String>, u8) {
+fn set_claim_group_key(claim: &ClaimRecord) -> (String, String, u8) {
     (
-        Some(canonical_slot_part(
-            claim.subject.as_deref().unwrap_or_default(),
-        )),
-        Some(canonical_slot_part(
-            claim.predicate.as_deref().unwrap_or_default(),
-        )),
+        canonical_slot_part(claim.subject.as_deref().unwrap_or_default()),
+        canonical_slot_part(claim.predicate.as_deref().unwrap_or_default()),
         set_claim_kind_key(claim.claim_kind),
     )
 }
 
 /// One set item over a group of active set-member claims, ordered at its earliest claim.
 fn set_claims_item(
-    subject: Option<String>,
-    predicate: Option<String>,
+    subject: String,
+    predicate: String,
     ordered_claims: &[(usize, &ClaimRecord)],
     include_provenance: bool,
 ) -> StateItem {
-    let first_order = ordered_claims
-        .iter()
-        .map(|(order, _)| *order)
-        .min()
-        .unwrap_or(0);
+    let first_order = ordered_claims[0].0;
     let claims = ordered_claims
         .iter()
         .map(|(_, claim)| *claim)
@@ -567,8 +558,8 @@ fn set_claims_item(
         .into_iter()
         .collect();
     let id = set_state_id(
-        subject.as_deref(),
-        predicate.as_deref(),
+        Some(&subject),
+        Some(&predicate),
         claims[0].claim_kind, // groups are created with their first claim
     );
     StateItem::new(
@@ -577,7 +568,7 @@ fn set_claims_item(
         "state_set",
         render_set_claims(&claims, include_provenance),
     )
-    .about(subject, slot_ids)
+    .about(Some(subject), slot_ids)
 }
 
 fn set_state_items(
