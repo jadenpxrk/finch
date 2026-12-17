@@ -76,13 +76,13 @@ the official MEME evaluator (`gpt-4o`).
 
 | Task | `gpt-6-luna` | `deepseek-v4p1-flash-1214` | `gpt-4.1-mini` | What the task checks |
 |---|---:|---:|---:|---|
-| All | 586 / 694 (84.4%) | 564 / 694 (81.3%) | 536 / 694 (77.2%) | |
+| All | 598 / 694 (86.2%) | 569 / 694 (82.0%) | 554 / 694 (79.8%) | |
 | Exact recall | 100 / 100 | 100 / 100 | 99 / 100 | The agent recalls a stated entity fact verbatim. |
-| Deletion | 94 / 100 | 93 / 100 | 94 / 100 | The agent drops a fact the user retracted. |
-| Absence | 109 / 130 | 110 / 130 | 98 / 130 | The agent says a fact was never stated. |
-| Tracking | 90 / 100 | 84 / 100 | 85 / 100 | The agent reports the current value after many updates. |
-| Cascade | 141 / 164 | 141 / 164 | 140 / 164 | A changed fact updates the facts that depend on it. |
-| Aggregation | 52 / 100 | 36 / 100 | 20 / 100 | The agent combines several remembered items into one answer. |
+| Deletion | 96 / 100 | 95 / 100 | 94 / 100 | The agent drops a fact the user retracted. |
+| Absence | 108 / 130 | 109 / 130 | 102 / 130 | The agent says a fact was never stated. |
+| Tracking | 89 / 100 | 85 / 100 | 88 / 100 | The agent reports the current value after many updates. |
+| Cascade | 139 / 164 | 139 / 164 | 140 / 164 | A changed fact updates the facts that depend on it. |
+| Aggregation | 66 / 100 | 41 / 100 | 31 / 100 | The agent combines several remembered items into one answer. |
 
 ### EnterpriseRAG-Bench
 
@@ -96,10 +96,9 @@ enterprise corpus. The official EnterpriseRAG-Bench evaluator judged every run b
 | `finch ask --verify` (`deepseek-v4p1-flash-1214`) | Stratified 50 | 89.30 | 90.0% | 94.63% | 95.74% |
 | `finch ask --verify` (`claude-haiku-5-5`, same slice) | Stratified 50 | 89.64 | 90.0% | 93.47% | 93.62% |
 
-Re-running the 39 Haiku misses with `claude-opus-5-5` driving the `finch` CLI (after pool
-diversification, metadata headers, and `grep --count`) solved 26 of the 39 misses, projecting
-96.11 combined (97.4% correct, 96.34% recall) across the 500 questions assuming the 461 Haiku
-passes hold.
+Re-running the 39 Haiku misses with `claude-opus-5-5` driving the `finch` CLI solved 28 of the
+39 misses, projecting 96.48 combined (97.8% correct, 96.56% recall) across the 500 questions
+assuming the 461 Haiku passes hold.
 
 ### BEAM
 
