@@ -968,6 +968,15 @@ pub(crate) fn mmr_select_indices(
     selected
 }
 
+const SHORT_TITLE_TOKEN_THRESHOLD: usize = 4;
+
+fn cleaned_pool_tokens(text: &str) -> Vec<String> {
+    lexical_terms(text)
+        .into_iter()
+        .filter(|tok| !(tok.len() >= 6 && tok.chars().all(|c| c.is_ascii_digit())))
+        .collect()
+}
+
 pub(crate) fn diversify_candidate_pool(
     index: &SourceLexicalIndex,
     candidates: &[String],
@@ -981,13 +990,46 @@ pub(crate) fn diversify_candidate_pool(
         if selected.len() >= limit {
             break;
         }
-        let title = index.source_info(id).map_or("", |info| info.title);
-        let cleaned = lexical_terms(title)
-            .into_iter()
-            .filter(|tok| !(tok.len() >= 6 && tok.chars().all(|c| c.is_ascii_digit())))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let fp = evidence_fingerprint(&cleaned);
+        let info = index.source_info(id);
+        let mut tokens = cleaned_pool_tokens(info.map_or("", |info| info.title));
+        let short_title = !tokens.is_empty() && tokens.len() < SHORT_TITLE_TOKEN_THRESHOLD;
+        let has_summary = info.is_some_and(|info| !info.summary.is_empty());
+        let check_fuzzy = if short_title {
+            let extra = if has_summary {
+                info.map_or("", |info| info.summary).to_string()
+            } else {
+                info.map(|info| {
+                    info.metadata
+                        .lines()
+                        .map(|line| line.split_once(':').map_or(line, |(_, value)| value))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default()
+            };
+            let extra_tokens: Vec<String> = {
+                let title_set: BTreeSet<&str> = tokens.iter().map(String::as_str).collect();
+                cleaned_pool_tokens(&extra)
+                    .into_iter()
+                    .filter(|tok| !title_set.contains(tok.as_str()))
+                    .collect()
+            };
+            tokens.extend(extra_tokens);
+            if !has_summary {
+                if let Some(date_ms) = info.and_then(|info| info.date_ms) {
+                    tokens.push(format!("date_{date_ms}"));
+                }
+            }
+            has_summary
+        } else {
+            true
+        };
+        let cleaned = tokens.join(" ");
+        let fp = if check_fuzzy {
+            evidence_fingerprint(&cleaned)
+        } else {
+            BTreeSet::new()
+        };
         let redundant = (!cleaned.is_empty() && seen_exact.contains(&cleaned))
             || (fp.len() >= 6
                 && selected_fps

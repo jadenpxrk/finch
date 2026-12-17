@@ -1011,6 +1011,57 @@ fn diversify_candidate_pool_defers_near_duplicate_titles_and_backfills_small_cor
 }
 
 #[test]
+fn diversify_candidate_pool_keeps_distinct_threads_sharing_short_container_title() {
+    let dir = std::env::temp_dir().join(format!("finch_cli_diversify_short_title_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut builder = SourceLexicalIndexBuilder::new();
+    let shared_participants = "participants: sam, maya, priya, alex, jordan, deploy-bot";
+    let sources = [
+        ("chan_sum_1", "eng-runtime", "slack", "", "p99 spike on hosted generate from long-context burst and kv eviction", None),
+        ("chan_sum_2", "eng-runtime", "slack", "", "paged attention block reuse allocator watermark prevents kernel fallback", None),
+        ("chan_meta_1", "eng-infra", "slack", "channel: eng-infra\nparticipants: maria, hugo, alex, ops-bot", "", None),
+        ("chan_meta_2", "eng-infra", "slack", "channel: eng-infra\nparticipants: akshay, ellen, paul, infra-ci", "", None),
+        ("chan_dated_1", "eng-runtime", "slack", shared_participants, "", Some(1_732_123_456_000)),
+        ("chan_dated_2", "eng-runtime", "slack/partnerships", shared_participants, "", Some(1_749_876_543_000)),
+        ("dup_note_1", "Daily Notes", "docs", "", "weekly standup agenda and release blocker triage checklist", None),
+        ("dup_note_2", "Daily Notes", "docs", "", "weekly standup agenda and release blocker triage checklist", None),
+        ("other_doc", "Quarterly Capacity Forecast Plan", "docs", "", "gpu fleet sizing and regional reserve plan", None),
+    ];
+    for (id, title, directory, metadata, summary, date_ms) in sources {
+        builder
+            .add_source(IndexedSource {
+                source_id: id,
+                title,
+                metadata,
+                directory,
+                body: "body",
+                date_ms,
+                summary,
+                span_ids: vec![format!("span_{id}")],
+            })
+            .unwrap();
+    }
+    builder.write(&dir).unwrap();
+    let index = SourceLexicalIndex::open(&dir).unwrap();
+    let ranked: Vec<String> = sources.iter().map(|(id, ..)| (*id).to_string()).collect();
+
+    assert_eq!(
+        diversify_candidate_pool(&index, &ranked, 8),
+        vec![
+            "chan_sum_1",
+            "chan_sum_2",
+            "chan_meta_1",
+            "chan_meta_2",
+            "chan_dated_1",
+            "chan_dated_2",
+            "dup_note_1",
+            "other_doc",
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn context_surfaces_distinct_document_behind_near_duplicate_pool_crowd() {
     let Some((base, docs_dir, settings)) = pg_test_workspace("t_cli_context_diversify", "div")
     else {
