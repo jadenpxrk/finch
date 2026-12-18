@@ -75,6 +75,9 @@ pub struct ExtractionLeaseRequest {
     /// isolation needs it.
     #[serde(default)]
     pub tenant_id: Option<String>,
+    /// Episode whose job to lease. `None` leases across all episodes in sequence order.
+    #[serde(default)]
+    pub episode_id: Option<MemoryId>,
 }
 
 /// A worker's report that the extraction of a leased job failed.
@@ -130,10 +133,10 @@ const JOB_COLUMNS: &str = "pk, space_id, tenant_id, user_id, agent_id, project_i
 
 impl MemoryStore {
     /// Leases up to `limit` jobs to the worker, in sequence order. A job is free when it is
-    /// pending or its lease expired, and no earlier job of the same exact scope is pending,
-    /// leased, or failed. Jobs of different scopes lease in parallel. Two workers never lease
-    /// one job at the same time. An expired lease counts as one attempt, and a job whose expired
-    /// leases reach `max_attempts` becomes failed.
+    /// pending or its lease expired, and either `episode_id` targets that episode or no earlier
+    /// job of the same exact scope is pending, leased, or failed. Jobs of different scopes lease
+    /// in parallel. Two workers never lease one job at the same time. An expired lease counts as
+    /// one attempt, and a job whose expired leases reach `max_attempts` becomes failed.
     pub fn lease_extraction_jobs(
         &self,
         request: &ExtractionLeaseRequest,
@@ -154,29 +157,29 @@ impl MemoryStore {
         let expires = now.saturating_add(request.lease_ms);
         let limit = i64::try_from(request.limit).unwrap_or(i64::MAX);
         let max_attempts = i64::from(request.max_attempts);
-        // A worker that dies holding a lease never calls fail, so its expiry is the attempt.
         let fail_expired = "WITH expired AS ( \
                SELECT pk AS job_pk FROM memory_extraction_jobs \
                WHERE status = 'leased' AND lease_expires_at_ms <= $1 AND attempt_count + 1 >= $2 \
                  AND ($3::text IS NULL OR tenant_id = $3) \
+                 AND ($4::text IS NULL OR episode_id = $4) \
                FOR UPDATE SKIP LOCKED) \
              UPDATE memory_extraction_jobs SET status = 'failed', \
                attempt_count = attempt_count + 1, lease_owner = NULL, lease_expires_at_ms = NULL, \
                last_error = 'the lease expired before the worker completed the job', \
                updated_at_ms = $1, seq = nextval('write_seq') \
              FROM expired WHERE pk = expired.job_pk";
-        // An earlier job holds the extractor state that the later jobs of its scope read.
         let lease = format!(
             "WITH free AS ( \
                SELECT j.pk AS job_pk FROM memory_extraction_jobs j \
                WHERE (j.status = 'pending' OR (j.status = 'leased' \
                    AND j.lease_expires_at_ms <= $1 AND j.attempt_count + 1 < $5)) \
                  AND ($6::text IS NULL OR j.tenant_id = $6) \
-                 AND NOT EXISTS ( \
+                 AND ($7::text IS NULL OR j.episode_id = $7) \
+                 AND ($7::text IS NOT NULL OR NOT EXISTS ( \
                    SELECT 1 FROM memory_extraction_jobs e \
                    WHERE e.status IN ('pending', 'leased', 'failed') \
                      AND e.space_id = j.space_id AND {SCOPE_IDS_E} = {SCOPE_IDS_J} \
-                     AND (e.sequence_no, e.pk) < (j.sequence_no, j.pk)) \
+                     AND (e.sequence_no, e.pk) < (j.sequence_no, j.pk))) \
                ORDER BY j.sequence_no, j.pk LIMIT $2 \
                FOR UPDATE OF j SKIP LOCKED) \
              UPDATE memory_extraction_jobs SET status = 'leased', \
@@ -186,16 +189,18 @@ impl MemoryStore {
              FROM free WHERE pk = free.job_pk RETURNING {JOB_COLUMNS}"
         );
         let tenant = request.tenant_id.as_deref();
+        let episode_id = request.episode_id.as_deref();
         let rows = self.with_queue_tenant(tenant, QueueAccess::Write, || {
             self.session.with_client(|client| {
-                client.execute(fail_expired, &[&now, &max_attempts, &tenant])?;
-                let params: [&(dyn ToSql + Sync); 6] = [
+                client.execute(fail_expired, &[&now, &max_attempts, &tenant, &episode_id])?;
+                let params: [&(dyn ToSql + Sync); 7] = [
                     &now,
                     &limit,
                     &request.worker_id,
                     &expires,
                     &max_attempts,
                     &tenant,
+                    &episode_id,
                 ];
                 client.query(&lease, &params)
             })

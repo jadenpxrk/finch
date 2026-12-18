@@ -237,6 +237,7 @@ class FinchMemory {
       max_attempts: input.maxAttempts ?? 3,
       now_ms: toMs(input.now) ?? null,
       tenant_id: input.tenantId ?? null,
+      episode_id: input.episodeId ?? null,
     };
     return { jobs: parse(await this.store.leaseExtractionJobsJson(JSON.stringify(payload))) };
   }

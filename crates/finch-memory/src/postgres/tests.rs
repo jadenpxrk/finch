@@ -477,6 +477,7 @@ fn tenant_isolation_gives_a_queue_call_the_jobs_of_its_tenant() {
         now_ms: Some(20),
         max_attempts: 3,
         tenant_id: None,
+        episode_id: None,
     };
     let without_tenant = store.lease_extraction_jobs(&request);
     request.tenant_id = Some("a".to_string());
@@ -538,6 +539,7 @@ fn tenant_isolation_lets_a_tenant_skip_its_failed_job() {
         now_ms: Some(20),
         max_attempts: 3,
         tenant_id: Some("a".to_string()),
+        episode_id: None,
     };
     let first = store.lease_extraction_jobs(&request).unwrap().remove(0);
     store

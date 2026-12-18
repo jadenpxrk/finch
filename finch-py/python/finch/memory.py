@@ -226,6 +226,7 @@ class ExtractionLeaseRequest:
     max_attempts: int = 3
     now: object = None
     tenant_id: Optional[str] = None
+    episode_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -388,6 +389,7 @@ class FinchMemory:
             "max_attempts": int(raw.get("max_attempts", 3)),
             "now_ms": _ms(raw.get("now")),
             "tenant_id": raw.get("tenant_id"),
+            "episode_id": raw.get("episode_id"),
         }
         return {"jobs": _parse(self._store.lease_extraction_jobs_json(_json(payload)))}
 

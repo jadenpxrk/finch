@@ -225,6 +225,8 @@ export interface ExtractionLeaseRequest {
   now?: string | number | Date
   /** Tenant whose jobs to lease. Without it, the jobs of every tenant. A store with tenant isolation needs it. */
   tenantId?: string
+  /** Episode whose job to lease. Without it, leases across all episodes in sequence order. */
+  episodeId?: string
 }
 
 export interface ExtractionFailure {

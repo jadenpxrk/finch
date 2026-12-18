@@ -45,6 +45,7 @@ fn lease(worker: &str, limit: usize, now_ms: i64) -> ExtractionLeaseRequest {
         now_ms: Some(now_ms),
         max_attempts: 3,
         tenant_id: None,
+        episode_id: None,
     }
 }
 
@@ -471,4 +472,39 @@ fn a_queue_call_with_a_tenant_reaches_only_the_jobs_of_that_tenant() {
         finch_types::StatusCode::NotFound
     );
     assert_eq!(episode_ids(&rest), [ep_b]);
+}
+
+#[test]
+fn lease_filtered_by_episode_id_skips_queued_jobs_and_leaves_them_unleased() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let store = crate::test_store(&temp_dir("extraction_jobs_episode_filter"), 3).unwrap();
+    let shared_scope = thread("shared");
+    let mut queued = Vec::new();
+    for seq in 1..=18 {
+        let ep_scope = if seq <= 10 {
+            thread(&format!("other_{seq}"))
+        } else {
+            shared_scope.clone()
+        };
+        queued.push(ingest(&store, &ep_scope, seq));
+    }
+    let target = ingest(&store, &shared_scope, 19);
+
+    let mut req = lease("targeted-worker", 1, 50);
+    req.episode_id = Some(target.clone());
+    let leased = store.lease_extraction_jobs(&req).unwrap();
+    assert_eq!(episode_ids(&leased), [target]);
+    assert_eq!(leased[0].attempt_count, 0);
+    store
+        .complete_extraction_job(&leased[0].id, "targeted-worker", None)
+        .unwrap();
+
+    let mut general = lease("general-worker", 25, 51);
+    general.lease_ms = 500;
+    let remaining = store.lease_extraction_jobs(&general).unwrap();
+    assert_eq!(remaining.len(), 11);
+    for job in &remaining {
+        assert_eq!(job.attempt_count, 0);
+        assert!(queued.contains(&job.episode_id));
+    }
 }

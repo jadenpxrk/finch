@@ -664,11 +664,12 @@ fn lease_job_for_episode(
 ) -> ZResult<Option<ExtractionJobCompletion>> {
     let jobs = store.lease_extraction_jobs(&ExtractionLeaseRequest {
         worker_id: worker_id.to_string(),
-        limit: 16,
+        limit: 1,
         lease_ms: 60_000,
         now_ms: None,
         max_attempts: 3,
         tenant_id: scope.tenant_id.clone(),
+        episode_id: Some(episode_id.to_string()),
     })?;
     Ok(jobs
         .into_iter()
