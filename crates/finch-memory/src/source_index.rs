@@ -21,6 +21,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::retrieval::lexical_terms;
 
+mod sidecar;
+
+use self::sidecar::{SourceMeta, SourceTable, SourceTableBuilder, SOURCES_INDEX_FILE};
+
 /// Format name that the manifest of a source lexical index must hold.
 pub const SOURCE_LEXICAL_INDEX_FORMAT: &str = "finch-source-lexical-index-v5";
 
@@ -229,14 +233,7 @@ impl SourceLexicalIndexBuilder {
         let _ = fs::remove_dir_all(&staging);
         fs::create_dir_all(&staging).map_err(Status::from)?;
 
-        let mut sources_writer =
-            BufWriter::new(File::create(staging.join(SOURCES_FILE)).map_err(Status::from)?);
-        for row in &self.sources {
-            serde_json::to_writer(&mut sources_writer, row)
-                .map_err(|error| Status::internal(error.to_string()))?;
-            sources_writer.write_all(b"\n").map_err(Status::from)?;
-        }
-        sources_writer.flush().map_err(Status::from)?;
+        write_sources_files(&staging, &self.sources)?;
 
         let mut terms = self.postings.into_iter().collect::<Vec<_>>();
         terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -294,6 +291,35 @@ impl SourceLexicalIndexBuilder {
     }
 }
 
+fn write_sources_files(staging: &Path, sources: &[SourceRow]) -> ZResult<()> {
+    let mut sources_writer =
+        BufWriter::new(File::create(staging.join(SOURCES_FILE)).map_err(Status::from)?);
+    let mut table_builder = SourceTableBuilder::with_capacity(sources.len());
+    let mut line_buf = Vec::new();
+    let mut offset = 0u64;
+    for row in sources {
+        line_buf.clear();
+        serde_json::to_writer(&mut line_buf, row)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let line_len = u32::try_from(line_buf.len())
+            .map_err(|_| Status::invalid_argument("source lexical row is too large"))?;
+        sources_writer.write_all(&line_buf).map_err(Status::from)?;
+        sources_writer.write_all(b"\n").map_err(Status::from)?;
+        table_builder.push(
+            &row.id,
+            &row.directory,
+            offset,
+            line_len,
+            row.len,
+            row.date_ms,
+        )?;
+        offset += line_buf.len() as u64 + 1;
+    }
+    sources_writer.flush().map_err(Status::from)?;
+    let table = table_builder.finish(offset)?;
+    table.write_to_path(&staging.join(SOURCES_INDEX_FILE))
+}
+
 fn staging_dir(dir: &Path) -> ZResult<PathBuf> {
     let name = dir.file_name().ok_or_else(|| {
         Status::invalid_argument("source lexical index path has no directory name")
@@ -303,11 +329,33 @@ fn staging_dir(dir: &Path) -> ZResult<PathBuf> {
     Ok(dir.with_file_name(staged))
 }
 
+struct SourceDetail {
+    title: String,
+    metadata: String,
+    summary: String,
+    spans: Vec<String>,
+}
+
+impl SourceDetail {
+    fn from_row(row: SourceRow) -> Self {
+        Self {
+            title: row.title,
+            metadata: row.metadata,
+            summary: row.summary,
+            spans: row.spans,
+        }
+    }
+}
+
 /// Read handle over a written source lexical index.
 pub struct SourceLexicalIndex {
-    sources: Vec<SourceRow>,
-    ordinal_by_source: HashMap<String, u32>,
-    ordinals_by_directory: BTreeMap<String, Vec<u32>>,
+    directories: Vec<String>,
+    dir_counts: Vec<u32>,
+    id_blob: String,
+    metas: Vec<SourceMeta>,
+    sorted_by_id: Vec<u32>,
+    details: Vec<OnceLock<Box<SourceDetail>>>,
+    sources_file: Option<Mutex<File>>,
     terms_path: PathBuf,
     term_count: usize,
     terms: OnceLock<HashMap<String, TermEntry>>,
@@ -352,41 +400,32 @@ impl SourceLexicalIndex {
             )));
         }
 
-        let mut sources = Vec::with_capacity(manifest.source_count);
-        let mut ordinal_by_source = HashMap::with_capacity(manifest.source_count);
-        let mut ordinals_by_directory = BTreeMap::<String, Vec<u32>>::new();
-        let reader = BufReader::new(File::open(dir.join(SOURCES_FILE)).map_err(Status::from)?);
-        for line in reader.lines() {
-            let line = line.map_err(Status::from)?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let row: SourceRow = serde_json::from_str(&line)
-                .map_err(|error| Status::invalid_argument(error.to_string()))?;
-            let ordinal = u32::try_from(sources.len())
-                .map_err(|_| Status::invalid_argument("source lexical index is too large"))?;
-            ordinal_by_source.insert(row.id.clone(), ordinal);
-            ordinals_by_directory
-                .entry(row.directory.clone())
-                .or_default()
-                .push(ordinal);
-            sources.push(row);
-        }
-        if sources.len() != manifest.source_count {
-            return Err(Status::invalid_argument(format!(
-                "source lexical index has {} sources, manifest expects {}",
-                sources.len(),
-                manifest.source_count
-            )));
-        }
+        let sources_path = dir.join(SOURCES_FILE);
+        let sidecar_path = dir.join(SOURCES_INDEX_FILE);
+        let (table, details, sources_file) = if sidecar_path.exists() {
+            let file = File::open(&sources_path).map_err(Status::from)?;
+            let sources_len = file.metadata().map_err(Status::from)?.len();
+            let table =
+                SourceTable::read_from_path(&sidecar_path, manifest.source_count, sources_len)?;
+            let details = (0..table.metas.len()).map(|_| OnceLock::new()).collect();
+            (table, details, Some(Mutex::new(file)))
+        } else {
+            let (table, details) = open_sources_from_jsonl(&sources_path, manifest.source_count)?;
+            table.try_write_atomic(dir);
+            (table, details, None)
+        };
 
         let terms_path = dir.join(TERMS_FILE);
         File::open(&terms_path).map_err(Status::from)?;
         let postings = File::open(dir.join(POSTINGS_FILE)).map_err(Status::from)?;
         Ok(Self {
-            sources,
-            ordinal_by_source,
-            ordinals_by_directory,
+            directories: table.directories,
+            dir_counts: table.dir_counts,
+            id_blob: table.id_blob,
+            metas: table.metas,
+            sorted_by_id: table.sorted_by_id,
+            details,
+            sources_file,
             terms_path,
             term_count: manifest.term_count,
             terms: OnceLock::new(),
@@ -394,6 +433,40 @@ impl SourceLexicalIndex {
             postings: Mutex::new(postings),
             total_doc_len: manifest.total_doc_len,
         })
+    }
+
+    fn id_at(&self, ordinal: usize) -> &str {
+        self.metas[ordinal].id(&self.id_blob)
+    }
+
+    fn dir_at(&self, dir_id: u32) -> &str {
+        &self.directories[dir_id as usize]
+    }
+
+    fn ordinal_of(&self, source_id: &str) -> Option<usize> {
+        let idx = self
+            .sorted_by_id
+            .partition_point(|&ord| self.id_at(ord as usize) < source_id);
+        let ord = *self.sorted_by_id.get(idx)? as usize;
+        (self.id_at(ord) == source_id).then_some(ord)
+    }
+
+    fn load_detail(&self, ordinal: usize) -> Option<&SourceDetail> {
+        let slot = self.details.get(ordinal)?;
+        if let Some(detail) = slot.get() {
+            return Some(detail);
+        }
+        let meta = self.metas.get(ordinal)?;
+        let file_mutex = self.sources_file.as_ref()?;
+        let mut bytes = vec![0u8; meta.line_len as usize];
+        {
+            let mut file = file_mutex.lock().ok()?;
+            file.seek(SeekFrom::Start(meta.line_offset)).ok()?;
+            file.read_exact(&mut bytes).ok()?;
+        }
+        let row: SourceRow = serde_json::from_slice(&bytes).ok()?;
+        let detail = SourceDetail::from_row(row);
+        Some(slot.get_or_init(|| Box::new(detail)))
     }
 
     fn load_terms(&self) -> ZResult<&HashMap<String, TermEntry>> {
@@ -423,31 +496,50 @@ impl SourceLexicalIndex {
 
     /// Returns the number of indexed sources.
     pub fn source_count(&self) -> usize {
-        self.sources.len()
+        self.metas.len()
+    }
+
+    /// Returns true when `source_id` is present in the index.
+    pub fn contains_source(&self, source_id: &str) -> bool {
+        self.ordinal_of(source_id).is_some()
+    }
+
+    /// Time the source was written, in Unix ms, if the source is indexed and dated.
+    pub fn source_date_ms(&self, source_id: &str) -> Option<i64> {
+        self.metas[self.ordinal_of(source_id)?].date_ms
+    }
+
+    /// Returns true when `source_id` is indexed and satisfies `filter`.
+    pub fn source_matches(&self, source_id: &str, filter: SourceFilter<'_>) -> bool {
+        self.ordinal_of(source_id).is_some_and(|ordinal| {
+            let meta = &self.metas[ordinal];
+            filter.matches(self.dir_at(meta.dir_id), meta.date_ms)
+        })
     }
 
     /// Ordered span ids for one source, if the source is indexed.
     pub fn span_ids_for_source(&self, source_id: &str) -> Option<&[String]> {
-        let ordinal = *self.ordinal_by_source.get(source_id)?;
-        Some(&self.sources[ordinal as usize].spans)
+        let ordinal = self.ordinal_of(source_id)?;
+        Some(&self.load_detail(ordinal)?.spans)
     }
 
     /// Directory recorded for one source, if the source is indexed.
     pub fn directory_of(&self, source_id: &str) -> Option<&str> {
-        let ordinal = *self.ordinal_by_source.get(source_id)?;
-        Some(&self.sources[ordinal as usize].directory)
+        let ordinal = self.ordinal_of(source_id)?;
+        Some(self.dir_at(self.metas[ordinal].dir_id))
     }
 
     /// Directory, title, metadata, date, and summary recorded for one source, if the source is indexed.
     pub fn source_info(&self, source_id: &str) -> Option<IndexedSourceInfo<'_>> {
-        let ordinal = *self.ordinal_by_source.get(source_id)?;
-        let source = &self.sources[ordinal as usize];
+        let ordinal = self.ordinal_of(source_id)?;
+        let meta = &self.metas[ordinal];
+        let detail = self.load_detail(ordinal)?;
         Some(IndexedSourceInfo {
-            directory: &source.directory,
-            title: &source.title,
-            metadata: &source.metadata,
-            date_ms: source.date_ms,
-            summary: &source.summary,
+            directory: self.dir_at(meta.dir_id),
+            title: &detail.title,
+            metadata: &detail.metadata,
+            date_ms: meta.date_ms,
+            summary: &detail.summary,
         })
     }
 
@@ -461,16 +553,20 @@ impl SourceLexicalIndex {
 
     /// Ids of every indexed source, in index insertion order.
     pub fn source_ids(&self) -> impl Iterator<Item = &str> {
-        self.sources.iter().map(|source| source.id.as_str())
+        (0..self.metas.len()).map(|ordinal| self.id_at(ordinal))
     }
 
     /// Source ids in a directory, in index insertion order.
     pub fn sources_in_directory(&self, directory: &str) -> Vec<&str> {
-        self.ordinals_by_directory
-            .get(directory)
-            .into_iter()
-            .flatten()
-            .map(|ordinal| self.sources[*ordinal as usize].id.as_str())
+        let Some(dir_id) = self.directories.iter().position(|dir| dir == directory) else {
+            return Vec::new();
+        };
+        let dir_id = dir_id as u32;
+        self.metas
+            .iter()
+            .enumerate()
+            .filter(|(_, meta)| meta.dir_id == dir_id)
+            .map(|(ordinal, _)| self.id_at(ordinal))
             .collect()
     }
 
@@ -482,20 +578,37 @@ impl SourceLexicalIndex {
             before_ms: None,
         };
         let mut counts = BTreeMap::new();
-        for (dir, ordinals) in &self.ordinals_by_directory {
+        for (dir, &count) in self.directories.iter().zip(&self.dir_counts) {
             if filter.matches(dir, None) {
-                counts.insert(dir.clone(), ordinals.len());
+                counts.insert(dir.clone(), count as usize);
             }
         }
         counts
     }
 
-    /// All source ids matching `filter`, in index insertion order.
-    pub fn sources_matching(&self, filter: SourceFilter<'_>) -> Vec<&str> {
-        self.sources
+    /// All source ids and dates matching `filter`, in index insertion order.
+    pub fn sources_matching(&self, filter: SourceFilter<'_>) -> Vec<(&str, Option<i64>)> {
+        let dir_filter = SourceFilter {
+            directory_prefix: filter.directory_prefix,
+            after_ms: None,
+            before_ms: None,
+        };
+        let dir_matches: Vec<bool> = self
+            .directories
             .iter()
-            .filter(|source| filter.matches(&source.directory, source.date_ms))
-            .map(|source| source.id.as_str())
+            .map(|dir| dir_filter.matches(dir, None))
+            .collect();
+        let date_filter = SourceFilter {
+            directory_prefix: None,
+            ..filter
+        };
+        self.metas
+            .iter()
+            .enumerate()
+            .filter(|(_, meta)| {
+                dir_matches[meta.dir_id as usize] && date_filter.matches("", meta.date_ms)
+            })
+            .map(|(ordinal, meta)| (self.id_at(ordinal), meta.date_ms))
             .collect()
     }
 
@@ -508,7 +621,7 @@ impl SourceLexicalIndex {
         max_df_ratio: f32,
         filter: SourceFilter<'_>,
     ) -> ZResult<Vec<SourceLexicalHit>> {
-        if k == 0 || self.sources.is_empty() {
+        if k == 0 || self.metas.is_empty() {
             return Ok(Vec::new());
         }
         let mut query_terms = lexical_terms(query_text);
@@ -519,7 +632,7 @@ impl SourceLexicalIndex {
         }
 
         let terms_map = self.load_terms()?;
-        let source_count = self.sources.len() as f32;
+        let source_count = self.metas.len() as f32;
         let avg_len = (self.total_doc_len as f32 / source_count).max(1.0);
         let max_df = (max_df_ratio.clamp(0.0, 1.0) * source_count).max(1.0);
         let mut scores = HashMap::<u32, f32>::new();
@@ -534,14 +647,14 @@ impl SourceLexicalIndex {
             let df = postings.len() as f32;
             let idf = ((source_count - df + 0.5) / (df + 0.5) + 1.0).ln();
             for (ordinal, tf) in postings {
-                let Some(source) = self.sources.get(ordinal as usize) else {
+                let Some(meta) = self.metas.get(ordinal as usize) else {
                     continue;
                 };
-                if !filter.matches(&source.directory, source.date_ms) {
+                if !filter.matches(self.dir_at(meta.dir_id), meta.date_ms) {
                     continue;
                 }
                 let tf = f32::from(tf);
-                let doc_len = source.len as f32;
+                let doc_len = meta.doc_len as f32;
                 let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * doc_len / avg_len);
                 *scores.entry(ordinal).or_insert(0.0) += idf * (tf * (BM25_K1 + 1.0)) / denom;
             }
@@ -557,7 +670,7 @@ impl SourceLexicalIndex {
         Ok(hits
             .into_iter()
             .map(|(ordinal, score)| SourceLexicalHit {
-                source_id: self.sources[ordinal as usize].id.clone(),
+                source_id: self.id_at(ordinal as usize).to_string(),
                 score,
             })
             .collect())
@@ -585,13 +698,14 @@ impl SourceLexicalIndex {
         let ids = ordinals
             .into_iter()
             .take(limit)
-            .filter_map(|ordinal| self.sources.get(ordinal as usize).map(|s| s.id.clone()))
+            .filter(|&ordinal| (ordinal as usize) < self.metas.len())
+            .map(|ordinal| self.id_at(ordinal as usize).to_string())
             .collect();
         Ok((total, ids))
     }
 
     fn intersect_all_terms(&self, terms: &[String], filter: SourceFilter<'_>) -> ZResult<Vec<u32>> {
-        if terms.is_empty() || self.sources.is_empty() {
+        if terms.is_empty() || self.metas.is_empty() {
             return Ok(Vec::new());
         }
         let terms_map = self.load_terms()?;
@@ -606,16 +720,15 @@ impl SourceLexicalIndex {
             };
             entries.push(entry);
         }
-        // Start from the rarest term so intersection work stays bounded by the smallest list.
         entries.sort_by_key(|entry| entry.count);
         let mut common = self
             .read_postings(entries[0])?
             .into_iter()
             .map(|(ordinal, _)| ordinal)
             .filter(|&ordinal| {
-                self.sources
+                self.metas
                     .get(ordinal as usize)
-                    .is_some_and(|s| filter.matches(&s.directory, s.date_ms))
+                    .is_some_and(|meta| filter.matches(self.dir_at(meta.dir_id), meta.date_ms))
             })
             .collect::<Vec<_>>();
         for entry in &entries[1..] {
@@ -650,7 +763,7 @@ impl SourceLexicalIndex {
         filter: SourceFilter<'_>,
     ) -> ZResult<Vec<String>> {
         const MAX_VOCAB_TERMS_PER_NEEDLE: usize = 512;
-        if k == 0 || needles.is_empty() || self.sources.is_empty() {
+        if k == 0 || needles.is_empty() || self.metas.is_empty() {
             return Ok(Vec::new());
         }
         let mut unique_needles = needles
@@ -690,10 +803,10 @@ impl SourceLexicalIndex {
                     continue;
                 };
                 for (ordinal, _) in self.read_postings(entry)? {
-                    let Some(source) = self.sources.get(ordinal as usize) else {
+                    let Some(meta) = self.metas.get(ordinal as usize) else {
                         continue;
                     };
-                    if filter.matches(&source.directory, source.date_ms) {
+                    if filter.matches(self.dir_at(meta.dir_id), meta.date_ms) {
                         needle_docs.insert(ordinal);
                     }
                 }
@@ -707,7 +820,7 @@ impl SourceLexicalIndex {
         ranked.truncate(k);
         Ok(ranked
             .into_iter()
-            .map(|(ordinal, _)| self.sources[ordinal as usize].id.clone())
+            .map(|(ordinal, _)| self.id_at(ordinal as usize).to_string())
             .collect())
     }
 
@@ -733,6 +846,51 @@ impl SourceLexicalIndex {
             })
             .collect())
     }
+}
+
+fn open_sources_from_jsonl(
+    path: &Path,
+    expected_count: usize,
+) -> ZResult<(SourceTable, Vec<OnceLock<Box<SourceDetail>>>)> {
+    let mut reader = BufReader::new(File::open(path).map_err(Status::from)?);
+    let mut table_builder = SourceTableBuilder::with_capacity(expected_count);
+    let mut details = Vec::with_capacity(expected_count);
+    let mut line = String::new();
+    let mut byte_pos = 0u64;
+    loop {
+        line.clear();
+        let line_offset = byte_pos;
+        let read = reader.read_line(&mut line).map_err(Status::from)?;
+        if read == 0 {
+            break;
+        }
+        byte_pos += read as u64;
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        let row: SourceRow = serde_json::from_str(trimmed)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let line_len = u32::try_from(trimmed.len())
+            .map_err(|_| Status::invalid_argument("source lexical row is too large"))?;
+        table_builder.push(
+            &row.id,
+            &row.directory,
+            line_offset,
+            line_len,
+            row.len,
+            row.date_ms,
+        )?;
+        details.push(OnceLock::from(Box::new(SourceDetail::from_row(row))));
+    }
+    if details.len() != expected_count {
+        return Err(Status::invalid_argument(format!(
+            "source lexical index has {} sources, manifest expects {}",
+            details.len(),
+            expected_count
+        )));
+    }
+    Ok((table_builder.finish(byte_pos)?, details))
 }
 
 fn read_terms_file(path: &Path, mut on_term: impl FnMut(String, TermEntry)) -> ZResult<()> {
@@ -1049,7 +1207,7 @@ mod tests {
         let hits = index.search("deployment", 10, 1.0, filter).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].source_id, "doc_beta");
-        assert_eq!(index.sources_matching(filter), vec!["doc_beta"]);
+        assert_eq!(index.sources_matching(filter), vec![("doc_beta", None)]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1135,6 +1293,136 @@ mod tests {
                 .unwrap(),
             (2, vec!["doc_1".to_string()])
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_hydrates_details_lazily_and_answers_metadata_queries_in_memory() {
+        let dir =
+            std::env::temp_dir().join(format!("finch-source-index-lazy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut builder = SourceLexicalIndexBuilder::new();
+        for (id, folder, title, date_ms, span) in [
+            ("doc_alpha", "ops/runbooks", "Alpha", Some(1_000), "s_a"),
+            ("doc_beta", "ops/runbooks", "Beta", Some(2_000), "s_b"),
+            ("doc_gamma", "notes/weekly", "Gamma", None, "s_c"),
+        ] {
+            builder
+                .add_source(IndexedSource {
+                    source_id: id,
+                    title,
+                    metadata: "owner: ops",
+                    directory: folder,
+                    body: "gateway failover checklist",
+                    date_ms,
+                    summary: "short summary",
+                    span_ids: vec![span.to_string()],
+                })
+                .unwrap();
+        }
+        builder.write(&dir).unwrap();
+        assert!(dir.join(SOURCES_INDEX_FILE).exists());
+
+        let index = SourceLexicalIndex::open(&dir).unwrap();
+        assert!(index.details.iter().all(|slot| slot.get().is_none()));
+        assert!(index.contains_source("doc_beta"));
+        assert!(!index.contains_source("doc_missing"));
+        assert_eq!(index.source_date_ms("doc_alpha"), Some(1_000));
+        assert_eq!(index.source_date_ms("doc_gamma"), None);
+        assert_eq!(index.directory_of("doc_gamma"), Some("notes/weekly"));
+        let ops_after = SourceFilter {
+            directory_prefix: Some("ops"),
+            after_ms: Some(1_500),
+            before_ms: None,
+        };
+        assert!(index.source_matches("doc_beta", ops_after));
+        assert!(!index.source_matches("doc_alpha", ops_after));
+        assert_eq!(
+            index.sources_matching(ops_after),
+            vec![("doc_beta", Some(2_000))]
+        );
+        assert_eq!(
+            index.list_directories(Some("ops")).get("ops/runbooks"),
+            Some(&2)
+        );
+        assert_eq!(
+            index.search("failover", 5, 1.0, ops_after).unwrap().len(),
+            1
+        );
+        assert!(index.details.iter().all(|slot| slot.get().is_none()));
+
+        let beta = index.source_info("doc_beta").unwrap();
+        assert_eq!(beta.title, "Beta");
+        assert_eq!(beta.metadata, "owner: ops");
+        assert_eq!(beta.summary, "short summary");
+        assert_eq!(beta.date_ms, Some(2_000));
+        assert!(index.details[0].get().is_none());
+        assert!(index.details[1].get().is_some());
+        assert!(index.details[2].get().is_none());
+
+        assert_eq!(
+            index.span_ids_for_source("doc_gamma").unwrap(),
+            &["s_c".to_string()]
+        );
+        assert!(index.details[0].get().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v5_index_without_sidecar_opens_and_materializes_sidecar() {
+        let dir =
+            std::env::temp_dir().join(format!("finch-source-index-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = build_index(&dir);
+        let sidecar_path = dir.join(SOURCES_INDEX_FILE);
+        fs::remove_file(&sidecar_path).unwrap();
+        assert!(!sidecar_path.exists());
+
+        let legacy = SourceLexicalIndex::open(&dir).unwrap();
+        assert_eq!(legacy.source_count(), 3);
+        assert_eq!(legacy.directory_of("doc_alpha"), Some("projects/kestrel"));
+        assert_eq!(
+            legacy.span_ids_for_source("doc_alpha").unwrap(),
+            &["span_a0".to_string(), "span_a1".to_string()]
+        );
+        assert!(sidecar_path.exists());
+
+        let reopened = SourceLexicalIndex::open(&dir).unwrap();
+        assert!(reopened.details.iter().all(|slot| slot.get().is_none()));
+        assert_eq!(
+            reopened.span_ids_for_source("doc_alpha").unwrap(),
+            &["span_a0".to_string(), "span_a1".to_string()]
+        );
+        assert_eq!(
+            reopened.source_info("doc_beta").unwrap().directory,
+            "departments/finance"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_or_mismatched_sidecar_is_rejected() {
+        let dir =
+            std::env::temp_dir().join(format!("finch-source-index-corrupt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = build_index(&dir);
+        let sidecar_path = dir.join(SOURCES_INDEX_FILE);
+        let valid = fs::read(&sidecar_path).unwrap();
+
+        fs::write(&sidecar_path, &valid[..10]).unwrap();
+        assert!(SourceLexicalIndex::open(&dir).is_err());
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0..4].copy_from_slice(b"XXXX");
+        fs::write(&sidecar_path, &bad_magic).unwrap();
+        assert!(SourceLexicalIndex::open(&dir).is_err());
+
+        fs::write(&sidecar_path, &valid).unwrap();
+        let mut sources = fs::read(dir.join(SOURCES_FILE)).unwrap();
+        sources.push(b'\n');
+        fs::write(dir.join(SOURCES_FILE), sources).unwrap();
+        assert!(SourceLexicalIndex::open(&dir).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

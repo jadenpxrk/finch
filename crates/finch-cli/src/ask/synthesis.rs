@@ -176,11 +176,7 @@ pub(super) fn synthesize_answers(
         &query_terms,
         &answer_terms,
     );
-    sort_by_date(
-        &mut ordered_ids,
-        |id| memory.index.source_info(id).and_then(|info| info.date_ms),
-        true,
-    );
+    sort_by_date(&mut ordered_ids, |id| memory.index.source_date_ms(id), true);
     let ctx = SynthesisContext {
         all_cited_ids: &all_cited_ids,
         id_list: &ordered_ids,

@@ -418,27 +418,14 @@ impl Memory {
         limit: usize,
         filter: SourceFilter<'_>,
     ) -> ZResult<SpanQueryResult> {
-        let mut allowed_sources = None;
+        let mut allowed_sources: Option<Vec<String>> = None;
         if filter.directory_prefix.is_some() {
-            let mut matched = Vec::new();
-            let mut overflow = false;
-            for id in self.index.source_ids() {
-                let Some(info) = self.index.source_info(id) else {
-                    continue;
-                };
-                if filter.matches(info.directory, info.date_ms) {
-                    if matched.len() >= FILTERED_CANDIDATES {
-                        overflow = true;
-                        break;
-                    }
-                    matched.push(id.to_string());
-                }
+            let matched = self.index.sources_matching(filter);
+            if matched.is_empty() {
+                return Ok(SpanQueryResult::default());
             }
-            if !overflow {
-                if matched.is_empty() {
-                    return Ok(SpanQueryResult::default());
-                }
-                allowed_sources = Some(matched);
+            if matched.len() < FILTERED_CANDIDATES {
+                allowed_sources = Some(matched.into_iter().map(|(id, _)| id.to_string()).collect());
             }
         }
         let span_filter =

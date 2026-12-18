@@ -266,7 +266,7 @@ fn run_pass(
         push_assistant_turn(provider, &mut request, turn.assistant_payload)?;
         if let Some((answer_idx, answer)) = turn.uses.iter().enumerate().find(|(_, block)| {
             block["name"] == "answer"
-                && invalid_answer_ids(&block["input"], |id| memory.index.source_info(id).is_some())
+                && invalid_answer_ids(&block["input"], |id| memory.index.contains_source(id))
                     .is_none()
         }) {
             let followup = if !nudged && step + 2 < steps {
@@ -420,11 +420,10 @@ fn extract_inspected_id(tool: &str, input: &Value, is_error: bool) -> Option<Str
 fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize) -> ToolOutcome {
     let name = block["name"].as_str().unwrap_or("").to_string();
     if name == "answer" {
-        let message =
-            invalid_answer_ids(&block["input"], |id| memory.index.source_info(id).is_some())
-                .unwrap_or_else(|| {
-                    "error: give document_ids as an array of the cited document IDs".to_string()
-                });
+        let message = invalid_answer_ids(&block["input"], |id| memory.index.contains_source(id))
+            .unwrap_or_else(|| {
+                "error: give document_ids as an array of the cited document IDs".to_string()
+            });
         return ToolOutcome {
             item: ToolResultItem {
                 id: block["id"].clone(),
@@ -453,7 +452,7 @@ fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize)
         Err(error) => (format!("error: {}", error.message()), true),
     };
     let inspected_id = extract_inspected_id(&name, &block["input"], is_error)
-        .filter(|id| memory.index.source_info(id).is_some());
+        .filter(|id| memory.index.contains_source(id));
     let has_facts = name == "facts" && !is_error && !text.starts_with("0 facts");
     ToolOutcome {
         trace_entry: Some(json!({

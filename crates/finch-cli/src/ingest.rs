@@ -139,12 +139,9 @@ fn build_extract_config<'a>(
     let mut existing_episodes = BTreeSet::new();
     if let Some(prev) = previous {
         let matching_ids: Vec<String> = prev
-            .source_ids()
-            .filter(|id| {
-                prev.source_info(id)
-                    .is_some_and(|info| filter.matches(info.directory, None))
-            })
-            .map(str::to_string)
+            .sources_matching(filter)
+            .into_iter()
+            .map(|(id, _)| id.to_string())
             .collect();
         if !matching_ids.is_empty() {
             if store.is_none() {

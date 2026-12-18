@@ -55,9 +55,7 @@ pub(crate) fn find(memory: &Memory, options: &Options) -> ZResult<String> {
         rrf_truncated,
     } = memory.ranked(&query, k, mode, filter)?;
     let relevance_capped = sort.is_some() && mode != RankMode::Exact && ids.len() >= k;
-    apply_sort_flag(&mut ids, sort, |id| {
-        memory.index.source_info(id).and_then(|info| info.date_ms)
-    })?;
+    apply_sort_flag(&mut ids, sort, |id| memory.index.source_date_ms(id))?;
     let query_terms = lexical_terms(&query);
     let body = memory.list(&ids, &query_terms, offset, limit)?;
     let mut prefix = sort_cap_note(
@@ -168,12 +166,12 @@ pub(crate) fn list(memory: &Memory, options: &Options) -> ZResult<String> {
     if (prefix.is_none() || dirs.len() > 1) && !has_doc_flags {
         return Ok(format_directory_listing(memory, prefix, &dirs, limit));
     }
-    let ids = memory.index.sources_matching(filter);
-    let total = ids.len();
+    let matched = memory.index.sources_matching(filter);
+    let total = matched.len();
     let sort = options
         .flag("sort")
         .or_else(|| timeline.then_some("oldest"));
-    let page = select_sorted_page(memory, &ids, sort, offset, limit)?;
+    let page = select_sorted_page(matched, sort, offset, limit)?;
     let mut output = format!("{total} documents\n");
     if snippets {
         if total == 0 {
@@ -217,36 +215,31 @@ pub(crate) fn list(memory: &Memory, options: &Options) -> ZResult<String> {
 }
 
 fn select_sorted_page<'a>(
-    memory: &Memory,
-    ids: &[&'a str],
+    mut matched: Vec<(&'a str, Option<i64>)>,
     sort: Option<&str>,
     offset: usize,
     limit: usize,
 ) -> ZResult<Vec<&'a str>> {
     let Some(oldest_first) = parse_sort_oldest_first(sort)? else {
-        return Ok(ids.iter().copied().skip(offset).take(limit).collect());
+        return Ok(matched
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(id, _)| id)
+            .collect());
     };
-    let take_n = offset.saturating_add(limit).min(ids.len());
+    let take_n = offset.saturating_add(limit).min(matched.len());
     if offset >= take_n {
         return Ok(Vec::new());
     }
-    let mut keyed: Vec<(Option<i64>, &'a str)> = ids
-        .iter()
-        .map(|&id| {
-            (
-                memory.index.source_info(id).and_then(|info| info.date_ms),
-                id,
-            )
-        })
-        .collect();
-    let cmp = |a: &(Option<i64>, &str), b: &(Option<i64>, &str)| {
-        cmp_dated_ids(a.0, a.1, b.0, b.1, oldest_first)
+    let cmp = |a: &(&str, Option<i64>), b: &(&str, Option<i64>)| {
+        cmp_dated_ids(a.1, a.0, b.1, b.0, oldest_first)
     };
-    if take_n < keyed.len() {
-        keyed.select_nth_unstable_by(take_n - 1, cmp);
+    if take_n < matched.len() {
+        matched.select_nth_unstable_by(take_n - 1, cmp);
     }
-    keyed[..take_n].sort_unstable_by(cmp);
-    Ok(keyed[offset..take_n].iter().map(|(_, id)| *id).collect())
+    matched[..take_n].sort_unstable_by(cmp);
+    Ok(matched[offset..take_n].iter().map(|(id, _)| *id).collect())
 }
 
 fn format_directory_listing(
@@ -642,25 +635,17 @@ fn grep_candidates(memory: &Memory, pattern: &str, filter: SourceFilter<'_>) -> 
     let unrestricted = filter.directory_prefix.is_none()
         && filter.after_ms.is_none()
         && filter.before_ms.is_none();
-    let mut bounded = Vec::new();
-    let total = if unrestricted && memory.index.source_count() > GREP_CANDIDATES {
-        memory.index.source_count()
+    let (total, bounded) = if unrestricted && memory.index.source_count() > GREP_CANDIDATES {
+        (memory.index.source_count(), Vec::new())
     } else {
-        let mut count = 0usize;
-        for id in memory.index.source_ids() {
-            if unrestricted
-                || memory
-                    .index
-                    .source_info(id)
-                    .is_some_and(|info| filter.matches(info.directory, info.date_ms))
-            {
-                count += 1;
-                if bounded.len() <= GREP_CANDIDATES {
-                    bounded.push(id.to_string());
-                }
-            }
-        }
-        count
+        let matched = memory.index.sources_matching(filter);
+        let total = matched.len();
+        let bounded = if total <= GREP_CANDIDATES {
+            matched.into_iter().map(|(id, _)| id.to_string()).collect()
+        } else {
+            Vec::new()
+        };
+        (total, bounded)
     };
     if total <= GREP_CANDIDATES {
         let scanned_label = if filter.directory_prefix.is_some() {
@@ -695,10 +680,7 @@ fn grep_candidates(memory: &Memory, pattern: &str, filter: SourceFilter<'_>) -> 
 fn folder_breakdown(memory: &Memory, ids: &[&str], show_all: bool) -> Option<String> {
     let mut by_dir = BTreeMap::<&str, usize>::new();
     for id in ids {
-        let dir = memory
-            .index
-            .source_info(id)
-            .map_or("", |info| info.directory);
+        let dir = memory.index.directory_of(id).unwrap_or("");
         if !dir.is_empty() {
             *by_dir.entry(dir).or_insert(0) += 1;
         }

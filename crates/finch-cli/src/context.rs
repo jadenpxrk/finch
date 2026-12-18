@@ -55,7 +55,7 @@ pub(crate) fn context(memory: &Memory, options: &Options) -> ZResult<String> {
     )?;
     if let Some(sort) = options.flag("sort") {
         apply_sort_flag(&mut selected_ids, Some(sort), |id| {
-            memory.index.source_info(id).and_then(|info| info.date_ms)
+            memory.index.source_date_ms(id)
         })?;
     }
     let sections = selected_ids
@@ -456,12 +456,7 @@ pub(crate) fn filtered_dense_ids(
 ) -> Vec<String> {
     unique_source_ids(hits, None)
         .into_iter()
-        .filter(|id| {
-            memory
-                .index
-                .source_info(id)
-                .is_some_and(|info| filter.matches(info.directory, info.date_ms))
-        })
+        .filter(|id| memory.index.source_matches(id, filter))
         .collect()
 }
 
