@@ -621,7 +621,7 @@ fn run_tool(memory: &Memory, block: &Value) -> ZResult<String> {
         "links" => links(memory, &options),
         "similar" => similar(memory, &options),
         "grep" => grep(memory, &options),
-        "facts" => facts::facts_from_store(&memory.store, &memory.settings, &options),
+        "facts" => facts::facts_from_store(memory.store()?, &memory.settings, &options),
         _ => check(memory, &options),
     }
 }

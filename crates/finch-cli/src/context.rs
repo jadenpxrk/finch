@@ -2,8 +2,8 @@ use crate::commands::{apply_sort_flag, clip, unique_source_ids};
 use crate::dates::{first_date, format_date, parse_date_parts, DATE, DATE_FIELDS};
 use crate::links::interleave_unique_many;
 use crate::{
-    Memory, Options, CONTEXT_CHARS, CONTEXT_POOL, CONTEXT_SOURCES, CONTEXT_SPANS_PER_SOURCE,
-    RERANK_BATCH_SIZE, RERANK_DOC_CHARS,
+    EmbedKind, Memory, Options, CONTEXT_CHARS, CONTEXT_POOL, CONTEXT_SOURCES,
+    CONTEXT_SPANS_PER_SOURCE, RERANK_BATCH_SIZE, RERANK_DOC_CHARS,
 };
 use finch_memory::{
     date_day_words_in_text, lexical_terms, SourceFilter, SourceLexicalIndex, SourceSpanSelection,
@@ -35,7 +35,7 @@ pub(crate) fn context(memory: &Memory, options: &Options) -> ZResult<String> {
             max_spans: CONTEXT_SPANS_PER_SOURCE,
         })
         .collect::<Vec<_>>();
-    let passages = memory.store.search_selected_sources(
+    let passages = memory.store()?.search_selected_sources(
         &memory.settings.scope,
         &passage_query,
         &selections,
@@ -391,7 +391,7 @@ fn context_candidates(
     queries.extend(expansions);
     let passage_query = queries.join(" ");
     let vectors = if memory.settings.embed_command.is_some() && !exact {
-        memory.settings.embed(&queries)?
+        memory.settings.embed(&queries, EmbedKind::Query)?
     } else {
         Vec::new()
     };

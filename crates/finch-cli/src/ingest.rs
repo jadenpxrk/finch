@@ -3,7 +3,7 @@ use crate::dates::{first_date, now_ms, DATE_FIELDS};
 use crate::extract::{
     extract_documents, resolve_extractor, ExtractCandidate, ExtractStats, Extractor,
 };
-use crate::{Options, Settings, EMBED_BATCH, STORE_BATCH_DOCUMENTS, TITLE_CHARS};
+use crate::{EmbedKind, Options, Settings, EMBED_BATCH, STORE_BATCH_DOCUMENTS, TITLE_CHARS};
 use finch_memory::{
     ingest_episode, ActorKind, ChunkOptions, EpisodeInput, IndexedSource, IngestedEpisode,
     MemoryStore, SourceFilter, SourceKind, SourceLexicalIndex, SourceLexicalIndexBuilder,
@@ -88,7 +88,7 @@ pub(crate) fn embed_for_store(
     }
     let mut vectors = Vec::with_capacity(texts.len());
     for chunk in texts.chunks(EMBED_BATCH) {
-        vectors.extend(settings.embed(chunk)?);
+        vectors.extend(settings.embed(chunk, EmbedKind::Document)?);
     }
     if let Some(dim) = existing_dim {
         if vectors.iter().any(|v| v.len() != dim) {

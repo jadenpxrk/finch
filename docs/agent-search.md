@@ -14,7 +14,7 @@ the agent system instructions used by `finch ask` (one source of truth in `crate
   an automatic single-line digest of opening text, headings, and dated lines stored in the local
   index.
 - Use `finch list --timeline [DIR]` to scan documents chronologically (oldest first by default,
-  limit 100) with their stored summaries from the local index without fetching span text from
+  limit 100) with their stored summaries directly from the local index without connecting to
   Postgres.
 - Pass `--sync` to `finch add DIR` for incremental updates against an existing index: unchanged
   documents skip Postgres writes and embeddings, removed or renamed documents are erased from
@@ -39,6 +39,8 @@ the agent system instructions used by `finch ask` (one source of truth in `crate
 - For local hybrid (vector plus keyword) search without API calls, set `FINCH_EMBED_COMMAND` to a
   script that reads a JSON array of strings from stdin, calls a local embedding server such as
   Ollama (`http://127.0.0.1:11434/api/embed`), and prints a JSON array of float vectors to stdout.
+  Finch sets `FINCH_EMBED_KIND=document` when indexing documents/claims and `FINCH_EMBED_KIND=query`
+  when embedding search queries so asymmetric embedders can prepend task prefixes.
 
 ## MCP server
 

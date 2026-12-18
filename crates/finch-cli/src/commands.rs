@@ -168,44 +168,85 @@ pub(crate) fn list(memory: &Memory, options: &Options) -> ZResult<String> {
     if (prefix.is_none() || dirs.len() > 1) && !has_doc_flags {
         return Ok(format_directory_listing(memory, prefix, &dirs, limit));
     }
-    let mut ids = memory
-        .index
-        .sources_matching(filter)
-        .into_iter()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
+    let ids = memory.index.sources_matching(filter);
+    let total = ids.len();
     let sort = options
         .flag("sort")
         .or_else(|| timeline.then_some("oldest"));
-    apply_sort_flag(&mut ids, sort, |id| {
-        memory.index.source_info(id).and_then(|info| info.date_ms)
-    })?;
-    let mut output = format!("{} documents\n", ids.len());
+    let page = select_sorted_page(memory, &ids, sort, offset, limit)?;
+    let mut output = format!("{total} documents\n");
     if snippets {
-        output.push_str(&memory.list(&ids, &[], offset, limit)?);
-        return Ok(output);
-    }
-    for (n, id) in ids.iter().skip(offset).take(limit).enumerate() {
-        output.push_str(&format!("{:>3}. {}\n", offset + n + 1, memory.heading(id)));
-        if timeline {
-            if let Some(summary) = memory
-                .index
-                .source_info(id)
-                .map(|info| info.summary)
-                .filter(|s| !s.is_empty())
-            {
-                output.push_str(&format!("       {summary}\n"));
+        if total == 0 {
+            output.push_str("no documents found\n");
+            return Ok(output);
+        }
+        let shown: Vec<String> = page.iter().map(|id| (*id).to_string()).collect();
+        let texts = memory.texts(&shown)?;
+        for (n, id) in shown.iter().enumerate() {
+            let line = texts.get(id).map_or("", |text| best_line(text, &[]));
+            output.push_str(&format!(
+                "{:>3}. {}\n       {}\n",
+                offset + n + 1,
+                memory.heading(id),
+                clip(line, 220)
+            ));
+        }
+    } else {
+        for (n, id) in page.iter().enumerate() {
+            output.push_str(&format!("{:>3}. {}\n", offset + n + 1, memory.heading(id)));
+            if timeline {
+                if let Some(summary) = memory
+                    .index
+                    .source_info(id)
+                    .map(|info| info.summary)
+                    .filter(|s| !s.is_empty())
+                {
+                    output.push_str(&format!("       {summary}\n"));
+                }
             }
         }
     }
-    let rest = ids.len().saturating_sub(offset + limit);
+    let rest = total.saturating_sub(offset + page.len());
     if rest > 0 {
         output.push_str(&format!(
             "... {rest} more: add --offset {}\n",
-            offset + limit
+            offset + page.len()
         ));
     }
     Ok(output)
+}
+
+fn select_sorted_page<'a>(
+    memory: &Memory,
+    ids: &[&'a str],
+    sort: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> ZResult<Vec<&'a str>> {
+    let Some(oldest_first) = parse_sort_oldest_first(sort)? else {
+        return Ok(ids.iter().copied().skip(offset).take(limit).collect());
+    };
+    let take_n = offset.saturating_add(limit).min(ids.len());
+    if offset >= take_n {
+        return Ok(Vec::new());
+    }
+    let mut keyed: Vec<(Option<i64>, &'a str)> = ids
+        .iter()
+        .map(|&id| {
+            (
+                memory.index.source_info(id).and_then(|info| info.date_ms),
+                id,
+            )
+        })
+        .collect();
+    let cmp = |a: &(Option<i64>, &str), b: &(Option<i64>, &str)| {
+        cmp_dated_ids(a.0, a.1, b.0, b.1, oldest_first)
+    };
+    if take_n < keyed.len() {
+        keyed.select_nth_unstable_by(take_n - 1, cmp);
+    }
+    keyed[..take_n].sort_unstable_by(cmp);
+    Ok(keyed[offset..take_n].iter().map(|(_, id)| *id).collect())
 }
 
 fn format_directory_listing(
@@ -424,20 +465,17 @@ fn similar_dense_ids(memory: &Memory, id: &str, limit: usize) -> ZResult<Vec<Str
     let Some(spans) = memory.index.span_ids_for_source(id) else {
         return Ok(Vec::new());
     };
+    let store = memory.store()?;
     let mut vectors = Vec::new();
     for span_id in spans.iter().take(3) {
-        if let Some(vec) = memory
-            .store
-            .span_embedding(&memory.settings.scope, span_id, None)?
-        {
+        if let Some(vec) = store.span_embedding(&memory.settings.scope, span_id, None)? {
             vectors.push(vec);
         }
     }
     let Some(embedding) = mean_unit_vector(&vectors) else {
         return Ok(Vec::new());
     };
-    let hits = memory
-        .store
+    let hits = store
         .query_spans(
             &memory.settings.scope,
             embedding,
@@ -680,25 +718,26 @@ fn folder_breakdown(memory: &Memory, ids: &[&str], show_all: bool) -> Option<Str
     Some(format!("By folder: {summary}\n"))
 }
 
+fn parse_sort_oldest_first(sort: Option<&str>) -> ZResult<Option<bool>> {
+    match sort {
+        None => Ok(None),
+        Some("date") => Ok(Some(false)),
+        Some("oldest") => Ok(Some(true)),
+        Some(other) => Err(Status::invalid_argument(format!(
+            "unsupported --sort '{other}' (expected 'date' or 'oldest')"
+        ))),
+    }
+}
+
 pub(crate) fn apply_sort_flag(
     ids: &mut [String],
     sort: Option<&str>,
     date_of: impl Fn(&str) -> Option<i64>,
 ) -> ZResult<()> {
-    match sort {
-        None => Ok(()),
-        Some("date") => {
-            sort_by_date(ids, date_of, false);
-            Ok(())
-        }
-        Some("oldest") => {
-            sort_by_date(ids, date_of, true);
-            Ok(())
-        }
-        Some(other) => Err(Status::invalid_argument(format!(
-            "unsupported --sort '{other}' (expected 'date' or 'oldest')"
-        ))),
+    if let Some(oldest_first) = parse_sort_oldest_first(sort)? {
+        sort_by_date(ids, date_of, oldest_first);
     }
+    Ok(())
 }
 
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -732,21 +771,28 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     (ab.len() - i).cmp(&(bb.len() - j)).then_with(|| a.cmp(b))
 }
 
+fn cmp_dated_ids(
+    da: Option<i64>,
+    a: &str,
+    db: Option<i64>,
+    b: &str,
+    oldest_first: bool,
+) -> std::cmp::Ordering {
+    da.is_none().cmp(&db.is_none()).then_with(|| {
+        if oldest_first {
+            da.cmp(&db).then_with(|| natural_cmp(a, b))
+        } else {
+            db.cmp(&da).then_with(|| natural_cmp(b, a))
+        }
+    })
+}
+
 pub(crate) fn sort_by_date(
     ids: &mut [String],
     date_of: impl Fn(&str) -> Option<i64>,
     oldest_first: bool,
 ) {
-    ids.sort_by(|a, b| {
-        let (da, db) = (date_of(a), date_of(b));
-        da.is_none().cmp(&db.is_none()).then_with(|| {
-            if oldest_first {
-                da.cmp(&db).then_with(|| natural_cmp(a, b))
-            } else {
-                db.cmp(&da).then_with(|| natural_cmp(b, a))
-            }
-        })
-    });
+    ids.sort_by(|a, b| cmp_dated_ids(date_of(a), a, date_of(b), b, oldest_first));
 }
 
 pub(crate) fn grep_lexical_terms(pattern: &str) -> Vec<String> {

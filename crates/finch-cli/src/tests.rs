@@ -1010,24 +1010,96 @@ fn diversify_candidate_pool_defers_near_duplicate_titles_and_backfills_small_cor
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+type ShortTitleFixture = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<i64>,
+);
+
+const SHORT_TITLE_DIVERSIFY_FIXTURES: &[ShortTitleFixture] = &[
+    (
+        "chan_sum_1",
+        "eng-runtime",
+        "slack",
+        "",
+        "p99 spike on hosted generate from long-context burst and kv eviction",
+        None,
+    ),
+    (
+        "chan_sum_2",
+        "eng-runtime",
+        "slack",
+        "",
+        "paged attention block reuse allocator watermark prevents kernel fallback",
+        None,
+    ),
+    (
+        "chan_meta_1",
+        "eng-infra",
+        "slack",
+        "channel: eng-infra\nparticipants: maria, hugo, alex, ops-bot",
+        "",
+        None,
+    ),
+    (
+        "chan_meta_2",
+        "eng-infra",
+        "slack",
+        "channel: eng-infra\nparticipants: akshay, ellen, paul, infra-ci",
+        "",
+        None,
+    ),
+    (
+        "chan_dated_1",
+        "eng-runtime",
+        "slack",
+        "participants: sam, maya, priya, alex, jordan, deploy-bot",
+        "",
+        Some(1_732_123_456_000),
+    ),
+    (
+        "chan_dated_2",
+        "eng-runtime",
+        "slack/partnerships",
+        "participants: sam, maya, priya, alex, jordan, deploy-bot",
+        "",
+        Some(1_749_876_543_000),
+    ),
+    (
+        "dup_note_1",
+        "Daily Notes",
+        "docs",
+        "",
+        "weekly standup agenda and release blocker triage checklist",
+        None,
+    ),
+    (
+        "dup_note_2",
+        "Daily Notes",
+        "docs",
+        "",
+        "weekly standup agenda and release blocker triage checklist",
+        None,
+    ),
+    (
+        "other_doc",
+        "Quarterly Capacity Forecast Plan",
+        "docs",
+        "",
+        "gpu fleet sizing and regional reserve plan",
+        None,
+    ),
+];
+
 #[test]
 fn diversify_candidate_pool_keeps_distinct_threads_sharing_short_container_title() {
-    let dir = std::env::temp_dir().join(format!("finch_cli_diversify_short_title_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("finch_cli_div_short_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut builder = SourceLexicalIndexBuilder::new();
-    let shared_participants = "participants: sam, maya, priya, alex, jordan, deploy-bot";
-    let sources = [
-        ("chan_sum_1", "eng-runtime", "slack", "", "p99 spike on hosted generate from long-context burst and kv eviction", None),
-        ("chan_sum_2", "eng-runtime", "slack", "", "paged attention block reuse allocator watermark prevents kernel fallback", None),
-        ("chan_meta_1", "eng-infra", "slack", "channel: eng-infra\nparticipants: maria, hugo, alex, ops-bot", "", None),
-        ("chan_meta_2", "eng-infra", "slack", "channel: eng-infra\nparticipants: akshay, ellen, paul, infra-ci", "", None),
-        ("chan_dated_1", "eng-runtime", "slack", shared_participants, "", Some(1_732_123_456_000)),
-        ("chan_dated_2", "eng-runtime", "slack/partnerships", shared_participants, "", Some(1_749_876_543_000)),
-        ("dup_note_1", "Daily Notes", "docs", "", "weekly standup agenda and release blocker triage checklist", None),
-        ("dup_note_2", "Daily Notes", "docs", "", "weekly standup agenda and release blocker triage checklist", None),
-        ("other_doc", "Quarterly Capacity Forecast Plan", "docs", "", "gpu fleet sizing and regional reserve plan", None),
-    ];
-    for (id, title, directory, metadata, summary, date_ms) in sources {
+    for &(id, title, directory, metadata, summary, date_ms) in SHORT_TITLE_DIVERSIFY_FIXTURES {
         builder
             .add_source(IndexedSource {
                 source_id: id,
@@ -1043,21 +1115,21 @@ fn diversify_candidate_pool_keeps_distinct_threads_sharing_short_container_title
     }
     builder.write(&dir).unwrap();
     let index = SourceLexicalIndex::open(&dir).unwrap();
-    let ranked: Vec<String> = sources.iter().map(|(id, ..)| (*id).to_string()).collect();
-
-    assert_eq!(
-        diversify_candidate_pool(&index, &ranked, 8),
-        vec![
-            "chan_sum_1",
-            "chan_sum_2",
-            "chan_meta_1",
-            "chan_meta_2",
-            "chan_dated_1",
-            "chan_dated_2",
-            "dup_note_1",
-            "other_doc",
-        ]
-    );
+    let ranked: Vec<String> = SHORT_TITLE_DIVERSIFY_FIXTURES
+        .iter()
+        .map(|(id, ..)| (*id).to_string())
+        .collect();
+    let expected = [
+        "chan_sum_1",
+        "chan_sum_2",
+        "chan_meta_1",
+        "chan_meta_2",
+        "chan_dated_1",
+        "chan_dated_2",
+        "dup_note_1",
+        "other_doc",
+    ];
+    assert_eq!(diversify_candidate_pool(&index, &ranked, 8), expected);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2049,4 +2121,114 @@ fn facts_aggregates_by_predicate_value_active_date_and_truncation() {
         .unwrap();
     assert_eq!(resolved.len(), 3);
     let _ = finch_memory::drop_store(&settings.store);
+}
+
+#[test]
+fn list_timeline_succeeds_without_postgres_connection() {
+    let root = std::env::temp_dir().join(format!("finch_cli_offline_list_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let index_dir = root.join("index");
+    let mut builder = SourceLexicalIndexBuilder::new();
+    builder
+        .add_source(IndexedSource {
+            source_id: "sessions/s2",
+            title: "Launch",
+            metadata: "",
+            directory: "sessions",
+            body: "Cutover complete",
+            date_ms: Some(1_775_779_200_000),
+            summary: "Cutover approved for billing v2",
+            span_ids: vec!["s2_0".to_string()],
+        })
+        .unwrap();
+    builder
+        .add_source(IndexedSource {
+            source_id: "sessions/s1",
+            title: "Kickoff",
+            metadata: "",
+            directory: "sessions",
+            body: "Initial plan",
+            date_ms: Some(1_772_323_200_000),
+            summary: "Selected Stripe for payments",
+            span_ids: vec!["s1_0".to_string()],
+        })
+        .unwrap();
+    builder.write(&index_dir).unwrap();
+
+    let settings = Settings {
+        store: finch_memory::PostgresStore::new(
+            "postgres://finch:finch@127.0.0.1:1/finch",
+            "unreachable_schema",
+        ),
+        index_dir,
+        scope: finch_memory::MemoryScope::new("memory"),
+        embed_command: None,
+        rerank_command: None,
+        expand_command: None,
+        extract_command: None,
+    };
+    let memory = Memory::open(settings).unwrap();
+    let out = list(&memory, &parse_opts(&["--timeline", "--limit", "1"])).unwrap();
+    assert!(
+        out.starts_with("2 documents\n") && out.contains("sessions/s1"),
+        "got:\n{out}"
+    );
+    assert!(
+        out.contains("Selected Stripe for payments") && out.contains("... 1 more: add --offset 1")
+    );
+    assert!(!out.contains("sessions/s2"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn embed_command_receives_document_and_query_embed_kind() {
+    let Some(mut settings) = facts_test_settings("t_cli_embed_kind") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("finch_cli_embed_kind_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let corpus = root.join("corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    std::fs::write(
+        corpus.join("doc.md"),
+        "title: Billing\n\nPayments use Stripe.\n",
+    )
+    .unwrap();
+    let log_file = root.join("kinds.log");
+    let embedder = root.join("embed.py");
+    std::fs::write(
+        &embedder,
+        format!(
+            concat!(
+                "import json, os, sys\n",
+                "texts = json.load(sys.stdin)\n",
+                "with open({:?}, 'a') as f:\n",
+                "    f.write(os.environ.get('FINCH_EMBED_KIND', '') + '\\n')\n",
+                "print(json.dumps([[1.0, 0.0, 0.0, 0.0] for _ in texts]))\n",
+            ),
+            log_file.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    settings.index_dir = root.join("index");
+    settings.embed_command = Some(format!("python3 {}", embedder.display()));
+    let cdir = corpus.to_string_lossy().to_string();
+    add(&settings, &parse_opts(&[&cdir])).unwrap();
+    facts::remember(
+        &settings,
+        &parse_opts(&["--subject", "billing", "--predicate", "provider", "Stripe"]),
+    )
+    .unwrap();
+    let memory = Memory::open(settings).unwrap();
+    find(&memory, &parse_opts(&["Stripe", "--semantic"])).unwrap();
+    facts::facts(&memory.settings, &parse_opts(&["Stripe"])).unwrap();
+
+    let recorded: Vec<String> = std::fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(recorded, vec!["document", "document", "query", "query"]);
+    let _ = finch_memory::drop_store(&memory.settings.store);
+    let _ = std::fs::remove_dir_all(&root);
 }

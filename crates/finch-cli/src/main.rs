@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use finch_memory::{
     MemoryScope, MemoryStore, PostgresStore, SourceFilter, SourceLexicalIndex, SourceTexts,
@@ -89,9 +90,10 @@ Settings:
   FINCH_STORE          Store name, a Postgres schema. The default is finch_documents.
   FINCH_INDEX          Directory of the keyword index. The default is ./finch-index.
   FINCH_SPACE          Memory space of the documents. The default is memory.
-  FINCH_EMBED_COMMAND  Shell command that embeds text. It reads a JSON array of strings
-                       and writes a JSON array of vectors. Without it, add stores text
-                       without vectors and searches use keywords only.
+  FINCH_EMBED_COMMAND  Shell command that embeds text. It reads a JSON array of strings,
+                       receives FINCH_EMBED_KIND=query or document, and writes a JSON array
+                       of vectors. Without it, add stores text without vectors and searches
+                       use keywords only.
   ANTHROPIC_API_KEY    Claude API key for finch ask and built-in --extract.
                        FINCH_ASK_MODEL / FINCH_SYNTH_MODEL / FINCH_EXTRACT_MODEL set models.
   GEMINI_API_KEY       Gemini API key when --model, --synth-model, or --extract-model starts with gemini-.
@@ -243,6 +245,12 @@ struct Settings {
     extract_command: Option<String>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum EmbedKind {
+    Query,
+    Document,
+}
+
 impl Settings {
     fn from_env() -> ZResult<Self> {
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
@@ -263,12 +271,21 @@ impl Settings {
     }
 
     /// Embeddings of `texts`, one per text, from `FINCH_EMBED_COMMAND`.
-    fn embed(&self, texts: &[String]) -> ZResult<Vec<Vec<f32>>> {
+    fn embed(&self, texts: &[String], kind: EmbedKind) -> ZResult<Vec<Vec<f32>>> {
         let command = self
             .embed_command
             .as_deref()
             .ok_or_else(|| Status::invalid_argument("set FINCH_EMBED_COMMAND"))?;
-        let vectors: Vec<Vec<f32>> = json_command("embed", command, &serde_json::json!(texts))?;
+        let kind_str = match kind {
+            EmbedKind::Query => "query",
+            EmbedKind::Document => "document",
+        };
+        let vectors: Vec<Vec<f32>> = json_command(
+            "embed",
+            command,
+            &serde_json::json!(texts),
+            &[("FINCH_EMBED_KIND", kind_str)],
+        )?;
         if vectors.len() != texts.len() {
             return Err(Status::invalid_argument(format!(
                 "embed command wrote {} vectors for {} texts",
@@ -282,7 +299,7 @@ impl Settings {
     /// Scores of `documents` for `query`, one per document, from `FINCH_RERANK_COMMAND`.
     fn rerank(&self, command: &str, query: &str, documents: &[String]) -> ZResult<Vec<f32>> {
         let input = serde_json::json!({ "query": query, "documents": documents });
-        let scores: Vec<f32> = json_command("rerank", command, &input)?;
+        let scores: Vec<f32> = json_command("rerank", command, &input, &[])?;
         if scores.len() != documents.len() {
             return Err(Status::invalid_argument(format!(
                 "rerank command wrote {} scores for {} documents",
@@ -296,7 +313,7 @@ impl Settings {
     /// Alternate query phrasings for `query` from `FINCH_EXPAND_COMMAND`.
     fn expand(&self, command: &str, query: &str) -> ZResult<Vec<String>> {
         let input = serde_json::json!({ "query": query });
-        let queries: Vec<String> = json_command("expand", command, &input)?;
+        let queries: Vec<String> = json_command("expand", command, &input, &[])?;
         Ok(queries
             .into_iter()
             .map(|q| q.trim().to_string())
@@ -311,13 +328,16 @@ pub(crate) fn json_command<T: serde::de::DeserializeOwned>(
     name: &str,
     command: &str,
     input: &serde_json::Value,
+    extra_env: &[(&str, &str)],
 ) -> ZResult<T> {
-    let mut child = Command::new("sh")
-        .args(["-c", command])
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", command])
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(Status::from)?;
+        .stdout(Stdio::piped());
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    let mut child = cmd.spawn().map_err(Status::from)?;
     let input = serde_json::to_vec(input).map_err(|e| Status::internal(e.to_string()))?;
     child
         .stdin
@@ -344,16 +364,15 @@ enum RankMode {
     Semantic,
 }
 
-/// An open store with its keyword index.
+/// An open keyword index with a lazily opened Postgres store.
 struct Memory {
     settings: Settings,
-    store: MemoryStore,
+    store: OnceLock<MemoryStore>,
     index: SourceLexicalIndex,
 }
 
 impl Memory {
     fn open(settings: Settings) -> ZResult<Self> {
-        let store = MemoryStore::open(&settings.store)?;
         let index = SourceLexicalIndex::open(&settings.index_dir).map_err(|error| {
             Status::invalid_argument(format!(
                 "no keyword index in {}: {}; run finch add",
@@ -363,14 +382,22 @@ impl Memory {
         })?;
         Ok(Self {
             settings,
-            store,
+            store: OnceLock::new(),
             index,
         })
     }
 
+    pub(crate) fn store(&self) -> ZResult<&MemoryStore> {
+        if let Some(store) = self.store.get() {
+            return Ok(store);
+        }
+        let opened = MemoryStore::open(&self.settings.store)?;
+        Ok(self.store.get_or_init(|| opened))
+    }
+
     /// Hydrates all requested source texts and completeness metadata within one store snapshot.
     fn source_texts(&self, ids: &[String]) -> ZResult<SourceTexts> {
-        self.store
+        self.store()?
             .source_texts(&self.settings.scope, &self.index, ids, None)
     }
 
@@ -421,7 +448,7 @@ impl Memory {
                     after_ms: filter.after_ms,
                     before_ms: filter.before_ms,
                 });
-        self.store
+        self.store()?
             .query_spans(&self.settings.scope, embedding, limit, None, span_filter)
     }
 
@@ -450,7 +477,11 @@ impl Memory {
                 ));
             }
             (Some(_), RankMode::Hybrid | RankMode::Semantic) => {
-                match self.settings.embed(&[query.to_string()])?.pop() {
+                match self
+                    .settings
+                    .embed(&[query.to_string()], EmbedKind::Query)?
+                    .pop()
+                {
                     Some(vec) => {
                         let res = self.query_dense_spans(vec, scan_limit, filter)?;
                         (res.hits, res.truncated)

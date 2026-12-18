@@ -1,6 +1,6 @@
 use crate::dates::{format_date, now_ms};
 use crate::ingest::{embed_for_store, open_existing_store, open_or_create_store};
-use crate::{Options, Settings};
+use crate::{EmbedKind, Options, Settings};
 use finch_memory::{
     add_correction, canonical_slot_part, lexical_terms, ActorKind, AnswerSupportState,
     BiTemporalQuery, CanonicalSlotBindingContext, ClaimKind, ClaimPolarity, ClaimRecord,
@@ -546,7 +546,7 @@ fn rank_resolved_slots(
     let store_dim = store.embedding_dim()?;
     let query_vec = if settings.embed_command.is_some() && store_dim > 1 {
         settings
-            .embed(&[query.to_string()])?
+            .embed(&[query.to_string()], EmbedKind::Query)?
             .into_iter()
             .next()
             .filter(|v| v.len() == store_dim)
