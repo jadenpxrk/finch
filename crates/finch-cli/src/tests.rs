@@ -2156,10 +2156,7 @@ fn list_timeline_succeeds_without_postgres_connection() {
     builder.write(&index_dir).unwrap();
 
     let settings = Settings {
-        store: finch_memory::PostgresStore::new(
-            "postgres://finch:finch@127.0.0.1:1/finch",
-            "unreachable_schema",
-        ),
+        store: finch_memory::PostgresStore::new("", "unreachable_schema"),
         index_dir,
         scope: finch_memory::MemoryScope::new("memory"),
         embed_command: None,
@@ -2177,6 +2174,8 @@ fn list_timeline_succeeds_without_postgres_connection() {
         out.contains("Selected Stripe for payments") && out.contains("... 1 more: add --offset 1")
     );
     assert!(!out.contains("sessions/s2"));
+    let err = memory.store().err().unwrap();
+    assert!(err.message().contains("set FINCH_POSTGRES_URL"));
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -86,7 +86,7 @@ finch: search and read a store of documents.
   Put -- before text that starts with --, as in finch grep -- \"--force\".
 
 Settings:
-  FINCH_POSTGRES_URL   Postgres server with pgvector. This setting is necessary.
+  FINCH_POSTGRES_URL   Postgres server with pgvector. Needed for commands that read or write Postgres.
   FINCH_STORE          Store name, a Postgres schema. The default is finch_documents.
   FINCH_INDEX          Directory of the keyword index. The default is ./finch-index.
   FINCH_SPACE          Memory space of the documents. The default is memory.
@@ -154,7 +154,7 @@ fn run(args: &[String]) -> ZResult<String> {
         return Ok(format!("{}\n", ask::SYSTEM));
     }
     let options = Options::parse(rest)?;
-    let settings = Settings::from_env()?;
+    let settings = Settings::from_env();
     match command.as_str() {
         "add" => add(&settings, &options),
         "ask" => ask::ask(&Memory::open(settings)?, &options),
@@ -252,13 +252,11 @@ pub(crate) enum EmbedKind {
 }
 
 impl Settings {
-    fn from_env() -> ZResult<Self> {
+    fn from_env() -> Self {
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-        let url = var("FINCH_POSTGRES_URL")
-            .ok_or_else(|| Status::invalid_argument("set FINCH_POSTGRES_URL"))?;
-        Ok(Self {
+        Self {
             store: PostgresStore::new(
-                url,
+                var("FINCH_POSTGRES_URL").unwrap_or_default(),
                 var("FINCH_STORE").unwrap_or_else(|| "finch_documents".to_string()),
             ),
             index_dir: PathBuf::from(var("FINCH_INDEX").unwrap_or_else(|| "finch-index".into())),
@@ -267,7 +265,14 @@ impl Settings {
             rerank_command: var("FINCH_RERANK_COMMAND"),
             expand_command: var("FINCH_EXPAND_COMMAND"),
             extract_command: var("FINCH_EXTRACT_COMMAND"),
-        })
+        }
+    }
+
+    pub(crate) fn postgres_store(&self) -> ZResult<&PostgresStore> {
+        if self.store.url.is_empty() {
+            return Err(Status::invalid_argument("set FINCH_POSTGRES_URL"));
+        }
+        Ok(&self.store)
     }
 
     /// Embeddings of `texts`, one per text, from `FINCH_EMBED_COMMAND`.
@@ -391,7 +396,7 @@ impl Memory {
         if let Some(store) = self.store.get() {
             return Ok(store);
         }
-        let opened = MemoryStore::open(&self.settings.store)?;
+        let opened = MemoryStore::open(self.settings.postgres_store()?)?;
         Ok(self.store.get_or_init(|| opened))
     }
 

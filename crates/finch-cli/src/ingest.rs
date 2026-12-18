@@ -51,7 +51,7 @@ struct ScanOutcome {
 }
 
 pub(crate) fn open_existing_store(settings: &Settings) -> ZResult<Option<MemoryStore>> {
-    match MemoryStore::open(&settings.store) {
+    match MemoryStore::open(settings.postgres_store()?) {
         Ok(store) => Ok(Some(store)),
         Err(err) if err.code() == StatusCode::NotFound => Ok(None),
         Err(err) => Err(err),
@@ -66,7 +66,7 @@ pub(crate) fn open_or_create_store<'a>(
     if store.is_none() {
         *store = Some(match open_existing_store(settings)? {
             Some(existing) => existing,
-            None => MemoryStore::create(&settings.store, dim.max(1), false)?,
+            None => MemoryStore::create(settings.postgres_store()?, dim.max(1), false)?,
         });
     }
     store
@@ -248,7 +248,7 @@ pub(crate) fn add(settings: &Settings, options: &Options) -> ZResult<String> {
         None
     };
     let mut store = if index_only {
-        Some(MemoryStore::open(&settings.store)?)
+        Some(MemoryStore::open(settings.postgres_store()?)?)
     } else {
         None
     };

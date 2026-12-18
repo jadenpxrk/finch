@@ -1,4 +1,4 @@
-//! `finch ask`: an agent loop over Anthropic or Gemini that answers a question with the search commands.
+//! `finch ask`: an agent loop over Anthropic, Gemini/Vertex, Fireworks, or OpenAI-compatible providers that answers a question with the search commands.
 
 pub(crate) mod providers;
 mod synthesis;

@@ -31,7 +31,6 @@ the agent system instructions used by `finch ask` (one source of truth in `crate
 - `finch ask "QUESTION"` runs the built-in agent loop (Anthropic, Gemini/Vertex, Fireworks, or any
   OpenAI-compatible endpoint) over the search commands in the same process (default 20 steps; pass
   `--model`, `--synth-model`, `--effort`, `--steps`, `--verify`, and `--json` to customize).
-
 - `finch remember`, `finch resolve`, and `finch facts` store, query, and aggregate resolved dated
   facts, multi-valued sets, retractions, replacements, and version timelines directly in
   `finch-memory`. `finch facts` supports `--subject`, `--predicate`, `--value`, `--after`,

@@ -287,7 +287,7 @@ pub(crate) fn resolve(settings: &Settings, options: &Options) -> ZResult<String>
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let store = MemoryStore::open(&settings.store)?;
+    let store = MemoryStore::open(settings.postgres_store()?)?;
     let subj_key = canonical_slot_part(&subject);
     let pred_key = canonical_slot_part(&predicate);
     let matched = find_resolve_slot(
