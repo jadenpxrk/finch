@@ -20,6 +20,19 @@ const BENCHMARK_IDENTIFIERS: &[&str] = &[
     "question_id",
 ];
 
+const MAX_PRODUCT_FILE_LINES: usize = 1_000;
+
+const OVERSIZED_PRODUCT_FILE_CAPS: &[(&str, usize)] = &[
+    ("crates/finch-memory/src/json_api.rs", 1_401),
+    ("crates/finch-memory/src/postgres/table.rs", 1_019),
+    ("crates/finch-memory/src/store.rs", 1_200),
+    ("crates/finch-memory/src/store/erasure.rs", 1_786),
+    ("crates/finch-memory/src/store/rules/propagation.rs", 1_037),
+    ("crates/finch-memory/src/store/search.rs", 1_735),
+    ("crates/finch-memory/src/store/state_records.rs", 1_761),
+    ("crates/finch-memory/src/types.rs", 1_803),
+];
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -555,5 +568,54 @@ fn agents_md_budget_and_test_quality_hold() {
         offenders.is_empty(),
         "test-quality guardrail violations:\n{}",
         offenders.join("\n")
+    );
+}
+
+#[test]
+fn product_file_line_counts_hold_ratchet() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_product_rs_files(&root.join("crates"), &mut files);
+    files.sort();
+    assert!(!files.is_empty(), "expected product Rust source files");
+
+    let mut line_counts = std::collections::BTreeMap::new();
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let lines = fs::read_to_string(&path)
+            .expect("read Rust source file")
+            .lines()
+            .count();
+        let cap = OVERSIZED_PRODUCT_FILE_CAPS
+            .iter()
+            .find(|(entry, _)| *entry == rel)
+            .map_or(MAX_PRODUCT_FILE_LINES, |(_, cap)| *cap);
+        if lines > cap {
+            violations.push(format!(
+                "{rel}: {lines} lines exceeds cap {cap} (split into submodules)"
+            ));
+        }
+        line_counts.insert(rel, lines);
+    }
+    for &(rel, _) in OVERSIZED_PRODUCT_FILE_CAPS {
+        match line_counts.get(rel) {
+            None => violations.push(format!(
+                "{rel}: missing from workspace; remove stale entry from OVERSIZED_PRODUCT_FILE_CAPS"
+            )),
+            Some(&lines) if lines <= MAX_PRODUCT_FILE_LINES => violations.push(format!(
+                "{rel}: now {lines} lines (<= {MAX_PRODUCT_FILE_LINES}); remove from OVERSIZED_PRODUCT_FILE_CAPS"
+            )),
+            Some(_) => {}
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "product file line-count ratchet violations:\n{}",
+        violations.join("\n")
     );
 }
