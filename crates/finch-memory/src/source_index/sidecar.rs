@@ -9,11 +9,88 @@ use finch_types::{Status, ZResult};
 
 pub(super) const SOURCES_INDEX_FILE: &str = "sources.idx";
 
-const SIDECAR_MAGIC: &[u8; 4] = b"FSI1";
-const HEADER_BYTES: usize = 4 + 4 + 4 + 8 + 8;
+const LEGACY_SIDECAR_MAGIC: &[u8; 4] = b"FSI1";
+pub(super) const SIDECAR_MAGIC: &[u8; 4] = b"FSI2";
+const HEADER_BODY_BYTES: usize = 4 + 4 + 8 + 8 + 8;
+const HEADER_BYTES: usize = 4 + HEADER_BODY_BYTES;
 const META_RECORD_BYTES: usize = 8 + 4 + 4 + 4 + 4 + 1 + 8;
 
+const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+const HASH_PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub(super) struct SourcesHasher {
+    state: u64,
+    total_len: u64,
+    tail: [u8; 8],
+    tail_len: usize,
+}
+
+impl SourcesHasher {
+    pub(super) fn new() -> Self {
+        Self {
+            state: HASH_SEED,
+            total_len: 0,
+            tail: [0u8; 8],
+            tail_len: 0,
+        }
+    }
+
+    fn mix_word(&mut self, word: u64) {
+        self.state ^= word;
+        self.state = self.state.rotate_left(27).wrapping_mul(HASH_PRIME);
+    }
+
+    pub(super) fn update(&mut self, mut bytes: &[u8]) {
+        self.total_len += bytes.len() as u64;
+        if self.tail_len > 0 {
+            let take = (8 - self.tail_len).min(bytes.len());
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&bytes[..take]);
+            self.tail_len += take;
+            bytes = &bytes[take..];
+            if self.tail_len == 8 {
+                let word = u64::from_le_bytes(self.tail);
+                self.tail_len = 0;
+                self.mix_word(word);
+            }
+        }
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix_word(u64::from_le_bytes(chunk));
+        }
+        if !rest.is_empty() {
+            self.tail[..rest.len()].copy_from_slice(rest);
+            self.tail_len = rest.len();
+        }
+    }
+
+    pub(super) fn finish(mut self) -> u64 {
+        if self.tail_len > 0 {
+            let mut last = [0u8; 8];
+            last[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+            self.mix_word(u64::from_le_bytes(last));
+        }
+        self.mix_word(self.total_len);
+        self.state ^= self.state >> 33;
+        self.state = self.state.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        self.state ^= self.state >> 33;
+        self.state
+    }
+}
+
+pub(super) fn hash_file(file: &mut File) -> ZResult<u64> {
+    let mut hasher = SourcesHasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(Status::from)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finish())
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct SourceMeta {
@@ -39,6 +116,7 @@ pub(super) struct SourceTable {
     pub(super) metas: Vec<SourceMeta>,
     pub(super) sorted_by_id: Vec<u32>,
     pub(super) sources_file_len: u64,
+    pub(super) sources_checksum: u64,
 }
 
 #[derive(Default)]
@@ -96,7 +174,11 @@ impl SourceTableBuilder {
         Ok(())
     }
 
-    pub(super) fn finish(self, sources_file_len: u64) -> ZResult<SourceTable> {
+    pub(super) fn finish(
+        self,
+        sources_file_len: u64,
+        sources_checksum: u64,
+    ) -> ZResult<SourceTable> {
         let source_count = u32::try_from(self.metas.len())
             .map_err(|_| Status::invalid_argument("source lexical index is too large"))?;
         let mut sorted_by_id: Vec<u32> = (0..source_count).collect();
@@ -115,6 +197,7 @@ impl SourceTableBuilder {
             metas: self.metas,
             sorted_by_id,
             sources_file_len,
+            sources_checksum,
         })
     }
 }
@@ -133,6 +216,7 @@ impl SourceTable {
         header[8..12].copy_from_slice(&dir_count.to_le_bytes());
         header[12..20].copy_from_slice(&(self.id_blob.len() as u64).to_le_bytes());
         header[20..28].copy_from_slice(&self.sources_file_len.to_le_bytes());
+        header[28..36].copy_from_slice(&self.sources_checksum.to_le_bytes());
         writer.write_all(&header).map_err(Status::from)?;
         for dir in &self.directories {
             let len = u32::try_from(dir.len())
@@ -185,57 +269,41 @@ impl SourceTable {
         path: &Path,
         expected_source_count: usize,
         actual_sources_file_len: u64,
-    ) -> ZResult<Self> {
+        actual_sources_checksum: u64,
+    ) -> ZResult<Option<Self>> {
         let file = File::open(path).map_err(Status::from)?;
         let file_len = file.metadata().map_err(Status::from)?.len();
         let mut reader = BufReader::new(file);
-        let mut header = [0u8; HEADER_BYTES];
-        read_exact_invalid(&mut reader, &mut header)?;
-        if &header[0..4] != SIDECAR_MAGIC {
-            return Err(Status::invalid_argument("unsupported source index sidecar"));
-        }
-        let source_count =
-            u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-        if source_count != expected_source_count {
-            return Err(Status::invalid_argument(format!(
-                "source index sidecar has {source_count} sources, manifest expects {expected_source_count}"
-            )));
-        }
-        let dir_count = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-        let id_blob_len_u64 = u64::from_le_bytes([
-            header[12], header[13], header[14], header[15], header[16], header[17], header[18],
-            header[19],
-        ]);
-        let sources_file_len = u64::from_le_bytes([
-            header[20], header[21], header[22], header[23], header[24], header[25], header[26],
-            header[27],
-        ]);
-        if sources_file_len != actual_sources_file_len {
-            return Err(Status::invalid_argument(
-                "source index sidecar does not match sources.jsonl length",
-            ));
-        }
-        let min_bytes = (source_count as u64)
+        let Some(header) = read_header(
+            &mut reader,
+            expected_source_count,
+            actual_sources_file_len,
+            actual_sources_checksum,
+        )?
+        else {
+            return Ok(None);
+        };
+        let min_bytes = (header.source_count as u64)
             .checked_mul((META_RECORD_BYTES + 4) as u64)
-            .and_then(|n| n.checked_add(id_blob_len_u64))
-            .and_then(|n| n.checked_add((dir_count as u64).checked_mul(4)?))
+            .and_then(|n| n.checked_add(header.id_blob_len))
+            .and_then(|n| n.checked_add((header.dir_count as u64).checked_mul(4)?))
             .and_then(|n| n.checked_add(HEADER_BYTES as u64))
             .ok_or_else(|| Status::invalid_argument("corrupt source index sidecar header"))?;
         if min_bytes > file_len {
             return Err(Status::invalid_argument("truncated source index sidecar"));
         }
         let mut remaining = file_len - HEADER_BYTES as u64;
-        let directories = read_directories(&mut reader, dir_count, &mut remaining)?;
-        let id_blob_len = usize::try_from(id_blob_len_u64)
+        let directories = read_directories(&mut reader, header.dir_count, &mut remaining)?;
+        let id_blob_len = usize::try_from(header.id_blob_len)
             .map_err(|_| Status::invalid_argument("corrupt source index sidecar"))?;
-        let Some(after_ids) = remaining.checked_sub(id_blob_len_u64) else {
+        let Some(after_ids) = remaining.checked_sub(header.id_blob_len) else {
             return Err(Status::invalid_argument("truncated source index sidecar"));
         };
         let mut id_bytes = vec![0u8; id_blob_len];
         read_exact_invalid(&mut reader, &mut id_bytes)?;
         let id_blob =
             String::from_utf8(id_bytes).map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let expected_tail = (source_count as u64) * ((META_RECORD_BYTES + 4) as u64);
+        let expected_tail = (header.source_count as u64) * ((META_RECORD_BYTES + 4) as u64);
         if after_ids != expected_tail {
             return Err(Status::invalid_argument(
                 "corrupt source index sidecar length",
@@ -243,21 +311,70 @@ impl SourceTable {
         }
         let (metas, dir_counts) = decode_metas(
             &mut reader,
-            source_count,
-            dir_count,
+            header.source_count,
+            header.dir_count,
             &id_blob,
-            sources_file_len,
+            actual_sources_file_len,
         )?;
-        let sorted_by_id = decode_sorted_by_id(&mut reader, source_count, &metas, &id_blob)?;
-        Ok(Self {
+        let sorted_by_id = decode_sorted_by_id(&mut reader, header.source_count, &metas, &id_blob)?;
+        Ok(Some(Self {
             directories,
             dir_counts,
             id_blob,
             metas,
             sorted_by_id,
-            sources_file_len,
-        })
+            sources_file_len: actual_sources_file_len,
+            sources_checksum: actual_sources_checksum,
+        }))
     }
+}
+
+struct SidecarHeader {
+    source_count: usize,
+    dir_count: usize,
+    id_blob_len: u64,
+}
+
+fn read_header(
+    reader: &mut impl Read,
+    expected_source_count: usize,
+    actual_sources_file_len: u64,
+    actual_sources_checksum: u64,
+) -> ZResult<Option<SidecarHeader>> {
+    let mut magic = [0u8; 4];
+    read_exact_invalid(reader, &mut magic)?;
+    if &magic == LEGACY_SIDECAR_MAGIC {
+        return Ok(None);
+    }
+    if &magic != SIDECAR_MAGIC {
+        return Err(Status::invalid_argument("unsupported source index sidecar"));
+    }
+    let mut body = [0u8; HEADER_BODY_BYTES];
+    read_exact_invalid(reader, &mut body)?;
+    let source_count = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    let dir_count = u32::from_le_bytes([body[4], body[5], body[6], body[7]]) as usize;
+    let id_blob_len = u64::from_le_bytes([
+        body[8], body[9], body[10], body[11], body[12], body[13], body[14], body[15],
+    ]);
+    let sources_file_len = u64::from_le_bytes([
+        body[16], body[17], body[18], body[19], body[20], body[21], body[22], body[23],
+    ]);
+    let sources_checksum = u64::from_le_bytes([
+        body[24], body[25], body[26], body[27], body[28], body[29], body[30], body[31],
+    ]);
+    if sources_file_len != actual_sources_file_len || sources_checksum != actual_sources_checksum {
+        return Ok(None);
+    }
+    if source_count != expected_source_count {
+        return Err(Status::invalid_argument(format!(
+            "source index sidecar has {source_count} sources, manifest expects {expected_source_count}"
+        )));
+    }
+    Ok(Some(SidecarHeader {
+        source_count,
+        dir_count,
+        id_blob_len,
+    }))
 }
 
 fn read_exact_invalid(reader: &mut impl Read, buf: &mut [u8]) -> ZResult<()> {

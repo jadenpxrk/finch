@@ -23,7 +23,9 @@ use crate::retrieval::lexical_terms;
 
 mod sidecar;
 
-use self::sidecar::{SourceMeta, SourceTable, SourceTableBuilder, SOURCES_INDEX_FILE};
+use self::sidecar::{
+    hash_file, SourceMeta, SourceTable, SourceTableBuilder, SourcesHasher, SOURCES_INDEX_FILE,
+};
 
 /// Format name that the manifest of a source lexical index must hold.
 pub const SOURCE_LEXICAL_INDEX_FORMAT: &str = "finch-source-lexical-index-v5";
@@ -295,6 +297,7 @@ fn write_sources_files(staging: &Path, sources: &[SourceRow]) -> ZResult<()> {
     let mut sources_writer =
         BufWriter::new(File::create(staging.join(SOURCES_FILE)).map_err(Status::from)?);
     let mut table_builder = SourceTableBuilder::with_capacity(sources.len());
+    let mut hasher = SourcesHasher::new();
     let mut line_buf = Vec::new();
     let mut offset = 0u64;
     for row in sources {
@@ -305,6 +308,8 @@ fn write_sources_files(staging: &Path, sources: &[SourceRow]) -> ZResult<()> {
             .map_err(|_| Status::invalid_argument("source lexical row is too large"))?;
         sources_writer.write_all(&line_buf).map_err(Status::from)?;
         sources_writer.write_all(b"\n").map_err(Status::from)?;
+        hasher.update(&line_buf);
+        hasher.update(b"\n");
         table_builder.push(
             &row.id,
             &row.directory,
@@ -316,7 +321,7 @@ fn write_sources_files(staging: &Path, sources: &[SourceRow]) -> ZResult<()> {
         offset += line_buf.len() as u64 + 1;
     }
     sources_writer.flush().map_err(Status::from)?;
-    let table = table_builder.finish(offset)?;
+    let table = table_builder.finish(offset, hasher.finish())?;
     table.write_to_path(&staging.join(SOURCES_INDEX_FILE))
 }
 
@@ -402,17 +407,31 @@ impl SourceLexicalIndex {
 
         let sources_path = dir.join(SOURCES_FILE);
         let sidecar_path = dir.join(SOURCES_INDEX_FILE);
-        let (table, details, sources_file) = if sidecar_path.exists() {
-            let file = File::open(&sources_path).map_err(Status::from)?;
+        let loaded = if sidecar_path.exists() {
+            let mut file = File::open(&sources_path).map_err(Status::from)?;
             let sources_len = file.metadata().map_err(Status::from)?.len();
-            let table =
-                SourceTable::read_from_path(&sidecar_path, manifest.source_count, sources_len)?;
-            let details = (0..table.metas.len()).map(|_| OnceLock::new()).collect();
-            (table, details, Some(Mutex::new(file)))
+            let sources_checksum = hash_file(&mut file)?;
+            SourceTable::read_from_path(
+                &sidecar_path,
+                manifest.source_count,
+                sources_len,
+                sources_checksum,
+            )?
+            .map(|table| {
+                let details = (0..table.metas.len()).map(|_| OnceLock::new()).collect();
+                (table, details, Some(Mutex::new(file)))
+            })
         } else {
-            let (table, details) = open_sources_from_jsonl(&sources_path, manifest.source_count)?;
-            table.try_write_atomic(dir);
-            (table, details, None)
+            None
+        };
+        let (table, details, sources_file) = match loaded {
+            Some(parts) => parts,
+            None => {
+                let (table, details) =
+                    open_sources_from_jsonl(&sources_path, manifest.source_count)?;
+                table.try_write_atomic(dir);
+                (table, details, None)
+            }
         };
 
         let terms_path = dir.join(TERMS_FILE);
@@ -855,6 +874,7 @@ fn open_sources_from_jsonl(
     let mut reader = BufReader::new(File::open(path).map_err(Status::from)?);
     let mut table_builder = SourceTableBuilder::with_capacity(expected_count);
     let mut details = Vec::with_capacity(expected_count);
+    let mut hasher = SourcesHasher::new();
     let mut line = String::new();
     let mut byte_pos = 0u64;
     loop {
@@ -864,6 +884,7 @@ fn open_sources_from_jsonl(
         if read == 0 {
             break;
         }
+        hasher.update(line.as_bytes());
         byte_pos += read as u64;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.trim().is_empty() {
@@ -890,7 +911,7 @@ fn open_sources_from_jsonl(
             expected_count
         )));
     }
-    Ok((table_builder.finish(byte_pos)?, details))
+    Ok((table_builder.finish(byte_pos, hasher.finish())?, details))
 }
 
 fn read_terms_file(path: &Path, mut on_term: impl FnMut(String, TermEntry)) -> ZResult<()> {
@@ -1401,7 +1422,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_or_mismatched_sidecar_is_rejected() {
+    fn corrupt_sidecar_is_rejected() {
         let dir =
             std::env::temp_dir().join(format!("finch-source-index-corrupt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1417,12 +1438,71 @@ mod tests {
         fs::write(&sidecar_path, &bad_magic).unwrap();
         assert!(SourceLexicalIndex::open(&dir).is_err());
 
-        fs::write(&sidecar_path, &valid).unwrap();
-        let mut sources = fs::read(dir.join(SOURCES_FILE)).unwrap();
-        sources.push(b'\n');
-        fs::write(dir.join(SOURCES_FILE), sources).unwrap();
+        let mut bad_count = valid;
+        bad_count[4..8].copy_from_slice(&99u32.to_le_bytes());
+        fs::write(&sidecar_path, &bad_count).unwrap();
         assert!(SourceLexicalIndex::open(&dir).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_sidecar_refreshes_on_fsi1_magic_and_same_length_rewrite() {
+        let dir =
+            std::env::temp_dir().join(format!("finch-source-index-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut builder = SourceLexicalIndexBuilder::new();
+        builder
+            .add_source(IndexedSource {
+                source_id: "doc_alpha",
+                title: "Alpha",
+                metadata: "",
+                directory: "projects/kestrel",
+                body: "failover",
+                date_ms: Some(1_000),
+                summary: "",
+                span_ids: vec!["s0".to_string()],
+            })
+            .unwrap();
+        builder.write(&dir).unwrap();
+
+        let sidecar_path = dir.join(SOURCES_INDEX_FILE);
+        let sources_path = dir.join(SOURCES_FILE);
+        let initial_sidecar = fs::read(&sidecar_path).unwrap();
+        assert_eq!(&initial_sidecar[0..4], sidecar::SIDECAR_MAGIC);
+
+        let mut legacy_sidecar = initial_sidecar.clone();
+        legacy_sidecar[0..4].copy_from_slice(b"FSI1");
+        fs::write(&sidecar_path, &legacy_sidecar).unwrap();
+        let upgraded = SourceLexicalIndex::open(&dir).unwrap();
+        assert_eq!(upgraded.directory_of("doc_alpha"), Some("projects/kestrel"));
+        assert_eq!(
+            &fs::read(&sidecar_path).unwrap()[0..4],
+            sidecar::SIDECAR_MAGIC
+        );
+
+        let original_jsonl = fs::read_to_string(&sources_path).unwrap();
+        let rewritten_jsonl = original_jsonl
+            .replace("projects/kestrel", "projects/falcon1")
+            .replace("\"date_ms\":1000", "\"date_ms\":9999");
+        assert_eq!(rewritten_jsonl.len(), original_jsonl.len());
+        assert_ne!(rewritten_jsonl, original_jsonl);
+        fs::write(&sources_path, &rewritten_jsonl).unwrap();
+
+        let refreshed = SourceLexicalIndex::open(&dir).unwrap();
+        assert_eq!(
+            refreshed.directory_of("doc_alpha"),
+            Some("projects/falcon1")
+        );
+        assert_eq!(refreshed.source_date_ms("doc_alpha"), Some(9_999));
+        let refreshed_sidecar = fs::read(&sidecar_path).unwrap();
+        assert_ne!(refreshed_sidecar, initial_sidecar);
+        assert_eq!(&refreshed_sidecar[0..4], sidecar::SIDECAR_MAGIC);
+
+        let reopened = SourceLexicalIndex::open(&dir).unwrap();
+        assert!(reopened.details.iter().all(|slot| slot.get().is_none()));
+        assert_eq!(reopened.directory_of("doc_alpha"), Some("projects/falcon1"));
+        assert_eq!(reopened.source_date_ms("doc_alpha"), Some(9_999));
         let _ = fs::remove_dir_all(&dir);
     }
 }
