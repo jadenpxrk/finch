@@ -204,25 +204,23 @@ impl PgTable {
         Ok(())
     }
 
-    pub(super) fn load_hnsw_fields(&self) -> ZResult<()> {
-        let indexes = self.session.with_client(|client| {
-            client.query(
-                "SELECT indexname FROM pg_indexes \
-                 WHERE schemaname = current_schema() AND tablename = $1",
-                &[&self.name],
-            )
-        })?;
-        let names = indexes
-            .iter()
-            .map(|row| row.get::<_, String>(0))
-            .collect::<BTreeSet<_>>();
+    pub(super) fn load_hnsw_fields(&self, schema_indexes: &BTreeSet<String>) {
         let mut fields = self.hnsw_fields.lock();
         for column in self.columns.iter().filter(|c| c.kind == ColumnKind::Vector) {
-            if names.contains(&hnsw_index_name(&self.name, &column.name)) {
+            if schema_indexes.contains(&hnsw_index_name(&self.name, &column.name)) {
                 fields.insert(column.name.clone());
             }
         }
-        Ok(())
+    }
+
+    pub(super) fn load_schema_indexes(session: &PgSession) -> ZResult<BTreeSet<String>> {
+        let rows = session.with_client(|client| {
+            client.query(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()",
+                &[],
+            )
+        })?;
+        Ok(rows.into_iter().map(|row| row.get(0)).collect())
     }
 
     fn column(&self, name: &str) -> ZResult<&Column> {

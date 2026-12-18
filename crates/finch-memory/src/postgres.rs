@@ -14,8 +14,8 @@ use crate::schema::span_schema;
 use crate::store::{collection_schemas, take_schema, MemoryStore, OPEN_JOBS_INDEX_DDL};
 use finch_types::{Status, ZResult};
 use migrations::{
-    ensure_vector_extension, isolate_tenants, prepare_schema_in_tx, schema_ddl_lock_key,
-    write_schema_version, SCHEMA_VERSION,
+    ensure_vector_extension, isolate_tenants, prepare_schema_in_tx, read_schema_version,
+    schema_ddl_lock_key, write_schema_version, SCHEMA_VERSION,
 };
 use sql::quote;
 use std::sync::Arc;
@@ -98,22 +98,28 @@ impl MemoryStore {
     pub fn open(store: &PostgresStore) -> ZResult<Self> {
         let name = &store.name;
         let session = Arc::new(PgSession::connect(store)?);
-        session.begin_write(&[(&[], Some(schema_ddl_lock_key(name)))], None)?;
-        let opened = (|| {
-            if !session.schema_exists()? {
-                return Err(Status::not_found(format!(
-                    "postgres store {name} does not exist"
-                )));
-            }
-            let embedding_dim = session.embedding_dim()?;
-            prepare_schema_in_tx(&session, embedding_dim)?;
-            Ok(embedding_dim)
-        })();
-        let embedding_dim = session.finish(opened)?;
+        if !session.schema_exists()? {
+            return Err(Status::not_found(format!(
+                "postgres store {name} does not exist"
+            )));
+        }
+        let embedding_dim =
+            if read_schema_version(&session)? == SCHEMA_VERSION && !store.tenant_isolation {
+                session.embedding_dim()?
+            } else {
+                session.begin_write(&[(&[], Some(schema_ddl_lock_key(name)))], None)?;
+                let opened = (|| {
+                    let embedding_dim = session.embedding_dim()?;
+                    prepare_schema_in_tx(&session, embedding_dim)?;
+                    Ok(embedding_dim)
+                })();
+                session.finish(opened)?
+            };
+        let schema_indexes = PgTable::load_schema_indexes(&session)?;
         let mut schemas = collection_schemas(embedding_dim, span_schema(embedding_dim));
-        Self::from_tables(session.clone(), |table| {
-            let table = PgTable::new(session.clone(), take_schema(&mut schemas, table)?)?;
-            table.load_hnsw_fields()?;
+        Self::from_tables(session.clone(), |table_name| {
+            let table = PgTable::new(session.clone(), take_schema(&mut schemas, table_name)?)?;
+            table.load_hnsw_fields(&schema_indexes);
             Ok(Arc::new(table))
         })
     }

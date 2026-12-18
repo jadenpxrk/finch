@@ -528,9 +528,7 @@ pub(super) fn render_resolved_answer_slot(
     let members = serde_json::to_string(&slot.members).unwrap_or_else(|_| "[]".to_string());
     let authoritative_value = matches!(slot.support_state, crate::AnswerSupportState::Supported)
         && match slot.read_view {
-            crate::StateReadView::Current => {
-                slot.facets.len() <= 1 || slot.current_value.is_some()
-            }
+            crate::StateReadView::Current => slot.facets.len() <= 1 || slot.current_value.is_some(),
             crate::StateReadView::Set => !slot.members.is_empty(),
             crate::StateReadView::Timeline => false,
         };

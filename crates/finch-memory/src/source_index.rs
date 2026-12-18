@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use finch_types::{Status, ZResult};
 use serde::{Deserialize, Serialize};
@@ -308,8 +308,10 @@ pub struct SourceLexicalIndex {
     sources: Vec<SourceRow>,
     ordinal_by_source: HashMap<String, u32>,
     ordinals_by_directory: BTreeMap<String, Vec<u32>>,
-    terms: HashMap<String, TermEntry>,
-    vocab: Vec<String>,
+    terms_path: PathBuf,
+    term_count: usize,
+    terms: OnceLock<HashMap<String, TermEntry>>,
+    vocab: OnceLock<Vec<String>>,
     postings: Mutex<File>,
     total_doc_len: u64,
 }
@@ -378,40 +380,45 @@ impl SourceLexicalIndex {
             )));
         }
 
-        let mut terms = HashMap::with_capacity(manifest.term_count);
-        let mut vocab = Vec::with_capacity(manifest.term_count);
-        let mut terms_reader =
-            BufReader::new(File::open(dir.join(TERMS_FILE)).map_err(Status::from)?);
-        let mut header = [0u8; TERM_RECORD_HEADER_BYTES];
-        loop {
-            match terms_reader.read_exact(&mut header) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(error) => return Err(Status::from(error)),
-            }
-            let [o0, o1, o2, o3, o4, o5, o6, o7, c0, c1, c2, c3, l0, l1, l2, l3] = header;
-            let offset = u64::from_le_bytes([o0, o1, o2, o3, o4, o5, o6, o7]);
-            let count = u32::from_le_bytes([c0, c1, c2, c3]);
-            let term_len = u32::from_le_bytes([l0, l1, l2, l3]);
-            let mut term = vec![0u8; term_len as usize];
-            terms_reader.read_exact(&mut term).map_err(Status::from)?;
-            let term = String::from_utf8(term)
-                .map_err(|error| Status::invalid_argument(error.to_string()))?;
-            vocab.push(term.clone());
-            terms.insert(term, TermEntry { offset, count });
-        }
-        vocab.sort_unstable();
-
+        let terms_path = dir.join(TERMS_FILE);
+        File::open(&terms_path).map_err(Status::from)?;
         let postings = File::open(dir.join(POSTINGS_FILE)).map_err(Status::from)?;
         Ok(Self {
             sources,
             ordinal_by_source,
             ordinals_by_directory,
-            terms,
-            vocab,
+            terms_path,
+            term_count: manifest.term_count,
+            terms: OnceLock::new(),
+            vocab: OnceLock::new(),
             postings: Mutex::new(postings),
             total_doc_len: manifest.total_doc_len,
         })
+    }
+
+    fn load_terms(&self) -> ZResult<&HashMap<String, TermEntry>> {
+        if let Some(terms) = self.terms.get() {
+            return Ok(terms);
+        }
+        let mut terms = HashMap::with_capacity(self.term_count);
+        read_terms_file(&self.terms_path, |term, entry| {
+            terms.insert(term, entry);
+        })?;
+        Ok(self.terms.get_or_init(|| terms))
+    }
+
+    fn load_vocab(&self) -> ZResult<&[String]> {
+        if let Some(vocab) = self.vocab.get() {
+            return Ok(vocab);
+        }
+        let mut vocab = Vec::with_capacity(self.term_count);
+        read_terms_file(&self.terms_path, |term, _| {
+            vocab.push(term);
+        })?;
+        if !vocab.is_sorted() {
+            vocab.sort_unstable();
+        }
+        Ok(self.vocab.get_or_init(|| vocab))
     }
 
     /// Returns the number of indexed sources.
@@ -446,7 +453,10 @@ impl SourceLexicalIndex {
 
     /// Number of sources that contain `term`, a term as `lexical_terms` writes it.
     pub fn document_frequency(&self, term: &str) -> usize {
-        self.terms.get(term).map_or(0, |entry| entry.count as usize)
+        self.load_terms()
+            .ok()
+            .and_then(|terms| terms.get(term))
+            .map_or(0, |entry| entry.count as usize)
     }
 
     /// Ids of every indexed source, in index insertion order.
@@ -508,12 +518,13 @@ impl SourceLexicalIndex {
             return Ok(Vec::new());
         }
 
+        let terms_map = self.load_terms()?;
         let source_count = self.sources.len() as f32;
         let avg_len = (self.total_doc_len as f32 / source_count).max(1.0);
         let max_df = (max_df_ratio.clamp(0.0, 1.0) * source_count).max(1.0);
         let mut scores = HashMap::<u32, f32>::new();
         for term in query_terms {
-            let Some(entry) = self.terms.get(&term) else {
+            let Some(entry) = terms_map.get(&term) else {
                 continue;
             };
             if entry.count as f32 > max_df {
@@ -583,13 +594,14 @@ impl SourceLexicalIndex {
         if terms.is_empty() || self.sources.is_empty() {
             return Ok(Vec::new());
         }
+        let terms_map = self.load_terms()?;
         let mut entries = Vec::with_capacity(terms.len());
         let mut seen = BTreeSet::new();
         for term in terms {
             if !seen.insert(term.as_str()) {
                 continue;
             }
-            let Some(entry) = self.terms.get(term) else {
+            let Some(entry) = terms_map.get(term) else {
                 return Ok(Vec::new());
             };
             entries.push(entry);
@@ -651,12 +663,14 @@ impl SourceLexicalIndex {
         if unique_needles.is_empty() {
             return Ok(Vec::new());
         }
+        let terms_map = self.load_terms()?;
+        let vocab = self.load_vocab()?;
         let mut stats = BTreeMap::<u32, usize>::new();
         for needle in &unique_needles {
             let mut exact = Vec::new();
             let mut prefix = Vec::new();
             let mut substr = Vec::new();
-            for term in &self.vocab {
+            for term in vocab {
                 if term == needle {
                     exact.push(term.as_str());
                 } else if term.starts_with(needle.as_str()) {
@@ -672,7 +686,7 @@ impl SourceLexicalIndex {
                 .take(MAX_VOCAB_TERMS_PER_NEEDLE);
             let mut needle_docs = BTreeSet::new();
             for term in matched_terms {
-                let Some(entry) = self.terms.get(term) else {
+                let Some(entry) = terms_map.get(term) else {
                     continue;
                 };
                 for (ordinal, _) in self.read_postings(entry)? {
@@ -719,6 +733,28 @@ impl SourceLexicalIndex {
             })
             .collect())
     }
+}
+
+fn read_terms_file(path: &Path, mut on_term: impl FnMut(String, TermEntry)) -> ZResult<()> {
+    let mut reader = BufReader::new(File::open(path).map_err(Status::from)?);
+    let mut header = [0u8; TERM_RECORD_HEADER_BYTES];
+    loop {
+        match reader.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(Status::from(error)),
+        }
+        let [o0, o1, o2, o3, o4, o5, o6, o7, c0, c1, c2, c3, l0, l1, l2, l3] = header;
+        let offset = u64::from_le_bytes([o0, o1, o2, o3, o4, o5, o6, o7]);
+        let count = u32::from_le_bytes([c0, c1, c2, c3]);
+        let term_len = u32::from_le_bytes([l0, l1, l2, l3]);
+        let mut term = vec![0u8; term_len as usize];
+        reader.read_exact(&mut term).map_err(Status::from)?;
+        let term =
+            String::from_utf8(term).map_err(|error| Status::invalid_argument(error.to_string()))?;
+        on_term(term, TermEntry { offset, count });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -945,11 +981,12 @@ mod tests {
         let index = SourceLexicalIndex::open(&dir).unwrap();
 
         // Postings are keyed by the term bytes, not a hash of them, so two terms can never merge.
-        assert_eq!(index.terms.len(), 2);
+        let terms = index.load_terms().unwrap();
+        assert_eq!(terms.len(), 2);
         for (term, ordinal, tf, source_id) in
             [("kestrel", 0, 2, "doc_x"), ("osprey", 1, 1, "doc_y")]
         {
-            let postings = index.read_postings(&index.terms[term]).unwrap();
+            let postings = index.read_postings(&terms[term]).unwrap();
             assert_eq!(postings, vec![(ordinal, tf)]);
             let hits = index
                 .search(term, 10, 1.0, SourceFilter::default())

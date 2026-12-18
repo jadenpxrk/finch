@@ -35,7 +35,7 @@ pub(super) fn schema_ddl_lock_key(schema: &str) -> i64 {
     u64::from_str_radix(&lock, 16).map_or(0, |key| key as i64)
 }
 
-pub(super) fn prepare_schema_in_tx(session: &Arc<PgSession>, embedding_dim: usize) -> ZResult<()> {
+pub(super) fn read_schema_version(session: &Arc<PgSession>) -> ZResult<usize> {
     let version = session.with_client(|client| {
         let table = client.query_opt(
             "SELECT 1 FROM pg_tables \
@@ -49,7 +49,11 @@ pub(super) fn prepare_schema_in_tx(session: &Arc<PgSession>, embedding_dim: usiz
             None => Ok(0),
         }
     })?;
-    let version = usize::try_from(version).unwrap_or(0);
+    Ok(usize::try_from(version).unwrap_or(0))
+}
+
+pub(super) fn prepare_schema_in_tx(session: &Arc<PgSession>, embedding_dim: usize) -> ZResult<()> {
+    let version = read_schema_version(session)?;
     if version > SCHEMA_VERSION {
         return Err(Status::unimplemented(format!(
             "postgres store {} has schema version {version}, and this Finch knows versions \

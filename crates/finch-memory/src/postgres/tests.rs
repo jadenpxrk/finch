@@ -1187,3 +1187,33 @@ fn append_vector_spans_stores_none_embedding_when_vector_is_empty() {
     assert_eq!(fetched[0].text, span.text);
     drop_store(&location).unwrap();
 }
+
+#[test]
+fn open_on_current_schema_does_not_block_on_ddl_lock() {
+    let url = crate::test_postgres_url();
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let location = PostgresStore::new(&url, "t_open_lock_free");
+    drop_store(&location).unwrap();
+    let store = MemoryStore::create(&location, 3, false).unwrap();
+    store
+        .ensure_span_hnsw_index(HnswIndexParams::new(finch_types::MetricType::Cosine), None)
+        .unwrap();
+    drop(store);
+
+    let session = PgSession::connect(&location).unwrap();
+    let lock_key = session.advisory_key(schema_ddl_lock_key(&location.name));
+    let mut holder = Client::connect(&url, NoTls).unwrap();
+    holder
+        .execute("SELECT pg_advisory_lock($1)", &[&lock_key])
+        .unwrap();
+
+    let reopened = MemoryStore::open(&location).unwrap();
+    assert_eq!(reopened.embedding_dim().unwrap(), 3);
+    drop(reopened);
+
+    holder
+        .execute("SELECT pg_advisory_unlock($1)", &[&lock_key])
+        .unwrap();
+    drop(holder);
+    drop_store(&location).unwrap();
+}
