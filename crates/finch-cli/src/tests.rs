@@ -1804,6 +1804,144 @@ print(json.dumps({
 }
 
 #[test]
+fn promoted_replace_preserves_date_and_shared_visibility() {
+    let Some(mut settings) = facts_test_settings("t_cli_extract_promo_date") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("finch_cli_promo_date_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let corpus = root.join("corpus");
+    std::fs::create_dir_all(corpus.join("decisions")).unwrap();
+    std::fs::write(
+        corpus.join("decisions/promo.md"),
+        "date: 2026-05-01\n\nPromoted replace date test.\n",
+    )
+    .unwrap();
+    let script = root.join("promo.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys
+json.load(sys.stdin)
+print(json.dumps({
+    "claims": [],
+    "corrections": [
+        {"subject": "billing", "predicate": "vendor", "operation": "replace", "new_value": "Stripe", "date": "2026-04-10"},
+        {"subject": "billing", "predicate": "tier", "operation": "replace", "new_value": "Enterprise"}
+    ]
+}))
+"#,
+    )
+    .unwrap();
+    settings.index_dir = root.join("index");
+    let ext = Settings {
+        extract_command: Some(format!("python3 {}", script.display())),
+        ..settings
+    };
+    add(&ext, &parse_opts(&["--extract", &corpus.to_string_lossy()])).unwrap();
+    facts::remember(
+        &ext,
+        &parse_opts(&["--subject", "manual", "--predicate", "owner", "Ada"]),
+    )
+    .unwrap();
+
+    let vendor = facts::facts(
+        &ext,
+        &parse_opts(&["--subject", "billing", "--predicate", "vendor"]),
+    )
+    .unwrap();
+    let tier = facts::facts(
+        &ext,
+        &parse_opts(&["--subject", "billing", "--predicate", "tier"]),
+    )
+    .unwrap();
+    assert!(
+        vendor.contains("= Stripe") && vendor.contains("2026-04-10"),
+        "{vendor}"
+    );
+    assert!(
+        tier.contains("= Enterprise") && tier.contains("2026-05-01"),
+        "{tier}"
+    );
+
+    let store = MemoryStore::open(&ext.store).unwrap();
+    let claims = store.scan_claims(&ext.scope, usize::MAX, None).unwrap();
+    assert_eq!(claims.len(), 3);
+    assert!(claims
+        .iter()
+        .all(|c| c.visibility == finch_memory::Visibility::Shared));
+
+    let _ = finch_memory::drop_store(&ext.store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn persist_extracted_episode_restores_spans_when_append_fails() {
+    let Some(settings) = facts_test_settings("t_cli_extract_append_fail") else {
+        return;
+    };
+    let make_ep = |scope: MemoryScope, seq: i64, text: &str| {
+        finch_memory::ingest_episode(
+            finch_memory::EpisodeInput {
+                id: Some("conflict_doc".to_string()),
+                scope,
+                visibility: finch_memory::Visibility::Shared,
+                policy_tags: Vec::new(),
+                source_kind: finch_memory::SourceKind::Import,
+                actor: finch_memory::ActorKind::External,
+                sequence_no: seq,
+                event_time_ms: None,
+                valid_from_ms: None,
+                valid_to_ms: None,
+                raw_text: text.to_string(),
+                blob_ref: None,
+                mime_type: None,
+                causal_parent_ids: Vec::new(),
+                metadata_json: None,
+            },
+            seq * 10,
+            &finch_memory::ChunkOptions::default(),
+        )
+    };
+    let open = MemoryStore::create(&settings.store, 1, false).unwrap();
+    let blocker = make_ep(MemoryScope::new("other_space"), 1, "blocker");
+    open.append_ingested_episodes_with_embeddings(&[(blocker, vec![Vec::new()])])
+        .unwrap();
+
+    let mut ingested = make_ep(settings.scope.clone(), 2, "fallback span text to preserve");
+    ingested.spans[0].id = "fallback_span_unique".to_string();
+    open.append_vector_spans(&[(ingested.spans[0].clone(), Vec::new())])
+        .unwrap();
+
+    let candidate = extract::ExtractCandidate {
+        document: ingest::Document::read(
+            std::path::Path::new("conflict_doc.md"),
+            "fallback span text to preserve".to_string(),
+        ),
+        ingested,
+        restore_spans_on_error: true,
+    };
+    let mut store_opt = Some(open);
+    let err = extract::persist_extracted_episode(
+        &settings,
+        &mut store_opt,
+        candidate,
+        Vec::new(),
+        Vec::new(),
+        20,
+    );
+    assert!(err.is_err());
+
+    let spans = store_opt
+        .as_ref()
+        .unwrap()
+        .scan_spans(&settings.scope, 10, None)
+        .unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].id, "fallback_span_unique");
+    let _ = finch_memory::drop_store(&settings.store);
+}
+
+#[test]
 fn multi_span_rerank_views_surface_truncated_clauses() {
     let q_terms = lexical_terms("retention exception");
     let short_views = build_rerank_views(

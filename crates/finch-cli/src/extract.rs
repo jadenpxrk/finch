@@ -615,6 +615,7 @@ fn build_corrections_and_promotions(
             canonical_slot_part(&predicate),
         );
         let span_ids = resolve_span_ids(&item.span_ids, valid_spans);
+        let has_explicit_date = item.date.as_deref().is_some_and(|s| !s.trim().is_empty());
         let record = build_one_correction(
             scope,
             doc,
@@ -630,15 +631,21 @@ fn build_corrections_and_promotions(
                 .as_deref()
                 .filter(|_| matches!(record.operation, CorrectionOperation::Replace))
             {
+                let promoted_date_ms = if has_explicit_date {
+                    record.effective_at_ms
+                } else {
+                    doc.date_ms.unwrap_or(created_at_ms)
+                };
                 let promoted = build_claim_record(
                     scope,
                     &doc.id,
                     (&subject, &predicate, val),
                     false,
                     record.source_span_ids,
-                    doc.date_ms.unwrap_or(created_at_ms),
+                    promoted_date_ms,
                 );
                 if seen_claim_ids.insert(promoted.id.clone()) {
+                    record_claim_earliest(&mut known_earliest, &promoted);
                     claims.push(promoted);
                 }
             }
@@ -708,7 +715,7 @@ pub(crate) fn extract_documents(
     Ok(stats)
 }
 
-fn persist_extracted_episode(
+pub(crate) fn persist_extracted_episode(
     settings: &Settings,
     store: &mut Option<MemoryStore>,
     item: ExtractCandidate,
@@ -739,37 +746,34 @@ fn persist_extracted_episode(
     });
     let (claims_count, corrections_count) = (claims.len(), corrections.len());
     open_store.erase_episodes(&settings.scope, std::slice::from_ref(&doc_id))?;
-    open_store.append_ingested_episodes_with_embeddings(&[(item.ingested, span_vecs)])?;
-    let worker_id = format!("finch-cli-extract-{}", std::process::id());
-    let completion = lease_job_for_episode(open_store, &settings.scope, &doc_id, &worker_id)?;
-    let apply_res = if !claims.is_empty() || !corrections.is_empty() {
-        let batch = StateMutationBatch {
-            scope: settings.scope.clone(),
-            transaction_time_ms: created_ms,
-            propagation_seed: format!("extract:{doc_id}"),
-            max_rule_hops: 8,
-            claims,
-            entities: Vec::new(),
-            rules: Vec::new(),
-            slot_aliases: Vec::new(),
-            corrections,
-            extraction_job: completion,
-        };
-        open_store
-            .apply_state_mutation_batch_with_claim_embeddings(batch, claim_embeddings)
-            .map(|_| ())
-    } else if let Some(done) = completion {
-        open_store
-            .complete_extraction_job(
+    let persist_res: ZResult<()> = (|| {
+        open_store.append_ingested_episodes_with_embeddings(&[(item.ingested, span_vecs)])?;
+        let worker_id = format!("finch-cli-extract-{}", std::process::id());
+        let completion = lease_job_for_episode(open_store, &settings.scope, &doc_id, &worker_id)?;
+        if !claims.is_empty() || !corrections.is_empty() {
+            let batch = StateMutationBatch {
+                scope: settings.scope.clone(),
+                transaction_time_ms: created_ms,
+                propagation_seed: format!("extract:{doc_id}"),
+                max_rule_hops: 8,
+                claims,
+                entities: Vec::new(),
+                rules: Vec::new(),
+                slot_aliases: Vec::new(),
+                corrections,
+                extraction_job: completion,
+            };
+            open_store.apply_state_mutation_batch_with_claim_embeddings(batch, claim_embeddings)?;
+        } else if let Some(done) = completion {
+            open_store.complete_extraction_job(
                 &done.job_id,
                 &done.worker_id,
                 settings.scope.tenant_id.as_deref(),
-            )
-            .map(|_| ())
-    } else {
+            )?;
+        }
         Ok(())
-    };
-    if let Err(err) = apply_res {
+    })();
+    if let Err(err) = persist_res {
         let _ = open_store.erase_episodes(&settings.scope, std::slice::from_ref(&doc_id));
         if let Some(spans) = fallback_spans {
             let _ = open_store.append_vector_spans(&spans);

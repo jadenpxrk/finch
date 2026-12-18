@@ -143,7 +143,7 @@ pub(crate) fn remember(settings: &Settings, options: &Options) -> ZResult<String
     let input = ManualClaimInput {
         id: None,
         scope: settings.scope.clone(),
-        visibility: Visibility::Private,
+        visibility: Visibility::Shared,
         policy_tags: Vec::new(),
         claim_text,
         subject: Some(subject.clone()),
@@ -316,7 +316,7 @@ pub(crate) fn resolve(settings: &Settings, options: &Options) -> ZResult<String>
         CorrectionInput {
             id: Some(corr_id),
             scope: settings.scope.clone(),
-            visibility: Visibility::Private,
+            visibility: Visibility::Shared,
             policy_tags: Vec::new(),
             operation,
             target_type: "claim".to_string(),
