@@ -6,7 +6,7 @@ The benchmark harness that produced the numbers in `README.md` is outside this r
 
 - Extend an existing function and its request struct instead of adding a variant function.
 - Keep each function at one level of abstraction. Inline a helper with one caller and no domain name.
-- Write comments that explain why, in one line. Do not restate the code.
+- Write no code comments except license headers, tool directives, or bug URLs.
 
 ## Changes
 

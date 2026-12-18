@@ -36,7 +36,7 @@ jobs:
 
       # The bindings build in their own jobs.
       - name: Test Rust crates
-        run: cargo test -p finch-types -p finch-memory -p finch-cli --all-targets
+        run: cargo test -p finch-types -p finch-memory -p finch-cli -p finch-mcp --all-targets
 
   clippy:
     runs-on: ubuntu-latest
