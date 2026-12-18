@@ -5,8 +5,8 @@ use finch_memory::{
     add_correction, canonical_slot_part, lexical_terms, ActorKind, AnswerSupportState,
     BiTemporalQuery, CanonicalSlotBindingContext, ClaimKind, ClaimPolarity, ClaimRecord,
     CorrectionAuthority, CorrectionInput, CorrectionOperation, CorrectionTargetMatch,
-    ManualClaimInput, MemoryId, MemoryScope, MemoryStore, ResolvedAnswerSlot, ResolvedSlotQuery,
-    SlotCardinality, StateRecord, StateRecordKind, Visibility,
+    ManualClaimInput, MemoryId, MemoryScope, MemoryStatus, MemoryStore, ResolvedAnswerSlot,
+    ResolvedSlotQuery, SlotCardinality, StateRecord, StateRecordKind, Visibility,
 };
 use finch_types::{Status, ZResult};
 use std::collections::{BTreeMap, BTreeSet};
@@ -435,19 +435,18 @@ fn load_resolved_source_claims(
     scope: &MemoryScope,
     resolved: &[ResolvedAnswerSlot],
 ) -> ZResult<BTreeMap<String, ClaimRecord>> {
-    let mut claims = BTreeMap::new();
-    for slot in resolved {
-        for claim_id in &slot.source_claim_ids {
-            if !claims.contains_key(claim_id) {
-                if let Some(claim) = store.get_claim(scope, claim_id, None)? {
-                    if claim.scope == *scope {
-                        claims.insert(claim_id.clone(), claim);
-                    }
-                }
-            }
-        }
-    }
-    Ok(claims)
+    let ids: Vec<MemoryId> = resolved
+        .iter()
+        .flat_map(|slot| slot.source_claim_ids.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(store
+        .claims_by_ids(scope, &ids)?
+        .into_iter()
+        .filter(|claim| claim.scope == *scope && matches!(claim.status, MemoryStatus::Active))
+        .map(|claim| (claim.id.clone(), claim))
+        .collect())
 }
 
 fn load_state_history_lines(

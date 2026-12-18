@@ -1942,6 +1942,92 @@ fn persist_extracted_episode_restores_spans_when_append_fails() {
 }
 
 #[test]
+fn extract_slot_cache_propagates_updates_across_docs_and_facts_batches_provenance() {
+    let Some(mut settings) = facts_test_settings("t_cli_extract_cache") else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("finch_cli_extract_cache_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let corpus = root.join("corpus");
+    std::fs::create_dir_all(corpus.join("docs")).unwrap();
+    for (name, body) in [
+        ("d1.md", "date: 2026-01-01\n\nkestrel owner is Ada.\n"),
+        (
+            "d2.md",
+            "date: 2026-02-01\n\nkestrel owner changed to Bea.\n",
+        ),
+        (
+            "d3.md",
+            "date: 2026-03-01\n\nkestrel owner and region update.\n",
+        ),
+    ] {
+        std::fs::write(corpus.join("docs").join(name), body).unwrap();
+    }
+    let seen_path = root.join("seen.jsonl");
+    let script = root.join("cache_ext.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import json, sys
+p = json.load(sys.stdin)
+with open({seen:?}, "a") as f:
+    f.write(json.dumps({{"id": p["source_id"], "slots": p["existing_slots"]}}) + "\n")
+sid = p["source_id"]
+if sid == "docs/d1":
+    out = {{"claims": [{{"subject": "kestrel", "predicate": "owner", "value": "Ada"}}, {{"subject": "kestrel", "predicate": "tier", "value": "gold"}}], "corrections": []}}
+elif sid == "docs/d2":
+    out = {{"claims": [], "corrections": [{{"subject": "kestrel", "predicate": "owner", "operation": "replace", "new_value": "Bea"}}]}}
+else:
+    out = {{"claims": [{{"subject": "kestrel", "predicate": "region", "value": "us-west"}}], "corrections": []}}
+print(json.dumps(out))
+"#,
+            seen = seen_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    settings.index_dir = root.join("index");
+    let ext = Settings {
+        extract_command: Some(format!("python3 {}", script.display())),
+        ..settings
+    };
+    add(&ext, &parse_opts(&["--extract", &corpus.to_string_lossy()])).unwrap();
+
+    let seen: Vec<serde_json::Value> = std::fs::read_to_string(&seen_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0]["slots"].as_array().unwrap().len(), 0);
+    let owner_current = |row: &serde_json::Value| {
+        row["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["predicate"] == "owner")
+            .and_then(|s| s["current"].as_str())
+            .unwrap()
+            .to_string()
+    };
+    assert!(owner_current(&seen[1]).contains("Ada"));
+    assert!(owner_current(&seen[2]).contains("Bea"));
+
+    let out = facts::facts(&ext, &parse_opts(&["--subject", "kestrel"])).unwrap();
+    assert!(out.contains("owner = Bea"), "{out}");
+    assert!(
+        out.contains("tier = gold") && out.contains("[docs/d1]"),
+        "{out}"
+    );
+    assert!(
+        out.contains("region = us-west") && out.contains("[docs/d3]"),
+        "{out}"
+    );
+
+    let _ = finch_memory::drop_store(&ext.store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn multi_span_rerank_views_surface_truncated_clauses() {
     let q_terms = lexical_terms("retention exception");
     let short_views = build_rerank_views(

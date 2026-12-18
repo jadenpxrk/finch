@@ -13,11 +13,13 @@ use finch_memory::{
     ActorKind, ClaimKind, ClaimPolarity, ClaimRecord, CorrectionAuthority, CorrectionInput,
     CorrectionOperation, CorrectionRecord, CorrectionTargetMatch, ExtractionJobCompletion,
     ExtractionLeaseRequest, IngestedEpisode, ManualClaimInput, MemoryId, MemoryScope, MemoryStore,
-    SlotCardinality, SpanRecord, StateMutationBatch, StateRecordKind, Visibility,
+    SlotCardinality, SpanRecord, StateMutationBatch, StateMutationResult, StateRecord,
+    StateRecordKind, Visibility,
 };
 use finch_types::{Status, ZResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CONTEXT_SLOTS: usize = 50;
@@ -354,93 +356,208 @@ fn record_claim_earliest(by_key: &mut BTreeMap<(String, String), i64>, claim: &C
     }
 }
 
-struct ExistingSlotTimes {
-    slot_ids: BTreeSet<MemoryId>,
-    earliest_by_key: BTreeMap<(String, String), i64>,
+fn state_rank_key(state: &StateRecord) -> (bool, i64, Reverse<&str>, Reverse<&str>) {
+    (
+        state.valid_to_ms.is_none(),
+        state.observed_at_ms,
+        Reverse(state.state_kind.as_str()),
+        Reverse(state.state_text.as_str()),
+    )
 }
 
-fn non_self_slot_earliest_times(
-    store: Option<&MemoryStore>,
-    scope: &MemoryScope,
-    doc_id: &str,
-) -> ZResult<ExistingSlotTimes> {
-    let Some(store) = store else {
-        return Ok(ExistingSlotTimes {
-            slot_ids: BTreeSet::new(),
-            earliest_by_key: BTreeMap::new(),
-        });
-    };
-    let mut slot_ids = BTreeSet::new();
-    let mut earliest_by_key = BTreeMap::new();
-    for claim in store.scan_claims(scope, usize::MAX, None)? {
-        let sole_self =
-            claim.source_episode_ids.len() == 1 && claim.source_episode_ids[0] == doc_id;
-        if claim.scope != *scope || sole_self {
-            continue;
-        }
-        if let Some(slot_id) = claim.slot_id.clone() {
-            slot_ids.insert(slot_id);
-        }
-        record_claim_earliest(&mut earliest_by_key, &claim);
-    }
-    Ok(ExistingSlotTimes {
-        slot_ids,
-        earliest_by_key,
-    })
+struct CachedSlot {
+    subject: String,
+    predicate: String,
+    terms: BTreeSet<String>,
+    state_kind: StateRecordKind,
+    state_text: String,
 }
 
-fn relevant_existing_slots(
-    store: Option<&MemoryStore>,
-    scope: &MemoryScope,
-    doc_text: &str,
-    non_self_slots: &BTreeSet<MemoryId>,
-) -> ZResult<Vec<Value>> {
-    let Some(store) = store else {
-        return Ok(Vec::new());
-    };
-    if non_self_slots.is_empty() {
-        return Ok(Vec::new());
+#[derive(Default)]
+struct ExtractSlotCache {
+    slot_episodes: BTreeMap<MemoryId, BTreeSet<Option<String>>>,
+    key_times: BTreeMap<(String, String), BTreeMap<Option<String>, i64>>,
+    slots: BTreeMap<MemoryId, CachedSlot>,
+}
+
+impl ExtractSlotCache {
+    fn load(store: Option<&MemoryStore>, scope: &MemoryScope) -> ZResult<Self> {
+        let Some(store) = store else {
+            return Ok(Self::default());
+        };
+        let mut cache = Self::default();
+        for claim in store.scan_claims(scope, usize::MAX, None)? {
+            if claim.scope == *scope {
+                cache.record_claim(&claim);
+            }
+        }
+        for ctx in store.canonical_slot_binding_contexts(scope, usize::MAX, None)? {
+            let Some(latest) = ctx.temporal_state.first() else {
+                continue;
+            };
+            let terms = lexical_terms(&format!("{} {}", ctx.subject, ctx.predicate))
+                .into_iter()
+                .collect();
+            cache.slots.insert(
+                ctx.slot_id,
+                CachedSlot {
+                    subject: ctx.subject,
+                    predicate: ctx.predicate,
+                    terms,
+                    state_kind: latest.state_kind,
+                    state_text: latest.state_text.clone(),
+                },
+            );
+        }
+        Ok(cache)
     }
-    let doc_terms: BTreeSet<String> = lexical_terms(doc_text).into_iter().collect();
-    let mut slots = Vec::new();
-    for ctx in store.canonical_slot_binding_contexts(scope, usize::MAX, None)? {
-        if !non_self_slots.contains(&ctx.slot_id) {
-            continue;
+
+    fn record_claim(&mut self, claim: &ClaimRecord) {
+        let ep = (claim.source_episode_ids.len() == 1).then(|| claim.source_episode_ids[0].clone());
+        if let Some(slot_id) = claim.slot_id.as_ref() {
+            self.slot_episodes
+                .entry(slot_id.clone())
+                .or_default()
+                .insert(ep.clone());
         }
-        let Some(latest) = ctx.temporal_state.first() else {
-            continue;
-        };
-        if matches!(latest.state_kind, StateRecordKind::Tombstone) {
-            continue;
+        if let (Some(s), Some(p)) = (claim.subject.as_deref(), claim.predicate.as_deref()) {
+            let key = (canonical_slot_part(s), canonical_slot_part(p));
+            let ts = claim.valid_from_ms.unwrap_or(claim.observed_at_ms);
+            self.key_times
+                .entry(key)
+                .or_default()
+                .entry(ep)
+                .and_modify(|prev| *prev = (*prev).min(ts))
+                .or_insert(ts);
         }
-        let current = if matches!(latest.state_kind, StateRecordKind::Unsupported) {
-            "[stale]"
-        } else {
-            latest.state_text.as_str()
-        };
-        let text = format!("{} {}", ctx.subject, ctx.predicate);
-        let hits = lexical_terms(&text)
+    }
+
+    fn earliest_by_key_excluding(&self, doc_id: &str) -> BTreeMap<(String, String), i64> {
+        let mut out = BTreeMap::new();
+        for (key, by_ep) in &self.key_times {
+            if let Some(min_ts) = by_ep
+                .iter()
+                .filter(|(ep, _)| ep.as_deref() != Some(doc_id))
+                .map(|(_, &ts)| ts)
+                .min()
+            {
+                out.insert(key.clone(), min_ts);
+            }
+        }
+        out
+    }
+
+    fn relevant_slots(&self, doc_text: &str, doc_id: &str) -> Vec<Value> {
+        if self.slots.is_empty() {
+            return Vec::new();
+        }
+        let doc_terms: BTreeSet<String> = lexical_terms(doc_text).into_iter().collect();
+        let mut ranked = Vec::new();
+        for (slot_id, slot) in &self.slots {
+            let has_non_self = self
+                .slot_episodes
+                .get(slot_id)
+                .is_some_and(|eps| eps.iter().any(|ep| ep.as_deref() != Some(doc_id)));
+            if !has_non_self || matches!(slot.state_kind, StateRecordKind::Tombstone) {
+                continue;
+            }
+            let current = if matches!(slot.state_kind, StateRecordKind::Unsupported) {
+                "[stale]"
+            } else {
+                slot.state_text.as_str()
+            };
+            let hits = slot.terms.intersection(&doc_terms).count();
+            ranked.push((
+                hits,
+                slot_id.clone(),
+                json!({
+                    "slot_id": slot_id,
+                    "subject": slot.subject,
+                    "predicate": slot.predicate,
+                    "current": current,
+                }),
+            ));
+        }
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        ranked
             .into_iter()
-            .collect::<BTreeSet<_>>()
-            .intersection(&doc_terms)
-            .count();
-        slots.push((
-            hits,
-            ctx.slot_id.clone(),
-            json!({
-                "slot_id": ctx.slot_id,
-                "subject": ctx.subject,
-                "predicate": ctx.predicate,
-                "current": current,
-            }),
-        ));
+            .take(MAX_CONTEXT_SLOTS)
+            .map(|(_, _, val)| val)
+            .collect()
     }
-    slots.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    Ok(slots
-        .into_iter()
-        .take(MAX_CONTEXT_SLOTS)
-        .map(|(_, _, val)| val)
-        .collect())
+
+    fn apply_doc_result(
+        &mut self,
+        scope: &MemoryScope,
+        doc_id: &str,
+        result: Option<&StateMutationResult>,
+    ) {
+        let doc_key = Some(doc_id.to_string());
+        self.slot_episodes.retain(|slot_id, eps| {
+            eps.remove(&doc_key);
+            if eps.is_empty() {
+                self.slots.remove(slot_id);
+                false
+            } else {
+                true
+            }
+        });
+        self.key_times.retain(|_, by_ep| {
+            by_ep.remove(&doc_key);
+            !by_ep.is_empty()
+        });
+        let Some(result) = result else {
+            return;
+        };
+        for claim in result.claims.iter().chain(&result.derived_claims) {
+            if claim.scope == *scope {
+                self.record_claim(claim);
+            }
+        }
+        let mut latest_by_slot: BTreeMap<&str, &StateRecord> = BTreeMap::new();
+        for state in &result.state_records {
+            if state.scope != *scope {
+                continue;
+            }
+            let Some(slot_id) = state.slot_id.as_deref() else {
+                continue;
+            };
+            latest_by_slot
+                .entry(slot_id)
+                .and_modify(|cur| {
+                    if state_rank_key(state) > state_rank_key(cur) {
+                        *cur = state;
+                    }
+                })
+                .or_insert(state);
+        }
+        for (slot_id, state) in latest_by_slot {
+            let prev = self.slots.get(slot_id);
+            let subject = state
+                .subject
+                .clone()
+                .or_else(|| prev.map(|p| p.subject.clone()))
+                .unwrap_or_default();
+            let predicate = state
+                .predicate
+                .clone()
+                .or_else(|| prev.map(|p| p.predicate.clone()))
+                .unwrap_or_default();
+            let terms = lexical_terms(&format!("{subject} {predicate}"))
+                .into_iter()
+                .collect();
+            self.slots.insert(
+                slot_id.to_string(),
+                CachedSlot {
+                    subject,
+                    predicate,
+                    terms,
+                    state_kind: state.state_kind,
+                    state_text: state.state_text.clone(),
+                },
+            );
+        }
+    }
 }
 
 fn build_claim_record(
@@ -703,11 +820,13 @@ pub(crate) fn extract_documents(
             .cmp(&b.document.date_ms.unwrap_or(i64::MAX))
             .then_with(|| a.document.id.cmp(&b.document.id))
     });
+    let mut slot_cache = ExtractSlotCache::load(store.as_ref(), &settings.scope)?;
     let seq_base = now_ms().saturating_mul(1_000);
     let mut stats = ExtractStats::default();
     for (idx, mut item) in candidates.into_iter().enumerate() {
         item.ingested.episode.sequence_no = seq_base.saturating_add(idx as i64);
-        let (claims_count, corrections_count) = extract_one(settings, extractor, store, item)?;
+        let (claims_count, corrections_count) =
+            extract_one(settings, extractor, store, &mut slot_cache, item)?;
         stats.docs += 1;
         stats.claims += claims_count;
         stats.corrections += corrections_count;
@@ -722,7 +841,7 @@ pub(crate) fn persist_extracted_episode(
     claims: Vec<ClaimRecord>,
     corrections: Vec<CorrectionRecord>,
     created_ms: i64,
-) -> ZResult<(usize, usize)> {
+) -> ZResult<(usize, usize, Option<StateMutationResult>)> {
     let doc_id = item.document.id;
     let span_texts: Vec<String> = item.ingested.spans.iter().map(|s| s.text.clone()).collect();
     let span_vecs = embed_for_store(settings, store.as_ref(), &span_texts)?;
@@ -746,7 +865,7 @@ pub(crate) fn persist_extracted_episode(
     });
     let (claims_count, corrections_count) = (claims.len(), corrections.len());
     open_store.erase_episodes(&settings.scope, std::slice::from_ref(&doc_id))?;
-    let persist_res: ZResult<()> = (|| {
+    let persist_res: ZResult<Option<StateMutationResult>> = (|| {
         open_store.append_ingested_episodes_with_embeddings(&[(item.ingested, span_vecs)])?;
         let worker_id = format!("finch-cli-extract-{}", std::process::id());
         let completion = lease_job_for_episode(open_store, &settings.scope, &doc_id, &worker_id)?;
@@ -763,41 +882,43 @@ pub(crate) fn persist_extracted_episode(
                 corrections,
                 extraction_job: completion,
             };
-            open_store.apply_state_mutation_batch_with_claim_embeddings(batch, claim_embeddings)?;
+            let result = open_store
+                .apply_state_mutation_batch_with_claim_embeddings(batch, claim_embeddings)?;
+            Ok(Some(result))
         } else if let Some(done) = completion {
             open_store.complete_extraction_job(
                 &done.job_id,
                 &done.worker_id,
                 settings.scope.tenant_id.as_deref(),
             )?;
+            Ok(None)
+        } else {
+            Ok(None)
         }
-        Ok(())
     })();
-    if let Err(err) = persist_res {
-        let _ = open_store.erase_episodes(&settings.scope, std::slice::from_ref(&doc_id));
-        if let Some(spans) = fallback_spans {
-            let _ = open_store.append_vector_spans(&spans);
+    match persist_res {
+        Ok(result) => Ok((claims_count, corrections_count, result)),
+        Err(err) => {
+            let _ = open_store.erase_episodes(&settings.scope, std::slice::from_ref(&doc_id));
+            if let Some(spans) = fallback_spans {
+                let _ = open_store.append_vector_spans(&spans);
+            }
+            Err(err)
         }
-        return Err(err);
     }
-    Ok((claims_count, corrections_count))
 }
 
 fn extract_one(
     settings: &Settings,
     extractor: &Extractor,
     store: &mut Option<MemoryStore>,
+    slot_cache: &mut ExtractSlotCache,
     item: ExtractCandidate,
 ) -> ZResult<(usize, usize)> {
     let doc_id = item.document.id.clone();
     let span_ids: Vec<String> = item.ingested.spans.iter().map(|s| s.id.clone()).collect();
-    let existing = non_self_slot_earliest_times(store.as_ref(), &settings.scope, &doc_id)?;
-    let existing_slots = relevant_existing_slots(
-        store.as_ref(),
-        &settings.scope,
-        &item.document.text,
-        &existing.slot_ids,
-    )?;
+    let earliest_by_key = slot_cache.earliest_by_key_excluding(&doc_id);
+    let existing_slots = slot_cache.relevant_slots(&item.document.text, &doc_id);
     let payload: ExtractPayload = match extractor {
         Extractor::Command(command) => {
             let spans_json: Vec<Value> = item
@@ -839,9 +960,12 @@ fn extract_one(
         &item.document,
         &span_ids,
         payload.corrections,
-        &existing.earliest_by_key,
+        &earliest_by_key,
         &mut claims,
         created_ms,
     )?;
-    persist_extracted_episode(settings, store, item, claims, corrections, created_ms)
+    let (claims_count, corrections_count, mutation_result) =
+        persist_extracted_episode(settings, store, item, claims, corrections, created_ms)?;
+    slot_cache.apply_doc_result(&settings.scope, &doc_id, mutation_result.as_ref());
+    Ok((claims_count, corrections_count))
 }

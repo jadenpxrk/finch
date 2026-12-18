@@ -1482,18 +1482,13 @@ impl MemoryStore {
             Some(CLAIM_OUTPUT_FIELDS),
             |chunk| format!("{} AND ({})", scope_filter(scope), chunk.join(" OR ")),
         )?;
-        let by_id = docs
-            .iter()
-            .map(|doc| claim_from_doc(doc))
-            .collect::<ZResult<Vec<_>>>()?
-            .into_iter()
-            .map(|claim| (claim.id.clone(), claim))
-            .collect::<BTreeMap<_, _>>();
-        let versions = by_id.into_values().collect::<Vec<_>>();
-        Ok(resolve_current_claims(
-            self.corrected_claims_at(scope, versions, at_ms)?,
-            limit,
-        ))
+        let mut by_id = BTreeMap::new();
+        for doc in &docs {
+            let claim = claim_from_doc(doc)?;
+            by_id.insert(claim.id.clone(), claim);
+        }
+        let corrected = self.corrected_claims_at(scope, by_id.into_values().collect(), at_ms)?;
+        Ok(resolve_current_claims(corrected, limit))
     }
 
     /// Returns the claim `id` when it is active in the scope and valid at `at_ms`.
@@ -1503,7 +1498,6 @@ impl MemoryStore {
         id: &str,
         at_ms: Option<i64>,
     ) -> ZResult<Option<ClaimRecord>> {
-        let _state_guard = self.lock_state_read(scope)?;
         Ok(self
             .claims_by_ids(scope, &[id.to_string()])?
             .into_iter()
@@ -1513,11 +1507,16 @@ impl MemoryStore {
             }))
     }
 
-    pub(crate) fn claims_by_ids(
+    /// Returns all claims matching `claim_ids` in `scope`, sorted by id.
+    pub fn claims_by_ids(
         &self,
         scope: &MemoryScope,
         claim_ids: &[MemoryId],
     ) -> ZResult<Vec<ClaimRecord>> {
+        if claim_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _state_guard = self.lock_state_read(scope)?;
         let mut claims = self
             .claims
             .fetch(claim_ids.to_vec())?
