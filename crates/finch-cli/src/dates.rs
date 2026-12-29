@@ -1,0 +1,223 @@
+use regex::Regex;
+use std::sync::LazyLock;
+
+pub(crate) static DATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|\D)((?:19|20)\d{2}(?:-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})?)?|/\d{2}/\d{2}|\.\d{2}\.\d{2}))(?:\D|$)",
+    )
+    .expect("fixed date pattern is valid")
+});
+
+pub(crate) const DATE_FIELDS: &[&str] = &[
+    "updated",
+    "updated_at",
+    "last_updated",
+    "last_modified",
+    "date",
+    "created",
+    "created_at",
+    "timestamp",
+    "sent",
+];
+
+fn civil_day_ms(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    (civil_from_days(days) == (year, month, day)).then_some(days * 86_400_000)
+}
+
+pub(crate) fn first_date(text: &str) -> Option<i64> {
+    DATE.captures_iter(text).find_map(|found| {
+        let raw = &found[1];
+        if raw.len() == 10 && matches!(raw.as_bytes()[4], b'/' | b'.') {
+            parse_date(&raw.replace(['/', '.'], "-"))
+        } else {
+            parse_date(raw)
+        }
+    })
+}
+
+pub(crate) fn parse_date_parts(text: &str) -> Option<(i64, Option<i32>)> {
+    let trimmed = text.trim();
+    let day_ms = parse_date_day_ms(trimmed.get(..10)?)?;
+    let rest = trimmed.get(10..).unwrap_or("");
+    let (time_ms, offset_min) = match rest.as_bytes().first() {
+        None => (0, None),
+        Some(b'T' | b' ') => {
+            let (ms, off_ms) = parse_time_ms(&rest[1..])?;
+            (ms, i32::try_from(off_ms / 60_000).ok())
+        }
+        Some(_) => return None,
+    };
+    Some((day_ms + time_ms, offset_min))
+}
+
+pub(crate) fn parse_date(text: &str) -> Option<i64> {
+    Some(parse_date_parts(text)?.0)
+}
+
+pub(crate) fn parse_date_bound(text: &str, end_of_day: bool) -> Option<i64> {
+    let (ms, offset_min) = parse_date_parts(text)?;
+    Some(if end_of_day && offset_min.is_none() {
+        ms + 86_399_999
+    } else {
+        ms
+    })
+}
+
+fn parse_ascii_uint(text: &str) -> Option<i64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<i64>().ok()
+}
+
+fn parse_date_day_ms(date: &str) -> Option<i64> {
+    if !date.is_ascii()
+        || date.len() != 10
+        || date.as_bytes()[4] != b'-'
+        || date.as_bytes()[7] != b'-'
+    {
+        return None;
+    }
+    let year = parse_ascii_uint(&date[0..4])?;
+    let month = parse_ascii_uint(&date[5..7])?;
+    let day = parse_ascii_uint(&date[8..10])?;
+    civil_day_ms(year, month, day)
+}
+
+fn parse_time_ms(text: &str) -> Option<(i64, i64)> {
+    if !text.is_ascii() {
+        return None;
+    }
+    let hour = parse_ascii_uint(text.get(0..2)?)?;
+    if text.as_bytes().get(2) != Some(&b':') {
+        return None;
+    }
+    let minute = parse_ascii_uint(text.get(3..5)?)?;
+    let (second, mut pos) = if text.as_bytes().get(5) == Some(&b':') {
+        (parse_ascii_uint(text.get(6..8)?)?, 8)
+    } else {
+        (0, 5)
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let mut millis = 0i64;
+    if text.as_bytes().get(pos) == Some(&b'.') {
+        pos += 1;
+        let start = pos;
+        while text.as_bytes().get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+        let frac = &text[start..pos];
+        if frac.is_empty() {
+            return None;
+        }
+        let mut scale = 100i64;
+        for byte in frac.bytes().take(3) {
+            millis += i64::from(byte - b'0') * scale;
+            scale /= 10;
+        }
+    }
+    let offset_ms = parse_utc_offset_ms(&text[pos..])?;
+    Some((
+        (hour * 3_600 + minute * 60 + second) * 1_000 + millis - offset_ms,
+        offset_ms,
+    ))
+}
+
+fn parse_utc_offset_ms(text: &str) -> Option<i64> {
+    if !text.is_ascii() {
+        return None;
+    }
+    if text.is_empty() || text == "Z" || text == "z" {
+        return Some(0);
+    }
+    let sign = match text.as_bytes().first() {
+        Some(b'+') => 1,
+        Some(b'-') => -1,
+        _ => return None,
+    };
+    let rest = &text[1..];
+    let (hours, minutes) = match rest.len() {
+        5 if rest.as_bytes()[2] == b':' => (
+            parse_ascii_uint(&rest[0..2])?,
+            parse_ascii_uint(&rest[3..5])?,
+        ),
+        4 => (
+            parse_ascii_uint(&rest[0..2])?,
+            parse_ascii_uint(&rest[2..4])?,
+        ),
+        _ => return None,
+    };
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3_600 + minutes * 60) * 1_000)
+}
+
+pub(crate) fn format_date(ms: i64) -> String {
+    let (year, month, day) = civil_from_days(ms.div_euclid(86_400_000));
+    let day_ms = ms.rem_euclid(86_400_000);
+    if day_ms == 0 {
+        format!("{year:04}-{month:02}-{day:02}")
+    } else {
+        let secs = day_ms / 1_000;
+        let hour = secs / 3_600;
+        let min = (secs % 3_600) / 60;
+        let sec = secs % 60;
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
+    }
+}
+
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+pub(crate) fn date_bucket(ms: i64, group: &str) -> finch_types::ZResult<String> {
+    let days = ms.div_euclid(86_400_000);
+    let (year, month, day) = civil_from_days(days);
+    match group {
+        "day" => Ok(format!("{year:04}-{month:02}-{day:02}")),
+        "month" => Ok(format!("{year:04}-{month:02}")),
+        "week" => {
+            let dow = (days + 3).rem_euclid(7);
+            let thursday = days + (3 - dow);
+            let (iso_year, _, _) = civil_from_days(thursday);
+            let jan4 = days_from_civil(iso_year, 1, 4);
+            let jan4_dow = (jan4 + 3).rem_euclid(7);
+            let week1_mon = jan4 - jan4_dow;
+            let week = (thursday - week1_mon) / 7 + 1;
+            Ok(format!("{iso_year:04}-W{week:02}"))
+        }
+        other => Err(finch_types::Status::invalid_argument(format!(
+            "--group must be 'day', 'week', or 'month', got '{other}'"
+        ))),
+    }
+}
+
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}

@@ -627,6 +627,7 @@ fn inactive_claim_context_hides_stale_value() {
         slot_id: None,
         slot_facet: None,
         claim_kind: ClaimKind::Fact,
+        cardinality: None,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: Vec::new(),
         source_episode_ids: Vec::new(),
@@ -639,7 +640,7 @@ fn inactive_claim_context_hides_stale_value() {
         valid_to_ms: None,
         correction_ids: Vec::new(),
     };
-    let compiled = build_state_context(
+    let compiled = build_query_state_context(
         &ContextInput {
             claims: &[claim],
             ..Default::default()
@@ -682,7 +683,7 @@ fn forget_context_names_its_slot_and_not_its_value() {
     forget.target_subject_key = Some("user".to_string());
     forget.target_predicate_key = Some("social_meetup".to_string());
     for include_provenance in [true, false] {
-        let compiled = build_state_context(
+        let compiled = build_query_state_context(
             &ContextInput {
                 corrections: std::slice::from_ref(&forget),
                 ..Default::default()
@@ -717,6 +718,7 @@ fn derived_claim_context_is_labeled() {
         slot_id: None,
         slot_facet: None,
         claim_kind: ClaimKind::Fact,
+        cardinality: None,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: Vec::new(),
         source_episode_ids: vec!["rule_event".to_string(), "change_event".to_string()],
@@ -729,7 +731,7 @@ fn derived_claim_context_is_labeled() {
         valid_to_ms: None,
         correction_ids: Vec::new(),
     };
-    let compiled = build_state_context(
+    let compiled = build_query_state_context(
         &ContextInput {
             claims: &[claim],
             ..Default::default()
@@ -846,7 +848,7 @@ fn answer_ready_context_emits_one_resolved_target_with_its_raw_proof() {
 }
 
 #[test]
-fn resolved_unsupported_current_target_fails_closed_without_raw_history() {
+fn resolved_unsupported_current_target_withholds_its_proof_and_keeps_other_evidence() {
     let mut unsupported = claim(
         "claim_contacto_sin_apoyo",
         "cuenta",
@@ -889,11 +891,12 @@ fn resolved_unsupported_current_target_fails_closed_without_raw_history() {
         "El proveedor cambió; el contacto anterior requiere confirmación.",
         30,
     );
+    let other = hit_at("span_horario", 0.8, "La oficina abre a las ocho.", 20);
     let compiled = build_answer_ready_state_context(
         &[],
         &projection,
         &[],
-        std::slice::from_ref(&evidence),
+        &[evidence.clone(), other],
         ContextOptions::default(),
     );
 
@@ -904,7 +907,8 @@ fn resolved_unsupported_current_target_fails_closed_without_raw_history() {
         .body
         .contains("### UnsupportedState claim_contacto_sin_apoyo"));
     assert!(!compiled.body.contains("### Memory span_cambio"));
-    assert_eq!(compiled.included.len(), 1);
+    assert!(compiled.body.contains("### Memory span_horario"));
+    assert_eq!(compiled.included.len(), 2);
     assert_eq!(compiled.included[0].kind, "state_resolved");
     assert_eq!(
         compiled.support.state,
@@ -922,6 +926,61 @@ fn resolved_unsupported_current_target_fails_closed_without_raw_history() {
     );
     assert!(timeline.body.contains("read_view: timeline"));
     assert!(timeline.body.contains("### Memory span_cambio"));
+}
+
+#[test]
+fn resolved_deleted_current_target_packs_only_the_target() {
+    let mut deleted = claim(
+        "claim_codigo_borrado",
+        "cuenta",
+        "codigo",
+        Some("4417"),
+        "El código de la cuenta era 4417.",
+        10,
+    );
+    deleted.slot_id = Some("slot_cuenta_codigo".to_string());
+    deleted.status = MemoryStatus::Tombstoned;
+    deleted.source_span_ids = vec!["span_codigo".to_string()];
+    let projection = AnswerReadyStateProjection {
+        claims: vec![deleted.clone()],
+        set_states: Vec::new(),
+        slot_histories: Vec::new(),
+        rules: Vec::new(),
+        rule_outcomes: Vec::new(),
+        corrections: Vec::new(),
+        entities: Vec::new(),
+        proof_span_ids: vec!["span_codigo".to_string()],
+        support: crate::AnswerSupportContract {
+            state: crate::AnswerSupportState::Deleted,
+            source_claim_ids: vec![deleted.id.clone()],
+            source_span_ids: vec!["span_codigo".to_string()],
+            slots: vec![crate::AnswerSlotSupport {
+                slot_id: "slot_cuenta_codigo".to_string(),
+                subject: Some("cuenta".to_string()),
+                predicate: Some("codigo".to_string()),
+                view: crate::StateReadView::Current,
+                state: crate::AnswerSupportState::Deleted,
+                source_claim_ids: vec![deleted.id],
+                source_span_ids: vec!["span_codigo".to_string()],
+            }],
+        },
+    };
+
+    let compiled = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &[
+            hit_at("span_codigo", 1.0, "El código de la cuenta es 4417.", 10),
+            hit_at("span_eco", 0.8, "Anotado: el código es 4417.", 11),
+        ],
+        ContextOptions::default(),
+    );
+
+    assert!(compiled.body.contains("support_state: deleted"));
+    assert!(!compiled.body.contains("4417"));
+    assert_eq!(compiled.included.len(), 1);
+    assert_eq!(compiled.included[0].kind, "state_resolved");
 }
 
 #[test]
@@ -1061,4 +1120,188 @@ fn several_answer_targets_pack_their_values_as_one_list() {
     let mut timeline = targets.clone();
     timeline[0].read_view = crate::StateReadView::Timeline;
     assert!(render_answer_values(&timeline).is_none());
+}
+
+#[test]
+fn supported_set_target_is_authoritative_while_empty_unsupported_and_timeline_are_not() {
+    let slot = |read_view: crate::StateReadView,
+                support_state: crate::AnswerSupportState,
+                members: &[&str]| ResolvedAnswerSlot {
+        slot_id: "slot_channels".to_string(),
+        read_view,
+        support_state,
+        state_kind: Some(crate::StateRecordKind::Set),
+        subject: Some("team".to_string()),
+        predicate: Some("discussion_channel".to_string()),
+        current_value: None,
+        members: members.iter().map(|m| m.to_string()).collect(),
+        facets: Vec::new(),
+        source_claim_ids: Vec::new(),
+        source_span_ids: Vec::new(),
+        dependency_rule_ids: Vec::new(),
+        dependency_trigger_slot_ids: Vec::new(),
+        valid_from_ms: None,
+        valid_to_ms: None,
+    };
+
+    let supported_set = render_resolved_answer_slot(
+        &slot(
+            crate::StateReadView::Set,
+            crate::AnswerSupportState::Supported,
+            &["#platform-dev", "#ops-alerts"],
+        ),
+        false,
+    );
+    assert!(supported_set.contains("read_view: set"));
+    assert!(supported_set.contains("authoritative_current_value: true"));
+    assert!(supported_set.contains("current_value: #platform-dev, #ops-alerts"));
+    assert!(supported_set.contains("members: [\"#platform-dev\",\"#ops-alerts\"]"));
+
+    let supported_current_set = render_resolved_answer_slot(
+        &slot(
+            crate::StateReadView::Current,
+            crate::AnswerSupportState::Supported,
+            &["#platform-dev"],
+        ),
+        false,
+    );
+    assert!(supported_current_set.contains("authoritative_current_value: true"));
+    assert!(supported_current_set.contains("current_value: #platform-dev"));
+
+    for inactive in [
+        slot(
+            crate::StateReadView::Set,
+            crate::AnswerSupportState::Supported,
+            &[],
+        ),
+        slot(
+            crate::StateReadView::Set,
+            crate::AnswerSupportState::Unsupported,
+            &["#platform-dev"],
+        ),
+        slot(
+            crate::StateReadView::Set,
+            crate::AnswerSupportState::Deleted,
+            &["#platform-dev"],
+        ),
+        slot(
+            crate::StateReadView::Timeline,
+            crate::AnswerSupportState::Supported,
+            &["#platform-dev"],
+        ),
+    ] {
+        let rendered = render_resolved_answer_slot(&inactive, false);
+        assert!(rendered.contains("authoritative_current_value: false"));
+        assert!(rendered.contains("current_value: null"));
+    }
+}
+
+#[test]
+fn preference_claims_of_one_slot_render_as_one_set_state() {
+    let allergy = |id: &str, value: &str, at_ms: i64| {
+        let text = format!("User is allergic to {value}.");
+        let mut claim = claim(id, "user", "allergy", Some(value), &text, at_ms);
+        claim.claim_kind = ClaimKind::Preference;
+        claim
+    };
+
+    let compiled = build_query_state_context(
+        &ContextInput {
+            claims: &[
+                allergy("claim_peanuts", "peanuts", 10),
+                allergy("claim_shellfish", "shellfish", 20),
+            ],
+            ..Default::default()
+        },
+        ContextOptions {
+            token_budget: 240,
+            include_provenance: false,
+        },
+    );
+
+    assert!(
+        compiled
+            .body
+            .contains("### SetState set_state:Preference:user:allergy"),
+        "{}",
+        compiled.body
+    );
+    assert!(compiled.body.contains("members: peanuts, shellfish"));
+    let kinds = compiled
+        .included
+        .iter()
+        .map(|item| item.kind.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, ["state_set"]);
+}
+
+#[test]
+fn answer_values_orders_newest_first_and_shows_dates_when_timestamps_differ() {
+    let target = |slot_id: &str, predicate: &str, value: &str, valid_from_ms: i64| {
+        crate::ResolvedAnswerSlot {
+            slot_id: slot_id.to_string(),
+            read_view: crate::StateReadView::Current,
+            support_state: crate::AnswerSupportState::Supported,
+            state_kind: Some(crate::StateRecordKind::Current),
+            subject: Some("trip".to_string()),
+            predicate: Some(predicate.to_string()),
+            current_value: Some(value.to_string()),
+            members: Vec::new(),
+            facets: Vec::new(),
+            source_claim_ids: Vec::new(),
+            source_span_ids: Vec::new(),
+            dependency_rule_ids: Vec::new(),
+            dependency_trigger_slot_ids: Vec::new(),
+            valid_from_ms: Some(valid_from_ms),
+            valid_to_ms: None,
+        }
+    };
+    let older_ms = 1_760_000_000_000;
+    let newer_ms = 1_760_172_800_000;
+    let targets = [
+        target("slot_old", "assigned_departure", "09:00", older_ms),
+        target("slot_new", "departure_time", "11:30", newer_ms),
+    ];
+
+    let rendered = render_answer_values(&targets).expect("two targets render AnswerValues");
+    assert_eq!(
+        rendered,
+        "### AnswerValues\n\
+         - trip / departure_time: 11:30 (valid_from: 2025-10-11 08:53Z)\n\
+         - trip / assigned_departure: 09:00 (valid_from: 2025-10-09 08:53Z)\n"
+    );
+}
+
+#[test]
+fn slot_history_renders_human_readable_utc_dates() {
+    let history = crate::SlotHistoryRecord {
+        id: "hist_1".to_string(),
+        slot_id: "slot_1".to_string(),
+        subject_entity_id: None,
+        subject: Some("trip".to_string()),
+        predicate: Some("departure".to_string()),
+        versions: vec![crate::SlotHistoryVersion {
+            state_id: "sr_1".to_string(),
+            state_kind: crate::StateRecordKind::Current,
+            object_value: Some("09:00".to_string()),
+            members: Vec::new(),
+            observed_at_ms: 1_760_000_000_000,
+            valid_from_ms: Some(1_760_000_000_000),
+            valid_to_ms: Some(1_760_172_800_000),
+            claim_ids: Vec::new(),
+            correction_ids: Vec::new(),
+            rule_ids: Vec::new(),
+            source_span_ids: Vec::new(),
+            source_episode_ids: Vec::new(),
+        }],
+    };
+    let rendered = crate::context::render::render_slot_history(&history, false);
+    assert!(
+        rendered.contains("observed_at_ms: 2025-10-09 08:53Z (1760000000000)"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("valid_to_ms: 2025-10-11 08:53Z (1760172800000)"),
+        "{rendered}"
+    );
 }

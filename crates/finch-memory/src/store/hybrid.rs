@@ -1,7 +1,8 @@
 use super::*;
 
 impl MemoryStore {
-    /// Returns the top `k` spans that match the query terms, from at most `scan_limit` candidates.
+    /// Returns the top `k` spans that match the query terms, ranked by Postgres term rarity and
+    /// BM25. `scan_limit` sets the candidate row budget past hidden spans.
     pub fn keyword_search_spans(
         &self,
         scope: &MemoryScope,
@@ -11,64 +12,38 @@ impl MemoryStore {
         at_ms: Option<i64>,
     ) -> ZResult<Vec<SpanSearchHit>> {
         let _state_guard = self.lock_state_read(scope)?;
-        let mut hits = self.keyword_search_spans_with_corrections(
-            scope,
-            query_text,
-            k.saturating_mul(8).max(k),
-            scan_limit,
-            at_ms,
-            &[],
-        )?;
-        let corrections = self.scan_span_corrections_for_hits(scope, &hits, at_ms)?;
-        hits = apply_corrections_to_span_hits_at(&hits, &corrections, at_ms);
-        hits.truncate(k);
-        self.mask_forgotten(scope, hits, at_ms)
-    }
-
-    pub(crate) fn keyword_search_spans_with_corrections(
-        &self,
-        scope: &MemoryScope,
-        query_text: &str,
-        k: usize,
-        scan_limit: usize,
-        at_ms: Option<i64>,
-        corrections: &[CorrectionRecord],
-    ) -> ZResult<Vec<SpanSearchHit>> {
-        if query_text.trim().is_empty() || k == 0 {
+        if k == 0 {
             return Ok(Vec::new());
         }
-        let hits = self.keyword_candidates_from_terms(scope, query_text, k, scan_limit, at_ms)?;
-        Ok(apply_corrections_to_span_hits_at(&hits, corrections, at_ms))
-    }
-
-    fn keyword_candidates_from_terms(
-        &self,
-        scope: &MemoryScope,
-        query_text: &str,
-        k: usize,
-        scan_limit: usize,
-        at_ms: Option<i64>,
-    ) -> ZResult<Vec<SpanSearchHit>> {
-        let query_terms = unique_strings(lexical_terms(query_text));
+        let mut query_terms = lexical_terms(query_text);
+        retain_first_by_id(&mut query_terms, String::as_str);
         if query_terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let spans = self.live_lexical_spans(scope, &query_terms, k, scan_limit, at_ms)?;
+        if spans.is_empty() {
             return Ok(Vec::new());
         }
         let mut by_id = BTreeMap::new();
         let mut postings = Vec::new();
-        for terms in query_terms.chunks(MAX_CONTAINS_FILTER_VALUES) {
-            postings.extend(self.live_term_postings(
-                scope,
-                terms,
-                scan_limit.max(k),
-                at_ms,
-                &mut by_id,
-            )?);
+        for span in spans {
+            let (counts, doc_len) = span_term_counts(&span);
+            for (term, tf) in counts {
+                if query_terms.contains(&term) {
+                    postings.push(TermPosting {
+                        term,
+                        span_id: span.id.clone(),
+                        tf: tf as f32,
+                        doc_len: doc_len as f32,
+                    });
+                }
+            }
+            by_id.insert(span.id.clone(), span);
         }
         if postings.is_empty() {
             return Ok(Vec::new());
         }
-        let scores = bm25_posting_scores(&query_terms, &postings);
-        let mut hits = scores
+        let mut hits = bm25_posting_scores(&query_terms, &postings)
             .into_iter()
             .filter_map(|(span_id, score)| {
                 by_id
@@ -84,68 +59,65 @@ impl MemoryStore {
                 .then_with(|| a.span.id.cmp(&b.span.id))
         });
         hits.truncate(k);
-        Ok(hits)
+        self.mask_forgotten(scope, hits, at_ms)
     }
 
-    /// The shortest storage-order prefix of `terms`' postings that holds `limit` postings of live
-    /// spans. A span's postings follow its storage order, by term. Spans are read in doubling
-    /// pages, so a common term does not load every span; the live ones go into `live`.
-    fn live_term_postings(
+    /// Active, uncorrected candidate spans for `query_terms`. Postgres ranks candidates by term
+    /// rarity and returns a compact window; the window doubles when corrections hide early hits,
+    /// stopping at `max_rows` so corrected spans cannot trigger an unbounded scan.
+    fn live_lexical_spans(
         &self,
         scope: &MemoryScope,
-        terms: &[String],
-        limit: usize,
+        query_terms: &[String],
+        k: usize,
+        scan_limit: usize,
         at_ms: Option<i64>,
-        live: &mut BTreeMap<String, SpanRecord>,
-    ) -> ZResult<Vec<TermPosting>> {
+    ) -> ZResult<Vec<SpanRecord>> {
         let filter = format!(
-            "{} AND lexical_terms contain_any ({})",
+            "{} AND status = 'active'{}",
             scope_filter(scope),
-            sql_string_list(terms.iter().map(String::as_str))
+            interval_filter_clause(at_ms)
         );
-        let mut rows = limit.saturating_mul(2).max(64);
+        let max_rows = scan_limit
+            .max(k.saturating_mul(8))
+            .saturating_mul(2)
+            .max(MAX_VECTOR_QUERY_TOPK);
+        let initial_window = scan_limit.max(k.saturating_mul(8)).min(max_rows);
+        let initial_min = k.saturating_mul(4).clamp(32, 96).min(initial_window);
+        let mut window = initial_window;
         loop {
+            let min_results = if window == initial_window {
+                initial_min
+            } else {
+                window
+            };
             let query = VectorQuery::new("", Vec::new(), usize::MAX)
                 .with_filter(filter.clone())
                 .with_output_fields(output_fields(SPAN_OUTPUT_FIELDS));
             let spans = self
                 .spans
-                .scan_prefix(query, rows)?
+                .search_lexical(query, query_terms, min_results, window)?
                 .iter()
                 .map(|doc| span_from_doc(doc))
                 .collect::<ZResult<Vec<_>>>()?;
-            let exhausted = spans.len() < rows;
-            let mut postings = Vec::new();
-            for span in spans {
-                let (counts, doc_len) = span_term_counts(&span);
-                postings.extend(
-                    counts
-                        .into_iter()
-                        .filter(|(term, _)| terms.contains(term))
-                        .map(|(term, tf)| TermPosting {
-                            term,
-                            span_id: span.id.clone(),
-                            tf: tf as f32,
-                            doc_len: doc_len as f32,
-                        }),
-                );
-                if span.scope.matches_filter(scope) && span_active_at(&span, at_ms) {
-                    live.insert(span.id.clone(), span);
-                }
+            let exhausted = spans.len() < min_results;
+            let active = spans
+                .into_iter()
+                .map(|span| SpanSearchHit { span, score: 0.0 })
+                .collect::<Vec<_>>();
+            let corrections = self.scan_span_corrections_for_hits(scope, &active, at_ms)?;
+            let live = apply_corrections_to_span_hits_at(&active, &corrections, at_ms)
+                .into_iter()
+                .map(|hit| hit.span)
+                .collect::<Vec<_>>();
+            if live.len() >= k || exhausted || window >= max_rows {
+                return Ok(live);
             }
-            let prefix = live_posting_prefix(postings, live, limit);
-            let live_count = prefix
-                .iter()
-                .filter(|posting| live.contains_key(&posting.span_id))
-                .count();
-            if live_count >= limit || exhausted {
-                return Ok(prefix);
-            }
-            rows = rows.saturating_mul(2);
+            window = window.saturating_mul(2).min(max_rows);
         }
     }
 
-    /// Returns the spans with the given ids that are active at `at_ms`.
+    /// Returns the spans with the given ids that are active at `at_ms`, in id order.
     pub fn fetch_spans_by_ids(
         &self,
         scope: &MemoryScope,
@@ -160,14 +132,35 @@ impl MemoryStore {
         for ids in span_ids.chunks(1024) {
             spans.extend(
                 self.spans
-                    .fetch(ids.to_vec())?
+                    .fetch(ids.to_vec(), false)?
                     .values()
                     .map(|doc| span_from_doc(doc))
                     .collect::<ZResult<Vec<_>>>()?,
             );
         }
         spans.retain(|span| span.scope.matches_filter(scope) && span_active_at(span, at_ms));
+        spans.sort_by(|a, b| a.id.cmp(&b.id));
+        spans.dedup_by(|a, b| a.id == b.id);
         Ok(spans)
+    }
+
+    /// Returns the stored embedding vector of an active span, if present in `scope`.
+    pub fn span_embedding(
+        &self,
+        scope: &MemoryScope,
+        span_id: &str,
+        at_ms: Option<i64>,
+    ) -> ZResult<Option<Vec<f32>>> {
+        let _state_guard = self.lock_state_read(scope)?;
+        let docs = self.spans.fetch(vec![span_id.to_string()], true)?;
+        let Some(doc) = docs.get(span_id) else {
+            return Ok(None);
+        };
+        let span = span_from_doc(doc)?;
+        if !span.scope.matches_filter(scope) || !span_active_at(&span, at_ms) {
+            return Ok(None);
+        }
+        Ok(doc.get_vec_f32("embedding").map(<[f32]>::to_vec))
     }
 
     /// Spans by id that are also not hidden by a span correction effective at `at_ms`.
@@ -212,8 +205,23 @@ impl MemoryStore {
                 fused_hits: Vec::new(),
             });
         }
-        let vector_hits = self.query_spans(scope, query_embedding, k, at_ms)?;
-        let keyword_hits = self.keyword_search_spans(scope, query_text, k, scan_limit, at_ms)?;
+        let (keyword_hits, vector_hits) =
+            if !query_embedding.is_empty() && !query_text.trim().is_empty() {
+                self.session.parallel_read_pair(
+                    || self.keyword_search_spans(scope, query_text, k, scan_limit, at_ms),
+                    || {
+                        self.query_spans(scope, query_embedding, k, at_ms, None)
+                            .map(|res| res.hits)
+                    },
+                )?
+            } else {
+                let vector_hits = self
+                    .query_spans(scope, query_embedding, k, at_ms, None)?
+                    .hits;
+                let keyword_hits =
+                    self.keyword_search_spans(scope, query_text, k, scan_limit, at_ms)?;
+                (keyword_hits, vector_hits)
+            };
         let fused_hits = hybrid_fuse_rrf(&vector_hits, &keyword_hits, k);
         Ok(HybridSearchDebug {
             vector_hits,
@@ -249,7 +257,8 @@ impl MemoryStore {
                 .with_filter(filter)
                 .with_output_fields(output_fields(CORRECTION_OUTPUT_FIELDS));
             for doc in self.corrections.scan_filter_only(query)? {
-                insert_scoped_correction(&mut corrections, scope, correction_from_doc(&doc)?);
+                let correction = correction_from_doc(&doc)?;
+                corrections.insert(correction.id.clone(), correction);
             }
         }
         let selector_filter =
@@ -257,34 +266,10 @@ impl MemoryStore {
         for correction in
             self.scan_corrections_with_filter(scope, usize::MAX, Some(selector_filter))?
         {
-            if correction.target_type == "span" && correction.target_selector.is_some() {
-                corrections.insert(correction.id.clone(), correction);
-            }
+            corrections.insert(correction.id.clone(), correction);
         }
         let mut corrections = corrections.into_values().collect::<Vec<_>>();
         sort_corrections_by_effect(&mut corrections);
         Ok(corrections)
     }
-}
-
-/// The shortest prefix of `postings` that holds `limit` postings of `live` spans.
-// Postings carry no status or validity; dead ones inside the prefix still feed BM25 as before.
-fn live_posting_prefix(
-    postings: Vec<TermPosting>,
-    live: &BTreeMap<String, SpanRecord>,
-    limit: usize,
-) -> Vec<TermPosting> {
-    let mut remaining = limit;
-    postings
-        .into_iter()
-        .take_while(|posting| {
-            if remaining == 0 {
-                return false;
-            }
-            if live.contains_key(&posting.span_id) {
-                remaining -= 1;
-            }
-            true
-        })
-        .collect()
 }

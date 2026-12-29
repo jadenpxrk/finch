@@ -3,13 +3,12 @@ use crate::{
     evaluate_retrieval_baseline, evaluate_span_hits_with_admission, lexical_terms, AnswerEmission,
     AnswerReadyStateRequest, AnswerSupportContract, ArtifactRecord, BiTemporalQuery, ChunkOptions,
     ContextInput, ContextOptions, CorrectionInput, EdgeInput, EntityInput, EpisodeInput,
-    ExtractionFailure, ExtractionLeaseRequest, HybridSpanSearch, ManualClaimInput, MemoryScope,
-    MemoryStore, ProfileInput, SlotAliasInput, SpanSearchHit, StateMutationBatch,
-    StateReadSelection,
+    ExtractionFailure, ExtractionLeaseRequest, HybridSpanSearch, ManualClaimInput, MemoryId,
+    MemoryScope, MemoryStore, ProfileInput, SlotAliasInput, SpanSearchHit, StateMutationBatch,
+    StateReadRole, StateReadSelection, StateReadView,
 };
 use finch_types::{Status, ZResult};
 use serde::Deserialize;
-use std::collections::HashSet;
 
 impl MemoryStore {
     /// Validates a JSON answer emission against a JSON support contract. Returns the result as
@@ -228,7 +227,9 @@ impl MemoryStore {
         at_ms: Option<i64>,
     ) -> ZResult<String> {
         let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
-        let hits = self.query_spans(&scope, query_embedding, k, at_ms)?;
+        let hits = self
+            .query_spans(&scope, query_embedding, k, at_ms, None)?
+            .hits;
         serde_json::to_string(&hits).map_err(json_status)
     }
 
@@ -367,8 +368,13 @@ impl MemoryStore {
     }
 
     /// Marks a leased extraction job done. Returns the job as JSON.
-    pub fn complete_extraction_job_json(&self, job_id: &str, worker_id: &str) -> ZResult<String> {
-        let job = self.complete_extraction_job(job_id, worker_id)?;
+    pub fn complete_extraction_job_json(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        tenant_id: Option<&str>,
+    ) -> ZResult<String> {
+        let job = self.complete_extraction_job(job_id, worker_id, tenant_id)?;
         serde_json::to_string(&job).map_err(json_status)
     }
 
@@ -381,14 +387,22 @@ impl MemoryStore {
     }
 
     /// Returns a failed extraction job to pending. Returns the job as JSON.
-    pub fn retry_extraction_job_json(&self, job_id: &str) -> ZResult<String> {
-        let job = self.retry_extraction_job(job_id)?;
+    pub fn retry_extraction_job_json(
+        &self,
+        job_id: &str,
+        tenant_id: Option<&str>,
+    ) -> ZResult<String> {
+        let job = self.retry_extraction_job(job_id, tenant_id)?;
         serde_json::to_string(&job).map_err(json_status)
     }
 
     /// Marks a failed extraction job skipped. Returns the job as JSON.
-    pub fn skip_extraction_job_json(&self, job_id: &str) -> ZResult<String> {
-        let job = self.skip_extraction_job(job_id)?;
+    pub fn skip_extraction_job_json(
+        &self,
+        job_id: &str,
+        tenant_id: Option<&str>,
+    ) -> ZResult<String> {
+        let job = self.skip_extraction_job(job_id, tenant_id)?;
         serde_json::to_string(&job).map_err(json_status)
     }
 
@@ -409,6 +423,18 @@ impl MemoryStore {
         let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
         let records = self.scan_claims(&scope, limit, at_ms)?;
         serde_json::to_string(&records).map_err(json_status)
+    }
+
+    /// Returns the active claim `id` of the scope that is valid at `at_ms`, as JSON, or `null`.
+    pub fn get_claim_json(
+        &self,
+        scope_json: &str,
+        id: &str,
+        at_ms: Option<i64>,
+    ) -> ZResult<String> {
+        let scope = serde_json::from_str::<MemoryScope>(scope_json).map_err(json_status)?;
+        let claim = self.get_claim(&scope, id, at_ms)?;
+        serde_json::to_string(&claim).map_err(json_status)
     }
 
     /// Returns up to `limit` current claims valid at `at_ms`, as JSON.
@@ -522,33 +548,53 @@ impl MemoryStore {
         scope: &MemoryScope,
         query_text: &str,
         search: AnswerContextSearchJson,
+        explicit_selections: Vec<StateReadSelection>,
         at_ms: Option<i64>,
     ) -> ZResult<(Vec<SpanSearchHit>, Vec<StateReadSelection>)> {
-        let preferred_slot_ids = self.query_current_state_slot_ids(
-            scope,
-            search.query_embedding.clone(),
-            query_text,
-            search.k,
-            at_ms,
+        let AnswerContextSearchJson {
+            query_embedding,
+            k,
+            scan_limit,
+            default_view,
+            max_answer_targets,
+        } = search;
+        let slot_emb = query_embedding.clone();
+        let (fused_hits, preferred_slot_ids) = self.session.parallel_read_pair(
+            || {
+                self.hybrid_search_spans(
+                    scope,
+                    HybridSpanSearch {
+                        query_embedding,
+                        query_text,
+                        k,
+                        scan_limit,
+                        at_ms,
+                    },
+                )
+                .map(|debug| debug.fused_hits)
+            },
+            || {
+                self.query_current_state_slot_rankings(scope, slot_emb, query_text, k, at_ms)
+                    .map(|rankings| rankings.fused)
+            },
         )?;
-        let span_search = HybridSpanSearch {
-            query_embedding: search.query_embedding,
-            query_text,
-            k: search.k,
-            scan_limit: search.scan_limit,
-            at_ms,
-        };
-        let hits = self.hybrid_search_spans(scope, span_search)?.fused_hits;
-        let hits = self.complete_span_evidence(scope, &hits, 1, 1, search.scan_limit, at_ms)?;
-        Ok((
-            hits,
-            StateReadSelection::answer_targets(&preferred_slot_ids),
-        ))
+        let hits = self.complete_span_evidence(scope, &fused_hits, 2, 2, scan_limit, at_ms)?;
+        let hits = self.complete_small_thread_updates(scope, hits, at_ms)?;
+        let target_cap = max_answer_targets
+            .unwrap_or(MAX_SEARCHED_ANSWER_TARGETS)
+            .max(1);
+        let selections = merge_searched_selections(
+            explicit_selections,
+            &preferred_slot_ids,
+            default_view,
+            target_cap,
+        );
+        Ok((hits, selections))
     }
 
     /// Answer-ready context for one request. With `search` set, the evidence and the answer
-    /// target slots are retrieved for the query; otherwise `hits` and `selections` are used as
-    /// given.
+    /// target slots are retrieved for the query and merged after any explicit `selections`;
+    /// otherwise `hits` and `selections` are used as given.
     pub fn build_answer_ready_context_json(&self, request_json: &str) -> ZResult<String> {
         let request =
             serde_json::from_str::<AnswerContextJsonRequest>(request_json).map_err(json_status)?;
@@ -557,9 +603,13 @@ impl MemoryStore {
         let limits = &request.limits;
         let query_text = request.query_text.as_str();
         let (hits, selections) = match request.search {
-            Some(search) => {
-                self.searched_answer_evidence(scope, query_text, search, limits.at_ms)?
-            }
+            Some(search) => self.searched_answer_evidence(
+                scope,
+                query_text,
+                search,
+                request.selections,
+                limits.at_ms,
+            )?,
             None => (request.hits, request.selections),
         };
         let state_projection = self.project_answer_ready_state(
@@ -581,9 +631,9 @@ impl MemoryStore {
         let context_hits =
             self.hydrate_answer_ready_state_evidence(scope, &state_projection, &hits)?;
         let profiles = self.scan_profiles(scope, limits.profile_limit, limits.at_ms)?;
-        let terms = unique_terms(lexical_terms(query_text));
+        let terms = crate::retrieval::unique_terms(lexical_terms(query_text));
         let artifacts = filter_artifacts_by_query(
-            self.scan_artifacts(scope, expanded_limit(limits.artifact_limit), limits.at_ms)?,
+            self.scan_artifacts(scope, limits.artifact_limit.saturating_mul(8), limits.at_ms)?,
             &terms,
             limits.artifact_limit,
         );
@@ -630,6 +680,7 @@ pub(crate) struct ContextLimitsJson {
     pub artifact_limit: usize,
     #[serde(default)]
     pub at_ms: Option<i64>,
+    #[serde(default = "default_token_budget")]
     pub token_budget: usize,
     pub include_provenance: bool,
 }
@@ -658,6 +709,10 @@ pub(crate) struct AnswerContextSearchJson {
     pub query_embedding: Vec<f32>,
     pub k: usize,
     pub scan_limit: usize,
+    #[serde(default)]
+    pub default_view: StateReadView,
+    #[serde(default)]
+    pub max_answer_targets: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -688,12 +743,51 @@ pub struct RetrievalBaselineJsonRequest {
     pub k: usize,
 }
 
-fn json_status(err: serde_json::Error) -> Status {
-    Status::invalid_argument(format!("memory JSON API error: {err}"))
+fn default_token_budget() -> usize {
+    ContextOptions::default().token_budget
 }
 
-fn expanded_limit(limit: usize) -> usize {
-    limit.saturating_mul(8).max(limit)
+const MAX_SEARCHED_ANSWER_TARGETS: usize = 2;
+
+/// Preserves caller selections with their views and roles, then appends searched slots up to
+/// `max_answer_targets` total targets so tail slots stay in capped supporting coverage.
+fn merge_searched_selections(
+    explicit: Vec<StateReadSelection>,
+    searched_slot_ids: &[MemoryId],
+    default_view: StateReadView,
+    max_answer_targets: usize,
+) -> Vec<StateReadSelection> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut target_count = 0usize;
+    let mut merged = Vec::with_capacity(explicit.len() + searched_slot_ids.len());
+    for selection in explicit {
+        if matches!(selection.role, StateReadRole::AnswerTarget) {
+            target_count += 1;
+        }
+        seen.insert(selection.slot_id.clone());
+        merged.push(selection);
+    }
+    for slot_id in searched_slot_ids {
+        if !seen.insert(slot_id.clone()) {
+            continue;
+        }
+        let role = if target_count < max_answer_targets {
+            target_count += 1;
+            StateReadRole::AnswerTarget
+        } else {
+            StateReadRole::Supporting
+        };
+        merged.push(StateReadSelection {
+            slot_id: slot_id.clone(),
+            view: default_view,
+            role,
+        });
+    }
+    merged
+}
+
+fn json_status(err: serde_json::Error) -> Status {
+    Status::invalid_argument(format!("memory JSON API error: {err}"))
 }
 
 fn filter_artifacts_by_query(
@@ -701,60 +795,43 @@ fn filter_artifacts_by_query(
     terms: &[String],
     limit: usize,
 ) -> Vec<ArtifactRecord> {
-    rank_and_filter(artifacts, terms, limit, |artifact| {
-        format!(
-            "{} {} {} {}",
-            artifact.title,
-            artifact.uri.as_deref().unwrap_or(""),
-            artifact.blob_ref.as_deref().unwrap_or(""),
-            artifact.metadata_json.as_deref().unwrap_or("")
-        )
-    })
-}
-
-fn rank_and_filter<T>(
-    records: Vec<T>,
-    terms: &[String],
-    limit: usize,
-    text: impl Fn(&T) -> String,
-) -> Vec<T> {
     if limit == 0 {
         return Vec::new();
     }
     if terms.is_empty() {
-        return records.into_iter().take(limit).collect();
+        return artifacts.into_iter().take(limit).collect();
     }
-    let mut scored = records
+    let mut scored = artifacts
         .into_iter()
-        .filter_map(|record| {
-            let haystack = text(&record).to_lowercase();
+        .filter_map(|artifact| {
+            let haystack = format!(
+                "{} {} {} {}",
+                artifact.title,
+                artifact.uri.as_deref().unwrap_or(""),
+                artifact.blob_ref.as_deref().unwrap_or(""),
+                artifact.metadata_json.as_deref().unwrap_or("")
+            )
+            .to_lowercase();
             let score = terms
                 .iter()
                 .filter(|term| haystack.contains(term.as_str()))
                 .count();
-            (score > 0).then_some((record, score))
+            (score > 0).then_some((artifact, score))
         })
         .collect::<Vec<_>>();
     scored.sort_by(|(_, a), (_, b)| b.cmp(a));
     scored
         .into_iter()
         .take(limit)
-        .map(|(record, _)| record)
+        .map(|(artifact, _)| artifact)
         .collect()
 }
 
-fn unique_terms(terms: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut unique = Vec::new();
-    for term in terms {
-        if seen.insert(term.clone()) {
-            unique.push(term);
-        }
-    }
-    unique
-}
-
 #[cfg(test)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "JSON API round-trip tests build multi-step fixtures inline"
+)]
 mod tests {
     use super::*;
     use crate::{
@@ -861,6 +938,7 @@ mod tests {
                 predicate: Some("responsable".to_string()),
                 object_value: Some(value.to_string()),
                 claim_kind: ClaimKind::Fact,
+                cardinality: None,
                 polarity: ClaimPolarity::Affirmative,
                 source_span_ids: ingested.spans.iter().map(|span| span.id.clone()).collect(),
                 source_episode_ids: vec![episode_id],
@@ -949,6 +1027,7 @@ mod tests {
             predicate: Some("prefers".to_string()),
             object_value: Some("exact ticket IDs".to_string()),
             claim_kind: ClaimKind::Preference,
+            cardinality: None,
             polarity: ClaimPolarity::Affirmative,
             source_span_ids: Vec::new(),
             source_episode_ids: Vec::new(),
@@ -1238,5 +1317,48 @@ mod tests {
             .contains("corr_json_api"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_searched_selections_preserves_explicit_views_and_target_cap() {
+        let explicit = vec![StateReadSelection {
+            slot_id: "slot_books".to_string(),
+            view: StateReadView::Set,
+            role: StateReadRole::AnswerTarget,
+        }];
+        let searched = vec![
+            "slot_books".to_string(),
+            "slot_movies".to_string(),
+            "slot_games".to_string(),
+            "slot_extra".to_string(),
+        ];
+        let merged = merge_searched_selections(explicit, &searched, StateReadView::Set, 3);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].slot_id, "slot_books");
+        assert_eq!(merged[0].view, StateReadView::Set);
+        assert_eq!(merged[0].role, StateReadRole::AnswerTarget);
+        assert_eq!(merged[1].slot_id, "slot_movies");
+        assert_eq!(merged[1].view, StateReadView::Set);
+        assert_eq!(merged[1].role, StateReadRole::AnswerTarget);
+        assert_eq!(merged[2].slot_id, "slot_games");
+        assert_eq!(merged[2].role, StateReadRole::AnswerTarget);
+        assert_eq!(merged[3].slot_id, "slot_extra");
+        assert_eq!(merged[3].role, StateReadRole::Supporting);
+
+        let req = serde_json::from_value::<AnswerContextJsonRequest>(serde_json::json!({
+            "scope": {"space_id": "s"},
+            "query_text": "hobbies",
+            "search": {"query_embedding": [1.0, 0.0], "k": 4, "scan_limit": 20},
+            "selections": [{"slot_id": "slot_books", "view": "set", "role": "answer_target"}],
+            "profile_limit": 10,
+            "claim_limit": 10,
+            "artifact_limit": 10,
+            "include_provenance": true
+        }))
+        .unwrap();
+        let search = req.search.unwrap();
+        assert_eq!(search.default_view, StateReadView::Current);
+        assert_eq!(search.max_answer_targets, None);
+        assert_eq!(req.selections.len(), 1);
     }
 }

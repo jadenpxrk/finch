@@ -43,31 +43,23 @@ pub(crate) const SYS_INTERNAL_GROUP_ID: &str = "_finch_group_id";
 /// Finch Arrow IPC: global doc id column (uint64).
 pub const FINCH_IPC_DOC_ID: &str = "__doc_id__";
 
-pub(crate) fn is_system_reserved_column(name: &str) -> bool {
-    matches!(
-        name,
-        SYS_USER_ID
-            | SYS_LOCAL_ROW_ID
-            | SYS_GLOBAL_DOC_ID
-            | SYS_SCORE
-            | SYS_INTERNAL_VECTOR
-            | SYS_INTERNAL_SPARSE_INDICES
-            | SYS_INTERNAL_SPARSE_VALUES
-            | SYS_INTERNAL_IS_VALID
-            | SYS_INTERNAL_GROUP_ID
-    )
-}
-
 /// Whether `name` is the user id, local row id, or global doc id column.
 pub fn is_system_column(name: &str) -> bool {
     matches!(name, SYS_USER_ID | SYS_LOCAL_ROW_ID | SYS_GLOBAL_DOC_ID)
 }
 
 pub(crate) fn is_reserved_field_name(name: &str) -> bool {
-    // Finch reserves `__*` for internal Arrow storage columns and vector payload
-    // columns (e.g. `__vec__{field}`).
-    if name.starts_with("__") {
-        return true;
-    }
-    is_system_reserved_column(name)
+    name.starts_with("__")
+        || matches!(
+            name,
+            SYS_USER_ID
+                | SYS_LOCAL_ROW_ID
+                | SYS_GLOBAL_DOC_ID
+                | SYS_SCORE
+                | SYS_INTERNAL_VECTOR
+                | SYS_INTERNAL_SPARSE_INDICES
+                | SYS_INTERNAL_SPARSE_VALUES
+                | SYS_INTERNAL_IS_VALID
+                | SYS_INTERNAL_GROUP_ID
+        )
 }

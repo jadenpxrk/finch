@@ -12,8 +12,9 @@ impl MemoryStore {
             let record = self.build_slot_alias_record(input, recorded_at_ms, &BTreeSet::new())?;
             let alias_docs = vec![slot_alias_doc(&record).map_err(json_error)?];
             upsert_many(&self.slot_aliases, alias_docs)?;
-            self.rebind_rules_for_scope(&record.scope, record.valid_from_ms)?;
-            self.rebuild_state_projection(&record.scope, record.valid_from_ms)?;
+            let (_, binding_changes) = self.rebind_rules_for_scope(&record.scope, None)?;
+            self.apply_rule_binding_changes(&record.scope, &binding_changes)?;
+            self.rebuild_state_projection(&record.scope, record.valid_from_ms, system_time_ms())?;
             Ok(record)
         })
     }
@@ -55,7 +56,7 @@ impl MemoryStore {
             .unwrap_or(&alias_subject_key);
         // Generated ids hash the scope; an explicit id stored under another scope would be overwritten.
         if let Some(id) = &input.id {
-            if let Some(doc) = self.slot_aliases.fetch(vec![id.clone()])?.get(id) {
+            if let Some(doc) = self.slot_aliases.fetch(vec![id.clone()], false)?.get(id) {
                 if slot_alias_from_doc(doc)?.scope != input.scope {
                     return Err(Status::already_exists(format!(
                         "slot alias id {id} already belongs to another scope"
@@ -144,9 +145,7 @@ impl MemoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(scope_filter(scope))
-            .with_output_fields(output_fields(SLOT_ALIAS_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(scope_filter(scope));
         let mut aliases = self
             .slot_aliases
             .scan_filter_only(query)?
@@ -169,32 +168,29 @@ impl MemoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(scope_filter(scope))
-            .with_output_fields(output_fields(ENTITY_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(scope_filter(scope));
         let mut entities = self
             .entities
             .scan_filter_only(query)?
             .into_iter()
             .map(|doc| entity_from_doc(&doc))
             .collect::<ZResult<Vec<_>>>()?;
-        entities.retain(|entity| {
-            matches!(entity.status, MemoryStatus::Active) && entity.scope.matches_filter(scope)
-        });
+        entities.retain(|entity| matches!(entity.status, MemoryStatus::Active));
         entities.sort_by(|a, b| a.id.cmp(&b.id));
         entities.truncate(limit);
         Ok(entities)
     }
 
+    /// Writes the alias rows of `entities` and moves the claims of their names to their slots.
+    /// Returns the moves.
     pub(crate) fn upsert_entity_aliases(
         &self,
         entities: &[EntityRecord],
         transaction_time_ms: i64,
-    ) -> ZResult<Vec<EntityAliasRecord>> {
+    ) -> ZResult<EntityMoves> {
         let mut aliases = Vec::new();
         for entity in entities {
-            let mut alias_keys = std::iter::once(entity.canonical_name.as_str())
-                .chain(entity.aliases.iter().map(String::as_str))
+            let mut alias_keys = entity_names(entity)
                 .map(canonical_slot_part)
                 .filter(|alias| !alias.is_empty())
                 .collect::<Vec<_>>();
@@ -226,66 +222,172 @@ impl MemoryStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(json_error)?;
         upsert_many(&self.entity_aliases, docs)?;
-        self.move_name_slots_to_entities(entities)?;
-        Ok(aliases)
+        self.move_name_slots_to_entities(entities)
     }
 
     /// Moves the claims a name held before its entity existed into the entity's slots, so the
     /// claims and rules written before and after the entity share one slot and one subject. Only
-    /// names that resolve to this entity alone move.
-    fn move_name_slots_to_entities(&self, entities: &[EntityRecord]) -> ZResult<()> {
+    /// names that resolve to this entity alone move. A name that this entity now shares with
+    /// another entity moves its claims back from the entities' slots to the name slot, except the
+    /// claims whose writer named the entity. The claim corrections of a slot that all its claims
+    /// leave move with them. Returns the moves.
+    fn move_name_slots_to_entities(&self, entities: &[EntityRecord]) -> ZResult<EntityMoves> {
         let mut moved_scopes = BTreeSet::new();
+        let mut moved_claims = BTreeMap::new();
+        let mut moved_corrections = BTreeMap::new();
+        let mut vacated_slot_ids = BTreeSet::new();
         for entity in entities {
-            let names = std::iter::once(entity.canonical_name.as_str())
-                .chain(entity.aliases.iter().map(String::as_str));
-            let registry = self.canonical_registry_for_names(&entity.scope, names.clone())?;
-            let own_names = names
+            let registry =
+                self.canonical_registry_for_names_at(&entity.scope, entity_names(entity), None)?;
+            let own_names = entity_names(entity)
                 .filter(|name| registry.subject_entity_id(Some(name)).as_ref() == Some(&entity.id))
                 .map(canonical_slot_part)
                 .collect::<BTreeSet<_>>();
-            if own_names.is_empty() {
-                continue;
-            }
-            let mut query = VectorQuery::new("", Vec::new(), usize::MAX).with_filter(format!(
-                "{} AND subject_entity_id IS NULL AND {}",
-                scope_filter(&entity.scope),
-                sql_or_eq_list("subject_key", own_names.iter().map(String::as_str))
-            ));
-            query.include_vector = true;
+            let shared_names = entity_names(entity)
+                .filter(|name| registry.subject_is_ambiguous(Some(name)))
+                .map(canonical_slot_part)
+                .collect::<BTreeSet<_>>();
             let mut docs = Vec::new();
-            for doc in self.claims.scan_filter_only(query)? {
-                let claim = claim_from_doc(&doc)?;
-                let (Some(subject), Some(predicate)) = (&claim.subject, &claim.predicate) else {
-                    continue;
-                };
-                let subject_key = canonical_slot_part(subject);
-                let predicate_key = canonical_slot_part(predicate);
-                // A claim the binder or an alias placed in another slot keeps that slot.
-                let in_name_slot = claim.slot_id.as_deref()
-                    == Some(canonical_slot_id(None, &subject_key, &predicate_key).as_str());
-                if claim.scope != entity.scope || !in_name_slot {
-                    continue;
-                }
-                let slot_id = canonical_slot_id(Some(&entity.id), &subject_key, &predicate_key);
-                docs.push(
-                    (*doc)
-                        .clone()
-                        .set("subject_entity_id", entity.id.clone())
-                        .set("slot_id", slot_id)
-                        .set("slot_facet", finch_types::Value::Null),
+            if !own_names.is_empty() {
+                docs.extend(self.rebind_name_slot_claims(
+                    &entity.scope,
+                    &own_names,
+                    "subject_entity_id IS NULL",
+                    Some(&entity.id),
+                )?);
+            }
+            if !shared_names.is_empty() {
+                let shared_keys = shared_names.iter().cloned().collect::<Vec<_>>();
+                let owners = self
+                    .entity_aliases_for_keys(&entity.scope, &shared_keys)?
+                    .into_iter()
+                    .filter(|alias| alias.scope == entity.scope)
+                    .map(|alias| alias.entity_id)
+                    .collect::<BTreeSet<_>>();
+                let entity_filter = format!(
+                    "{} AND subject_entity_source IS NULL",
+                    sql_or_eq_list("subject_entity_id", owners.iter().map(String::as_str))
                 );
+                docs.extend(self.rebind_name_slot_claims(
+                    &entity.scope,
+                    &shared_names,
+                    &entity_filter,
+                    None,
+                )?);
             }
             if !docs.is_empty() {
-                upsert_many(&self.claims, docs)?;
+                let mut moves = Vec::with_capacity(docs.len());
+                let mut moved_docs = Vec::with_capacity(docs.len());
+                for (from_slot_id, doc) in docs {
+                    let claim = claim_from_doc(&doc)?;
+                    let place = (
+                        claim.slot_id.clone().unwrap_or_default(),
+                        claim.subject_entity_id.clone(),
+                    );
+                    vacated_slot_ids.insert(from_slot_id.clone());
+                    moves.push((from_slot_id, place));
+                    moved_claims.insert(claim.id.clone(), claim);
+                    moved_docs.push(doc);
+                }
+                upsert_many(&self.claims, moved_docs)?;
+                for correction in self.move_slot_corrections(&entity.scope, moves)? {
+                    moved_corrections.insert(correction.id.clone(), correction);
+                }
                 moved_scopes.insert(&entity.scope);
             }
         }
-        // Rules and states still name the slots the moved claims left.
-        for scope in moved_scopes {
+        for scope in &moved_scopes {
             self.rebind_rules_for_scope(scope, None)?;
-            self.rebuild_state_projection(scope, None)?;
         }
-        Ok(())
+        Ok(EntityMoves {
+            claims: moved_claims.into_values().collect(),
+            corrections: moved_corrections.into_values().collect(),
+            vacated_slot_ids,
+        })
+    }
+
+    /// Points the claim corrections of the slots that `moves` emptied at the place their claims
+    /// moved to, and returns them. `moves` pairs each moved claim's old slot with its new place.
+    fn move_slot_corrections(
+        &self,
+        scope: &MemoryScope,
+        moves: Vec<(MemoryId, SlotPlace)>,
+    ) -> ZResult<Vec<CorrectionRecord>> {
+        let from_slot_ids = moves
+            .iter()
+            .map(|(from, _)| from.clone())
+            .collect::<BTreeSet<_>>();
+        let staying = self
+            .scan_claim_versions_for_slot_ids(scope, &from_slot_ids, usize::MAX, None)?
+            .into_iter()
+            .filter(|claim| claim.scope == *scope)
+            .filter_map(|claim| {
+                let slot_id = claim.slot_id?;
+                Some((slot_id.clone(), (slot_id, claim.subject_entity_id)))
+            });
+        let slot_moves = whole_slot_moves(moves.into_iter().chain(staying));
+        if slot_moves.is_empty() {
+            return Ok(Vec::new());
+        }
+        let filter = format!(
+            "target_type = 'claim' AND ({})",
+            sql_or_eq_list("target_slot_id", slot_moves.keys().map(String::as_str))
+        );
+        let mut corrections = self.scan_corrections_with_filter(scope, usize::MAX, Some(filter))?;
+        corrections.retain(|correction| correction.scope == *scope);
+        follow_slot_moves(&mut corrections, &slot_moves);
+        let docs = corrections
+            .iter()
+            .map(|correction| correction_doc(correction).map_err(json_error))
+            .collect::<ZResult<Vec<_>>>()?;
+        upsert_many(&self.corrections, docs)?;
+        Ok(corrections)
+    }
+
+    /// The claim rows of `names` that match `entity_filter` and sit in the slot of their own
+    /// subject, rebound to the slot of `to_entity_id`, or of the bare name when it is `None`.
+    /// Each row comes with the slot it leaves.
+    fn rebind_name_slot_claims(
+        &self,
+        scope: &MemoryScope,
+        names: &BTreeSet<String>,
+        entity_filter: &str,
+        to_entity_id: Option<&str>,
+    ) -> ZResult<Vec<(MemoryId, Doc)>> {
+        let mut query = VectorQuery::new("", Vec::new(), usize::MAX).with_filter(format!(
+            "{} AND {entity_filter} AND {}",
+            scope_filter(scope),
+            sql_or_eq_list("subject_key", names.iter().map(String::as_str))
+        ));
+        query.include_vector = true;
+        let mut docs = Vec::new();
+        for doc in self.claims.scan_filter_only(query)? {
+            let claim = claim_from_doc(&doc)?;
+            let (Some(subject), Some(predicate)) = (&claim.subject, &claim.predicate) else {
+                continue;
+            };
+            let subject_key = canonical_slot_part(subject);
+            let predicate_key = canonical_slot_part(predicate);
+            let own_slot_id = canonical_slot_id(
+                claim.subject_entity_id.as_deref(),
+                &subject_key,
+                &predicate_key,
+            );
+            if claim.scope != *scope || claim.slot_id.as_deref() != Some(own_slot_id.as_str()) {
+                continue;
+            }
+            let slot_id = canonical_slot_id(to_entity_id, &subject_key, &predicate_key);
+            let entity_id = to_entity_id.map_or(finch_types::Value::Null, finch_types::Value::from);
+            docs.push((
+                own_slot_id,
+                (*doc)
+                    .clone()
+                    .set("subject_entity_id", entity_id)
+                    .set("slot_id", slot_id)
+                    .set("slot_facet", finch_types::Value::Null),
+            ));
+        }
+        Ok(docs)
     }
 
     pub(crate) fn entity_aliases_for_keys(
@@ -305,16 +407,14 @@ impl MemoryStore {
         }
         let mut by_id = BTreeMap::new();
         for chunk in alias_keys.chunks(MAX_CONTAINS_FILTER_VALUES) {
-            let query = VectorQuery::new("", Vec::new(), MAX_VECTOR_QUERY_TOPK)
-                .with_filter(format!(
-                    "{} AND status = 'active' AND ({})",
-                    scope_filter(scope),
-                    sql_or_eq_list("alias_key", chunk.iter().map(String::as_str)),
-                ))
-                .with_output_fields(output_fields(ENTITY_ALIAS_OUTPUT_FIELDS));
+            let query = VectorQuery::new("", Vec::new(), usize::MAX).with_filter(format!(
+                "{} AND status = 'active' AND ({})",
+                scope_filter(scope),
+                sql_or_eq_list("alias_key", chunk.iter().map(String::as_str)),
+            ));
             for record in self
                 .entity_aliases
-                .query(query)?
+                .scan_filter_only(query)?
                 .into_iter()
                 .map(|doc| entity_alias_from_doc(&doc))
                 .collect::<ZResult<Vec<_>>>()?
@@ -335,7 +435,7 @@ impl MemoryStore {
     ) -> ZResult<Vec<EntityRecord>> {
         let mut entities = self
             .entities
-            .fetch(entity_ids.to_vec())?
+            .fetch(entity_ids.to_vec(), false)?
             .values()
             .map(|doc| entity_from_doc(doc))
             .collect::<ZResult<Vec<_>>>()?;
@@ -351,9 +451,10 @@ impl MemoryStore {
         &self,
         entities: &[EntityRecord],
     ) -> ZResult<()> {
-        let stored = self
-            .entities
-            .fetch(entities.iter().map(|entity| entity.id.clone()).collect())?;
+        let stored = self.entities.fetch(
+            entities.iter().map(|entity| entity.id.clone()).collect(),
+            false,
+        )?;
         for entity in entities {
             let Some(doc) = stored.get(&entity.id) else {
                 continue;
@@ -384,20 +485,13 @@ impl MemoryStore {
             scope_filter(scope),
             interval_filter_clause(at_ms)
         );
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(filter)
-            .with_output_fields(output_fields(EDGE_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(filter);
         let mut edges = self
             .edges
             .scan_filter_only(query)?
             .into_iter()
             .map(|doc| edge_from_doc(&doc))
             .collect::<ZResult<Vec<_>>>()?;
-        edges.retain(|edge| {
-            matches!(edge.status, MemoryStatus::Active)
-                && edge.scope.matches_filter(scope)
-                && interval_holds_at(edge.valid_from_ms, edge.valid_to_ms, at_ms)
-        });
         edges.truncate(limit);
         Ok(edges)
     }
@@ -428,8 +522,11 @@ impl MemoryStore {
                 if !seen_edges.insert(edge.id.clone()) {
                     continue;
                 }
-                let endpoints = [&edge.src_entity_id, &edge.dst_entity_id];
-                frontier.extend(unseen_entity_ids(endpoints, &mut seen_entities));
+                for entity_id in [&edge.src_entity_id, &edge.dst_entity_id] {
+                    if seen_entities.insert(entity_id.clone()) {
+                        frontier.push(entity_id.clone());
+                    }
+                }
                 let score = edge.confidence.unwrap_or(1.0).max(0.0) / depth as f32;
                 hits.push(GraphExpansionHit { edge, depth, score });
             }
@@ -450,11 +547,12 @@ impl MemoryStore {
     }
 }
 
-/// The endpoint ids not seen before, recording them as seen.
-fn unseen_entity_ids(endpoints: [&String; 2], seen: &mut BTreeSet<String>) -> Vec<String> {
-    endpoints
-        .into_iter()
-        .filter(|entity_id| seen.insert((*entity_id).clone()))
-        .cloned()
-        .collect()
+/// The claims that an entity write moved to other slots, and the slots they left.
+#[derive(Debug, Default)]
+pub(crate) struct EntityMoves {
+    /// The moved claims as stored after the write.
+    pub claims: Vec<ClaimRecord>,
+    /// The claim corrections that followed the moved claims to their new slots.
+    pub corrections: Vec<CorrectionRecord>,
+    pub vacated_slot_ids: BTreeSet<MemoryId>,
 }

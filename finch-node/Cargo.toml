@@ -12,9 +12,9 @@ finch-types.workspace = true
 finch-memory.workspace = true
 napi.workspace = true
 napi-derive.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-half.workspace = true
 
 [build-dependencies]
 napi-build = "2"
+
+[lints]
+workspace = true

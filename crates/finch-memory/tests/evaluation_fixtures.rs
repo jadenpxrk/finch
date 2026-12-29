@@ -4,33 +4,26 @@ use finch_memory::{
     CorrectionOperation, EpisodeInput, HybridSpanSearch, ManualClaimInput, MemoryScope,
     MemoryStore, RetrievalBaselineHits, SourceKind, Visibility,
 };
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 static STORE_MUTEX: Mutex<()> = Mutex::new(());
 
-fn temp_dir(name: &str) -> PathBuf {
+fn new_store(label: &str, embedding_dim: usize) -> finch_types::ZResult<MemoryStore> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "finch_memory_eval_{}_{}_{}",
-        name,
+    let url = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL").unwrap_or_else(|_| {
+        panic!(
+            "FINCH_MEMORY_TEST_POSTGRES_URL is not set. Start Postgres with pgvector:\n\
+             docker run -d --name finch-pg --shm-size=1g -p 55432:5432 -e POSTGRES_USER=finch -e POSTGRES_PASSWORD=finch -e POSTGRES_DB=finch pgvector/pgvector:pg17\n\
+             Then export FINCH_MEMORY_TEST_POSTGRES_URL=postgres://finch:finch@localhost:55432/finch"
+        )
+    });
+    let key = format!(
+        "finch_memory_eval_{label}_{}_{}",
         std::process::id(),
-        n
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
-}
-
-/// A new, empty store named after `dir` on the server in FINCH_MEMORY_TEST_POSTGRES_URL.
-fn new_store(dir: &std::path::Path, embedding_dim: usize) -> finch_types::ZResult<MemoryStore> {
-    let url = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL")
-        .expect("set FINCH_MEMORY_TEST_POSTGRES_URL to a Postgres server with pgvector");
-    let name = format!(
-        "t_{}",
-        finch_memory::stable_hash_hex(&[&dir.to_string_lossy()])
+        COUNTER.fetch_add(1, Ordering::Relaxed)
     );
+    let name = format!("t_{}", finch_memory::stable_hash_hex(&[&key]));
     let store = finch_memory::PostgresStore::new(url, name);
     finch_memory::drop_store(&store)?;
     MemoryStore::create(&store, embedding_dim, false)
@@ -76,15 +69,14 @@ fn remember(
                 chunker_version: "eval".to_string(),
             },
         )
-        .unwrap();
+        .expect("ingest test episode");
     ingested.spans[0].id.clone()
 }
 
 #[test]
 fn production_writes_reject_fabricated_evidence_references() {
     let _guard = STORE_MUTEX.lock().unwrap();
-    let dir = temp_dir("provenance_guard");
-    let store = new_store(&dir, 3).unwrap();
+    let store = new_store("provenance_guard", 3).unwrap();
     let scope = scope("provenance");
     let base = ManualClaimInput {
         id: Some("claim_provenance".to_string()),
@@ -96,6 +88,7 @@ fn production_writes_reject_fabricated_evidence_references() {
         predicate: Some("estado".to_string()),
         object_value: Some("activa".to_string()),
         claim_kind: ClaimKind::Fact,
+        cardinality: None,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: vec!["missing_span".to_string()],
         source_episode_ids: vec!["missing_episode".to_string()],
@@ -115,14 +108,12 @@ fn production_writes_reject_fabricated_evidence_references() {
         ..base
     };
     assert!(store.add_manual_claim(direct, None).is_ok());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn exact_literal_recall_is_scoped() {
     let _guard = STORE_MUTEX.lock().unwrap();
-    let dir = temp_dir("exact_literal");
-    let store = new_store(&dir, 3).unwrap();
+    let store = new_store("exact_literal", 3).unwrap();
     let user_1 = scope("user_1");
     remember(
         &store,
@@ -155,15 +146,12 @@ fn exact_literal_recall_is_scoped() {
     assert!(hits[0].span.text.contains("src/vector_index.rs"));
     assert_eq!(hits[0].span.scope.user_id.as_deref(), Some("user_1"));
     assert_eq!(metrics.exact_token_miss_rate, 0.0);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn tombstoned_memory_is_not_returned_as_current() {
     let _guard = STORE_MUTEX.lock().unwrap();
-    let dir = temp_dir("tombstone");
-    let store = new_store(&dir, 3).unwrap();
+    let store = new_store("tombstone", 3).unwrap();
     let user = scope("user_1");
     let span_id = remember(
         &store,
@@ -215,15 +203,12 @@ fn tombstoned_memory_is_not_returned_as_current() {
     );
     assert!(after.is_empty());
     assert_eq!(metrics.stale_false_positive_rate, 0.0);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn validity_windows_support_historical_and_current_lookup() {
     let _guard = STORE_MUTEX.lock().unwrap();
-    let dir = temp_dir("validity");
-    let store = new_store(&dir, 3).unwrap();
+    let store = new_store("validity", 3).unwrap();
     let user = scope("user_1");
     remember(
         &store,
@@ -253,15 +238,12 @@ fn validity_windows_support_historical_and_current_lookup() {
         .unwrap();
     assert_eq!(current.len(), 1);
     assert!(current[0].span.text.contains("Vancouver"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn retrieval_metrics_measure_hybrid_baseline() {
     let _guard = STORE_MUTEX.lock().unwrap();
-    let dir = temp_dir("baseline");
-    let store = new_store(&dir, 3).unwrap();
+    let store = new_store("baseline", 3).unwrap();
     let user = scope("user_1");
     let gold_span = remember(
         &store,
@@ -281,8 +263,9 @@ fn retrieval_metrics_measure_hybrid_baseline() {
     );
 
     let vector_hits = store
-        .query_spans(&user, vec![1.0, 0.0, 0.0], 10, Some(200))
-        .unwrap();
+        .query_spans(&user, vec![1.0, 0.0, 0.0], 10, Some(200), None)
+        .unwrap()
+        .hits;
     let keyword_hits = store
         .keyword_search_spans(&user, "VECTOR-77 owner", 10, 100, Some(200))
         .unwrap();
@@ -317,6 +300,4 @@ fn retrieval_metrics_measure_hybrid_baseline() {
     assert_eq!(report.keyword.exact_token_miss_rate, 0.0);
     assert!(report.hybrid.recall_at_k >= report.keyword.recall_at_k);
     assert!(report.hybrid_vs_keyword.meets_gate(0.0, 0.0));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

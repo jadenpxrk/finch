@@ -9,12 +9,32 @@ pub(crate) trait MemoryTable: Send + Sync {
     fn insert(&self, docs: Vec<Doc>) -> ZResult<Vec<Status>>;
     /// Replaces each whole row, so later scans see it after every row written before it.
     fn upsert(&self, docs: Vec<Doc>) -> ZResult<Vec<Status>>;
-    /// Every field of each existing pk, vectors included; missing pks are absent.
-    fn fetch(&self, pks: Vec<String>) -> ZResult<HashMap<String, Arc<Doc>>>;
+    fn fetch(&self, pks: Vec<String>, include_vector: bool) -> ZResult<HashMap<String, Arc<Doc>>>;
     /// Every row matching the filter, oldest write first; `topk` is not applied.
     fn scan_filter_only(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>>;
     /// The first `limit` rows `scan_filter_only` returns.
     fn scan_prefix(&self, query: VectorQuery, limit: usize) -> ZResult<Vec<Arc<Doc>>>;
+    /// Counts matching rows up to `limit` without ordering or fetching payload columns.
+    fn count_up_to(&self, query: VectorQuery, limit: usize) -> ZResult<usize>;
+    /// Up to `limit` rows matching `query`'s filter and `terms`, ranked by term rarity when
+    /// multiple terms are given. Stops early once at least `min_results` high-specificity matches
+    /// are found, and returns fewer than `min_results` rows only when no more matches exist.
+    fn search_lexical(
+        &self,
+        query: VectorQuery,
+        terms: &[String],
+        min_results: usize,
+        limit: usize,
+    ) -> ZResult<Vec<Arc<Doc>>>;
+    /// Returns the terms from `terms` that appear in at most `max_rows_per_term` rows matching
+    /// `query`'s filter, along with every matching row that contains at least one of those rare
+    /// terms.
+    fn scan_rare_terms(
+        &self,
+        query: VectorQuery,
+        terms: &[String],
+        max_rows_per_term: usize,
+    ) -> ZResult<(Vec<String>, Vec<Arc<Doc>>)>;
     /// Nearest rows by cosine distance in `score`, or with no query vector the first `topk`
     /// matching rows, oldest write first.
     fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>>;
@@ -28,48 +48,16 @@ pub(crate) trait MemoryTable: Send + Sync {
     ) -> ZResult<()>;
 }
 
-impl<T: MemoryTable + ?Sized> MemoryTable for Arc<T> {
-    fn insert(&self, docs: Vec<Doc>) -> ZResult<Vec<Status>> {
-        (**self).insert(docs)
-    }
+type RareTermsEntry = (Vec<String>, Vec<Arc<Doc>>);
 
-    fn upsert(&self, docs: Vec<Doc>) -> ZResult<Vec<Status>> {
-        (**self).upsert(docs)
-    }
-
-    fn fetch(&self, pks: Vec<String>) -> ZResult<HashMap<String, Arc<Doc>>> {
-        (**self).fetch(pks)
-    }
-
-    fn scan_filter_only(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
-        (**self).scan_filter_only(query)
-    }
-
-    fn scan_prefix(&self, query: VectorQuery, limit: usize) -> ZResult<Vec<Arc<Doc>>> {
-        (**self).scan_prefix(query, limit)
-    }
-
-    fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {
-        (**self).query(query)
-    }
-
-    fn delete(&self, filter: &str) -> ZResult<usize> {
-        (**self).delete(filter)
-    }
-
-    fn create_hnsw_index(
-        &self,
-        field: &str,
-        params: HnswIndexParams,
-        concurrency: Option<usize>,
-    ) -> ZResult<()> {
-        (**self).create_hnsw_index(field, params, concurrency)
-    }
+#[derive(Default)]
+struct ReadCache {
+    rows: HashMap<String, Vec<Arc<Doc>>>,
+    rare_terms: HashMap<String, RareTermsEntry>,
 }
 
 thread_local! {
-    // Rows of state-table reads made while this thread holds the outermost read of a store.
-    static READ_CACHE: std::cell::RefCell<Option<HashMap<String, Vec<Arc<Doc>>>>> =
+    static READ_CACHE: std::cell::RefCell<Option<ReadCache>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -79,7 +67,7 @@ pub(crate) fn begin_read_cache() -> bool {
         let mut cache = cache.borrow_mut();
         let starts = cache.is_none();
         if starts {
-            *cache = Some(HashMap::new());
+            *cache = Some(ReadCache::default());
         }
         starts
     })
@@ -105,37 +93,48 @@ impl ReadCachedTable {
         }
     }
 
+    fn cached_in<V: Clone>(
+        &self,
+        operation: &str,
+        request: &impl serde::Serialize,
+        map: impl Fn(&mut ReadCache) -> &mut HashMap<String, V>,
+        read: impl FnOnce() -> ZResult<V>,
+    ) -> ZResult<V> {
+        let key = match serde_json::to_string(request) {
+            Ok(request) => format!("{}/{operation}/{request}", self.key),
+            Err(_) => return read(),
+        };
+        if let Some(value) = READ_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .as_mut()
+                .and_then(|c| map(c).get(&key).cloned())
+        }) {
+            return Ok(value);
+        }
+        let value = read()?;
+        READ_CACHE.with(|cache| {
+            if let Some(c) = cache.borrow_mut().as_mut() {
+                map(c).insert(key, value.clone());
+            }
+        });
+        Ok(value)
+    }
+
     fn cached(
         &self,
         operation: &str,
         request: &impl serde::Serialize,
         read: impl FnOnce() -> ZResult<Vec<Arc<Doc>>>,
     ) -> ZResult<Vec<Arc<Doc>>> {
-        let key = match serde_json::to_string(request) {
-            Ok(request) => format!("{}/{operation}/{request}", self.key),
-            Err(_) => return read(),
-        };
-        if let Some(rows) = READ_CACHE.with(|cache| {
-            cache
-                .borrow()
-                .as_ref()
-                .and_then(|rows| rows.get(&key).cloned())
-        }) {
-            return Ok(rows);
-        }
-        let rows = read()?;
-        READ_CACHE.with(|cache| {
-            if let Some(cache) = cache.borrow_mut().as_mut() {
-                cache.insert(key, rows.clone());
-            }
-        });
-        Ok(rows)
+        self.cached_in(operation, request, |c| &mut c.rows, read)
     }
 
     fn clear() {
         READ_CACHE.with(|cache| {
-            if let Some(cache) = cache.borrow_mut().as_mut() {
-                cache.clear();
+            if let Some(c) = cache.borrow_mut().as_mut() {
+                c.rows.clear();
+                c.rare_terms.clear();
             }
         });
     }
@@ -175,9 +174,13 @@ impl MemoryTable for ReadCachedTable {
         self.inner.upsert(docs)
     }
 
-    fn fetch(&self, pks: Vec<String>) -> ZResult<HashMap<String, Arc<Doc>>> {
-        let rows = self.cached("fetch", &pks, || {
-            Ok(self.inner.fetch(pks.clone())?.into_values().collect())
+    fn fetch(&self, pks: Vec<String>, include_vector: bool) -> ZResult<HashMap<String, Arc<Doc>>> {
+        let rows = self.cached("fetch", &(&pks, include_vector), || {
+            Ok(self
+                .inner
+                .fetch(pks.clone(), include_vector)?
+                .into_values()
+                .collect())
         })?;
         Ok(rows.into_iter().map(|doc| (doc.pk.clone(), doc)).collect())
     }
@@ -192,6 +195,40 @@ impl MemoryTable for ReadCachedTable {
         self.cached("prefix", &(&query, limit), || {
             self.inner.scan_prefix(query.clone(), limit)
         })
+    }
+
+    fn count_up_to(&self, query: VectorQuery, limit: usize) -> ZResult<usize> {
+        self.inner.count_up_to(query, limit)
+    }
+
+    fn search_lexical(
+        &self,
+        query: VectorQuery,
+        terms: &[String],
+        min_results: usize,
+        limit: usize,
+    ) -> ZResult<Vec<Arc<Doc>>> {
+        self.cached("lexical", &(&query, terms, min_results, limit), || {
+            self.inner
+                .search_lexical(query.clone(), terms, min_results, limit)
+        })
+    }
+
+    fn scan_rare_terms(
+        &self,
+        query: VectorQuery,
+        terms: &[String],
+        max_rows_per_term: usize,
+    ) -> ZResult<(Vec<String>, Vec<Arc<Doc>>)> {
+        self.cached_in(
+            "rare_terms",
+            &(&query, terms, max_rows_per_term),
+            |c| &mut c.rare_terms,
+            || {
+                self.inner
+                    .scan_rare_terms(query.clone(), terms, max_rows_per_term)
+            },
+        )
     }
 
     fn query(&self, query: VectorQuery) -> ZResult<Vec<Arc<Doc>>> {

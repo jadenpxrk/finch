@@ -106,10 +106,10 @@ impl MemoryStore {
                 .map(|state| state.id.as_str())
                 .collect::<BTreeSet<_>>();
             let dependency_states = self
-                .scan_state_records_bitemporal_for_slot_ids(
+                .scan_visible_state_records_where_in(
                     scope,
+                    "slot_id",
                     &dependency_slot_ids,
-                    usize::MAX,
                     temporal,
                 )?
                 .into_iter()
@@ -181,7 +181,17 @@ impl MemoryStore {
         projection: &mut AnswerReadyStateProjection,
     ) -> ZResult<()> {
         let applications = self.read_time_rule_applications(projection, at_ms)?;
-        self.add_applied_rules(scope, at_ms, &applications, &mut projection.rules)?;
+        if projection.rules.is_empty() && !applications.is_empty() {
+            let applied_rule_ids = applications
+                .iter()
+                .map(|application| application.rule_id.as_str())
+                .collect::<BTreeSet<_>>();
+            projection.rules = self
+                .scan_rules(scope, usize::MAX, at_ms)?
+                .into_iter()
+                .filter(|rule| applied_rule_ids.contains(rule.id.as_str()))
+                .collect();
+        }
         let completion = self.complete_target_dependency_chains(
             &projection.rules,
             &projection.claims,
@@ -247,34 +257,5 @@ impl MemoryStore {
                 .retain(|application| relevant_rule_ids.contains(application.rule_id.as_str()));
         }
         Ok(applications)
-    }
-
-    /// Adds the stored rules that fired at read time but were outside the dependency closure.
-    fn add_applied_rules(
-        &self,
-        scope: &MemoryScope,
-        at_ms: Option<i64>,
-        applications: &[ResolvedRuleApplication],
-        rules: &mut Vec<RuleRecord>,
-    ) -> ZResult<()> {
-        let applied_rule_ids = applications
-            .iter()
-            .map(|application| application.rule_id.as_str())
-            .collect::<BTreeSet<_>>();
-        let known_rule_ids = rules
-            .iter()
-            .map(|rule| rule.id.as_str())
-            .collect::<BTreeSet<_>>();
-        let applied_rules = self
-            .scan_rules(scope, usize::MAX, at_ms)?
-            .into_iter()
-            .filter(|rule| {
-                applied_rule_ids.contains(rule.id.as_str())
-                    && !known_rule_ids.contains(rule.id.as_str())
-            })
-            .collect::<Vec<_>>();
-        rules.extend(applied_rules);
-        rules.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(())
     }
 }

@@ -47,14 +47,10 @@ fn array_string_field(name: &str) -> FieldSchema {
 }
 
 fn vector_field(name: &str, dim: usize) -> FieldSchema {
-    vector_field_with_hnsw(name, dim, HnswIndexParams::new(MetricType::Cosine))
-}
-
-fn vector_field_with_hnsw(name: &str, dim: usize, params: HnswIndexParams) -> FieldSchema {
     FieldSchema::new(name, DataType::VectorFp32)
         .nullable()
         .with_dimension(dim)
-        .with_index(IndexParams::Hnsw(params))
+        .with_index(IndexParams::Hnsw(HnswIndexParams::new(MetricType::Cosine)))
 }
 
 fn add_scope_fields(schema: CollectionSchema) -> CollectionSchema {
@@ -110,18 +106,11 @@ pub(crate) fn artifact_schema() -> CollectionSchema {
 }
 
 pub(crate) fn span_schema(embedding_dim: usize) -> CollectionSchema {
-    span_schema_with_hnsw(embedding_dim, HnswIndexParams::new(MetricType::Cosine))
-}
-
-pub(crate) fn span_schema_with_hnsw(
-    embedding_dim: usize,
-    hnsw_params: HnswIndexParams,
-) -> CollectionSchema {
     add_scope_fields(CollectionSchema::new(SPANS_COLLECTION))
         .with_field(string_field("id"))
         .with_field(string_field("status"))
         .with_field(string_field("source_type"))
-        .with_field(string_field("source_id"))
+        .with_field(string_field("source_id").with_index(string_index_params()))
         .with_field(i64_field("byte_start"))
         .with_field(i64_field("byte_end"))
         .with_field(i64_field("char_start"))
@@ -140,11 +129,7 @@ pub(crate) fn span_schema_with_hnsw(
         .with_field(i64_field("valid_from_ms"))
         .with_field(i64_field("valid_to_ms"))
         .with_field(string_field("provenance_json"))
-        .with_field(vector_field_with_hnsw(
-            "embedding",
-            embedding_dim,
-            hnsw_params,
-        ))
+        .with_field(vector_field("embedding", embedding_dim))
 }
 
 pub(crate) fn correction_schema() -> CollectionSchema {
@@ -186,9 +171,11 @@ pub(crate) fn claim_schema(embedding_dim: usize) -> CollectionSchema {
         .with_field(string_field("predicate"))
         .with_field(string_field("object_value"))
         .with_field(string_field("subject_entity_id"))
+        .with_field(string_field("subject_entity_source"))
         .with_field(string_field("slot_id"))
         .with_field(string_field("slot_facet"))
         .with_field(string_field("claim_kind"))
+        .with_field(string_field("cardinality"))
         .with_field(string_field("polarity"))
         .with_field(string_field("source_spans_json"))
         .with_field(string_field("source_eps_json"))
@@ -239,7 +226,7 @@ pub(crate) fn entity_alias_schema() -> CollectionSchema {
     add_scope_fields(CollectionSchema::new(ENTITY_ALIASES_COLLECTION))
         .with_field(string_field("id"))
         .with_field(string_field("status"))
-        .with_field(string_field("alias_key"))
+        .with_field(string_field("alias_key").with_index(string_index_params()))
         .with_field(string_field("entity_id"))
         .with_field(string_field("entity_type"))
         .with_field(string_field("source_claims_json"))
@@ -286,7 +273,7 @@ pub(crate) fn rule_schema() -> CollectionSchema {
         .with_field(string_field("target_predicate_key"))
         .with_field(string_field("trigger_subject_entity_id"))
         .with_field(string_field("target_subject_entity_id"))
-        .with_field(string_field("trigger_slot_id"))
+        .with_field(string_field("trigger_slot_id").with_index(string_index_params()))
         .with_field(string_field("target_slot_id"))
         .with_field(string_field("trigger_binding_status"))
         .with_field(string_field("target_binding_status"))
@@ -314,6 +301,7 @@ pub(crate) fn state_record_schema() -> CollectionSchema {
         .with_field(string_field("status"))
         .with_field(string_field("state_kind"))
         .with_field(string_field("claim_kind"))
+        .with_field(string_field("cardinality"))
         .with_field(string_field("subject"))
         .with_field(string_field("predicate"))
         .with_field(string_field("object_value"))
@@ -368,13 +356,14 @@ pub(crate) fn dependency_trace_schema() -> CollectionSchema {
 pub(crate) fn slot_schema() -> CollectionSchema {
     add_scope_fields(CollectionSchema::new(SLOTS_COLLECTION))
         .with_field(string_field("id"))
-        .with_field(string_field("slot_key"))
+        .with_field(string_field("slot_key").with_index(string_index_params()))
         .with_field(string_field("status"))
         .with_field(string_field("subject_key"))
-        .with_field(string_field("predicate_key"))
+        .with_field(string_field("predicate_key").with_index(string_index_params()))
         .with_field(string_field("subject_entity_id"))
         .with_field(string_field("subject"))
         .with_field(string_field("predicate"))
+        .with_field(string_field("cardinality"))
         .with_field(string_field("source_claim_ids_json"))
         .with_field(string_field("source_rule_ids_json"))
         .with_field(string_field("source_entity_ids_json"))

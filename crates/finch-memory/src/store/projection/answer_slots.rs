@@ -1,29 +1,53 @@
 use super::*;
 
 impl AnswerReadyStateProjection {
-    /// Returns the answer-ready view of each answer slot.
+    /// Returns the answer-ready view of each answer slot, preserving support slot rank order.
     pub fn resolved_answer_slots(&self) -> Vec<ResolvedAnswerSlot> {
-        let mut resolved = self
-            .support
+        let mut claims_by_slot = BTreeMap::<String, Vec<&ClaimRecord>>::new();
+        for claim in &self.claims {
+            claims_by_slot
+                .entry(claim_slot_lifecycle_key(claim))
+                .or_default()
+                .push(claim);
+        }
+        let mut set_states_by_slot = BTreeMap::<&str, Vec<&SetStateRecord>>::new();
+        for state in &self.set_states {
+            if let Some(slot_id) = state.slot_id.as_deref() {
+                set_states_by_slot.entry(slot_id).or_default().push(state);
+            }
+        }
+        let mut history_by_slot = BTreeMap::<&str, &SlotHistoryRecord>::new();
+        for history in &self.slot_histories {
+            history_by_slot
+                .entry(history.slot_id.as_str())
+                .or_insert(history);
+        }
+        self.support
             .slots
             .iter()
-            .map(|support| self.resolve_answer_slot(support))
-            .collect::<Vec<_>>();
-        resolved.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
-        resolved
+            .map(|support| {
+                let claims = claims_by_slot
+                    .get(support.slot_id.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let set_states = set_states_by_slot
+                    .get(support.slot_id.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let history = history_by_slot.get(support.slot_id.as_str()).copied();
+                self.resolve_answer_slot(support, claims, set_states, history)
+            })
+            .collect()
     }
 
-    fn resolve_answer_slot(&self, support: &AnswerSlotSupport) -> ResolvedAnswerSlot {
-        let claims = self
-            .claims
-            .iter()
-            .filter(|claim| claim_slot_lifecycle_key(claim) == support.slot_id)
-            .collect::<Vec<_>>();
-        let mut set_states = self
-            .set_states
-            .iter()
-            .filter(|state| state.slot_id.as_ref() == Some(&support.slot_id))
-            .collect::<Vec<_>>();
+    fn resolve_answer_slot(
+        &self,
+        support: &AnswerSlotSupport,
+        claims: &[&ClaimRecord],
+        set_states: &[&SetStateRecord],
+        history: Option<&SlotHistoryRecord>,
+    ) -> ResolvedAnswerSlot {
+        let mut set_states = set_states.to_vec();
         set_states.sort_by(|a, b| {
             (a.valid_from_ms, a.observed_at_ms, &a.id).cmp(&(
                 b.valid_from_ms,
@@ -34,12 +58,9 @@ impl AnswerReadyStateProjection {
         let sources = SlotStateSources {
             current_claim: newest_claim(claims.iter().copied()),
             set_states,
-            history: self
-                .slot_histories
-                .iter()
-                .find(|history| history.slot_id == support.slot_id),
+            history,
         };
-        let facets = resolved_slot_facets(&claims);
+        let facets = resolved_slot_facets(claims);
         let (dependency_rule_ids, dependency_trigger_slot_ids) =
             self.slot_dependency_chain(support);
         let (valid_from_ms, valid_to_ms) = sources.validity();
@@ -50,7 +71,7 @@ impl AnswerReadyStateProjection {
             state_kind: sources.state_kind(support.state),
             subject: support.subject.clone().or_else(|| sources.subject()),
             predicate: support.predicate.clone().or_else(|| sources.predicate()),
-            current_value: sources.current_value(support.state, &facets),
+            current_value: sources.current_value(support, &facets),
             members: sources.members(support),
             facets,
             source_claim_ids: support.source_claim_ids.clone(),
@@ -152,10 +173,12 @@ impl SlotStateSources<'_> {
 
     fn current_value(
         &self,
-        support_state: AnswerSupportState,
+        support: &AnswerSlotSupport,
         facets: &[ResolvedSlotFacet],
     ) -> Option<String> {
-        if !matches!(support_state, AnswerSupportState::Supported) {
+        if !matches!(support.state, AnswerSupportState::Supported)
+            || matches!(support.view, StateReadView::Set)
+        {
             return None;
         }
         let distinct_supported_values = facets
@@ -163,8 +186,6 @@ impl SlotStateSources<'_> {
             .filter(|facet| matches!(facet.support_state, AnswerSupportState::Supported))
             .filter_map(|facet| facet.value.as_deref().map(canonical_slot_part))
             .collect::<BTreeSet<_>>();
-        // Several co-current supported facets with different values mean the store has no
-        // evidence that one replaced the others; expose the facets, not a guess.
         if distinct_supported_values.len() > 1 {
             return None;
         }
@@ -177,23 +198,42 @@ impl SlotStateSources<'_> {
             return Vec::new();
         }
         let mut seen = BTreeSet::new();
-        let explicit = self
+        let mut out = self
             .set_states
             .iter()
             .flat_map(|state| state.members.iter())
             .filter(|member| seen.insert(canonical_slot_part(member)))
             .cloned()
             .collect::<Vec<_>>();
-        // A set read over a slot with no explicit set state is a question about every value the
-        // slot has held: its versioned history is that set. Values whose only record is a
-        // tombstone or unsupported state stay excluded.
-        if explicit.is_empty() && matches!(support.view, StateReadView::Set) {
-            return self
-                .history
-                .map(|history| distinct_history_values(&history.versions))
-                .unwrap_or_default();
+        let is_derived = self.current_claim.is_some_and(|claim| {
+            matches!(claim_state_record_kind(claim), StateRecordKind::Derived)
+        });
+        if matches!(support.view, StateReadView::Set) {
+            if out.is_empty() && !is_derived {
+                if let Some(history) = self.history {
+                    for value in distinct_history_values(&history.versions) {
+                        if seen.insert(canonical_slot_part(&value)) {
+                            out.push(value);
+                        }
+                    }
+                }
+            }
+            if let Some(value) = self
+                .current_claim
+                .filter(|claim| {
+                    matches!(
+                        claim_state_record_kind(claim),
+                        StateRecordKind::Current | StateRecordKind::Derived
+                    )
+                })
+                .and_then(|claim| claim.object_value.as_ref())
+            {
+                if seen.insert(canonical_slot_part(value)) {
+                    out.push(value.clone());
+                }
+            }
         }
-        explicit
+        out
     }
 
     fn validity(&self) -> (Option<i64>, Option<i64>) {
@@ -221,18 +261,9 @@ fn resolved_slot_facets(claims: &[&ClaimRecord]) -> Vec<ResolvedSlotFacet> {
         .filter_map(|group| {
             let newest = newest_claim(group.iter().copied())?;
             let support_state = support_state_for_claim_refs(&group, false);
-            let mut claim_ids = group
-                .iter()
-                .map(|claim| claim.id.clone())
-                .collect::<Vec<_>>();
-            claim_ids.sort();
-            claim_ids.dedup();
-            let mut source_span_ids = group
-                .iter()
-                .flat_map(|claim| claim.source_span_ids.iter().cloned())
-                .collect::<Vec<_>>();
-            source_span_ids.sort();
-            source_span_ids.dedup();
+            let claim_ids = sorted_unique_ids(group.iter().map(|claim| &claim.id));
+            let source_span_ids =
+                sorted_unique_ids(group.iter().flat_map(|claim| claim.source_span_ids.iter()));
             Some(ResolvedSlotFacet {
                 subject: newest.subject.clone(),
                 predicate: newest.predicate.clone(),

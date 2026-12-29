@@ -575,8 +575,6 @@ fn space_read_expands_a_tenants_derived_target_that_another_tenant_marked_unsupp
         )
         .unwrap();
     close_store(store);
-    let mut expected = vec![trigger_slot_id, target_slot_id];
-    expected.sort();
     assert_eq!(
         projection
             .support
@@ -584,7 +582,7 @@ fn space_read_expands_a_tenants_derived_target_that_another_tenant_marked_unsupp
             .iter()
             .map(|slot| slot.slot_id.clone())
             .collect::<Vec<_>>(),
-        expected
+        vec![trigger_slot_id, target_slot_id]
     );
 }
 
@@ -734,6 +732,7 @@ fn add_owner_claim(store: &MemoryStore, scope: &MemoryScope, value: &str) -> Cla
                 predicate: Some("owner".to_string()),
                 object_value: Some(value.to_string()),
                 claim_kind: ClaimKind::Fact,
+                cardinality: None,
                 polarity: ClaimPolarity::Affirmative,
                 source_span_ids: Vec::new(),
                 source_episode_ids: Vec::new(),
@@ -792,14 +791,17 @@ fn tenant_selector_correction_leaves_another_tenants_span_visible() {
     drop(store);
     let store = crate::reopen_test_store(&path).unwrap();
     let a_hits = store
-        .query_spans(&a.scope, vec![1.0, 0.0, 0.0], 10, Some(30))
-        .unwrap();
+        .query_spans(&a.scope, vec![1.0, 0.0, 0.0], 10, Some(30), None)
+        .unwrap()
+        .hits;
     let b_hits = store
-        .query_spans(&b.scope, vec![1.0, 0.0, 0.0], 10, Some(30))
-        .unwrap();
+        .query_spans(&b.scope, vec![1.0, 0.0, 0.0], 10, Some(30), None)
+        .unwrap()
+        .hits;
     let all_hits = store
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30))
-        .unwrap();
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30), None)
+        .unwrap()
+        .hits;
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);
@@ -928,15 +930,15 @@ fn apostrophe_in_tenant_id_keeps_stored_spans_searchable() {
     let fetched = reopened
         .fetch_spans_by_ids(&span.scope, std::slice::from_ref(&span.id), Some(20))
         .unwrap();
-    let searched = reopened.query_spans(&span.scope, vec![1.0, 0.0, 0.0], 1, Some(20));
+    let searched = reopened.query_spans(&span.scope, vec![1.0, 0.0, 0.0], 1, Some(20), None);
     drop(reopened);
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);
     assert_eq!(fetched.len(), 1);
     let searched =
         searched.expect("a persisted tenant ID containing an apostrophe must be queryable");
-    assert_eq!(searched.len(), 1);
-    assert_eq!(searched[0].span.id, span.id);
+    assert_eq!(searched.hits.len(), 1);
+    assert_eq!(searched.hits[0].span.id, span.id);
 }
 
 #[test]
@@ -955,12 +957,12 @@ fn trailing_backslash_in_project_scope_keeps_stored_spans_searchable() {
     let fetched = reopened
         .fetch_spans_by_ids(&span.scope, std::slice::from_ref(&span.id), Some(20))
         .unwrap();
-    let searched = reopened.query_spans(&span.scope, vec![1.0, 0.0, 0.0], 1, Some(20));
+    let searched = reopened.query_spans(&span.scope, vec![1.0, 0.0, 0.0], 1, Some(20), None);
     drop(reopened);
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);
     assert_eq!(fetched.len(), 1);
     let searched = searched.expect("a project scope ending in a backslash must be queryable");
-    assert_eq!(searched.len(), 1);
-    assert_eq!(searched[0].span.id, span.id);
+    assert_eq!(searched.hits.len(), 1);
+    assert_eq!(searched.hits[0].span.id, span.id);
 }

@@ -77,8 +77,9 @@ fn expired_spans_consume_vector_fetch_and_hide_active_span() {
     ));
     store.append_vector_spans(&records).unwrap();
     let hits = store
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(30))
-        .unwrap();
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(30), None)
+        .unwrap()
+        .hits;
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);
@@ -88,6 +89,238 @@ fn expired_spans_consume_vector_fetch_and_hide_active_span() {
             .collect::<Vec<_>>(),
         vec!["active"]
     );
+}
+
+#[test]
+fn tombstoned_spans_do_not_use_up_the_vector_fetch() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_tombstone_vector_fetch");
+    let store = crate::test_store(&path, 3).unwrap();
+    let mut records = (0..VECTOR_FETCH_K)
+        .map(|i| {
+            (
+                span_record(&format!("hidden_{i}"), MemoryStatus::Active, Some(10)),
+                vec![1.0, 0.0, 0.0],
+            )
+        })
+        .collect::<Vec<_>>();
+    records.push((
+        span_record("live", MemoryStatus::Active, Some(10)),
+        vec![0.8, 0.6, 0.0],
+    ));
+    store.append_vector_spans(&records).unwrap();
+    for i in 0..VECTOR_FETCH_K {
+        store
+            .add_correction(&correction(
+                &format!("tomb_{i}"),
+                CorrectionOperation::Tombstone,
+                "span",
+                vec![format!("hidden_{i}")],
+                None,
+                20,
+            ))
+            .unwrap();
+    }
+    let hits = store
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(30), None)
+        .unwrap()
+        .hits;
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.span.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["live"]
+    );
+}
+
+#[test]
+fn tombstoned_spans_do_not_use_up_the_keyword_candidates() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_tombstone_keyword_fetch");
+    let store = crate::test_store(&path, 3).unwrap();
+    let hidden = (0..8).map(|i| {
+        let mut span = span_record(&format!("hidden_{i}"), MemoryStatus::Active, Some(10));
+        span.text = "beacon".to_string();
+        span
+    });
+    let mut live = span_record("live", MemoryStatus::Active, Some(10));
+    live.text = "beacon and other words of a longer span".to_string();
+    for mut span in hidden.chain(std::iter::once(live)) {
+        span.lexical_text = span.text.clone();
+        store.append_span(&span, None).unwrap();
+    }
+    for i in 0..8 {
+        store
+            .add_correction(&correction(
+                &format!("tomb_{i}"),
+                CorrectionOperation::Tombstone,
+                "span",
+                vec![format!("hidden_{i}")],
+                None,
+                20,
+            ))
+            .unwrap();
+    }
+    let hits = store
+        .keyword_search_spans(&scope(), "beacon", 1, 100, Some(30))
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.span.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["live"]
+    );
+}
+
+#[test]
+fn vector_search_reads_at_most_the_fetch_cap_past_corrected_spans() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_tombstone_vector_cap");
+    let store = crate::test_store(&path, 3).unwrap();
+    let mut records = (0..MAX_VECTOR_QUERY_TOPK)
+        .map(|i| {
+            (
+                span_record(&format!("hidden_{i}"), MemoryStatus::Active, Some(10)),
+                vec![1.0, 0.0, 0.0],
+            )
+        })
+        .collect::<Vec<_>>();
+    records.push((
+        span_record("live", MemoryStatus::Active, Some(10)),
+        vec![0.8, 0.6, 0.0],
+    ));
+    store.append_vector_spans(&records).unwrap();
+    store
+        .add_correction(&correction(
+            "tomb_hidden",
+            CorrectionOperation::Tombstone,
+            "span",
+            Vec::new(),
+            Some("hidden"),
+            20,
+        ))
+        .unwrap();
+    let res = store
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(30), None)
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert!(res.hits.is_empty(), "{:?}", res.hits);
+    assert!(res.truncated);
+}
+
+#[test]
+fn tombstoned_span_postings_do_not_use_up_the_keyword_scan_limit() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_tombstone_keyword_scan");
+    let store = crate::test_store(&path, 3).unwrap();
+    let hidden_ids = (0..100).map(|i| format!("hidden_{i}")).collect::<Vec<_>>();
+    let hidden = hidden_ids
+        .iter()
+        .map(|id| span_record(id, MemoryStatus::Active, Some(10)));
+    let live = span_record("live", MemoryStatus::Active, Some(10));
+    for mut span in hidden.chain(std::iter::once(live)) {
+        span.text = "beacon".to_string();
+        span.lexical_text = span.text.clone();
+        store.append_span(&span, None).unwrap();
+    }
+    store
+        .add_correction(&correction(
+            "tomb_hidden",
+            CorrectionOperation::Tombstone,
+            "span",
+            hidden_ids,
+            None,
+            20,
+        ))
+        .unwrap();
+    let hits = store
+        .keyword_search_spans(&scope(), "beacon", 1, 100, Some(30))
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.span.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["live"]
+    );
+}
+
+#[test]
+fn the_keyword_scan_limit_counts_spans_not_term_postings() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_keyword_scan_counts_spans");
+    let store = crate::test_store(&path, 3).unwrap();
+    let plain = "zephyr quokka with many other words that make this span long and plain";
+    let texts = std::iter::repeat_n(plain, 7)
+        .chain(std::iter::once("zephyr quokka zephyr quokka zephyr quokka"));
+    for (i, text) in texts.enumerate() {
+        let mut span = span_record(&format!("span_{i}"), MemoryStatus::Active, Some(10));
+        span.text = text.to_string();
+        span.lexical_text = span.text.clone();
+        store.append_span(&span, None).unwrap();
+    }
+    let top = |scan_limit| {
+        store
+            .keyword_search_spans(&scope(), "zephyr quokka", 1, scan_limit, Some(30))
+            .unwrap()
+            .first()
+            .map(|hit| hit.span.id.clone())
+    };
+    let (hits, control) = (top(9), top(16));
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(
+        control.as_deref(),
+        Some("span_7"),
+        "setup: a full scan ranks span_7 first"
+    );
+    assert_eq!(hits.as_deref(), Some("span_7"));
+}
+
+#[test]
+fn keyword_search_reads_at_most_the_row_cap_past_hidden_spans() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_tombstone_keyword_cap");
+    let store = crate::test_store(&path, 3).unwrap();
+    let hidden = (0..MAX_VECTOR_QUERY_TOPK).map(|i| {
+        let mut span = span_record(&format!("hidden_{i}"), MemoryStatus::Active, Some(10));
+        span.text = "beacon hidden".to_string();
+        span
+    });
+    let mut live = span_record("live", MemoryStatus::Active, Some(10));
+    live.text = "beacon".to_string();
+    for mut span in hidden.chain(std::iter::once(live)) {
+        span.lexical_text = span.text.clone();
+        store.append_span(&span, None).unwrap();
+    }
+    store
+        .add_correction(&correction(
+            "tomb_hidden",
+            CorrectionOperation::Tombstone,
+            "span",
+            Vec::new(),
+            Some("hidden"),
+            20,
+        ))
+        .unwrap();
+    let hits = store
+        .keyword_search_spans(&scope(), "beacon", 1, 1, Some(30))
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert!(hits.is_empty(), "{hits:?}");
 }
 
 #[test]
@@ -113,6 +346,30 @@ fn future_claims_consume_vector_fetch_and_hide_valid_slot() {
 }
 
 #[test]
+fn inactive_claims_do_not_consume_vector_fetch_and_hide_active_slot() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_inactive_claim_vector");
+    let store = EvidencedStore::create(&path, 3).unwrap();
+    for i in 0..VECTOR_FETCH_K {
+        let mut inactive = owner_claim(&format!("inactive_{i}"), &format!("inactive_{i}"), 10);
+        inactive.status = MemoryStatus::Superseded;
+        store
+            .append_claim(&inactive, Some(&[1.0, 0.0, 0.0]))
+            .unwrap();
+    }
+    let active = owner_claim("active", "project", 10);
+    store.append_claim(&active, Some(&[0.8, 0.6, 0.0])).unwrap();
+    let rankings = store
+        .query_current_state_slot_rankings(&scope(), vec![1.0, 0.0, 0.0], "", 1, Some(50))
+        .unwrap();
+    let active_slot_id = stored_slot_id(&store, &active.id);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(rankings.vector, vec![active_slot_id]);
+}
+
+#[test]
 fn a_term_in_more_than_fifty_state_records_does_not_rank_slots() {
     // A common term would make lexical ranking read every record that holds it.
     let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
@@ -135,36 +392,54 @@ fn a_term_in_more_than_fifty_state_records_does_not_rank_slots() {
 }
 
 #[test]
-fn expired_span_postings_consume_scan_limit_and_hide_active_span() {
-    // Postings of expired spans must not fill the keyword scan limit ahead of a live span.
+fn searched_answer_ready_context_caps_answer_targets_so_evidence_fits() {
     let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let path = temp_dir("limit_after_filter_keyword");
-    let store = crate::test_store(&path, 3).unwrap();
-    // A keyword search for one hit scans at least eight postings.
-    let expired = (0..8).map(|i| expired_span(&format!("expired_{i}")));
-    let active = span_record("active", MemoryStatus::Active, Some(10));
-    for mut span in expired.chain(std::iter::once(active)) {
-        span.text = "beacon".to_string();
-        span.lexical_text = span.text.clone();
-        store.append_span(&span, None).unwrap();
+    let path = temp_dir("limit_after_filter_searched_answer_target_cap");
+    let store = EvidencedStore::create(&path, 3).unwrap();
+    for i in 0..8 {
+        let mut claim = owner_claim(&format!("slot_claim_{i}"), &format!("topic_{i}"), 10);
+        claim.object_value = Some(format!("shared details for topic_{i}"));
+        claim.claim_text = format!("topic_{i} shared details for topic_{i}");
+        store.append_claim(&claim, Some(&[1.0, 0.0, 0.0])).unwrap();
     }
-    let hits = store
-        .keyword_search_spans(&scope(), "beacon", 1, 1, Some(30))
+    let mut target_span = span_record("target_evidence", MemoryStatus::Active, Some(10));
+    target_span.text = "UNIQUE-EVIDENCE-ANSWER shared details".to_string();
+    target_span.lexical_text = target_span.text.clone();
+    store
+        .append_span(&target_span, Some(&[1.0, 0.0, 0.0]))
+        .unwrap();
+
+    let ctx = store
+        .build_answer_ready_context_json(
+            &serde_json::json!({
+                "scope": scope(),
+                "query_text": "UNIQUE-EVIDENCE-ANSWER shared details",
+                "search": {"query_embedding": [1.0, 0.0, 0.0], "k": 8, "scan_limit": 100},
+                "profile_limit": 0,
+                "claim_limit": 24,
+                "artifact_limit": 0,
+                "at_ms": 50,
+                "token_budget": 900,
+                "include_provenance": true,
+            })
+            .to_string(),
+        )
         .unwrap();
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);
-    assert_eq!(
-        hits.iter()
-            .map(|hit| hit.span.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["active"]
+    assert!(
+        ctx.contains("UNIQUE-EVIDENCE-ANSWER"),
+        "expected retrieved evidence span inside budget, got: {ctx}"
+    );
+    assert!(
+        ctx.matches("### ResolvedAnswerState").count() <= 2,
+        "expected at most 2 searched answer targets, got: {ctx}"
     );
 }
 
 #[test]
 fn keyword_search_reads_postings_past_a_page_of_expired_spans() {
-    // Postings are read in doubling pages; 200 expired spans fill the first pages.
     let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let path = temp_dir("limit_after_filter_keyword_pages");
     let store = crate::test_store(&path, 3).unwrap();
@@ -190,6 +465,36 @@ fn keyword_search_reads_postings_past_a_page_of_expired_spans() {
 }
 
 #[test]
+fn multi_term_keyword_search_ranks_rare_late_span_above_early_common_spans() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("limit_after_filter_keyword_rare_late");
+    let store = crate::test_store(&path, 3).unwrap();
+    for i in 0..250 {
+        let mut span = span_record(&format!("common_{i}"), MemoryStatus::Active, Some(10));
+        span.text = format!("generic design newsletter issue {i}");
+        span.lexical_text = span.text.clone();
+        store.append_span(&span, None).unwrap();
+    }
+    let mut late = span_record("late_target", MemoryStatus::Active, Some(10));
+    late.text = "supamail architecture and design notes".to_string();
+    late.lexical_text = late.text.clone();
+    store.append_span(&late, None).unwrap();
+
+    let hits = store
+        .keyword_search_spans(&scope(), "supamail design", 1, 50, Some(30))
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.span.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["late_target"]
+    );
+}
+
+#[test]
 fn context_corrections_keep_more_than_1024_claim_corrections() {
     // Context corrections must not drop the latest correction once a claim has more than 1024.
     let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
@@ -197,17 +502,23 @@ fn context_corrections_keep_more_than_1024_claim_corrections() {
     let store = EvidencedStore::create(&path, 3).unwrap();
     let claim = owner_claim("claim", "project", 10);
     store.append_claim(&claim, None).unwrap();
-    for i in 0..SATURATING_CORRECTION_COUNT {
-        let assert = correction(
-            &format!("assert_{i}"),
-            CorrectionOperation::Assert,
-            "claim",
-            vec![claim.id.clone()],
-            None,
-            20,
-        );
-        store.add_correction(&assert).unwrap();
-    }
+    let docs = (0..SATURATING_CORRECTION_COUNT)
+        .map(|i| {
+            let assert = correction(
+                &format!("assert_{i}"),
+                CorrectionOperation::Assert,
+                "claim",
+                vec![claim.id.clone()],
+                None,
+                20,
+            );
+            let assert = store
+                .resolve_correction_target_with_pending_claims(&assert, &[])
+                .unwrap();
+            correction_doc(&assert).unwrap()
+        })
+        .collect::<Vec<_>>();
+    insert_many(&store.corrections, docs).unwrap();
     let latest = correction(
         "latest",
         CorrectionOperation::Assert,
@@ -235,17 +546,23 @@ fn claim_selector_correction_after_1024_selector_corrections_is_scanned() {
     let store = EvidencedStore::create(&path, 3).unwrap();
     let claim = owner_claim("claim", "project", 10);
     store.append_claim(&claim, None).unwrap();
-    for i in 0..SATURATING_CORRECTION_COUNT {
-        let assert = correction(
-            &format!("assert_{i}"),
-            CorrectionOperation::Assert,
-            "claim",
-            Vec::new(),
-            Some(&format!("unrelated_{i}")),
-            20,
-        );
-        store.add_correction(&assert).unwrap();
-    }
+    let docs = (0..SATURATING_CORRECTION_COUNT)
+        .map(|i| {
+            let assert = correction(
+                &format!("assert_{i}"),
+                CorrectionOperation::Assert,
+                "claim",
+                Vec::new(),
+                Some(&format!("unrelated_{i}")),
+                20,
+            );
+            let assert = store
+                .resolve_correction_target_with_pending_claims(&assert, &[])
+                .unwrap();
+            correction_doc(&assert).unwrap()
+        })
+        .collect::<Vec<_>>();
+    insert_many(&store.corrections, docs).unwrap();
     let latest = correction(
         "latest",
         CorrectionOperation::Assert,
@@ -273,18 +590,24 @@ fn claim_slot_tombstone_after_1024_slot_corrections_applies() {
     let claim = owner_claim("claim", "project", 10);
     store.append_claim(&claim, None).unwrap();
     let slot_id = stored_slot_id(&store, &claim.id);
-    for i in 0..SATURATING_CORRECTION_COUNT {
-        let mut assert = correction(
-            &format!("assert_{i}"),
-            CorrectionOperation::Assert,
-            "claim",
-            Vec::new(),
-            None,
-            20,
-        );
-        assert.target_slot_id = Some(slot_id.clone());
-        store.add_correction(&assert).unwrap();
-    }
+    let docs = (0..SATURATING_CORRECTION_COUNT)
+        .map(|i| {
+            let mut assert = correction(
+                &format!("assert_{i}"),
+                CorrectionOperation::Assert,
+                "claim",
+                Vec::new(),
+                None,
+                20,
+            );
+            assert.target_slot_id = Some(slot_id.clone());
+            let assert = store
+                .resolve_correction_target_with_pending_claims(&assert, &[])
+                .unwrap();
+            correction_doc(&assert).unwrap()
+        })
+        .collect::<Vec<_>>();
+    insert_many(&store.corrections, docs).unwrap();
     let mut tombstone = correction(
         "tombstone",
         CorrectionOperation::Tombstone,
@@ -333,8 +656,9 @@ fn span_tombstone_after_1024_span_corrections_hides_span() {
     );
     store.add_correction(&tombstone).unwrap();
     let hits = store
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(22))
-        .unwrap();
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(22), None)
+        .unwrap()
+        .hits;
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);
@@ -372,8 +696,9 @@ fn span_selector_tombstone_after_1024_selector_corrections_hides_span() {
     );
     store.add_correction(&tombstone).unwrap();
     let hits = store
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(22))
-        .unwrap();
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(22), None)
+        .unwrap()
+        .hits;
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);
@@ -589,4 +914,92 @@ fn span_scan_returns_at_most_its_limit() {
     drop(guard);
     assert_eq!(all.len(), 2);
     assert_eq!(limited.len(), 1);
+}
+
+#[test]
+fn complete_small_thread_updates_pulls_compact_siblings_masks_retracted_and_skips_large() {
+    let guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let path = temp_dir("compact_thread_completion");
+    let store = crate::test_store(&path, 3).unwrap();
+
+    let mut base_scope = MemoryScope::new("thread_space");
+    base_scope.user_id = Some("u1".to_string());
+
+    let make_thread_span = |id: &str, thread: &str, text: &str, valid_from_ms: i64| {
+        let mut s = span_record(id, MemoryStatus::Active, Some(valid_from_ms));
+        let mut sc = base_scope.clone();
+        sc.project_id = Some("mail".to_string());
+        sc.thread_id = Some(thread.to_string());
+        s.scope = sc;
+        s.source_id = format!("ep_{id}");
+        s.text = text.to_string();
+        s.lexical_text = text.to_string();
+        s
+    };
+
+    let anchor_small = make_thread_span("s_anchor", "small_t", "original schedule 09:00", 10);
+    let followup_small = make_thread_span("s_follow", "small_t", "updated schedule 11:30", 20);
+    let retracted_small = make_thread_span("s_retract", "small_t", "secret draft 12:00", 30);
+
+    let mut all_records = vec![
+        (anchor_small.clone(), vec![1.0, 0.0, 0.0]),
+        (followup_small, vec![0.0, 1.0, 0.0]),
+        (retracted_small, vec![0.0, 0.0, 1.0]),
+    ];
+    let mut anchor_large = None;
+    for i in 0..9 {
+        let sp = make_thread_span(
+            &format!("l_{i}"),
+            "large_t",
+            &format!("repo file chunk {i}"),
+            100 + i as i64,
+        );
+        if i == 0 {
+            anchor_large = Some(sp.clone());
+        }
+        all_records.push((sp, vec![0.0, 1.0, 0.0]));
+    }
+    store.append_vector_spans(&all_records).unwrap();
+
+    let mut retract = correction(
+        "corr_hide_sibling",
+        CorrectionOperation::Retract,
+        "span",
+        vec!["s_retract".to_string()],
+        None,
+        40,
+    );
+    retract.scope = anchor_small.scope.clone();
+    store.add_correction(&retract).unwrap();
+
+    let completed = store
+        .complete_small_thread_updates(
+            &base_scope,
+            vec![
+                SpanSearchHit {
+                    span: anchor_small,
+                    score: 1.0,
+                },
+                SpanSearchHit {
+                    span: anchor_large.unwrap(),
+                    score: 0.8,
+                },
+            ],
+            Some(50),
+        )
+        .unwrap();
+
+    let ids = completed
+        .iter()
+        .map(|h| h.span.id.as_str())
+        .collect::<Vec<_>>();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+    drop(guard);
+
+    assert!(ids.contains(&"s_anchor"), "{ids:?}");
+    assert!(ids.contains(&"s_follow"), "{ids:?}");
+    assert!(!ids.contains(&"s_retract"), "{ids:?}");
+    assert!(ids.contains(&"l_0"), "{ids:?}");
+    assert!(!ids.contains(&"l_1"), "{ids:?}");
 }

@@ -8,6 +8,7 @@ pub type MemoryId = String;
 
 /// Ids that set which memory a read or a write uses.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryScope {
     /// Id of the memory space. Every record has one.
     pub space_id: String,
@@ -369,11 +370,6 @@ pub struct RuleResolutionOutcome {
 }
 
 impl MemoryStatus {
-    #[cfg(test)]
-    pub(crate) fn is_active_for_default_retrieval(self) -> bool {
-        matches!(self, MemoryStatus::Active)
-    }
-
     /// Returns the snake_case name of the value.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -815,6 +811,22 @@ pub enum ClaimKind {
     Other,
 }
 
+impl ClaimKind {
+    pub(crate) fn is_set_valued(self) -> bool {
+        matches!(self, Self::Relationship | Self::Event | Self::Preference)
+    }
+}
+
+#[doc = "Whether a slot holds one current value or a set of co-current member values."]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotCardinality {
+    #[doc = "The slot holds one active value per surface facet."]
+    Single,
+    #[doc = "The slot holds a set of active values with independent lifecycles."]
+    Multi,
+}
+
 /// Whether a claim asserts, denies, or is not certain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -860,7 +872,10 @@ pub struct ClaimRecord {
     pub slot_facet: Option<MemoryId>,
     /// Category of the claim.
     pub claim_kind: ClaimKind,
-    /// Whether the claim asserts, denies, or is not certain.
+    #[doc = "Explicit slot cardinality override. None defaults to claim_kind."]
+    #[serde(default)]
+    pub cardinality: Option<SlotCardinality>,
+    #[doc = "Whether the claim asserts, denies, or is not certain."]
     pub polarity: ClaimPolarity,
     /// Ids of the evidence spans that support the record.
     pub source_span_ids: Vec<MemoryId>,
@@ -885,6 +900,16 @@ pub struct ClaimRecord {
     pub correction_ids: Vec<MemoryId>,
 }
 
+impl ClaimRecord {
+    pub(crate) fn is_set_valued(&self) -> bool {
+        match self.cardinality {
+            Some(SlotCardinality::Multi) => true,
+            Some(SlotCardinality::Single) => false,
+            None => self.claim_kind.is_set_valued(),
+        }
+    }
+}
+
 /// Members of a set-valued slot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetStateRecord {
@@ -896,7 +921,7 @@ pub struct SetStateRecord {
     pub status: MemoryStatus,
     /// Category of the member claims.
     pub claim_kind: ClaimKind,
-    /// Subject text as the evidence states it.
+    #[doc = "Subject text as the evidence states it."]
     pub subject: Option<String>,
     /// Predicate text as the evidence states it.
     pub predicate: Option<String>,
@@ -1052,6 +1077,27 @@ pub struct AnswerReadyStateRequest<'a> {
     pub temporal: BiTemporalQuery,
 }
 
+/// Filter criteria for querying resolved slots across a scope.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedSlotQuery<'a> {
+    /// Optional subject or entity-alias filter (canonical match or case-insensitive substring).
+    pub subject: Option<&'a str>,
+    /// Optional predicate or slot-alias filter (canonical match or case-insensitive substring).
+    pub predicate: Option<&'a str>,
+    /// Optional value filter (case-insensitive substring against resolved value, members, or facets).
+    pub value: Option<&'a str>,
+    /// Optional lower bound (Unix ms) on resolved slot `valid_from_ms`.
+    pub after_ms: Option<i64>,
+    /// Optional upper bound (Unix ms) on resolved slot `valid_from_ms`.
+    pub before_ms: Option<i64>,
+    /// Point in time (Unix ms) to evaluate state at; `None` reads current state.
+    pub at_ms: Option<i64>,
+    /// When true, omits deleted, unsupported, and no-evidence slots.
+    pub only_supported: bool,
+    /// When true, matches only slots owned directly by `scope` rather than child scopes.
+    pub exact_scope: bool,
+}
+
 /// Limit and read time for a scan of state records.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StateRecordScan {
@@ -1127,7 +1173,10 @@ pub struct StateRecord {
     pub state_kind: StateRecordKind,
     /// Category of the claim.
     pub claim_kind: ClaimKind,
-    /// Subject text as the evidence states it.
+    #[doc = "Explicit slot cardinality override. None defaults to state_kind and claim_kind."]
+    #[serde(default)]
+    pub cardinality: Option<SlotCardinality>,
+    #[doc = "Subject text as the evidence states it."]
     pub subject: Option<String>,
     /// Predicate text as the evidence states it.
     pub predicate: Option<String>,
@@ -1170,6 +1219,18 @@ pub struct StateRecord {
     /// Transaction time a newer version replaced the record, in Unix ms. `None` means the record is
     /// current.
     pub superseded_at_ms: Option<i64>,
+}
+
+impl StateRecord {
+    pub(crate) fn is_set_valued(&self) -> bool {
+        match self.cardinality {
+            Some(SlotCardinality::Multi) => true,
+            Some(SlotCardinality::Single) => false,
+            None => {
+                matches!(self.state_kind, StateRecordKind::Set) || self.claim_kind.is_set_valued()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1229,7 +1290,10 @@ pub struct CanonicalSlotRecord {
     pub subject: Option<String>,
     /// Predicate text as the evidence states it.
     pub predicate: Option<String>,
-    /// Ids of the claims that support the record.
+    #[doc = "Resolved cardinality of the slot from its claims. None when no claims exist."]
+    #[serde(default)]
+    pub cardinality: Option<SlotCardinality>,
+    #[doc = "Ids of the claims that support the record."]
     pub source_claim_ids: Vec<MemoryId>,
     /// Ids of the rules that name the slot.
     pub source_rule_ids: Vec<MemoryId>,
@@ -1329,6 +1393,9 @@ pub struct CanonicalSlotBindingContext {
     pub dependency_trigger_slot_ids: Vec<MemoryId>,
     /// Ids of the slots that rules on this slot can change.
     pub dependency_target_slot_ids: Vec<MemoryId>,
+    #[doc = "Resolved cardinality of the slot when known."]
+    #[serde(default)]
+    pub cardinality: Option<SlotCardinality>,
 }
 
 /// Input for one slot alias.
@@ -1637,11 +1704,6 @@ impl EdgeInput {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn active_at(status: MemoryStatus, temporal: &TemporalFields, at_ms: i64) -> bool {
-    status.is_active_for_default_retrieval() && temporal.valid_at(at_ms)
-}
-
 /// Normalizes text into a slot key: lowercase alphanumeric words with one space between them.
 pub fn canonical_slot_part(value: &str) -> String {
     let mut out = String::new();
@@ -1665,14 +1727,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_retrieval_only_accepts_active_status() {
-        assert!(MemoryStatus::Active.is_active_for_default_retrieval());
-        assert!(!MemoryStatus::Superseded.is_active_for_default_retrieval());
-        assert!(!MemoryStatus::Tombstoned.is_active_for_default_retrieval());
-        assert!(!MemoryStatus::Redacted.is_active_for_default_retrieval());
-    }
-
-    #[test]
     fn temporal_validity_is_inclusive_exclusive() {
         let temporal = TemporalFields {
             created_at_ms: 0,
@@ -1685,20 +1739,6 @@ mod tests {
         assert!(temporal.valid_at(10));
         assert!(temporal.valid_at(19));
         assert!(!temporal.valid_at(20));
-    }
-
-    #[test]
-    fn active_filter_combines_status_and_time() {
-        let temporal = TemporalFields {
-            created_at_ms: 0,
-            ingested_at_ms: 0,
-            event_time_ms: None,
-            valid_from_ms: Some(10),
-            valid_to_ms: None,
-        };
-        assert!(active_at(MemoryStatus::Active, &temporal, 10));
-        assert!(!active_at(MemoryStatus::Superseded, &temporal, 10));
-        assert!(!active_at(MemoryStatus::Active, &temporal, 9));
     }
 
     #[test]
@@ -1717,5 +1757,46 @@ mod tests {
         other_user.user_id = Some("user_2".to_string());
         assert!(!scope.matches_filter(&other_user));
         assert!(!scope.matches_filter(&MemoryScope::new("other")));
+    }
+
+    #[test]
+    fn scope_filter_enforces_all_dimensions_and_rejects_broader_records() {
+        let full = MemoryScope {
+            space_id: "space".to_string(),
+            tenant_id: Some("t1".to_string()),
+            user_id: Some("u1".to_string()),
+            agent_id: Some("a1".to_string()),
+            project_id: Some("p1".to_string()),
+            thread_id: Some("th1".to_string()),
+        };
+        assert!(full.matches_filter(&full));
+
+        let broader = MemoryScope::new("space");
+        assert!(!broader.matches_filter(&full));
+
+        for mismatch in [
+            MemoryScope {
+                tenant_id: Some("t2".to_string()),
+                ..full.clone()
+            },
+            MemoryScope {
+                user_id: Some("u2".to_string()),
+                ..full.clone()
+            },
+            MemoryScope {
+                agent_id: Some("a2".to_string()),
+                ..full.clone()
+            },
+            MemoryScope {
+                project_id: Some("p2".to_string()),
+                ..full.clone()
+            },
+            MemoryScope {
+                thread_id: Some("th2".to_string()),
+                ..full.clone()
+            },
+        ] {
+            assert!(!full.matches_filter(&mismatch));
+        }
     }
 }

@@ -12,9 +12,9 @@ use crate::row::{
     artifact_doc, artifact_from_doc, claim_doc, claim_from_doc, correction_doc,
     correction_from_doc, dependency_trace_doc, dependency_trace_from_doc, edge_doc, edge_from_doc,
     entity_alias_doc, entity_alias_from_doc, entity_doc, entity_from_doc, episode_doc,
-    extraction_job_doc, profile_doc, profile_from_doc, rule_doc, rule_from_doc, slot_alias_doc,
-    slot_alias_from_doc, slot_doc, slot_from_doc, span_doc, span_from_doc, state_record_doc,
-    state_record_from_doc,
+    extraction_job_doc, has_explicit_subject_entity, profile_doc, profile_from_doc, rule_doc,
+    rule_from_doc, slot_alias_doc, slot_alias_from_doc, slot_doc, slot_from_doc, span_doc,
+    span_from_doc, state_record_doc, state_record_from_doc,
 };
 use crate::schema::{
     active_collection_schemas, ARTIFACTS_COLLECTION, CLAIMS_COLLECTION, CORRECTIONS_COLLECTION,
@@ -35,8 +35,8 @@ use crate::types::{
     MemoryScope, MemoryStatus, ProfileRecord, RepairableTriggerSlot, ResolvedRuleApplication,
     RuleAction, RuleActivation, RuleBindingStatus, RuleInput, RuleRecord, RuleResolutionOutcome,
     RuleResolutionStatus, RuleTargetMatch, SetStateRecord, SlotAliasInput, SlotAliasRecord,
-    SlotHistoryRecord, SlotHistoryVersion, SlotSurfaceAlias, SlotTemporalState, SpanRecord,
-    StateReadRole, StateReadSelection, StateReadView, StateRecord, StateRecordKind,
+    SlotCardinality, SlotHistoryRecord, SlotHistoryVersion, SlotSurfaceAlias, SlotTemporalState,
+    SpanRecord, StateReadRole, StateReadSelection, StateReadView, StateRecord, StateRecordKind,
     StateRecordScan, Visibility,
 };
 use finch_types::{CollectionSchema, Doc, HnswIndexParams, Status, VectorQuery, ZResult};
@@ -47,18 +47,22 @@ use std::sync::Arc;
 
 pub(crate) mod canonical;
 mod corrections;
+use corrections::{follow_slot_moves, whole_slot_moves, SlotPlace};
 mod erasure;
 mod extraction_jobs;
 mod graph;
+pub(crate) use graph::EntityMoves;
 mod hybrid;
 mod lifecycle;
 mod projection;
 mod records;
 mod rules;
+pub(crate) use rules::{RuleBindingChanges, RuleStarts};
 mod search;
 pub(crate) mod state_records;
 mod timeline;
 
+use erasure::CutEdges;
 pub use erasure::ErasureReport;
 pub(crate) use extraction_jobs::OPEN_JOBS_INDEX_DDL;
 pub use extraction_jobs::{
@@ -67,38 +71,44 @@ pub use extraction_jobs::{
 };
 pub use search::{
     ExpansionQuery, HybridSourceDiverseOptions, HybridSourceDiverseQuery, SourceSearch,
-    SourceSpanSelection,
+    SourceSpanSelection, SourceTexts, SpanQueryFilter, SpanQueryResult,
 };
 
 use canonical::{
     canonical_slot_id, canonicalize_claim, canonicalize_correction, canonicalize_rule,
     entity_names, CanonicalRegistry,
 };
-pub(crate) use lifecycle::dedupe_claims_by_id;
 use lifecycle::{
     active_correction_filter, apply_corrections_to_claims, claim_facet_lifecycle_key,
     claim_is_newer, claim_matches_selector, claim_slot, claim_slot_lifecycle_key,
-    correction_already_projected, correction_applies_to_claim_time, insert_scoped_correction,
-    interval_filter_clause, interval_holds_at, materialize_rule_application, newest_claim,
-    resolve_current_claims, rule_target_matches_claim, rule_trigger_interval,
-    rule_trigger_matches_claim, sort_corrections_by_effect, temporal_position_is_after,
+    corrected_versions_at, correction_already_projected, correction_applies_to_claim_time,
+    correction_targets_claim, interval_filter_clause, interval_holds_at,
+    materialize_rule_application, newest_claim, resolve_current_claims, rule_target_matches_claim,
+    rule_trigger_interval, rule_trigger_matches_claim, sort_corrections_by_effect,
+    temporal_position_is_after,
 };
-pub(crate) use projection::StateProjectionFrontier;
+pub(crate) use lifecycle::{check_correction_id, dedupe_claims_by_id};
+pub(crate) use projection::{StateProjectionFrontier, TraceLink};
 pub(crate) use state_records::ProjectionWrite;
 use state_records::{
-    assess_state_records, claim_state_record_kind, current_state_query_overlap,
-    dependency_trace_from_application, dependency_trace_id, lexical_query_terms,
-    mentioned_entity_ids, merge_slot_identity_records, merge_trace_rule_ids,
-    normalized_phrase_present, prepare_slot_identity_revisions, proof_span_ids_for_claims,
+    apply_slot_cardinality, assess_state_records, can_promote_to_multi_slot,
+    claim_state_record_kind, current_state_query_overlap, dependency_trace_from_application,
+    dependency_trace_id, lexical_query_terms, mentioned_entity_ids, merge_slot_identity_records,
+    merge_trace_rule_ids, multi_valued_slot_keys, normalized_phrase_present,
+    normalized_query_ngrams, prepare_slot_identity_revisions,
     reconcile_set_states_with_slot_lifecycle, same_instant_predecessors, select_state_records,
-    slot_records_from_projection, sorted_unique_ids, state_lexical_fields, state_record_from_claim,
-    state_record_priority, state_record_recorded_at, state_record_sets_semantically_equal,
-    state_record_valid_at, state_record_visible_at, state_records_from_claims,
-    state_records_semantically_equal, state_records_to_projection, state_records_to_slot_histories,
-    support_contract_for_claims, support_state_for_claim_refs, system_time_ms,
-    transaction_visible_at, versioned_projection_id, StateSelectionAssessment, StateSelectionQuery,
+    slot_records_from_projection, sorted_unique_ids, start_set_states_after_member_ends,
+    state_lexical_fields, state_record_from_claim, state_record_priority, state_record_recorded_at,
+    state_record_sets_semantically_equal, state_record_valid_at, state_record_visible_at,
+    state_records_from_claims, state_records_semantically_equal, state_records_to_projection,
+    state_records_to_slot_histories, support_contract_for_claims, support_state_for_claim_refs,
+    system_time_ms, transaction_visible_at, versioned_projection_id, MultiValuedSlotKeys,
+    StateSelectionAssessment, StateSelectionQuery,
 };
-use timeline::{reconcile_dependency_trace_intervals, reconcile_state_record_intervals};
+use timeline::{
+    historical_revision, historical_trace_revision, reconcile_dependency_trace_intervals,
+    reconcile_state_record_intervals, state_record_start_ms,
+};
 
 /// Agent memory for one named store in Postgres.
 pub struct MemoryStore {
@@ -465,66 +475,6 @@ pub struct AnswerReadyStateProjectionTrace {
     pub projected_rule_ids: Vec<MemoryId>,
 }
 
-const RULE_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "trigger_subject_key",
-    "trigger_predicate_key",
-    "target_subject_key",
-    "target_predicate_key",
-    "trigger_subject_entity_id",
-    "target_subject_entity_id",
-    "trigger_slot_id",
-    "target_slot_id",
-    "trigger_binding_status",
-    "target_binding_status",
-    "trigger_subject",
-    "trigger_predicate",
-    "target_subject",
-    "target_predicate",
-    "target_match",
-    "activation",
-    "action",
-    "value_template",
-    "value",
-    "source_span_ids_json",
-    "source_eps_json",
-    "source_sequence_no",
-    "valid_from_ms",
-    "valid_to_ms",
-    "confidence",
-];
-
-const SLOT_ALIAS_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "alias_subject_key",
-    "alias_predicate_key",
-    "alias_subject_entity_id",
-    "canonical_slot_id",
-    "source_claims_json",
-    "valid_from_ms",
-    "valid_to_ms",
-    "recorded_at_ms",
-    "superseded_at_ms",
-];
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GraphExpansionHit {
     pub edge: EdgeRecord,
@@ -612,48 +562,13 @@ const CORRECTION_OUTPUT_FIELDS: &[&str] = &[
 
 const MAX_VECTOR_QUERY_TOPK: usize = 1024;
 const MAX_CONTAINS_FILTER_VALUES: usize = 1024;
-const SPAN_VECTOR_FETCH_MULTIPLIER: usize = 8;
-const CLAIM_SLOT_VECTOR_FETCH_MULTIPLIER: usize = 8;
-const MAX_RULE_HOPS: usize = 8;
+const VECTOR_FETCH_MULTIPLIER: usize = 8;
+pub(crate) const MAX_RULE_HOPS: usize = 8;
 
-fn expanded_span_vector_fetch_k(k: usize) -> usize {
-    k.saturating_mul(SPAN_VECTOR_FETCH_MULTIPLIER)
-        .max(k)
+fn expanded_vector_fetch_k(k: usize) -> usize {
+    k.saturating_mul(VECTOR_FETCH_MULTIPLIER)
         .min(MAX_VECTOR_QUERY_TOPK)
 }
-
-fn expanded_claim_slot_vector_fetch_k(k: usize) -> usize {
-    k.saturating_mul(CLAIM_SLOT_VECTOR_FETCH_MULTIPLIER)
-        .max(k)
-        .min(MAX_VECTOR_QUERY_TOPK)
-}
-
-const ARTIFACT_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "artifact_kind",
-    "title",
-    "uri",
-    "blob_ref",
-    "mime_type",
-    "content_hash",
-    "source_created_ms",
-    "source_modified_ms",
-    "created_at_ms",
-    "ingested_at_ms",
-    "valid_from_ms",
-    "valid_to_ms",
-    "extracted_text_ref",
-    "metadata_json",
-];
 
 const CLAIM_OUTPUT_FIELDS: &[&str] = &[
     "id",
@@ -674,6 +589,7 @@ const CLAIM_OUTPUT_FIELDS: &[&str] = &[
     "slot_id",
     "slot_facet",
     "claim_kind",
+    "cardinality",
     "polarity",
     "source_spans_json",
     "source_eps_json",
@@ -685,90 +601,6 @@ const CLAIM_OUTPUT_FIELDS: &[&str] = &[
     "valid_from_ms",
     "valid_to_ms",
     "correction_ids_json",
-];
-
-const PROFILE_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "subject_id",
-    "profile_key",
-    "profile_text",
-    "value_json",
-    "evidence_claims_json",
-    "source_spans_json",
-    "generated_at_ms",
-    "generator_version",
-    "valid_from_ms",
-    "valid_to_ms",
-    "correction_watermark",
-];
-
-const ENTITY_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "entity_type",
-    "canonical_name",
-    "aliases_json",
-    "source_claims_json",
-    "merge_parents_json",
-    "split_from_id",
-    "confidence",
-];
-
-const ENTITY_ALIAS_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "alias_key",
-    "entity_id",
-    "entity_type",
-    "source_claims_json",
-    "recorded_at_ms",
-    "superseded_at_ms",
-];
-
-const EDGE_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "src_entity_id",
-    "dst_entity_id",
-    "relation_type",
-    "claim_id",
-    "source_spans_json",
-    "valid_from_ms",
-    "valid_to_ms",
-    "confidence",
 ];
 
 const STATE_RECORD_OUTPUT_FIELDS: &[&str] = &[
@@ -785,6 +617,7 @@ const STATE_RECORD_OUTPUT_FIELDS: &[&str] = &[
     "status",
     "state_kind",
     "claim_kind",
+    "cardinality",
     "subject",
     "predicate",
     "object_value",
@@ -807,78 +640,51 @@ const STATE_RECORD_OUTPUT_FIELDS: &[&str] = &[
     "superseded_at_ms",
 ];
 
-const DEPENDENCY_TRACE_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "trace_key",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "rule_id",
-    "trigger_claim_id",
-    "prior_trigger_claim_id",
-    "derived_claim_id",
-    "target_subject_key",
-    "target_predicate_key",
-    "target_subject_entity_id",
-    "target_slot_id",
-    "target_subject",
-    "target_predicate",
-    "state_kind",
-    "hop",
-    "parent_trace_ids_json",
-    "source_spans_json",
-    "source_eps_json",
-    "observed_at_ms",
-    "valid_from_ms",
-    "valid_to_ms",
-    "projected_at_ms",
-    "recorded_at_ms",
-    "superseded_at_ms",
-];
-
-const SLOT_OUTPUT_FIELDS: &[&str] = &[
-    "id",
-    "slot_key",
-    "space_id",
-    "tenant_id",
-    "user_id",
-    "agent_id",
-    "project_id",
-    "thread_id",
-    "visibility",
-    "policy_tags_json",
-    "status",
-    "subject_key",
-    "predicate_key",
-    "subject_entity_id",
-    "subject",
-    "predicate",
-    "source_claim_ids_json",
-    "source_rule_ids_json",
-    "source_entity_ids_json",
-    "observed_at_ms",
-    "valid_from_ms",
-    "valid_to_ms",
-    "projected_at_ms",
-    "recorded_at_ms",
-    "superseded_at_ms",
-];
-
 impl MemoryStore {
-    /// Builds the HNSW index on span embeddings with the given parameters.
+    /// Builds the HNSW index on span and claim embeddings with the given parameters.
+    ///
+    /// To bulk-load many spans, create the store without `vector_index`, write the spans, and
+    /// then call this method. At 100,000 spans this is about three times faster than updating
+    /// the index on each write.
     pub fn ensure_span_hnsw_index(
         &self,
         hnsw_params: HnswIndexParams,
         concurrency: Option<usize>,
     ) -> ZResult<()> {
         self.spans
+            .create_hnsw_index("embedding", hnsw_params.clone(), concurrency)?;
+        self.claims
             .create_hnsw_index("embedding", hnsw_params, concurrency)
+    }
+
+    /// Returns the configured vector dimension of the store's embedding columns.
+    pub fn embedding_dim(&self) -> ZResult<usize> {
+        self.session.embedding_dim()
+    }
+
+    /// Returns the subset of `episode_ids` that already exist as episodes in `scope`.
+    pub fn existing_episode_ids(
+        &self,
+        scope: &MemoryScope,
+        episode_ids: &[MemoryId],
+    ) -> ZResult<BTreeSet<MemoryId>> {
+        if episode_ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let _state_guard = self.lock_state_read(scope)?;
+        let ids: Vec<&str> = episode_ids.iter().map(String::as_str).collect();
+        let docs = scan_in_chunks(
+            &self.episodes,
+            &ids,
+            usize::MAX,
+            Some(erasure::SCOPE_FIELDS),
+            |chunk| scoped_field_in(scope, "id", chunk),
+        )?;
+        Ok(docs
+            .into_iter()
+            .filter(|doc| erasure::doc_scope(doc) == *scope)
+            .map(|doc| doc.pk.clone())
+            .collect())
     }
 
     /// Builds the store from one table per collection of the session's schema.
@@ -959,7 +765,8 @@ impl MemoryStore {
             episode_docs.push(episode_doc(&ingested.episode).map_err(json_error)?);
             job_docs.push(extraction_job_doc(&ingested.episode).map_err(json_error)?);
             for (span, embedding) in ingested.spans.iter().zip(embeddings) {
-                span_docs.push(span_doc(span, Some(embedding), true).map_err(json_error)?);
+                let vector = (!embedding.is_empty()).then_some(embedding.as_slice());
+                span_docs.push(span_doc(span, vector, true).map_err(json_error)?);
             }
         }
 
@@ -984,7 +791,10 @@ impl MemoryStore {
     pub fn append_vector_spans(&self, records: &[(SpanRecord, Vec<f32>)]) -> ZResult<()> {
         let docs = records
             .iter()
-            .map(|(span, embedding)| span_doc(span, Some(embedding), false).map_err(json_error))
+            .map(|(span, embedding)| {
+                let vector = (!embedding.is_empty()).then_some(embedding.as_slice());
+                span_doc(span, vector, false).map_err(json_error)
+            })
             .collect::<ZResult<Vec<_>>>()?;
         if records.is_empty() {
             return Ok(());
@@ -1024,6 +834,7 @@ impl MemoryStore {
 
     /// Writes a correction after a check of its evidence.
     pub fn add_correction(&self, record: &CorrectionRecord) -> ZResult<()> {
+        check_correction_id(record)?;
         self.with_state_mutation(&record.scope, false, || {
             if !record.source_span_ids.is_empty() || !record.source_episode_ids.is_empty() {
                 self.validate_evidence_references(
@@ -1036,18 +847,21 @@ impl MemoryStore {
                     "non-user corrections require source evidence",
                 ));
             }
-            let mut record = self.resolve_existing_correction_target(record)?;
-            record.source_sequence_no =
-                self.source_sequence_no_for_episode_ids(&record.scope, &record.source_episode_ids)?;
+            let record = self.resolve_correction_target_with_pending_claims(record, &[])?;
             let correction_docs = vec![correction_doc(&record).map_err(json_error)?];
             insert_many(&self.corrections, correction_docs)?;
             if record.target_type != "claim" {
                 return Ok(());
             }
-            let affected_slot_ids = self.correction_target_slot_ids_of(&record)?;
+            let affected_slot_ids =
+                self.correction_target_slot_ids(&record.scope, std::slice::from_ref(&record))?;
             if affected_slot_ids.is_empty() {
                 if record.target_selector.is_some() {
-                    self.rebuild_state_projection(&record.scope, Some(record.effective_at_ms))?;
+                    self.rebuild_state_projection(
+                        &record.scope,
+                        Some(record.effective_at_ms),
+                        system_time_ms(),
+                    )?;
                 }
                 return Ok(());
             }
@@ -1058,26 +872,6 @@ impl MemoryStore {
             }
             self.project_correction(&record, affected_slot_ids)
         })
-    }
-
-    /// The slot a stored claim correction names plus the slots of the claims it targets.
-    fn correction_target_slot_ids_of(
-        &self,
-        record: &CorrectionRecord,
-    ) -> ZResult<BTreeSet<MemoryId>> {
-        let mut slot_ids = record
-            .target_slot_id
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if !record.target_ids.is_empty() {
-            slot_ids.extend(
-                self.claims_by_ids(&record.scope, &record.target_ids)?
-                    .into_iter()
-                    .filter_map(|claim| claim.slot_id),
-            );
-        }
-        Ok(slot_ids)
     }
 
     /// Re-evaluates the rules over the corrected slots' current claims and projects the slots
@@ -1101,17 +895,33 @@ impl MemoryStore {
             .collect::<BTreeSet<_>>();
         let applications =
             self.resolve_rules_for_changed_claims(&changed_claims, &known_ids, MAX_RULE_HOPS)?;
-        let derived_docs = applications
+        let mut rule_starts = RuleStarts::new();
+        changed_claims.extend(
+            applications
+                .iter()
+                .map(|application| application.claim.clone()),
+        );
+        self.queue_rule_starts_after_claims(
+            &record.scope,
+            &changed_claims,
+            Some(record.effective_at_ms),
+            &mut rule_starts,
+        )?;
+        let derived = applications
             .iter()
-            .map(|application| claim_doc(&application.claim, None).map_err(json_error))
-            .collect::<ZResult<Vec<_>>>()?;
+            .map(|application| &application.claim)
+            .collect::<Vec<_>>();
         // Surviving triggers re-derive claims already stored under the same deterministic ids.
-        upsert_many(&self.claims, derived_docs)?;
+        self.write_derived_claims(&record.scope, &derived, &mut BTreeMap::new())?;
         affected_slot_ids.extend(
             applications
                 .iter()
                 .filter_map(|application| application.claim.slot_id.clone()),
         );
+        let write = ProjectionWrite {
+            time_ms: transaction_time_ms,
+            key: &record.id,
+        };
         self.project_state_slots(
             &record.scope,
             StateProjectionFrontier {
@@ -1119,29 +929,48 @@ impl MemoryStore {
                 claims: None,
                 applications: &applications,
                 valid_at_ms: Some(record.effective_at_ms),
-                write: ProjectionWrite {
-                    time_ms: transaction_time_ms,
-                    key: &record.id,
-                },
+                write,
             },
         )?;
-        Ok(())
+        let later_times =
+            self.forgotten_claim_starts_after(&record.scope, std::slice::from_ref(record))?;
+        let mut firings = BTreeMap::new();
+        for at_ms in later_times {
+            self.project_state_slots(
+                &record.scope,
+                StateProjectionFrontier {
+                    slot_ids: &affected_slot_ids,
+                    claims: None,
+                    applications: &[],
+                    valid_at_ms: Some(at_ms),
+                    write,
+                },
+            )?;
+            let mut claims = self.scan_current_claims_for_slot_ids(
+                &record.scope,
+                &affected_slot_ids,
+                usize::MAX,
+                Some(at_ms),
+            )?;
+            claims.retain(|claim| claim.scope == record.scope);
+            self.queue_rule_starts_after_claims(
+                &record.scope,
+                &claims,
+                Some(at_ms),
+                &mut rule_starts,
+            )?;
+            firings.insert(Some(at_ms), claims);
+        }
+        self.store_rule_firings(&record.scope, None, firings, rule_starts, &record.id)
     }
 }
 
-fn insert_one(collection: &dyn MemoryTable, doc: Doc) -> ZResult<()> {
-    let statuses = collection.insert(vec![doc])?;
-    match statuses.into_iter().next() {
-        Some(status) if status.ok() => Ok(()),
-        Some(status) => Err(status),
-        None => Err(Status::internal("insert returned no status")),
-    }
-}
-
-pub(crate) fn insert_many(collection: &dyn MemoryTable, docs: Vec<Doc>) -> ZResult<()> {
+fn write_many(
+    docs: Vec<Doc>,
+    mut write_chunk: impl FnMut(Vec<Doc>) -> ZResult<Vec<Status>>,
+) -> ZResult<()> {
     for chunk in docs.chunks(1024) {
-        let statuses = collection.insert(chunk.to_vec())?;
-        for status in statuses {
+        for status in write_chunk(chunk.to_vec())? {
             if !status.ok() {
                 return Err(status);
             }
@@ -1150,16 +979,16 @@ pub(crate) fn insert_many(collection: &dyn MemoryTable, docs: Vec<Doc>) -> ZResu
     Ok(())
 }
 
-pub(crate) fn upsert_many(collection: &dyn MemoryTable, docs: Vec<Doc>) -> ZResult<()> {
-    for chunk in docs.chunks(1024) {
-        let statuses = collection.upsert(chunk.to_vec())?;
-        for status in statuses {
-            if !status.ok() {
-                return Err(status);
-            }
-        }
-    }
-    Ok(())
+fn insert_one(collection: &Arc<dyn MemoryTable>, doc: Doc) -> ZResult<()> {
+    insert_many(collection, vec![doc])
+}
+
+pub(crate) fn insert_many(collection: &Arc<dyn MemoryTable>, docs: Vec<Doc>) -> ZResult<()> {
+    write_many(docs, |chunk| collection.insert(chunk))
+}
+
+pub(crate) fn upsert_many(collection: &Arc<dyn MemoryTable>, docs: Vec<Doc>) -> ZResult<()> {
+    write_many(docs, |chunk| collection.upsert(chunk))
 }
 
 /// Each term of the span's lexical text with its count, and the text's length in terms.
@@ -1238,17 +1067,6 @@ pub(crate) fn retain_first_by_id<T>(items: &mut Vec<T>, id: impl Fn(&T) -> &str)
     items.retain(|_| first_of_id.next().unwrap_or(false));
 }
 
-fn unique_strings(items: Vec<String>) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for item in items {
-        if seen.insert(item.clone()) {
-            out.push(item);
-        }
-    }
-    out
-}
-
 // The state tables change only under the write lock, so a read may cache them.
 fn read_cached(id: u64, name: &str, table: Arc<dyn MemoryTable>) -> Arc<dyn MemoryTable> {
     Arc::new(ReadCachedTable::new(table, id, name))
@@ -1282,17 +1100,18 @@ fn output_fields(fields: &[&str]) -> Vec<String> {
 
 /// Scans `collection` once per chunk of `values`, each chunk small enough for one filter.
 fn scan_in_chunks<T>(
-    collection: &dyn MemoryTable,
+    collection: &Arc<dyn MemoryTable>,
     values: &[T],
     limit: usize,
-    fields: &[&str],
+    fields: Option<&[&str]>,
     chunk_filter: impl Fn(&[T]) -> String,
 ) -> ZResult<Vec<Arc<Doc>>> {
     let mut docs = Vec::new();
     for chunk in values.chunks(MAX_CONTAINS_FILTER_VALUES) {
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(chunk_filter(chunk))
-            .with_output_fields(output_fields(fields));
+        let mut query = VectorQuery::new("", Vec::new(), limit).with_filter(chunk_filter(chunk));
+        if let Some(fields) = fields {
+            query = query.with_output_fields(output_fields(fields));
+        }
         docs.extend(collection.scan_filter_only(query)?);
     }
     Ok(docs)
@@ -1349,6 +1168,13 @@ fn sql_escape(value: &str) -> String {
             '\'' => {
                 out.push_str(&"\\".repeat(2 * run + 1));
                 out.push('\'');
+                run = 0;
+            }
+            '"' => {
+                if run > 0 {
+                    out.push_str(&"\\".repeat(run + 2));
+                }
+                out.push('"');
                 run = 0;
             }
             _ => {

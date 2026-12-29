@@ -51,66 +51,42 @@ impl Status {
 
     /// A `NotFound` status.
     pub fn not_found(msg: impl Into<String>) -> Self {
-        Status {
-            code: StatusCode::NotFound,
-            message: msg.into(),
-        }
+        Self::new(StatusCode::NotFound, msg)
     }
 
     /// An `AlreadyExists` status.
     pub fn already_exists(msg: impl Into<String>) -> Self {
-        Status {
-            code: StatusCode::AlreadyExists,
-            message: msg.into(),
-        }
+        Self::new(StatusCode::AlreadyExists, msg)
     }
 
     /// An `InvalidArgument` status.
     pub fn invalid_argument(msg: impl Into<String>) -> Self {
-        Status {
-            code: StatusCode::InvalidArgument,
-            message: msg.into(),
-        }
+        Self::new(StatusCode::InvalidArgument, msg)
     }
 
     /// An `IoError` status.
     pub fn io_error(msg: impl Into<String>) -> Self {
-        Status {
-            code: StatusCode::IoError,
-            message: msg.into(),
-        }
+        Self::new(StatusCode::IoError, msg)
     }
 
     /// An `Internal` status.
     pub fn internal(msg: impl Into<String>) -> Self {
-        Status {
-            code: StatusCode::Internal,
-            message: msg.into(),
-        }
+        Self::new(StatusCode::Internal, msg)
     }
 
     /// An `Unimplemented` status.
     pub fn unimplemented(msg: impl Into<String>) -> Self {
-        Status {
-            code: StatusCode::Unimplemented,
-            message: msg.into(),
-        }
+        Self::new(StatusCode::Unimplemented, msg)
     }
 
     /// An `OutOfRange` status.
     pub fn out_of_range(msg: impl Into<String>) -> Self {
-        Status {
-            code: StatusCode::OutOfRange,
-            message: msg.into(),
-        }
+        Self::new(StatusCode::OutOfRange, msg)
     }
 
     /// A `PermissionDenied` status.
     pub fn permission_denied(msg: impl Into<String>) -> Self {
-        Status {
-            code: StatusCode::PermissionDenied,
-            message: msg.into(),
-        }
+        Self::new(StatusCode::PermissionDenied, msg)
     }
 
     /// Whether the code is `Ok`.

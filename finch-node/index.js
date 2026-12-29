@@ -1,10 +1,6 @@
 const native = require('./index.node');
 const crypto = require('crypto');
 
-function nowMs() {
-  return Date.now();
-}
-
 function toMs(value) {
   if (value == null) return undefined;
   if (value instanceof Date) {
@@ -24,9 +20,16 @@ function toMs(value) {
   throw new TypeError('timestamp must be Date, RFC3339 string, epoch ms, or undefined');
 }
 
+const SCOPE_KEYS = new Set([
+  'space', 'spaceId', 'space_id', 'tenantId', 'tenant_id', 'userId', 'user_id',
+  'agentId', 'agent_id', 'projectId', 'project_id', 'threadId', 'thread_id',
+]);
+
 function scope(input) {
   const space = input.space ?? input.spaceId ?? input.space_id;
   if (!space) throw new Error('scope.space is required');
+  const unknown = Object.keys(input).filter((key) => !SCOPE_KEYS.has(key));
+  if (unknown.length > 0) throw new Error(`scope has unknown keys: ${unknown.join(', ')}`);
   return {
     space_id: space,
     tenant_id: input.tenantId ?? input.tenant_id ?? null,
@@ -43,10 +46,6 @@ function parse(raw) {
 
 function stableHash(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
-}
-
-function stableId(prefix, text) {
-  return `${prefix}_${stableHash(text).slice(0, 16)}`;
 }
 
 function normalizeStateSelections(selections = []) {
@@ -112,8 +111,8 @@ class FinchMemory {
     );
   }
 
-  ingestEpisode(input) {
-    const at = toMs(input.eventTime) ?? nowMs();
+  async ingestEpisode(input) {
+    const at = toMs(input.eventTime) ?? Date.now();
     const payload = {
       id: input.id ?? null,
       scope: scope(input.scope),
@@ -134,19 +133,21 @@ class FinchMemory {
     return this.store.ingestEpisodeJson(JSON.stringify(payload), at).then(parse);
   }
 
-  ingestArtifact(input) {
+  async ingestArtifact(input) {
     const text = input.text ?? '';
-    const at = toMs(input.eventTime) ?? nowMs();
-    const title = input.title ?? input.uri ?? 'artifact';
+    const at = toMs(input.eventTime) ?? Date.now();
+    const uri = input.uri ?? null;
+    const title = input.title ?? (uri || 'artifact');
+    const scoped = scope(input.scope);
     const payload = {
-      id: input.id ?? stableId('artifact', `${title}:${text}`),
-      scope: scope(input.scope),
+      id: input.id ?? `artifact_${stableHash(JSON.stringify([scoped, title, uri, text])).slice(0, 16)}`,
+      scope: scoped,
       status: 'active',
       visibility: input.visibility ?? 'private',
       policy_tags: input.policyTags ?? [],
-      artifact_kind: input.artifactKind ?? (input.uri ? 'url' : 'document'),
+      artifact_kind: input.artifactKind ?? (uri ? 'url' : 'document'),
       title,
-      uri: input.uri ?? null,
+      uri,
       blob_ref: input.blobRef ?? null,
       mime_type: input.mimeType ?? null,
       content_hash: stableHash(text),
@@ -162,8 +163,7 @@ class FinchMemory {
     return this.store.ingestArtifactTextJson(JSON.stringify(payload), text).then(parse);
   }
 
-  addClaim(input) {
-    const now = nowMs();
+  async addClaim(input) {
     const payload = {
       id: input.id ?? null,
       scope: scope(input.scope),
@@ -179,7 +179,7 @@ class FinchMemory {
       source_episode_ids: input.sourceEpisodeIds ?? [],
       asserted_by: input.assertedBy ?? 'user',
       confidence: input.confidence ?? null,
-      observed_at_ms: toMs(input.observedAt) ?? now,
+      observed_at_ms: toMs(input.observedAt) ?? Date.now(),
       valid_from_ms: toMs(input.validFrom),
       valid_to_ms: toMs(input.validTo),
     };
@@ -192,11 +192,10 @@ class FinchMemory {
   }
 
   async getClaim(id, input) {
-    const claims = parse(this.store.scanClaimsJson(JSON.stringify(scope(input.scope)), input.limit ?? 1000, toMs(input.at)));
-    return claims.find((claim) => claim.id === id) ?? null;
+    return parse(this.store.getClaimJson(JSON.stringify(scope(input.scope)), id, toMs(input.at)));
   }
 
-  addCorrection(input) {
+  async addCorrection(input) {
     const target = input.target ?? {};
     const selector = input.selector == null || typeof input.selector === 'string'
       ? input.selector
@@ -220,14 +219,14 @@ class FinchMemory {
       cascade_policy: input.cascadePolicy ?? null,
       metadata_json: JSON.stringify(input.metadata ?? {}),
     };
-    return this.store.addCorrectionJson(JSON.stringify(payload), nowMs()).then(parse);
+    return this.store.addCorrectionJson(JSON.stringify(payload), Date.now()).then(parse);
   }
 
-  tombstone(input) {
+  async tombstone(input) {
     return this.addCorrection({ ...input, operation: 'tombstone' });
   }
 
-  restore(input) {
+  async restore(input) {
     return this.addCorrection({ ...input, operation: 'restore' });
   }
 
@@ -238,53 +237,56 @@ class FinchMemory {
       lease_ms: input.leaseMs ?? 60000,
       max_attempts: input.maxAttempts ?? 3,
       now_ms: toMs(input.now) ?? null,
+      tenant_id: input.tenantId ?? null,
+      episode_id: input.episodeId ?? null,
     };
     return { jobs: parse(await this.store.leaseExtractionJobsJson(JSON.stringify(payload))) };
   }
 
-  completeExtractionJob(jobId, workerId) {
-    return this.store.completeExtractionJobJson(jobId, workerId).then(parse);
+  async completeExtractionJob(jobId, workerId, tenantId) {
+    return this.store.completeExtractionJobJson(jobId, workerId, tenantId ?? null).then(parse);
   }
 
-  failExtractionJob(input) {
+  async failExtractionJob(input) {
     const payload = {
       job_id: input.jobId,
       worker_id: input.workerId,
       error: String(input.error),
       max_attempts: input.maxAttempts ?? 3,
+      tenant_id: input.tenantId ?? null,
     };
     return this.store.failExtractionJobJson(JSON.stringify(payload)).then(parse);
   }
 
-  retryExtractionJob(jobId) {
-    return this.store.retryExtractionJobJson(jobId).then(parse);
+  async retryExtractionJob(jobId, tenantId) {
+    return this.store.retryExtractionJobJson(jobId, tenantId ?? null).then(parse);
   }
 
-  skipExtractionJob(jobId) {
-    return this.store.skipExtractionJobJson(jobId).then(parse);
+  async skipExtractionJob(jobId, tenantId) {
+    return this.store.skipExtractionJobJson(jobId, tenantId ?? null).then(parse);
   }
 
-  extractionBacklog(input) {
-    return Promise.resolve(parse(this.store.extractionBacklogJson(JSON.stringify(scope(input)))));
+  async extractionBacklog(input) {
+    return parse(this.store.extractionBacklogJson(JSON.stringify(scope(input))));
   }
 
-  eraseScope(input) {
+  async eraseScope(input) {
     return this.store.eraseScopeJson(JSON.stringify(scope(input.scope))).then(parse);
   }
 
-  eraseEpisodes(input) {
+  async eraseEpisodes(input) {
     return this.store
       .eraseEpisodesJson(JSON.stringify(scope(input.scope)), input.episodeIds)
       .then(parse);
   }
 
-  purgeForgotten(input) {
+  async purgeForgotten(input) {
     return this.store
       .purgeForgottenJson(JSON.stringify(scope(input.scope)), toMs(input.before))
       .then(parse);
   }
 
-  addSlotAlias(input) {
+  async addSlotAlias(input) {
     const payload = {
       id: input.id ?? null,
       scope: scope(input.scope),
@@ -298,27 +300,28 @@ class FinchMemory {
       valid_from_ms: toMs(input.validFrom),
       valid_to_ms: toMs(input.validTo),
     };
-    return this.store.addSlotAliasJson(JSON.stringify(payload), nowMs()).then(parse);
+    return this.store.addSlotAliasJson(JSON.stringify(payload), Date.now()).then(parse);
   }
 
-  search(input) {
+  async search(input) {
     const scopeJson = JSON.stringify(scope(input.scope));
     const k = input.topK ?? 10;
     const at = toMs(input.at);
     const embedding = input.queryEmbedding ?? [];
+    const scanLimit = input.scanLimit ?? 1000;
     let raw;
     if (input.mode === 'keyword') {
-      raw = this.store.keywordSearchSpansJson(scopeJson, input.query, k, 1000, at);
+      raw = this.store.keywordSearchSpansJson(scopeJson, input.query, k, scanLimit, at);
     } else if (input.mode === 'vector') {
       raw = this.store.querySpansJson(scopeJson, embedding, k, at);
     } else {
-      raw = this.store.hybridSearchSpansJson(scopeJson, embedding, input.query, k, 1000, at);
+      raw = this.store.hybridSearchSpansJson(scopeJson, embedding, input.query, k, scanLimit, at);
     }
     let hits = parse(raw);
     if (input.includeNeighbors) {
-      hits = parse(this.store.completeSpanEvidenceJson(scopeJson, JSON.stringify(hits), 1, 1, 1000, at));
+      hits = parse(this.store.completeSpanEvidenceJson(scopeJson, JSON.stringify(hits), 1, 1, scanLimit, at));
     }
-    return Promise.resolve({ hits });
+    return { hits };
   }
 
   async packContext(input) {
@@ -330,6 +333,7 @@ class FinchMemory {
       at: input.at,
       queryEmbedding: input.queryEmbedding ?? [],
       includeNeighbors: input.completeEvidence ?? true,
+      scanLimit: input.scanLimit,
     });
     let selections = normalizeStateSelections(input.stateSelections);
     if (selections.length && input.preferredSlotIds?.length) {
@@ -370,31 +374,27 @@ class FinchMemory {
     })));
   }
 
-  async validateAnswer(input) {
+  async _answerContext(name, method, input) {
     const scopeJson = JSON.stringify(scope(input.scope));
     if (!input.context) {
-      throw new TypeError('validateAnswer requires the packed context returned by packContext');
+      throw new TypeError(`${name} requires the packed context returned by packContext`);
     }
-    return parse(this.store.validateAnswerContextJson(
+    return parse(this.store[method](
       scopeJson,
       JSON.stringify(input.context),
       JSON.stringify(input.emission),
     ));
+  }
+
+  async validateAnswer(input) {
+    return this._answerContext('validateAnswer', 'validateAnswerContextJson', input);
   }
 
   async finalizeAnswer(input) {
-    const scopeJson = JSON.stringify(scope(input.scope));
-    if (!input.context) {
-      throw new TypeError('finalizeAnswer requires the packed context returned by packContext');
-    }
-    return parse(this.store.finalizeAnswerContextJson(
-      scopeJson,
-      JSON.stringify(input.context),
-      JSON.stringify(input.emission),
-    ));
+    return this._answerContext('finalizeAnswer', 'finalizeAnswerContextJson', input);
   }
 
-  compareSearchModes(input) {
+  async compareSearchModes(input) {
     const scopeJson = JSON.stringify(scope(input.scope));
     const k = input.topK ?? 10;
     const at = toMs(input.at);
@@ -402,7 +402,7 @@ class FinchMemory {
     const vector = this.store.querySpansJson(scopeJson, embedding, k, at);
     const keyword = this.store.keywordSearchSpansJson(scopeJson, input.query, k, 1000, at);
     const hybrid = this.store.hybridSearchSpansJson(scopeJson, embedding, input.query, k, 1000, at);
-    return Promise.resolve(parse(this.store.evaluateRetrievalBaselineJson(JSON.stringify({
+    return parse(this.store.evaluateRetrievalBaselineJson(JSON.stringify({
       vector_hits: parse(vector),
       keyword_hits: parse(keyword),
       hybrid_hits: parse(hybrid),
@@ -410,7 +410,7 @@ class FinchMemory {
       required_exact_tokens: input.requiredExactTokens ?? [],
       stale_or_inadmissible_span_ids: input.staleOrInadmissibleSpanIds ?? [],
       k,
-    }))));
+    })));
   }
 }
 

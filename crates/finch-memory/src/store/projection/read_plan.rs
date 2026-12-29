@@ -59,30 +59,6 @@ pub(super) fn answer_ready_read_plan(
     }
 }
 
-fn state_record_visible_for_read_view(kind: StateRecordKind, view: StateReadView) -> bool {
-    match view {
-        StateReadView::Current | StateReadView::Timeline => true,
-        StateReadView::Set => matches!(
-            kind,
-            StateRecordKind::Set
-                | StateRecordKind::Tombstone
-                | StateRecordKind::Unsupported
-                | StateRecordKind::Rule
-        ),
-    }
-}
-
-fn state_visible_in_selection(
-    state: &StateRecord,
-    selection_views: &BTreeMap<MemoryId, StateReadView>,
-) -> bool {
-    state.slot_id.as_ref().is_some_and(|slot_id| {
-        selection_views
-            .get(slot_id)
-            .is_none_or(|view| state_record_visible_for_read_view(state.state_kind, *view))
-    })
-}
-
 impl MemoryStore {
     fn derived_consequences_of_selected_targets_in_read_set(
         &self,
@@ -175,7 +151,7 @@ impl MemoryStore {
         temporal: BiTemporalQuery,
     ) -> ZResult<BTreeMap<(MemoryId, MemoryScope), StateRecordKind>> {
         let records =
-            self.scan_state_records_bitemporal_for_slot_ids(scope, slot_ids, usize::MAX, temporal)?;
+            self.scan_visible_state_records_where_in(scope, "slot_id", slot_ids, temporal)?;
         let mut kinds = BTreeMap::<(MemoryId, MemoryScope), StateRecordKind>::new();
         for record in records {
             let Some(slot_id) = record.slot_id else {
@@ -212,8 +188,8 @@ impl MemoryStore {
         self.claim_slot_ids_for_evidence(scope, &span_ids, &episode_ids)
     }
 
-    /// Resolves the evidence, entities, canonical slots, answer targets, and candidate slots of
-    /// one read before any state is loaded.
+    /// Resolves the evidence, mentioned entities, canonical slots, answer targets, and candidate
+    /// slots of one read before any state is loaded.
     pub(super) fn plan_state_read(
         &self,
         scope: &MemoryScope,
@@ -223,15 +199,13 @@ impl MemoryStore {
     ) -> ZResult<StateReadPlan> {
         let temporal = request.temporal;
         let evidence_slot_ids = self.evidence_slot_ids(scope, request.evidence_hits)?;
-        let entities = if request.entity_limit == 0 {
-            Vec::new()
-        } else {
-            self.scan_entities(scope, usize::MAX)?
-        };
-        let canonical_slots = self.scan_slots(scope, usize::MAX, temporal.valid_at_ms)?;
-        let (query_slot_ids, mentioned_entity_ids) =
-            query_state_identity_matches(request.query_text, &entities, &canonical_slots);
         let preferred_slot_ids = selection_views.keys().cloned().collect::<BTreeSet<_>>();
+        let (query_slot_ids, mentioned_entity_ids, canonical_slots) = self.resolve_query_identity(
+            scope,
+            request,
+            &preferred_slot_ids,
+            answer_target_slot_ids,
+        )?;
         let explicit_selection = !selection_views.is_empty();
         let (answer_target_slot_ids, mut candidate_slot_ids) = if explicit_selection {
             let targets = self.expand_selected_answer_targets(
@@ -265,9 +239,135 @@ impl MemoryStore {
             candidate_slot_ids,
             evidence_slot_ids,
             mentioned_entity_ids,
-            entities,
             canonical_slots,
         })
+    }
+
+    /// Resolves query-mentioned entities, query-matched slots, and the canonical slots needed for
+    /// target expansion and support contracts without scanning full entity/slot tables for ASCII
+    /// queries.
+    fn resolve_query_identity(
+        &self,
+        scope: &MemoryScope,
+        request: &AnswerReadyStateRequest<'_>,
+        preferred_slot_ids: &BTreeSet<MemoryId>,
+        answer_target_slot_ids: &BTreeSet<MemoryId>,
+    ) -> ZResult<(
+        BTreeSet<MemoryId>,
+        BTreeSet<MemoryId>,
+        Vec<CanonicalSlotRecord>,
+    )> {
+        let normalized_query = canonical_slot_part(request.query_text);
+        let Some(ngrams) = normalized_query_ngrams(&normalized_query) else {
+            let entities = if request.entity_limit == 0 {
+                Vec::new()
+            } else {
+                self.scan_entities(scope, usize::MAX)?
+            };
+            let canonical_slots =
+                self.scan_slots(scope, usize::MAX, request.temporal.valid_at_ms)?;
+            let (query_slot_ids, mentioned_entity_ids) =
+                query_state_identity_matches(request.query_text, &entities, &canonical_slots);
+            return Ok((query_slot_ids, mentioned_entity_ids, canonical_slots));
+        };
+        let mentioned_entity_ids = if request.entity_limit == 0 || ngrams.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.mentioned_entity_ids_by_aliases(scope, request.query_text, &ngrams)?
+        };
+        let slot_temporal = BiTemporalQuery {
+            valid_at_ms: request.temporal.valid_at_ms,
+            transaction_at_ms: None,
+        };
+        let canonical_slots = self.targeted_canonical_slots(
+            scope,
+            TargetedSlotLookup {
+                normalized_query: &normalized_query,
+                ngrams: &ngrams,
+                mentioned_entity_ids: &mentioned_entity_ids,
+                preferred_slot_ids,
+                answer_target_slot_ids,
+                temporal: slot_temporal,
+            },
+        )?;
+        let query_slot_ids = canonical_slots
+            .iter()
+            .filter(|slot| query_names_slot(&normalized_query, &mentioned_entity_ids, slot))
+            .map(|slot| slot.slot_key.clone())
+            .collect();
+        Ok((query_slot_ids, mentioned_entity_ids, canonical_slots))
+    }
+
+    fn targeted_canonical_slots(
+        &self,
+        scope: &MemoryScope,
+        lookup: TargetedSlotLookup<'_>,
+    ) -> ZResult<Vec<CanonicalSlotRecord>> {
+        let mut slot_keys = lookup
+            .preferred_slot_ids
+            .iter()
+            .chain(lookup.answer_target_slot_ids.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if !lookup.ngrams.is_empty() {
+            let ngram_refs = lookup.ngrams.iter().map(String::as_str).collect::<Vec<_>>();
+            let predicate_slots = self.scan_slots_bitemporal_where_in(
+                scope,
+                "predicate_key",
+                &ngram_refs,
+                lookup.temporal,
+            )?;
+            let predicate_slot_keys = predicate_slots
+                .iter()
+                .map(|slot| slot.slot_key.as_str())
+                .collect::<BTreeSet<_>>();
+            for slot in &predicate_slots {
+                if slot.subject.is_none()
+                    || query_names_slot(lookup.normalized_query, lookup.mentioned_entity_ids, slot)
+                {
+                    slot_keys.insert(slot.slot_key.clone());
+                }
+            }
+            if !lookup.mentioned_entity_ids.is_empty() && !predicate_slot_keys.is_empty() {
+                let entity_refs = lookup
+                    .mentioned_entity_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                for slot in self.scan_slots_bitemporal_where_in(
+                    scope,
+                    "subject_entity_id",
+                    &entity_refs,
+                    lookup.temporal,
+                )? {
+                    if predicate_slot_keys.contains(slot.slot_key.as_str()) {
+                        slot_keys.insert(slot.slot_key);
+                    }
+                }
+            }
+        }
+        let key_refs = slot_keys.iter().map(String::as_str).collect::<Vec<_>>();
+        self.scan_slots_bitemporal_where_in(scope, "slot_key", &key_refs, lookup.temporal)
+    }
+
+    fn mentioned_entity_ids_by_aliases(
+        &self,
+        scope: &MemoryScope,
+        query_text: &str,
+        ngrams: &[String],
+    ) -> ZResult<BTreeSet<MemoryId>> {
+        let candidate_ids = self
+            .entity_aliases_for_keys(scope, ngrams)?
+            .into_iter()
+            .map(|alias| alias.entity_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if candidate_ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let entities = self.entities_by_ids(scope, &candidate_ids)?;
+        Ok(mentioned_entity_ids(query_text, &entities))
     }
 
     /// Adds to the selected answer targets the derived consequences of those targets inside the
@@ -307,18 +407,18 @@ impl MemoryStore {
         plan: &StateReadPlan,
         temporal: BiTemporalQuery,
     ) -> ZResult<Vec<StateRecord>> {
-        let mut states = self.scan_state_records_bitemporal_for_slot_ids(
+        let mut states = self.scan_visible_state_records_where_in(
             scope,
+            "slot_id",
             &plan.candidate_slot_ids,
-            usize::MAX,
             temporal,
         )?;
         if !plan.explicit_selection {
             let entity_ids = read_entity_ids(plan, &states);
-            states.extend(self.scan_state_records_bitemporal_for_subject_entity_ids(
+            states.extend(self.scan_visible_state_records_where_in(
                 scope,
+                "subject_entity_id",
                 &entity_ids,
-                usize::MAX,
                 temporal,
             )?);
         }
@@ -333,14 +433,13 @@ impl MemoryStore {
         Ok(states)
     }
 
-    /// The candidate states the read's signals select, limited to what each selected slot's view
-    /// shows, with the rule ids of their dependency traces attached.
+    /// The candidate states the read's signals select, with the rule ids of their dependency
+    /// traces attached.
     pub(super) fn select_read_states(
         &self,
         scope: &MemoryScope,
         request: &AnswerReadyStateRequest<'_>,
         plan: &StateReadPlan,
-        selection_views: &BTreeMap<MemoryId, StateReadView>,
         persisted_states: Vec<StateRecord>,
     ) -> ZResult<Vec<StateRecord>> {
         let selection_signal_slot_ids = if plan.explicit_selection {
@@ -351,18 +450,24 @@ impl MemoryStore {
         let query = StateSelectionQuery {
             query_text: request.query_text,
             evidence_hits: request.evidence_hits,
-            entities: &plan.entities,
+            mentioned_entity_ids: &plan.mentioned_entity_ids,
             preferred_slot_ids: selection_signal_slot_ids,
             evidence_slot_ids: &plan.evidence_slot_ids,
         };
         let mut states = select_state_records(persisted_states, &query, request.claim_limit);
-        if plan.explicit_selection {
-            states.retain(|state| state_visible_in_selection(state, selection_views));
-        }
         let traces = self.scan_dependency_traces_bitemporal(scope, usize::MAX, request.temporal)?;
         merge_trace_rule_ids(&mut states, &traces);
         Ok(states)
     }
+}
+
+struct TargetedSlotLookup<'a> {
+    normalized_query: &'a str,
+    ngrams: &'a [String],
+    mentioned_entity_ids: &'a BTreeSet<MemoryId>,
+    preferred_slot_ids: &'a BTreeSet<MemoryId>,
+    answer_target_slot_ids: &'a BTreeSet<MemoryId>,
+    temporal: BiTemporalQuery,
 }
 
 fn is_lifecycle_state_kind(kind: StateRecordKind) -> bool {

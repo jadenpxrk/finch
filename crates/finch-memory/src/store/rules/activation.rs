@@ -1,21 +1,11 @@
 use super::*;
 
 impl MemoryStore {
-    pub(super) fn rule_activation_evidence(
-        &self,
-        rule: &RuleRecord,
-        trigger: &ClaimRecord,
-    ) -> ZResult<(bool, Option<ClaimRecord>)> {
-        let (activated, prior, _) =
-            self.rule_activation_evidence_with_reason_for_target(rule, trigger, None)?;
-        Ok((activated, prior))
-    }
-
     /// A standing dependency governs its target from the moment the dependency holds, not from
     /// the moment it was uttered: when the rule is stated after the trigger's transition but the
     /// target's current value was asserted BEFORE that transition, the assertion predates the
     /// world it depends on and the rule still applies to that transition.
-    pub(super) fn rule_activation_evidence_with_reason_for_target(
+    pub(super) fn rule_activation_evidence(
         &self,
         rule: &RuleRecord,
         trigger: &ClaimRecord,

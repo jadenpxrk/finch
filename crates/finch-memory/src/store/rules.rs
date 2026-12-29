@@ -5,10 +5,13 @@ mod binding;
 mod outcomes;
 mod propagation;
 use activation::*;
+pub(crate) use binding::RuleBindingChanges;
 use binding::*;
-#[cfg(test)]
-use outcomes::rule_governs_target_slot;
 use propagation::*;
+
+/// Stored rules that fire at their start, by start and id. Each reads its trigger's claims only
+/// when its start is reached.
+pub(crate) type RuleStarts = BTreeMap<i64, BTreeMap<MemoryId, RuleRecord>>;
 
 pub(super) struct DependencyChainResolution {
     pub applications: Vec<ResolvedRuleApplication>,
@@ -18,7 +21,9 @@ pub(super) struct DependencyChainResolution {
 }
 
 impl MemoryStore {
-    pub(crate) fn append_rule(&self, record: &RuleRecord) -> ZResult<()> {
+    /// Binds a rule to its slots and writes it. Returns the rule as stored.
+    pub fn add_rule(&self, input: RuleInput) -> ZResult<RuleRecord> {
+        let record = rule_record_from_input(input)?;
         self.with_state_mutation(&record.scope, false, || {
             self.validate_evidence_references(
                 &record.scope,
@@ -26,20 +31,28 @@ impl MemoryStore {
                 &record.source_episode_ids,
             )?;
             let record = self.sequence_and_bind_rule(record.clone())?;
+            let rules_before = self.rules_by_id(&record.scope)?;
             let rule_docs = vec![rule_doc(&record).map_err(json_error)?];
             insert_many(&self.rules, rule_docs)?;
-            self.propagate_new_rule(&record)
+            let record = if rules_before.values().any(|rule| {
+                rule.target_slot_id.is_some()
+                    && rule.target_slot_id == record.target_slot_id
+                    && matches!(rule.action, RuleAction::DeriveValue)
+                    && matches!(rule.activation, RuleActivation::OnChange)
+            }) {
+                let (rules, _) = self.rebind_rules_for_scope(&record.scope, None)?;
+                let binding_changes = RuleBindingChanges::between(&rules_before, &rules);
+                self.apply_rule_binding_changes(&record.scope, &binding_changes)?;
+                rules
+                    .into_iter()
+                    .find(|rule| rule.id == record.id)
+                    .unwrap_or(record)
+            } else {
+                record
+            };
+            self.propagate_new_rule(&record)?;
+            Ok(record)
         })
-    }
-
-    /// Binds a rule to its slots and writes it.
-    pub fn add_rule(&self, input: RuleInput) -> ZResult<RuleRecord> {
-        let record = {
-            let _state_guard = self.lock_state_read(&input.scope)?;
-            self.build_rule_record(input)?
-        };
-        self.append_rule(&record)?;
-        Ok(record)
     }
 
     pub(crate) fn build_rule_record(&self, input: RuleInput) -> ZResult<RuleRecord> {
@@ -57,9 +70,7 @@ impl MemoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(scope_filter(scope))
-            .with_output_fields(output_fields(RULE_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(scope_filter(scope));
         let mut rules = self
             .rules
             .scan_filter_only(query)?
@@ -110,8 +121,20 @@ impl MemoryStore {
             .iter()
             .map(|(slot_id, _)| slot_id.clone())
             .collect::<BTreeSet<_>>();
+        let trigger_slot_key_refs = trigger_slot_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
         let mut slots = self
-            .scan_slots(scope, usize::MAX, at_ms)?
+            .scan_slots_bitemporal_where_in(
+                scope,
+                "slot_key",
+                &trigger_slot_key_refs,
+                BiTemporalQuery {
+                    valid_at_ms: at_ms,
+                    transaction_at_ms: None,
+                },
+            )?
             .into_iter()
             .map(|slot| ((slot.slot_key.clone(), slot.scope.clone()), slot))
             .filter(|(key, _)| trigger_slots.contains(key))
@@ -167,9 +190,7 @@ impl MemoryStore {
             sql_escape(&trigger_subject_key),
             sql_escape(&trigger_predicate_key),
         );
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(filter)
-            .with_output_fields(output_fields(RULE_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(filter);
         let mut rules = self
             .rules
             .scan_filter_only(query)?
@@ -186,98 +207,6 @@ impl MemoryStore {
         rules.sort_by(|a, b| a.id.cmp(&b.id));
         rules.truncate(limit);
         Ok(rules)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rules_for_target_slot(
-        &self,
-        scope: &MemoryScope,
-        slot: &CanonicalSlot,
-        limit: usize,
-        at_ms: Option<i64>,
-    ) -> ZResult<Vec<RuleRecord>> {
-        let _state_guard = self.lock_state_read(scope)?;
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let target_subject_key = canonical_slot_part(&slot.subject_key);
-        let target_predicate_key = canonical_slot_part(&slot.predicate_key);
-        let target_slot_id = canonical_slot_id(None, &target_subject_key, &target_predicate_key);
-        let target_entity = self
-            .entities_by_ids(scope, std::slice::from_ref(&slot.subject_key))?
-            .into_iter()
-            .next();
-        let mut subject_keys = target_entity
-            .iter()
-            .flat_map(entity_names)
-            .map(canonical_slot_part)
-            .chain(std::iter::once(target_subject_key))
-            .filter(|key| !key.is_empty())
-            .collect::<Vec<_>>();
-        subject_keys.sort();
-        subject_keys.dedup();
-        let surfaces =
-            self.target_alias_surfaces(scope, target_slot_id, target_predicate_key, at_ms)?;
-        let filter = format!(
-            "{} AND status = 'active' AND (({}) OR (({}) AND (({}) OR target_match = 'any_active_slot_for_subject')))",
-            scope_filter(scope),
-            sql_or_eq_list("target_slot_id", surfaces.slot_ids.iter().map(String::as_str)),
-            sql_or_eq_list("target_subject_key", subject_keys.iter().map(String::as_str)),
-            sql_or_eq_list(
-                "target_predicate_key",
-                surfaces.predicate_keys.iter().map(String::as_str)
-            ),
-        );
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(filter)
-            .with_output_fields(output_fields(RULE_OUTPUT_FIELDS));
-        let rules = self
-            .rules
-            .scan_filter_only(query)?
-            .into_iter()
-            .map(|doc| rule_from_doc(&doc))
-            .collect::<ZResult<Vec<_>>>()?;
-        let mut rules = self
-            .canonicalize_rules_at(scope, rules, None, at_ms)?
-            .into_iter()
-            .filter(|rule| rule_governs_target_slot(rule, scope, slot, at_ms))
-            .collect::<Vec<_>>();
-        rules.sort_by(|a, b| a.id.cmp(&b.id));
-        rules.truncate(limit);
-        Ok(rules)
-    }
-
-    /// Alias surfaces are the same slot under another name: a rule bound to an alias surface
-    /// governs the canonical slot and vice versa, so both directions join the target filter.
-    #[cfg(test)]
-    fn target_alias_surfaces(
-        &self,
-        scope: &MemoryScope,
-        target_slot_id: MemoryId,
-        target_predicate_key: String,
-        at_ms: Option<i64>,
-    ) -> ZResult<AliasSurfaces> {
-        let mut slot_ids = Vec::new();
-        let mut predicate_keys = vec![target_predicate_key];
-        for alias in self.scan_slot_aliases(scope, usize::MAX, at_ms)? {
-            let alias_surface_id =
-                canonical_slot_id(None, &alias.alias_subject_key, &alias.alias_predicate_key);
-            if alias.canonical_slot_id == target_slot_id {
-                slot_ids.push(alias_surface_id);
-                predicate_keys.push(alias.alias_predicate_key);
-            } else if alias_surface_id == target_slot_id {
-                slot_ids.push(alias.canonical_slot_id);
-            }
-        }
-        slot_ids.push(target_slot_id);
-        slot_ids.sort();
-        slot_ids.dedup();
-        predicate_keys.sort();
-        predicate_keys.dedup();
-        Ok(AliasSurfaces {
-            slot_ids,
-            predicate_keys,
-        })
     }
 
     pub(super) fn rules_for_trigger_claim(
@@ -299,8 +228,7 @@ impl MemoryStore {
         }
         // One read of the scope's active rules, which a store read caches across its triggers.
         let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(format!("{} AND status = 'active'", scope_filter(scope)))
-            .with_output_fields(output_fields(RULE_OUTPUT_FIELDS));
+            .with_filter(format!("{} AND status = 'active'", scope_filter(scope)));
         let rules = self
             .rules
             .scan_filter_only(query)?
@@ -314,6 +242,9 @@ impl MemoryStore {
                     && rule_bound_and_in_force(rule, at_ms)
             })
             .collect::<Vec<_>>();
+        if rules.is_empty() {
+            return Ok(Vec::new());
+        }
         let trigger_slot = claim_slot(&trigger);
         let mut rules = self
             .canonicalize_rules_at(scope, rules, trigger.subject.as_deref(), at_ms)?
@@ -367,13 +298,6 @@ fn rule_triggered_by(
     rule.trigger_slot_id.as_ref() == trigger.slot_id.as_ref()
         || (rule.trigger_subject_key == trigger_slot.subject_key
             && rule.trigger_predicate_key == trigger_slot.predicate_key)
-}
-
-/// Slot ids and predicate keys a target slot goes by, its alias surfaces included.
-#[cfg(test)]
-struct AliasSurfaces {
-    slot_ids: Vec<MemoryId>,
-    predicate_keys: Vec<String>,
 }
 
 fn rule_in_force_at(rule: &RuleRecord, at_ms: Option<i64>) -> bool {

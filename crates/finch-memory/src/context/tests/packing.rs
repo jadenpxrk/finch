@@ -167,6 +167,7 @@ fn build_typed_context_packs_state_before_evidence() {
         slot_id: None,
         slot_facet: None,
         claim_kind: ClaimKind::Fact,
+        cardinality: None,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: Vec::new(),
         source_episode_ids: Vec::new(),
@@ -200,7 +201,7 @@ fn build_typed_context_packs_state_before_evidence() {
         extracted_text_ref: Some("span_1".to_string()),
         metadata_json: None,
     };
-    let compiled = build_state_context(
+    let compiled = build_query_state_context(
         &ContextInput {
             profiles: &[profile],
             claims: &[claim],
@@ -218,73 +219,13 @@ fn build_typed_context_packs_state_before_evidence() {
             < compiled.body.find("Use exact IDs").unwrap()
     );
     assert!(
-        compiled.body.find("runbook.md").unwrap() < compiled.body.find("Raw evidence").unwrap()
+        compiled.body.find("Raw evidence").unwrap() < compiled.body.find("runbook.md").unwrap()
     );
     assert_eq!(compiled.included.len(), 4);
     assert_eq!(compiled.included[0].kind, "state_current");
-    assert_eq!(compiled.included[1].kind, "profile");
-    assert_eq!(compiled.included[2].kind, "artifact");
-    assert_eq!(compiled.included[3].kind, "span");
-}
-
-#[test]
-fn sourced_state_without_retrieved_evidence_does_not_crowd_out_hits() {
-    let relevant = ClaimRecord {
-        id: "claim_relevant".to_string(),
-        scope: MemoryScope::new("default"),
-        status: MemoryStatus::Active,
-        visibility: Visibility::Private,
-        policy_tags: Vec::new(),
-        claim_text: "Project status is green.".to_string(),
-        subject: Some("project".to_string()),
-        predicate: Some("status".to_string()),
-        object_value: Some("green".to_string()),
-        subject_entity_id: None,
-        slot_id: None,
-        slot_facet: None,
-        claim_kind: ClaimKind::Fact,
-        polarity: ClaimPolarity::Affirmative,
-        source_span_ids: vec!["span_hit".to_string()],
-        source_episode_ids: vec!["episode_project".to_string()],
-        source_sequence_no: None,
-        asserted_by: "extractor".to_string(),
-        extractor_version: None,
-        confidence: Some(1.0),
-        observed_at_ms: 10,
-        valid_from_ms: Some(10),
-        valid_to_ms: None,
-        correction_ids: Vec::new(),
-    };
-    let mut unrelated = relevant.clone();
-    unrelated.id = "claim_unrelated".to_string();
-    unrelated.claim_text =
-        "Unrelated preferences about office snacks, meeting rooms, and parking passes.".to_string();
-    unrelated.subject = Some("office".to_string());
-    unrelated.predicate = Some("preferences".to_string());
-    unrelated.object_value = Some("snacks rooms parking".to_string());
-    unrelated.source_span_ids = vec!["span_other".to_string()];
-    unrelated.source_episode_ids = vec!["episode_office".to_string()];
-
-    let compiled = build_state_context(
-        &ContextInput {
-            claims: &[relevant, unrelated],
-            hits: &[hit("span_hit", 0.9, "Raw project evidence.")],
-            ..Default::default()
-        },
-        ContextOptions {
-            token_budget: 32,
-            include_provenance: false,
-        },
-    );
-
-    let ids = compiled
-        .included
-        .iter()
-        .map(|item| item.id.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(ids, vec!["claim_relevant", "span_hit"]);
-    assert!(!compiled.truncated);
-    assert!(!compiled.body.contains("office snacks"));
+    assert_eq!(compiled.included[1].kind, "span");
+    assert_eq!(compiled.included[2].kind, "profile");
+    assert_eq!(compiled.included[3].kind, "artifact");
 }
 
 #[test]
@@ -303,6 +244,7 @@ fn query_state_context_admits_query_selected_sourced_state() {
         slot_id: None,
         slot_facet: None,
         claim_kind: ClaimKind::Fact,
+        cardinality: None,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: vec!["span_source".to_string()],
         source_episode_ids: vec!["episode_project".to_string()],
@@ -474,7 +416,7 @@ fn coverage_state_leaves_half_of_the_budget_to_retrieved_evidence() {
 }
 
 #[test]
-fn coverage_after_an_answer_target_keeps_half_of_the_remaining_budget_for_evidence() {
+fn retrieved_evidence_is_admitted_before_coverage_after_an_answer_target() {
     let mut target = claim(
         "claim_objetivo",
         "proyecto",
@@ -568,9 +510,226 @@ fn coverage_after_an_answer_target_keeps_half_of_the_remaining_budget_for_eviden
         .filter(|item| item.kind == "state_current")
         .map(|item| item.estimated_tokens)
         .sum::<usize>();
-    assert!(coverage_tokens > 0);
+    let span_count = compiled
+        .included
+        .iter()
+        .filter(|item| item.kind == "span")
+        .count();
     assert!(
-        span_tokens >= coverage_tokens,
-        "evidence {span_tokens} vs coverage {coverage_tokens} of {budget}"
+        span_count < hits.len(),
+        "the budget must be short of the hits"
     );
+    assert_eq!(
+        coverage_tokens, 0,
+        "coverage took room that evidence needed (evidence {span_tokens} of {budget})"
+    );
+}
+
+#[test]
+fn short_budget_admits_evidence_by_retrieval_rank_and_shows_it_in_time_order() {
+    let text = "uno dos tres cuatro cinco seis siete ocho nueve diez";
+    let hits = vec![
+        hit_at("span_mejor", 0.9, text, 40),
+        hit_at("span_segundo", 0.8, text, 30),
+        hit_at("span_tercero", 0.7, text, 20),
+        hit_at("span_cuarto", 0.6, text, 10),
+    ];
+    let pack = |token_budget| {
+        build_query_state_context(
+            &ContextInput {
+                hits: &hits,
+                ..Default::default()
+            },
+            ContextOptions {
+                token_budget,
+                include_provenance: false,
+            },
+        )
+    };
+    let all = pack(10_000);
+    assert_eq!(all.included.len(), 4);
+    let two_hits = all.included[0].estimated_tokens + all.included[1].estimated_tokens;
+
+    let compiled = pack(two_hits);
+
+    let ids = compiled
+        .included
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["span_segundo", "span_mejor"]);
+    assert!(compiled.truncated);
+}
+
+fn supported_slot_fixture(
+    slot_id: &str,
+    claim_id: &str,
+    pred: &str,
+    val: &str,
+    span_id: &str,
+) -> (ClaimRecord, crate::state::AnswerSlotSupport) {
+    let mut c = claim(claim_id, "user", pred, Some(val), val, 10);
+    c.slot_id = Some(slot_id.to_string());
+    c.source_span_ids = vec![span_id.to_string()];
+    let s = crate::state::AnswerSlotSupport {
+        slot_id: slot_id.to_string(),
+        subject: Some("user".to_string()),
+        predicate: Some(pred.to_string()),
+        view: crate::StateReadView::Current,
+        state: crate::AnswerSupportState::Supported,
+        source_claim_ids: vec![claim_id.to_string()],
+        source_span_ids: vec![span_id.to_string()],
+    };
+    (c, s)
+}
+
+#[test]
+fn ranked_targets_admit_with_paired_proof_and_answer_values_matches_support() {
+    let (cz, sz) = supported_slot_fixture("slot_z_top", "c_z", "z_item", "Zebra", "span_z");
+    let (cm, sm) = supported_slot_fixture("slot_m_mid", "c_m", "m_item", "Mango", "span_m");
+    let (ca, sa) = supported_slot_fixture("slot_a_low", "c_a", "a_item", "Apple", "span_a");
+    let projection = AnswerReadyStateProjection {
+        claims: vec![cz, cm, ca],
+        support: crate::state::AnswerSupportContract {
+            state: crate::AnswerSupportState::Supported,
+            source_claim_ids: vec!["c_z".into(), "c_m".into(), "c_a".into()],
+            source_span_ids: vec!["span_z".into(), "span_m".into(), "span_a".into()],
+            slots: vec![sz, sm, sa],
+        },
+        ..AnswerReadyStateProjection::default()
+    };
+    let filler = "evidence detail ".repeat(22);
+    let hits = vec![
+        hit_at("span_z", 0.95, &format!("User chose Zebra. {filler}"), 10),
+        hit_at("span_m", 0.90, &format!("User chose Mango. {filler}"), 20),
+        hit_at("span_a", 0.80, &format!("User chose Apple. {filler}"), 30),
+    ];
+    let full = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &hits,
+        ContextOptions {
+            token_budget: 10_000,
+            include_provenance: false,
+        },
+    );
+    let two_target_budget = full
+        .included
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.id.as_str(),
+                "answer_values"
+                    | "resolved_answer_slot_z_top"
+                    | "resolved_answer_slot_m_mid"
+                    | "span_z"
+                    | "span_m"
+            )
+        })
+        .map(|item| item.estimated_tokens)
+        .sum::<usize>()
+        + 4;
+
+    let packed = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &hits,
+        ContextOptions {
+            token_budget: two_target_budget,
+            include_provenance: false,
+        },
+    );
+    assert!(packed.estimated_tokens <= two_target_budget);
+    let supported_slots = packed
+        .support
+        .slots
+        .iter()
+        .filter(|slot| matches!(slot.state, crate::AnswerSupportState::Supported))
+        .map(|slot| slot.slot_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(supported_slots, ["slot_z_top", "slot_m_mid"]);
+    let answer_values = packed
+        .body
+        .split("\n\n")
+        .next()
+        .expect("AnswerValues header should appear first");
+    assert!(answer_values.starts_with("### AnswerValues\n"));
+    assert!(answer_values.contains("Zebra"));
+    assert!(answer_values.contains("Mango"));
+    assert!(!answer_values.contains("Apple"));
+}
+
+#[test]
+fn answer_values_repacks_when_admitted_slot_ids_change_at_same_count() {
+    let (c1, s1) = supported_slot_fixture("slot_1", "c_1", "item_one", "Alpha", "span_1");
+    let (c2, s2) = supported_slot_fixture("slot_2", "c_2", "item_two", "BetaLarge", "span_2");
+    let (c3, s3) = supported_slot_fixture("slot_3", "c_3", "item_three", "GammaTiny", "span_3");
+    let projection = AnswerReadyStateProjection {
+        claims: vec![c1, c2, c3],
+        support: crate::state::AnswerSupportContract {
+            state: crate::AnswerSupportState::Supported,
+            source_claim_ids: vec!["c_1".into(), "c_2".into(), "c_3".into()],
+            source_span_ids: vec!["span_1".into(), "span_2".into(), "span_3".into()],
+            slots: vec![s1, s2, s3],
+        },
+        ..AnswerReadyStateProjection::default()
+    };
+    let huge = "long detail ".repeat(55);
+    let hits = vec![
+        hit_at("span_1", 0.95, "User chose Alpha.", 10),
+        hit_at("span_2", 0.90, &format!("User chose BetaLarge. {huge}"), 20),
+        hit_at("span_3", 0.80, "User chose GammaTiny.", 30),
+    ];
+    let full = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &hits,
+        ContextOptions {
+            token_budget: 10_000,
+            include_provenance: false,
+        },
+    );
+    let tight_budget = full
+        .included
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.id.as_str(),
+                "resolved_answer_slot_1" | "resolved_answer_slot_2" | "span_1" | "span_2"
+            )
+        })
+        .map(|item| item.estimated_tokens)
+        .sum::<usize>()
+        + 2;
+
+    let packed = build_answer_ready_state_context(
+        &[],
+        &projection,
+        &[],
+        &hits,
+        ContextOptions {
+            token_budget: tight_budget,
+            include_provenance: false,
+        },
+    );
+    let supported = packed
+        .support
+        .slots
+        .iter()
+        .filter(|slot| matches!(slot.state, crate::AnswerSupportState::Supported))
+        .map(|slot| slot.slot_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(supported, ["slot_1", "slot_3"]);
+    let answer_values = packed
+        .body
+        .split("\n\n")
+        .next()
+        .expect("AnswerValues header should appear first");
+    assert!(answer_values.starts_with("### AnswerValues\n"));
+    assert!(answer_values.contains("Alpha"));
+    assert!(answer_values.contains("GammaTiny"));
+    assert!(!answer_values.contains("BetaLarge"));
 }

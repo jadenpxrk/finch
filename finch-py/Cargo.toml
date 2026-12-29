@@ -17,3 +17,6 @@ mimalloc = { version = "0.1", default-features = false }
 [features]
 default = ["extension-module"]
 extension-module = ["pyo3/extension-module"]
+
+[lints]
+workspace = true

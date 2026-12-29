@@ -53,6 +53,60 @@ pub struct SourceSpanSelection {
     pub max_spans: usize,
 }
 
+/// Full source texts hydrated from a single store snapshot, with completeness metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceTexts {
+    /// Rebuilt full text for each hydrated source ID, with forgotten values masked.
+    pub texts: BTreeMap<String, String>,
+    /// Number of requested sources missing from the index or missing any indexed span.
+    pub incomplete_sources: usize,
+}
+
+/// Optional source-id and valid-time bounds pushed into span vector search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpanQueryFilter<'a> {
+    /// Only spans whose `source_id` is in this slice (an empty slice matches nothing).
+    pub source_ids: Option<&'a [String]>,
+    /// Only spans whose `valid_from_ms` is present and at least this Unix ms timestamp.
+    pub after_ms: Option<i64>,
+    /// Only spans whose `valid_from_ms` is present and at most this Unix ms timestamp.
+    pub before_ms: Option<i64>,
+}
+
+impl SpanQueryFilter<'_> {
+    fn is_empty_source_set(&self) -> bool {
+        self.source_ids.is_some_and(<[String]>::is_empty)
+    }
+
+    fn sql_clause(&self) -> String {
+        let mut clause = String::new();
+        if let Some(source_ids) = self.source_ids {
+            let list = sql_string_list(source_ids.iter().map(String::as_str));
+            clause.push_str(&format!(" AND source_id IN ({list})"));
+        }
+        if let Some(after) = self.after_ms {
+            clause.push_str(&format!(
+                " AND valid_from_ms IS NOT NULL AND valid_from_ms >= {after}"
+            ));
+        }
+        if let Some(before) = self.before_ms {
+            clause.push_str(&format!(
+                " AND valid_from_ms IS NOT NULL AND valid_from_ms <= {before}"
+            ));
+        }
+        clause
+    }
+}
+
+/// Span vector query results with whether the underlying fetch hit its candidate cap.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpanQueryResult {
+    /// Matching spans after corrections and forgotten-value masking.
+    pub hits: Vec<SpanSearchHit>,
+    /// Whether the underlying vector fetch did not exhaust the store before truncation.
+    pub truncated: bool,
+}
+
 /// A search for whole sources: the keyword ranking of a source index, fused with the dense
 /// ranking of the spans when the query has an embedding.
 pub struct SourceSearch<'a> {
@@ -197,24 +251,6 @@ fn neighbor_fill_ids(
         .collect()
 }
 
-/// The source's leading span ids not already in `spans`, up to `span_cap` spans in total.
-fn leading_fill_ids(
-    spans: &[SpanSearchHit],
-    span_ids: &[String],
-    span_cap: usize,
-) -> Vec<MemoryId> {
-    let present = spans
-        .iter()
-        .map(|hit| hit.span.id.as_str())
-        .collect::<BTreeSet<_>>();
-    span_ids
-        .iter()
-        .filter(|span_id| !present.contains(span_id.as_str()))
-        .take(span_cap.saturating_sub(spans.len()))
-        .cloned()
-        .collect()
-}
-
 /// Dense hits grouped by source, with the sources in first-hit order.
 fn group_hits_by_source(
     hits: Vec<SpanSearchHit>,
@@ -255,6 +291,7 @@ fn fuse_primary_sources(
             &expansion.text,
             options.lexical_source_k,
             options.lexical_max_df_ratio,
+            crate::SourceFilter::default(),
         )?;
         for (rank, hit) in expansion_hits.iter().enumerate() {
             *fused.entry(hit.source_id.clone()).or_insert(0.0) +=
@@ -267,17 +304,91 @@ fn fuse_primary_sources(
     Ok(fused)
 }
 
+/// Joins contiguous same-scope span runs and masks forgotten values using actual source cut edges.
+fn mask_source_span_runs(
+    source_id: &str,
+    spans: &[SpanRecord],
+    source_ends: &BTreeMap<(MemoryScope, MemoryId), i64>,
+    forgotten: &super::erasure::ForgottenValues,
+) -> String {
+    let mut runs: Vec<&[SpanRecord]> = Vec::new();
+    let mut start = 0usize;
+    let mut run_byte_end = spans.first().map_or(0, |span| span.byte_end);
+    for idx in 1..spans.len() {
+        let same_scope = spans[idx].scope == spans[idx - 1].scope;
+        let overlaps_or_touches = spans[idx].byte_start <= run_byte_end;
+        if same_scope && overlaps_or_touches {
+            run_byte_end = run_byte_end.max(spans[idx].byte_end);
+        } else {
+            runs.push(&spans[start..idx]);
+            start = idx;
+            run_byte_end = spans[idx].byte_end;
+        }
+    }
+    if start < spans.len() {
+        runs.push(&spans[start..]);
+    }
+    runs.into_iter()
+        .map(|run| {
+            let mut ids = vec![source_id];
+            ids.extend(run.iter().map(|span| span.id.as_str()));
+            let joined = join_overlapping_spans(run);
+            if forgotten.is_empty() {
+                return joined;
+            }
+            match run.first() {
+                Some(first) => {
+                    let run_char_start = run.iter().map(|span| span.char_start).min().unwrap_or(0);
+                    let run_char_end = run.iter().map(|span| span.char_end).max().unwrap_or(0);
+                    let source_end = source_ends
+                        .get(&(first.scope.clone(), first.source_id.clone()))
+                        .copied();
+                    let cut = CutEdges {
+                        start: run_char_start > 0,
+                        end: source_end.is_some_and(|end| run_char_end < end),
+                    };
+                    forgotten.mask(&first.scope, &ids, &joined, cut)
+                }
+                None => joined,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Joins spans in text order; neighbor spans overlap, and the byte offsets say how much is
 /// already written.
 fn join_overlapping_spans(spans: &[SpanRecord]) -> String {
     let mut text = String::new();
     let mut written_to = 0i64;
     for span in spans {
-        let skip = usize::try_from(written_to - span.byte_start).unwrap_or(0);
-        text.push_str(span.text.get(skip..).unwrap_or(""));
+        let overlap = usize::try_from(written_to - span.byte_start).unwrap_or(0);
+        text.push_str(&span.text[written_prefix_len(&text, span, overlap)..]);
         written_to = written_to.max(span.byte_end);
     }
     text
+}
+
+/// Number of bytes at the start of the span's text that `written` already ends with. `overlap`
+/// is that number in the source text. A purge changes the length of a span's text and keeps its
+/// offsets, so for such a span the number comes from the text that the two sides share.
+fn written_prefix_len(written: &str, span: &SpanRecord, overlap: usize) -> usize {
+    let text = span.text.as_str();
+    let source_len = usize::try_from(span.byte_end - span.byte_start).unwrap_or(0);
+    let on_char = |len: usize| {
+        let len = len.min(text.len());
+        (0..=len).rev().find(|&at| text.is_char_boundary(at))
+    };
+    if overlap == 0 || text.len() == source_len {
+        return on_char(overlap).unwrap_or(0);
+    }
+    let shortest = overlap.saturating_sub(source_len.saturating_sub(text.len()));
+    let longest = (overlap + text.len().saturating_sub(source_len)).min(text.len());
+    (shortest..=longest)
+        .rev()
+        .find(|&len| text.is_char_boundary(len) && written.ends_with(&text[..len]))
+        .or_else(|| on_char(overlap))
+        .unwrap_or(0)
 }
 
 fn sort_fused_sources(fused: &mut [(String, f32)]) {
@@ -348,50 +459,54 @@ impl MemoryStore {
         Ok(ingested)
     }
 
-    /// Returns the `k` spans nearest to the embedding, after corrections.
+    /// Returns the `k` spans nearest to the embedding, after corrections and optional source/date
+    /// filters, and whether the fetch hit a candidate cap before exhausting the store.
     pub fn query_spans(
         &self,
         scope: &MemoryScope,
         query_embedding: Vec<f32>,
         k: usize,
         at_ms: Option<i64>,
-    ) -> ZResult<Vec<SpanSearchHit>> {
+        filter: Option<SpanQueryFilter<'_>>,
+    ) -> ZResult<SpanQueryResult> {
         let _state_guard = self.lock_state_read(scope)?;
-        let fetch_k = expanded_span_vector_fetch_k(k);
-        let mut hits = self.query_span_candidates_with_corrections(
-            scope,
-            query_embedding,
-            fetch_k,
-            fetch_k,
-            at_ms,
-            &[],
-        )?;
-        let corrections = self.scan_span_corrections_for_hits(scope, &hits, at_ms)?;
-        hits = apply_corrections_to_span_hits_at(&hits, &corrections, at_ms);
-        hits.truncate(k);
-        self.mask_forgotten(scope, hits, at_ms)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn query_source_diverse_spans(
-        &self,
-        scope: &MemoryScope,
-        query_embedding: Vec<f32>,
-        candidate_k: usize,
-        max_sources: usize,
-        max_spans_per_source: usize,
-        at_ms: Option<i64>,
-    ) -> ZResult<Vec<SpanSearchHit>> {
-        let _state_guard = self.lock_state_read(scope)?;
-        if candidate_k == 0 || max_sources == 0 || max_spans_per_source == 0 {
-            return Ok(Vec::new());
+        if query_embedding.is_empty() || k == 0 || filter.is_some_and(|f| f.is_empty_source_set()) {
+            return Ok(SpanQueryResult::default());
         }
-        let candidates = self.query_spans(scope, query_embedding, candidate_k, at_ms)?;
-        Ok(source_diverse_span_hits(
-            candidates,
-            max_sources,
-            max_spans_per_source,
-        ))
+        let k = k.min(MAX_VECTOR_QUERY_TOPK);
+        let extra_clause = filter.map_or_else(String::new, |f| f.sql_clause());
+        let sql_filter = format!(
+            "{} AND status = 'active'{}{extra_clause}",
+            scope_filter(scope),
+            interval_filter_clause(at_ms)
+        );
+        let mut window = expanded_vector_fetch_k(k);
+        loop {
+            let query = VectorQuery::new("embedding", query_embedding.clone(), window)
+                .with_filter(sql_filter.clone())
+                .with_output_fields(output_fields(SPAN_OUTPUT_FIELDS));
+            let candidates = self
+                .spans
+                .query(query)?
+                .into_iter()
+                .map(|doc| {
+                    Ok(SpanSearchHit {
+                        span: span_from_doc(&doc)?,
+                        score: doc.score,
+                    })
+                })
+                .collect::<ZResult<Vec<_>>>()?;
+            let corrections = self.scan_span_corrections_for_hits(scope, &candidates, at_ms)?;
+            let mut hits = apply_corrections_to_span_hits_at(&candidates, &corrections, at_ms);
+            let exhausted = candidates.len() < window;
+            if hits.len() >= k || exhausted || window == MAX_VECTOR_QUERY_TOPK {
+                let truncated = !exhausted || hits.len() > k;
+                hits.truncate(k);
+                let hits = self.mask_forgotten(scope, hits, at_ms)?;
+                return Ok(SpanQueryResult { hits, truncated });
+            }
+            window = window.saturating_mul(2).min(MAX_VECTOR_QUERY_TOPK);
+        }
     }
 
     /// Select matching passages within already ranked sources, retaining dense
@@ -430,7 +545,6 @@ impl MemoryStore {
                 k: spans.len(),
                 scope: Some(scope.clone()),
                 at_ms,
-                ..Default::default()
             },
         );
         let ranked = hybrid_fuse_rrf(&dense_hits, &lexical_hits, spans.len());
@@ -465,7 +579,8 @@ impl MemoryStore {
             .map(|plan| plan.into_hits(|span_id| hydrated_by_id.get(span_id).cloned()))
             .collect::<Vec<_>>();
         let max_spans = per_source.iter().map(Vec::len).max().unwrap_or(0);
-        self.mask_forgotten(scope, interleave_by_rank(per_source, max_spans), at_ms)
+        let hits = interleave_by_rank(per_source, max_spans);
+        self.mask_forgotten(scope, hits, at_ms)
     }
 
     /// Sources ranked by reciprocal-rank fusion of the keyword and dense rankings, best first.
@@ -474,12 +589,16 @@ impl MemoryStore {
         scope: &MemoryScope,
         search: SourceSearch<'_>,
     ) -> ZResult<Vec<(String, f32)>> {
-        let lexical_hits = search
-            .index
-            .search(search.query_text, search.scan_limit, 1.0)?;
+        let lexical_hits = search.index.search(
+            search.query_text,
+            search.scan_limit,
+            1.0,
+            crate::SourceFilter::default(),
+        )?;
         let dense_hits = match search.query_embedding {
             Some(embedding) => {
-                self.query_spans(scope, embedding, search.scan_limit, search.at_ms)?
+                self.query_spans(scope, embedding, search.scan_limit, search.at_ms, None)?
+                    .hits
             }
             None => Vec::new(),
         };
@@ -501,37 +620,73 @@ impl MemoryStore {
         Ok(fused)
     }
 
-    /// The full text of each indexed source, rebuilt from its spans in order, with forgotten
-    /// values masked. A source that the index does not hold has no entry.
+    /// The full text of each indexed source, rebuilt from its spans in order within one store
+    /// snapshot, with forgotten values masked and incomplete sources counted.
     pub fn source_texts(
         &self,
         scope: &MemoryScope,
         index: &SourceLexicalIndex,
         source_ids: &[String],
         at_ms: Option<i64>,
-    ) -> ZResult<BTreeMap<String, String>> {
-        let selections = source_ids
-            .iter()
-            .filter(|source_id| index.span_ids_for_source(source_id).is_some())
-            .map(|source_id| SourceSpanSelection {
-                source_id: source_id.clone(),
-                max_spans: usize::MAX,
-            })
-            .collect::<Vec<_>>();
-        let mut spans_by_source = BTreeMap::<String, Vec<SpanRecord>>::new();
-        for hit in self.hydrate_selected_sources(scope, &selections, &[], index, at_ms)? {
-            spans_by_source
-                .entry(hit.span.source_id.clone())
-                .or_default()
-                .push(hit.span);
+    ) -> ZResult<SourceTexts> {
+        let _state_guard = self.lock_state_read(scope)?;
+        let forgotten = self.forgotten_text_values(scope, at_ms)?;
+        let mut texts = BTreeMap::new();
+        let mut incomplete_sources = 0usize;
+        for batch in source_ids.chunks(100) {
+            let batch_span_ids = batch
+                .iter()
+                .filter_map(|source_id| index.span_ids_for_source(source_id))
+                .flatten()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let fetched_by_id = self
+                .fetch_uncorrected_spans_by_ids(scope, &batch_span_ids, at_ms)?
+                .into_iter()
+                .map(|span| (span.id.clone(), span))
+                .collect::<BTreeMap<_, _>>();
+            let source_ends = if forgotten.is_empty() {
+                BTreeMap::new()
+            } else {
+                self.source_ends(fetched_by_id.values())?
+            };
+            for source_id in batch {
+                let Some(expected) = index
+                    .span_ids_for_source(source_id)
+                    .filter(|spans| !spans.is_empty())
+                else {
+                    incomplete_sources += 1;
+                    continue;
+                };
+                let mut spans = expected
+                    .iter()
+                    .filter_map(|span_id| fetched_by_id.get(span_id))
+                    .filter(|span| span.source_id == *source_id)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let complete = spans.len() == expected.len();
+                if !complete {
+                    incomplete_sources += 1;
+                }
+                if spans.is_empty() {
+                    continue;
+                }
+                spans.sort_by(|a, b| {
+                    a.scope
+                        .cmp(&b.scope)
+                        .then_with(|| a.span_index.cmp(&b.span_index))
+                        .then_with(|| a.byte_start.cmp(&b.byte_start))
+                });
+                let text = mask_source_span_runs(source_id, &spans, &source_ends, &forgotten);
+                texts.insert(source_id.clone(), text);
+            }
         }
-        Ok(spans_by_source
-            .into_iter()
-            .map(|(source_id, mut spans)| {
-                spans.sort_by_key(|span| span.span_index);
-                (source_id, join_overlapping_spans(&spans))
-            })
-            .collect())
+        Ok(SourceTexts {
+            texts,
+            incomplete_sources,
+        })
     }
 
     /// Hybrid company-knowledge retrieval: dense span candidates and
@@ -558,11 +713,14 @@ impl MemoryStore {
         {
             return Ok(Vec::new());
         }
-        let dense_hits = self.query_spans(scope, query_embedding, options.candidate_k, at_ms)?;
+        let dense_hits = self
+            .query_spans(scope, query_embedding, options.candidate_k, at_ms, None)?
+            .hits;
         let lexical_hits = index.search(
             query_text,
             options.lexical_source_k,
             options.lexical_max_df_ratio,
+            crate::SourceFilter::default(),
         )?;
         let (mut dense_by_source, dense_source_order) = group_hits_by_source(dense_hits);
         let fused = fuse_primary_sources(
@@ -624,6 +782,7 @@ impl MemoryStore {
                 &query.text,
                 options.lexical_source_k,
                 options.lexical_max_df_ratio,
+                crate::SourceFilter::default(),
             )?;
             for (rank, hit) in lexical_hits.iter().enumerate() {
                 *fused.entry(hit.source_id.clone()).or_insert(0.0) += rrf_share(1.0, rank);
@@ -635,12 +794,15 @@ impl MemoryStore {
             else {
                 continue;
             };
-            let dense_hits = self.query_spans(
-                scope,
-                embedding.clone(),
-                options.supplemental_candidate_k,
-                search.at_ms,
-            )?;
+            let dense_hits = self
+                .query_spans(
+                    scope,
+                    embedding.clone(),
+                    options.supplemental_candidate_k,
+                    search.at_ms,
+                    None,
+                )?
+                .hits;
             fuse_supplemental_dense_hits(dense_hits, &mut fused, &mut dense_by_source);
         }
         let mut fused = fused
@@ -658,7 +820,7 @@ impl MemoryStore {
                 let fill_ids = search
                     .index
                     .span_ids_for_source(&source_id)
-                    .map(|span_ids| leading_fill_ids(&spans, span_ids, span_cap))
+                    .map(|span_ids| neighbor_fill_ids(&spans, span_ids, 0, span_cap))
                     .unwrap_or_default();
                 SourcePlan {
                     score,
@@ -704,20 +866,6 @@ impl MemoryStore {
         self.ranked_claim_vector_slot_ids(scope, query_embedding, k, at_ms)
     }
 
-    pub(crate) fn query_current_state_slot_ids(
-        &self,
-        scope: &MemoryScope,
-        query_embedding: Vec<f32>,
-        query_text: &str,
-        k: usize,
-        at_ms: Option<i64>,
-    ) -> ZResult<Vec<MemoryId>> {
-        let _state_guard = self.lock_state_read(scope)?;
-        Ok(self
-            .query_current_state_slot_rankings(scope, query_embedding, query_text, k, at_ms)?
-            .fused)
-    }
-
     /// Per-modality slot rankings plus their fusion. The separate lists let a caller apply an
     /// agreement gate (both modalities naming the same top slot) before spending a model call on
     /// slot selection.
@@ -730,8 +878,18 @@ impl MemoryStore {
         at_ms: Option<i64>,
     ) -> ZResult<CurrentStateSlotRankings> {
         let _state_guard = self.lock_state_read(scope)?;
-        let vector = self.ranked_claim_vector_slot_ids(scope, query_embedding, k, at_ms)?;
-        let lexical = self.ranked_current_state_lexical_slot_ids(scope, query_text, k, at_ms)?;
+        let (lexical, vector) =
+            if !query_embedding.is_empty() && !query_text.trim().is_empty() && k > 0 {
+                self.session.parallel_read_pair(
+                    || self.ranked_current_state_lexical_slot_ids(scope, query_text, k, at_ms),
+                    || self.ranked_claim_vector_slot_ids(scope, query_embedding, k, at_ms),
+                )?
+            } else {
+                let vector = self.ranked_claim_vector_slot_ids(scope, query_embedding, k, at_ms)?;
+                let lexical =
+                    self.ranked_current_state_lexical_slot_ids(scope, query_text, k, at_ms)?;
+                (lexical, vector)
+            };
         let fused = if lexical.is_empty() {
             vector.clone()
         } else {
@@ -757,27 +915,20 @@ impl MemoryStore {
         let valid_from_clause = at_ms.map_or_else(String::new, |at| {
             format!(" AND (valid_from_ms IS NULL OR valid_from_ms <= {at})")
         });
-        let query = VectorQuery::new(
-            "embedding",
-            query_embedding,
-            expanded_claim_slot_vector_fetch_k(k),
-        )
-        .with_filter(format!("{}{valid_from_clause}", scope_filter(scope)))
-        .with_output_fields(output_fields(CLAIM_OUTPUT_FIELDS));
+        let query = VectorQuery::new("embedding", query_embedding, expanded_vector_fetch_k(k))
+            .with_filter(format!(
+                "{} AND status = 'active'{valid_from_clause}",
+                scope_filter(scope)
+            ))
+            .with_output_fields(output_fields(CLAIM_OUTPUT_FIELDS));
         let hits = self
             .claims
             .query(query)?
             .into_iter()
             .map(|doc| claim_from_doc(&doc))
-            .collect::<ZResult<Vec<_>>>()?
-            .into_iter()
-            .filter(|claim| claim.scope.matches_filter(scope))
-            .filter(|claim| {
-                at_ms.is_none_or(|at| claim.valid_from_ms.is_none_or(|from| from <= at))
-            })
-            .collect::<Vec<_>>();
+            .collect::<ZResult<Vec<_>>>()?;
         let corrections = self.scan_claim_corrections_for_claims(scope, &hits, at_ms)?;
-        let hits = apply_corrections_to_claims(hits, &corrections, at_ms);
+        let hits = apply_corrections_to_claims(hits, &[], &corrections, at_ms);
         let mut seen = BTreeSet::new();
         Ok(hits
             .into_iter()
@@ -798,7 +949,7 @@ impl MemoryStore {
         if normalized_query.is_empty() || k == 0 {
             return Ok(Vec::new());
         }
-        let fetch_k = expanded_claim_slot_vector_fetch_k(k);
+        let fetch_k = expanded_vector_fetch_k(k);
         let temporal = BiTemporalQuery {
             valid_at_ms: at_ms,
             transaction_at_ms: None,
@@ -825,65 +976,6 @@ impl MemoryStore {
             .filter_map(|(_, slot_id, _)| seen.insert(slot_id.clone()).then_some(slot_id))
             .take(fetch_k)
             .collect())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn query_spans_with_corrections(
-        &self,
-        scope: &MemoryScope,
-        query_embedding: Vec<f32>,
-        k: usize,
-        at_ms: Option<i64>,
-        corrections: &[CorrectionRecord],
-    ) -> ZResult<Vec<SpanSearchHit>> {
-        let _state_guard = self.lock_state_read(scope)?;
-        let fetch_k = expanded_span_vector_fetch_k(k);
-        self.query_span_candidates_with_corrections(
-            scope,
-            query_embedding,
-            fetch_k,
-            k,
-            at_ms,
-            corrections,
-        )
-    }
-
-    fn query_span_candidates_with_corrections(
-        &self,
-        scope: &MemoryScope,
-        query_embedding: Vec<f32>,
-        fetch_k: usize,
-        output_k: usize,
-        at_ms: Option<i64>,
-        corrections: &[CorrectionRecord],
-    ) -> ZResult<Vec<SpanSearchHit>> {
-        if query_embedding.is_empty() || fetch_k == 0 || output_k == 0 {
-            return Ok(Vec::new());
-        }
-        let filter = format!(
-            "{} AND status = 'active'{}",
-            scope_filter(scope),
-            interval_filter_clause(at_ms)
-        );
-        let query = VectorQuery::new("embedding", query_embedding, fetch_k)
-            .with_filter(filter)
-            .with_output_fields(output_fields(SPAN_OUTPUT_FIELDS));
-        let mut hits = self
-            .spans
-            .query(query)?
-            .into_iter()
-            .map(|doc| {
-                let span = span_from_doc(&doc)?;
-                Ok(SpanSearchHit {
-                    span,
-                    score: doc.score,
-                })
-            })
-            .collect::<ZResult<Vec<_>>>()?;
-        hits.retain(|hit| hit.span.scope.matches_filter(scope) && span_active_at(&hit.span, at_ms));
-        hits = apply_corrections_to_span_hits_at(&hits, corrections, at_ms);
-        hits.truncate(output_k);
-        Ok(hits)
     }
 
     /// Returns up to `limit` active spans valid at `at_ms`.
@@ -919,7 +1011,7 @@ impl MemoryStore {
             .into_iter()
             .map(|doc| span_from_doc(&doc))
             .collect::<ZResult<Vec<_>>>()?;
-        spans.retain(|span| span.scope.matches_filter(scope) && span_active_at(span, at_ms));
+        spans.retain(|span| span_active_at(span, at_ms));
         spans.truncate(limit);
         Ok(spans)
     }
@@ -990,6 +1082,92 @@ impl MemoryStore {
         self.mask_forgotten(scope, hits, at_ms)
     }
 
+    /// For cross-thread queries, appends sibling spans from compact multi-message threads (at most
+    /// 8 active spans per thread) so follow-up messages in a thread are not missed.
+    pub(crate) fn complete_small_thread_updates(
+        &self,
+        scope: &MemoryScope,
+        mut hits: Vec<SpanSearchHit>,
+        at_ms: Option<i64>,
+    ) -> ZResult<Vec<SpanSearchHit>> {
+        const MAX_THREADS: usize = 4;
+        const MAX_SMALL_THREAD_SPANS: usize = 8;
+        let _state_guard = self.lock_state_read(scope)?;
+        if scope.thread_id.is_some() || hits.is_empty() {
+            return Ok(hits);
+        }
+        let threads = collect_hit_threads(&hits, MAX_THREADS);
+        if threads.is_empty() {
+            return Ok(hits);
+        }
+        let mut seen_ids = hits
+            .iter()
+            .map(|hit| hit.span.id.clone())
+            .collect::<BTreeSet<_>>();
+        let mut added = Vec::new();
+        for (project_id, thread_id, anchor_score) in threads {
+            for span in self.fetch_compact_thread_siblings(
+                scope,
+                project_id,
+                thread_id,
+                MAX_SMALL_THREAD_SPANS,
+                at_ms,
+            )? {
+                if seen_ids.insert(span.id.clone()) {
+                    added.push(SpanSearchHit {
+                        span,
+                        score: anchor_score * 0.9,
+                    });
+                }
+            }
+        }
+        if added.is_empty() {
+            return Ok(hits);
+        }
+        let corrections = self.scan_span_corrections_for_hits(scope, &added, at_ms)?;
+        let filtered = apply_corrections_to_span_hits_at(&added, &corrections, at_ms);
+        hits.extend(self.mask_forgotten(scope, filtered, at_ms)?);
+        Ok(hits)
+    }
+
+    fn fetch_compact_thread_siblings(
+        &self,
+        scope: &MemoryScope,
+        project_id: Option<String>,
+        thread_id: String,
+        max_spans: usize,
+        at_ms: Option<i64>,
+    ) -> ZResult<Vec<SpanRecord>> {
+        let mut thread_scope = scope.clone();
+        if thread_scope.project_id.is_none() {
+            thread_scope.project_id = project_id;
+        }
+        thread_scope.thread_id = Some(thread_id);
+        let filter = format!(
+            "{} AND status = 'active'{}",
+            scope_filter(&thread_scope),
+            interval_filter_clause(at_ms)
+        );
+        let query = VectorQuery::new("", Vec::new(), usize::MAX)
+            .with_filter(filter)
+            .with_output_fields(output_fields(SPAN_OUTPUT_FIELDS));
+        if self.spans.count_up_to(query.clone(), max_spans + 1)? > max_spans {
+            return Ok(Vec::new());
+        }
+        let docs = self.spans.scan_prefix(query, max_spans)?;
+        let mut siblings = docs
+            .iter()
+            .map(|doc| span_from_doc(doc))
+            .collect::<ZResult<Vec<_>>>()?;
+        siblings.sort_by(|a, b| {
+            b.valid_from_ms
+                .cmp(&a.valid_from_ms)
+                .then_with(|| a.span_index.cmp(&b.span_index))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(siblings)
+    }
+
     /// Returns up to `limit` corrections.
     pub fn scan_corrections(
         &self,
@@ -1006,6 +1184,17 @@ impl MemoryStore {
         claims: &[ClaimRecord],
         at_ms: Option<i64>,
     ) -> ZResult<Vec<CorrectionRecord>> {
+        self.scan_claim_corrections_matching(scope, claims, &active_correction_filter(at_ms))
+    }
+
+    /// The claim corrections that `active_filter` admits and that name one of `claims` or its
+    /// slot, or that have a selector.
+    pub(super) fn scan_claim_corrections_matching(
+        &self,
+        scope: &MemoryScope,
+        claims: &[ClaimRecord],
+        active_filter: &str,
+    ) -> ZResult<Vec<CorrectionRecord>> {
         let mut ids = claims
             .iter()
             .map(|claim| claim.id.as_str())
@@ -1015,16 +1204,16 @@ impl MemoryStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let active_filter = active_correction_filter(at_ms);
         let mut corrections = BTreeMap::<String, CorrectionRecord>::new();
         for chunk in ids.chunks(MAX_CONTAINS_FILTER_VALUES) {
             let target_filter = format!(
                 "target_ids contain_any ({})",
                 sql_string_list(chunk.iter().copied())
             );
-            let query = claim_correction_query(scope, &active_filter, &target_filter);
+            let query = claim_correction_query(scope, active_filter, &target_filter);
             for doc in self.corrections.scan_filter_only(query)? {
-                insert_scoped_correction(&mut corrections, scope, correction_from_doc(&doc)?);
+                let correction = correction_from_doc(&doc)?;
+                corrections.insert(correction.id.clone(), correction);
             }
         }
         let mut slot_ids = claims
@@ -1038,9 +1227,10 @@ impl MemoryStore {
                 "({})",
                 sql_or_eq_list("target_slot_id", chunk.iter().copied())
             );
-            let query = claim_correction_query(scope, &active_filter, &target_filter);
+            let query = claim_correction_query(scope, active_filter, &target_filter);
             for doc in self.corrections.scan_filter_only(query)? {
-                insert_scoped_correction(&mut corrections, scope, correction_from_doc(&doc)?);
+                let correction = correction_from_doc(&doc)?;
+                corrections.insert(correction.id.clone(), correction);
             }
         }
         let selector_filter =
@@ -1048,9 +1238,7 @@ impl MemoryStore {
         for correction in
             self.scan_corrections_with_filter(scope, usize::MAX, Some(selector_filter))?
         {
-            if correction.target_type == "claim" && correction.target_selector.is_some() {
-                corrections.insert(correction.id.clone(), correction);
-            }
+            corrections.insert(correction.id.clone(), correction);
         }
         let mut corrections = corrections.into_values().collect::<Vec<_>>();
         sort_corrections_by_effect(&mut corrections);
@@ -1095,13 +1283,8 @@ impl MemoryStore {
         self.corrections
             .scan_filter_only(query)?
             .into_iter()
-            .map(|doc| correction_from_doc(&doc))
-            .filter(|record| {
-                record
-                    .as_ref()
-                    .map_or(true, |correction| correction.scope.matches_filter(scope))
-            })
             .take(limit)
+            .map(|doc| correction_from_doc(&doc))
             .collect()
     }
 
@@ -1115,9 +1298,7 @@ impl MemoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(scope_filter(scope))
-            .with_output_fields(output_fields(ARTIFACT_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(scope_filter(scope));
         let mut artifacts = self
             .artifacts
             .scan_filter_only(query)?
@@ -1126,7 +1307,6 @@ impl MemoryStore {
             .collect::<ZResult<Vec<_>>>()?;
         artifacts.retain(|artifact| {
             matches!(artifact.status, MemoryStatus::Active)
-                && artifact.scope.matches_filter(scope)
                 && interval_holds_at(artifact.valid_from_ms, artifact.valid_to_ms, at_ms)
         });
         artifacts.truncate(limit);
@@ -1155,7 +1335,6 @@ impl MemoryStore {
             .collect::<ZResult<Vec<_>>>()?;
         claims.retain(|claim| {
             matches!(claim.status, MemoryStatus::Active)
-                && claim.scope.matches_filter(scope)
                 && interval_holds_at(claim.valid_from_ms, claim.valid_to_ms, at_ms)
         });
         claims.truncate(limit);
@@ -1181,7 +1360,7 @@ impl MemoryStore {
             &self.claims,
             &evidence_ids,
             usize::MAX,
-            CLAIM_OUTPUT_FIELDS,
+            Some(CLAIM_OUTPUT_FIELDS),
             |chunk| {
                 format!(
                     "{} AND evidence_ids contain_any ({})",
@@ -1194,7 +1373,6 @@ impl MemoryStore {
         for doc in &docs {
             let claim = claim_from_doc(doc)?;
             if matches!(claim.status, MemoryStatus::Active)
-                && claim.scope.matches_filter(scope)
                 && claim_cites_any(&claim, source_span_ids, source_episode_ids)
             {
                 slot_ids.extend(claim.slot_id);
@@ -1215,10 +1393,20 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
         // Every version must reach newest-wins resolution before the limit applies.
-        let claims = self.scan_claims(scope, usize::MAX, at_ms)?;
-        let corrections = self.scan_claim_corrections_for_claims(scope, &claims, at_ms)?;
-        let claims = apply_corrections_to_claims(claims, &corrections, at_ms);
+        let versions = self.scan_claims(scope, usize::MAX, None)?;
+        let claims = self.corrected_claims_at(scope, versions, at_ms)?;
         Ok(resolve_current_claims(claims, limit))
+    }
+
+    /// The `versions` valid at `at_ms`, with the corrections in effect then.
+    pub(super) fn corrected_claims_at(
+        &self,
+        scope: &MemoryScope,
+        versions: Vec<ClaimRecord>,
+        at_ms: Option<i64>,
+    ) -> ZResult<Vec<ClaimRecord>> {
+        let corrections = self.scan_claim_corrections_for_claims(scope, &versions, at_ms)?;
+        Ok(corrected_versions_at(versions, &corrections, at_ms))
     }
 
     pub(crate) fn scan_current_claims_for_slot_ids(
@@ -1228,10 +1416,9 @@ impl MemoryStore {
         limit: usize,
         at_ms: Option<i64>,
     ) -> ZResult<Vec<ClaimRecord>> {
-        let claims = self.scan_claim_versions_for_slot_ids(scope, slot_ids, usize::MAX, at_ms)?;
-        let corrections = self.scan_claim_corrections_for_claims(scope, &claims, at_ms)?;
+        let versions = self.scan_claim_versions_for_slot_ids(scope, slot_ids, usize::MAX, None)?;
         Ok(resolve_current_claims(
-            apply_corrections_to_claims(claims, &corrections, at_ms),
+            self.corrected_claims_at(scope, versions, at_ms)?,
             limit,
         ))
     }
@@ -1247,23 +1434,19 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
         let values = slot_ids.iter().map(String::as_str).collect::<Vec<_>>();
-        let docs = scan_in_chunks(&self.claims, &values, limit, CLAIM_OUTPUT_FIELDS, |chunk| {
-            scoped_field_in(scope, "slot_id", chunk)
-        })?;
+        let docs = scan_in_chunks(
+            &self.claims,
+            &values,
+            limit,
+            Some(CLAIM_OUTPUT_FIELDS),
+            |chunk| scoped_field_in(scope, "slot_id", chunk),
+        )?;
         let by_id = docs
             .iter()
             .map(|doc| claim_from_doc(doc))
             .collect::<ZResult<Vec<_>>>()?
             .into_iter()
-            .filter(|claim| {
-                let on_slot = claim
-                    .slot_id
-                    .as_ref()
-                    .is_some_and(|id| slot_ids.contains(id));
-                on_slot
-                    && claim.scope.matches_filter(scope)
-                    && interval_holds_at(claim.valid_from_ms, claim.valid_to_ms, at_ms)
-            })
+            .filter(|claim| interval_holds_at(claim.valid_from_ms, claim.valid_to_ms, at_ms))
             .map(|claim| (claim.id.clone(), claim))
             .collect::<BTreeMap<_, _>>();
         Ok(by_id.into_values().collect())
@@ -1293,37 +1476,47 @@ impl MemoryStore {
             &self.claims,
             &clauses,
             usize::MAX,
-            CLAIM_OUTPUT_FIELDS,
+            Some(CLAIM_OUTPUT_FIELDS),
             |chunk| format!("{} AND ({})", scope_filter(scope), chunk.join(" OR ")),
         )?;
-        let by_id = docs
-            .iter()
-            .map(|doc| claim_from_doc(doc))
-            .collect::<ZResult<Vec<_>>>()?
-            .into_iter()
-            .filter(|claim| {
-                claim.scope.matches_filter(scope)
-                    && claim_has_subject(claim, subjects)
-                    && interval_holds_at(claim.valid_from_ms, claim.valid_to_ms, at_ms)
-            })
-            .map(|claim| (claim.id.clone(), claim))
-            .collect::<BTreeMap<_, _>>();
-        let claims = by_id.into_values().collect::<Vec<_>>();
-        let corrections = self.scan_claim_corrections_for_claims(scope, &claims, at_ms)?;
-        Ok(resolve_current_claims(
-            apply_corrections_to_claims(claims, &corrections, at_ms),
-            limit,
-        ))
+        let mut by_id = BTreeMap::new();
+        for doc in &docs {
+            let claim = claim_from_doc(doc)?;
+            by_id.insert(claim.id.clone(), claim);
+        }
+        let corrected = self.corrected_claims_at(scope, by_id.into_values().collect(), at_ms)?;
+        Ok(resolve_current_claims(corrected, limit))
     }
 
-    pub(crate) fn claims_by_ids(
+    /// Returns the claim `id` when it is active in the scope and valid at `at_ms`.
+    pub fn get_claim(
+        &self,
+        scope: &MemoryScope,
+        id: &str,
+        at_ms: Option<i64>,
+    ) -> ZResult<Option<ClaimRecord>> {
+        Ok(self
+            .claims_by_ids(scope, &[id.to_string()])?
+            .into_iter()
+            .find(|claim| {
+                matches!(claim.status, MemoryStatus::Active)
+                    && interval_holds_at(claim.valid_from_ms, claim.valid_to_ms, at_ms)
+            }))
+    }
+
+    /// Returns all claims matching `claim_ids` in `scope`, sorted by id.
+    pub fn claims_by_ids(
         &self,
         scope: &MemoryScope,
         claim_ids: &[MemoryId],
     ) -> ZResult<Vec<ClaimRecord>> {
+        if claim_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _state_guard = self.lock_state_read(scope)?;
         let mut claims = self
             .claims
-            .fetch(claim_ids.to_vec())?
+            .fetch(claim_ids.to_vec(), false)?
             .values()
             .map(|doc| claim_from_doc(doc))
             .collect::<ZResult<Vec<_>>>()?;
@@ -1433,21 +1626,12 @@ impl MemoryStore {
             scope_filter(scope),
             interval_filter_clause(at_ms)
         );
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(filter)
-            .with_output_fields(output_fields(PROFILE_OUTPUT_FIELDS));
-        let mut profiles = self
-            .profiles
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(filter);
+        self.profiles
             .query(query)?
             .into_iter()
             .map(|doc| profile_from_doc(&doc))
-            .collect::<ZResult<Vec<_>>>()?;
-        profiles.retain(|profile| {
-            matches!(profile.status, MemoryStatus::Active)
-                && profile.scope.matches_filter(scope)
-                && interval_holds_at(profile.valid_from_ms, profile.valid_to_ms, at_ms)
-        });
-        Ok(profiles)
+            .collect()
     }
 }
 
@@ -1489,16 +1673,6 @@ fn claim_cites_any(
             .any(|episode_id| episode_ids.contains(episode_id.as_str()))
 }
 
-/// Whether the claim is about one of the subjects: by entity id when the subject has one,
-/// otherwise by canonical subject key.
-fn claim_has_subject(claim: &ClaimRecord, subjects: &BTreeSet<(Option<MemoryId>, String)>) -> bool {
-    let subject_key = canonical_slot_part(claim.subject.as_deref().unwrap_or_default());
-    subjects.iter().any(|(entity_id, key)| match entity_id {
-        Some(_) => *entity_id == claim.subject_entity_id,
-        None => subject_key == *key,
-    })
-}
-
 /// Whether a generated claim lands on the rule's target: its target slot, its exact surface,
 /// or (subject-wide) any slot of its subject.
 fn rule_targets_claim(rule: &RuleRecord, claim: &ClaimRecord) -> bool {
@@ -1520,61 +1694,38 @@ fn rule_targets_claim(rule: &RuleRecord, claim: &ClaimRecord) -> bool {
 }
 
 fn fuse_ranked_slot_ids(vector: &[MemoryId], lexical: &[MemoryId], k: usize) -> Vec<MemoryId> {
-    const RRF_K: f32 = 60.0;
-    if k == 0 {
-        return Vec::new();
-    }
     let mut scores = BTreeMap::<MemoryId, f32>::new();
-    for (rank, slot_id) in vector.iter().enumerate() {
-        *scores.entry(slot_id.clone()).or_default() += 1.0 / (RRF_K + rank as f32 + 1.0);
-    }
-    for (rank, slot_id) in lexical.iter().enumerate() {
-        *scores.entry(slot_id.clone()).or_default() += 1.0 / (RRF_K + rank as f32 + 1.0);
+    for list in [vector, lexical] {
+        for (rank, slot_id) in list.iter().enumerate() {
+            *scores.entry(slot_id.clone()).or_default() += rrf_share(1.0, rank);
+        }
     }
     let mut ranked = scores.into_iter().collect::<Vec<_>>();
-    ranked.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    sort_fused_sources(&mut ranked);
     ranked
         .into_iter()
-        .map(|(slot_id, _)| slot_id)
         .take(k)
+        .map(|(slot_id, _)| slot_id)
         .collect()
 }
 
-#[cfg(test)]
-fn source_diverse_span_hits(
-    hits: Vec<SpanSearchHit>,
-    max_sources: usize,
-    max_spans_per_source: usize,
-) -> Vec<SpanSearchHit> {
-    let mut source_order = Vec::new();
-    let mut by_source = BTreeMap::<String, Vec<SpanSearchHit>>::new();
+fn collect_hit_threads(
+    hits: &[SpanSearchHit],
+    max_threads: usize,
+) -> Vec<(Option<String>, String, f32)> {
+    let mut threads = Vec::new();
+    let mut seen_threads = BTreeSet::new();
     for hit in hits {
-        if !by_source.contains_key(&hit.span.source_id) {
-            if source_order.len() >= max_sources {
-                continue;
-            }
-            source_order.push(hit.span.source_id.clone());
-        }
-        let source_hits = by_source.entry(hit.span.source_id.clone()).or_default();
-        if source_hits.len() < max_spans_per_source {
-            source_hits.push(hit);
-        }
-    }
-
-    let mut output = Vec::new();
-    for rank_within_source in 0..max_spans_per_source {
-        for source_id in &source_order {
-            if let Some(hit) = by_source
-                .get(source_id)
-                .and_then(|hits| hits.get(rank_within_source))
-            {
-                output.push(hit.clone());
+        let Some(thread_id) = hit.span.scope.thread_id.as_ref() else {
+            continue;
+        };
+        let key = (hit.span.scope.project_id.clone(), thread_id.clone());
+        if seen_threads.insert(key.clone()) {
+            threads.push((key.0, key.1, hit.score));
+            if threads.len() >= max_threads {
+                break;
             }
         }
     }
-    output
+    threads
 }

@@ -2,13 +2,14 @@ use crate::ingest::{create_entity, stable_hash_hex};
 use crate::row::{claim_doc, correction_doc, entity_doc, rule_doc, slot_alias_doc};
 use crate::store::canonical::{canonicalize_claim, canonicalize_correction};
 use crate::store::{
-    dedupe_claims_by_id, insert_many, json_error, retain_first_by_id, upsert_many, MemoryStore,
-    ProjectionWrite, StateProjectionFrontier,
+    check_correction_id, dedupe_claims_by_id, insert_many, json_error, retain_first_by_id,
+    upsert_many, EntityMoves, MemoryStore, ProjectionWrite, RuleBindingChanges, RuleStarts,
+    StateProjectionFrontier, TraceLink, MAX_RULE_HOPS,
 };
 use crate::{
-    ActorKind, ClaimRecord, CompiledMemoryContext, CorrectionRecord, EntityInput, EntityRecord,
-    MemoryId, MemoryScope, MemoryStatus, ResolvedRuleApplication, RuleInput, RuleRecord,
-    SlotAliasInput, SlotAliasRecord, StateReadView, StateRecord,
+    ActorKind, ClaimRecord, CompiledMemoryContext, CorrectionRecord, DependencyTraceRecord,
+    EntityInput, EntityRecord, MemoryId, MemoryScope, MemoryStatus, ResolvedRuleApplication,
+    RuleInput, RuleRecord, SlotAliasInput, SlotAliasRecord, StateReadView, StateRecord,
 };
 use finch_types::{Doc, Status, Value, ZResult};
 use serde::{Deserialize, Serialize};
@@ -427,15 +428,36 @@ pub(crate) fn aggregate_support_state(slots: &[AnswerSlotSupport]) -> AnswerSupp
     }
 }
 
+/// Stored claims and corrections whose slots a write changes outside its own records.
+struct RestatedClaims<'a> {
+    /// Derived claims the write retired, which the rules see as they are at their starts.
+    retired: &'a [ClaimRecord],
+    /// Claims the write moved or whose traces it vacated. The rules see the corrected current
+    /// claims of their slots at their starts, and at their ends while they hold.
+    rescanned: &'a [ClaimRecord],
+    /// Claim corrections the write moved to other slots. The rules see the corrected current
+    /// claims of their slots where they take effect.
+    corrections: &'a [CorrectionRecord],
+}
+
 /// Valid times a batch changes something at, and the claims each boundary re-evaluates beyond
 /// the batch's own.
 struct BoundaryPlan {
     valid_boundaries: Vec<i64>,
-    /// Current claims on the reconciled rules' trigger slots.
-    rule_activation_claims: Vec<ClaimRecord>,
-    /// Trigger claims current at each reconciled rule start.
-    rule_start_trigger_claims: BTreeMap<i64, Vec<ClaimRecord>>,
-    correction_target_slot_ids: BTreeSet<MemoryId>,
+    /// Trigger claims each boundary fires the reconciled rules on.
+    rule_trigger_claims: BTreeMap<i64, Vec<ClaimRecord>>,
+    /// Stored rules that fire at their start after a batch claim or correction.
+    rule_starts: RuleStarts,
+    /// Stored corrections of the batch's slots that take effect after its earliest boundary.
+    later_corrections: Vec<CorrectionRecord>,
+    /// Boundaries where the corrected current claims of `rescanned_slot_ids` change: the starts
+    /// of the claims that the batch's corrections forget and that begin after the forget, and of
+    /// the claims that the write moved or whose vacated traces the rules must write again.
+    rescan_boundaries: BTreeSet<i64>,
+    /// The targets of the corrections, and the slots of the moved and retraced claims.
+    rescanned_slot_ids: BTreeSet<MemoryId>,
+    /// Rescanned claims that end. Each one changes its slot at its end while it holds there.
+    ending: Vec<ClaimRecord>,
 }
 
 /// Batch-wide inputs of the boundary propagation.
@@ -463,4 +485,25 @@ struct BatchRecords<'a> {
     corrections: &'a [CorrectionRecord],
     entities: &'a [EntityRecord],
     slot_aliases: &'a [SlotAliasRecord],
+}
+
+/// A written batch and the changes its rule propagation and projection follow.
+struct BatchWrite<'a> {
+    scope: &'a MemoryScope,
+    transaction_time_ms: i64,
+    propagation_seed: &'a str,
+    max_rule_hops: usize,
+    records: BatchRecords<'a>,
+    /// The rules whose projection the batch reconciles.
+    reconciliation_rules: &'a [RuleRecord],
+    /// Derived claims of rules that stopped binding.
+    retired_claims: &'a [ClaimRecord],
+    moves: &'a EntityMoves,
+}
+
+/// What a batch's propagation derived and its projection wrote.
+struct ProjectedBatch {
+    derived_claims: Vec<ClaimRecord>,
+    rule_applications: Vec<ResolvedRuleApplication>,
+    state_records: Vec<StateRecord>,
 }

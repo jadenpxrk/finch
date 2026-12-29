@@ -106,15 +106,6 @@ pub fn evaluate_retrieval_baseline(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn evaluate_span_hits(
-    hits: &[SpanSearchHit],
-    relevant_span_ids: &[String],
-    k: usize,
-) -> RetrievalMetrics {
-    evaluate_span_hits_with_admission(hits, relevant_span_ids, &[], &[], k)
-}
-
 /// Scores the top `k` hits against relevant, required-token, and stale span lists.
 pub fn evaluate_span_hits_with_admission(
     hits: &[SpanSearchHit],
@@ -253,7 +244,13 @@ mod tests {
     #[test]
     fn evaluate_span_hits_computes_basic_metrics() {
         let hits = vec![hit("miss"), hit("gold_1"), hit("gold_2")];
-        let metrics = evaluate_span_hits(&hits, &["gold_1".to_string(), "gold_2".to_string()], 3);
+        let metrics = evaluate_span_hits_with_admission(
+            &hits,
+            &["gold_1".to_string(), "gold_2".to_string()],
+            &[],
+            &[],
+            3,
+        );
         assert_eq!(metrics.recall_at_k, 1.0);
         assert_eq!(metrics.gold_evidence_hit_rate, 1.0);
         assert_eq!(metrics.reciprocal_rank, 0.5);
@@ -297,24 +294,6 @@ mod tests {
         assert_eq!(
             compare_to_baseline(candidate, baseline).exact_token_miss_rate_delta,
             -0.2
-        );
-    }
-
-    #[test]
-    fn retrieval_metrics_are_json_serializable() {
-        let metrics = RetrievalMetrics {
-            recall_at_k: 1.0,
-            gold_evidence_hit_rate: 1.0,
-            reciprocal_rank: 0.5,
-            ndcg_at_k: 0.8,
-            exact_token_miss_rate: 0.0,
-            stale_false_positive_rate: 0.0,
-        };
-        let json = serde_json::to_string(&metrics).unwrap();
-        assert!(json.contains("recall_at_k"));
-        assert_eq!(
-            serde_json::from_str::<RetrievalMetrics>(&json).unwrap(),
-            metrics
         );
     }
 

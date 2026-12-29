@@ -8,10 +8,18 @@ use crate::types::{
     StateRecordKind,
 };
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 mod render;
+
+/// Admission order: AnswerValues (0), paired target state + primary proof in rank order,
+/// secondary target proof, supporting hits, other hits by retrieval rank, coverage state, trailing.
+const ADMIT_TARGET_BASE: u32 = 1;
+const ADMIT_TARGET_EXTRA_PROOF: u32 = 1_000_000;
+const ADMIT_SUPPORTING: u32 = 1_000_001;
+const ADMIT_RANKED: u32 = 1_000_002;
+const ADMIT_COVERAGE: u32 = u32::MAX - 1;
+const ADMIT_TRAILING: u32 = u32::MAX;
 
 use render::*;
 
@@ -27,7 +35,7 @@ pub struct ContextOptions {
 impl Default for ContextOptions {
     fn default() -> Self {
         Self {
-            token_budget: 4_096,
+            token_budget: 16_384,
             include_provenance: true,
         }
     }
@@ -123,71 +131,6 @@ pub(crate) struct ContextInput<'a> {
     pub hits: &'a [SpanSearchHit],
 }
 
-/// Packs claims grounded in the retrieved hits, corrections, profiles, artifacts, and hits.
-#[cfg(test)]
-pub(crate) fn build_state_context(
-    input: &ContextInput<'_>,
-    options: ContextOptions,
-) -> CompiledMemoryContext {
-    let mut items = Vec::<RenderedContextItem>::new();
-    let hit_ids = input
-        .hits
-        .iter()
-        .map(|hit| hit.span.id.as_str())
-        .collect::<HashSet<_>>();
-    for claim in input.claims {
-        if claim_is_grounded_in_hits(claim, &hit_ids) {
-            items.push(
-                (
-                    claim.id.clone(),
-                    claim_context_kind(claim),
-                    render_claim(claim, options.include_provenance),
-                )
-                    .into(),
-            );
-        }
-    }
-    for correction in input.corrections {
-        if matches!(correction.status, MemoryStatus::Active) {
-            items.push(
-                (
-                    correction.id.clone(),
-                    correction_context_kind(correction),
-                    render_correction(correction, options.include_provenance),
-                )
-                    .into(),
-            );
-        }
-    }
-    for profile in input.profiles {
-        items.push(
-            (
-                profile.id.clone(),
-                "profile",
-                render_profile(profile, options.include_provenance),
-            )
-                .into(),
-        );
-    }
-    for artifact in input.artifacts {
-        items.push(
-            (
-                artifact.id.clone(),
-                "artifact",
-                render_artifact(artifact, options.include_provenance),
-            )
-                .into(),
-        );
-    }
-    items.extend(
-        input
-            .hits
-            .iter()
-            .map(|hit| span_item(hit, options.include_provenance)),
-    );
-    build_rendered_context(items, options.token_budget)
-}
-
 /// Packs state first, then raw evidence, with no answer targets.
 pub(crate) fn build_query_state_context(
     input: &ContextInput<'_>,
@@ -240,11 +183,70 @@ fn build_query_state_context_for_targets(
     resolved_answer_slots: &[ResolvedAnswerSlot],
     options: ContextOptions,
 ) -> CompiledMemoryContext {
+    let base = pack_query_state_context(input, resolved_answer_slots, None, &options);
+    let any_timeline = resolved_answer_slots
+        .iter()
+        .any(|slot| matches!(slot.read_view, crate::StateReadView::Timeline));
+    if any_timeline || resolved_answer_slots.is_empty() {
+        return base;
+    }
+    let admitted = admitted_supported_slots(resolved_answer_slots, &base);
+    let Some(rendered) = render_answer_values(&admitted) else {
+        return base;
+    };
+    let repacked = pack_query_state_context(input, resolved_answer_slots, Some(rendered), &options);
+    let admitted_after = admitted_supported_slots(resolved_answer_slots, &repacked);
+    let same_admitted = admitted_after.len() == admitted.len()
+        && admitted_after
+            .iter()
+            .zip(&admitted)
+            .all(|(a, b)| a.slot_id == b.slot_id);
+    if same_admitted {
+        return repacked;
+    }
+    let final_values = render_answer_values(&admitted_after);
+    pack_query_state_context(input, resolved_answer_slots, final_values, &options)
+}
+
+fn admitted_supported_slots(
+    resolved_answer_slots: &[ResolvedAnswerSlot],
+    context: &CompiledMemoryContext,
+) -> Vec<ResolvedAnswerSlot> {
+    let included_slots = context
+        .included
+        .iter()
+        .filter(|item| item.kind == "state_resolved")
+        .flat_map(|item| item.slot_ids.iter().map(String::as_str))
+        .collect::<BTreeSet<_>>();
+    let included_spans = context.included_span_ids();
+    resolved_answer_slots
+        .iter()
+        .filter(|slot| {
+            included_slots.contains(slot.slot_id.as_str())
+                && (slot.source_span_ids.is_empty()
+                    || slot
+                        .source_span_ids
+                        .iter()
+                        .any(|span_id| included_spans.contains(span_id)))
+        })
+        .cloned()
+        .collect()
+}
+
+fn pack_query_state_context(
+    input: &ContextInput<'_>,
+    resolved_answer_slots: &[ResolvedAnswerSlot],
+    answer_values: Option<String>,
+    options: &ContextOptions,
+) -> CompiledMemoryContext {
     let include_provenance = options.include_provenance;
     let targets = AnswerTargets::new(resolved_answer_slots);
     let state_items = collect_state_items(input, &targets, include_provenance);
     let (mut items, mut coverage_items) = order_state_items(state_items, &targets);
-    if let Some(rendered) = render_answer_values(resolved_answer_slots) {
+    for (rank, item) in items.iter_mut().enumerate() {
+        item.admit = target_state_admit(rank);
+    }
+    if let Some(rendered) = answer_values {
         items.insert(
             0,
             RenderedContextItem::from((
@@ -260,7 +262,6 @@ fn build_query_state_context_for_targets(
     }
     // Without resolved targets the coverage items are the read's only state, so they pack as
     // state before `raw_start`. With targets they are secondary: they pack after `raw_start`,
-    // behind the targets' reserved proof spans and capped, so they cannot displace that proof.
     let has_resolved_targets = !resolved_answer_slots.is_empty();
     if !has_resolved_targets {
         items.append(&mut coverage_items);
@@ -272,13 +273,18 @@ fn build_query_state_context_for_targets(
         .iter()
         .map(|hit| (hit.span.id.as_str(), hit))
         .collect::<BTreeMap<_, _>>();
-    items.extend(
-        targets
-            .proof_span_ids
-            .iter()
-            .filter_map(|span_id| hits_by_id.get(span_id.as_str()))
-            .map(|hit| span_item(hit, include_provenance)),
-    );
+    items.extend(targets.proof_span_ids.iter().filter_map(|span_id| {
+        let hit = hits_by_id.get(span_id.as_str())?;
+        let admit = targets
+            .primary_proof_admit
+            .get(span_id.as_str())
+            .copied()
+            .unwrap_or(ADMIT_TARGET_EXTRA_PROOF);
+        Some(RenderedContextItem {
+            admit,
+            ..span_item(hit, include_provenance)
+        })
+    }));
     if has_resolved_targets {
         push_capped_coverage(&mut items, coverage_items, options.token_budget);
     }
@@ -302,43 +308,63 @@ fn build_query_state_context_for_targets(
     )
 }
 
+fn target_state_admit(rank: usize) -> u32 {
+    ADMIT_TARGET_BASE
+        .saturating_add(u32::try_from(rank).unwrap_or(u32::MAX).saturating_mul(2))
+        .min(ADMIT_TARGET_EXTRA_PROOF - 2)
+}
+
 /// What the answer targets of one read decide about packing.
 struct AnswerTargets<'a> {
     slots: &'a [ResolvedAnswerSlot],
     slot_ids: HashSet<MemoryId>,
     claim_ids: HashSet<&'a str>,
     rule_ids: HashSet<&'a str>,
-    /// Every target is a current read that must refuse, so only the targets are packed.
+    /// Every target is a current read of a state that is deleted or has no evidence, so only the
+    /// targets are packed.
     fail_closed_current_read: bool,
     /// Proof spans of refusing current targets, kept out of the raw evidence.
     withheld_raw_span_ids: HashSet<&'a str>,
     /// Proof spans of the targets that do not withhold raw evidence: each target's first span
     /// (the first `required_proof_count`, which are required), then the rest.
     proof_span_ids: Vec<MemoryId>,
+    /// Paired admission priority for each proving target's primary proof span.
+    primary_proof_admit: BTreeMap<&'a str, u32>,
     required_proof_count: usize,
 }
 
 impl<'a> AnswerTargets<'a> {
     fn new(slots: &'a [ResolvedAnswerSlot]) -> Self {
-        let proving_slots = slots
+        let mut primary_proof_admit = BTreeMap::new();
+        let mut withheld_raw_span_ids = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut proof_span_ids = Vec::new();
+        for (rank, slot) in slots.iter().enumerate() {
+            if current_target_withholds_competing_raw(slot) {
+                withheld_raw_span_ids.extend(slot.source_span_ids.iter().map(String::as_str));
+                continue;
+            }
+            if let Some(first_span) = slot.source_span_ids.first() {
+                primary_proof_admit
+                    .entry(first_span.as_str())
+                    .or_insert(target_state_admit(rank) + 1);
+                if seen.insert(first_span.as_str()) {
+                    proof_span_ids.push(first_span.clone());
+                }
+            }
+        }
+        let required_proof_count = proof_span_ids.len();
+        for slot in slots
             .iter()
             .filter(|slot| !current_target_withholds_competing_raw(slot))
-            .collect::<Vec<_>>();
-        let mut seen = HashSet::new();
-        let mut proof_span_ids = proving_slots
-            .iter()
-            .filter_map(|slot| slot.source_span_ids.first())
-            .filter(|span_id| seen.insert(span_id.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        let required_proof_count = proof_span_ids.len();
-        let rest = proving_slots
-            .iter()
-            .flat_map(|slot| slot.source_span_ids.iter())
-            .filter(|span_id| seen.insert(span_id.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        proof_span_ids.extend(rest);
+        {
+            proof_span_ids.extend(
+                slot.source_span_ids
+                    .iter()
+                    .filter(|span_id| seen.insert(span_id.as_str()))
+                    .cloned(),
+            );
+        }
         Self {
             slots,
             slot_ids: slots.iter().map(|slot| slot.slot_id.clone()).collect(),
@@ -351,13 +377,10 @@ impl<'a> AnswerTargets<'a> {
                 .flat_map(|slot| slot.dependency_rule_ids.iter().map(String::as_str))
                 .collect(),
             fail_closed_current_read: !slots.is_empty()
-                && slots.iter().all(current_target_withholds_competing_raw),
-            withheld_raw_span_ids: slots
-                .iter()
-                .filter(|slot| current_target_withholds_competing_raw(slot))
-                .flat_map(|slot| slot.source_span_ids.iter().map(String::as_str))
-                .collect(),
+                && slots.iter().all(current_target_hides_other_evidence),
+            withheld_raw_span_ids,
             proof_span_ids,
+            primary_proof_admit,
             required_proof_count,
         }
     }
@@ -465,8 +488,7 @@ fn claim_state_items(
     include_provenance: bool,
 ) -> Vec<StateItem> {
     let mut items = Vec::new();
-    let mut set_claims =
-        BTreeMap::<(Option<String>, Option<String>, u8), Vec<(usize, &ClaimRecord)>>::new();
+    let mut set_claims = BTreeMap::<(String, String, u8), Vec<(usize, &ClaimRecord)>>::new();
     for (order, claim) in input.claims.iter().enumerate() {
         if targets.has_slot(claim.slot_id.as_ref()) || targets.claim_ids.contains(claim.id.as_str())
         {
@@ -505,30 +527,22 @@ fn claim_state_items(
     items
 }
 
-fn set_claim_group_key(claim: &ClaimRecord) -> (Option<String>, Option<String>, u8) {
+fn set_claim_group_key(claim: &ClaimRecord) -> (String, String, u8) {
     (
-        Some(canonical_slot_part(
-            claim.subject.as_deref().unwrap_or_default(),
-        )),
-        Some(canonical_slot_part(
-            claim.predicate.as_deref().unwrap_or_default(),
-        )),
+        canonical_slot_part(claim.subject.as_deref().unwrap_or_default()),
+        canonical_slot_part(claim.predicate.as_deref().unwrap_or_default()),
         set_claim_kind_key(claim.claim_kind),
     )
 }
 
 /// One set item over a group of active set-member claims, ordered at its earliest claim.
 fn set_claims_item(
-    subject: Option<String>,
-    predicate: Option<String>,
+    subject: String,
+    predicate: String,
     ordered_claims: &[(usize, &ClaimRecord)],
     include_provenance: bool,
 ) -> StateItem {
-    let first_order = ordered_claims
-        .iter()
-        .map(|(order, _)| *order)
-        .min()
-        .unwrap_or(0);
+    let first_order = ordered_claims[0].0;
     let claims = ordered_claims
         .iter()
         .map(|(_, claim)| *claim)
@@ -540,8 +554,8 @@ fn set_claims_item(
         .into_iter()
         .collect();
     let id = set_state_id(
-        subject.as_deref(),
-        predicate.as_deref(),
+        Some(&subject),
+        Some(&predicate),
         claims[0].claim_kind, // groups are created with their first claim
     );
     StateItem::new(
@@ -550,7 +564,7 @@ fn set_claims_item(
         "state_set",
         render_set_claims(&claims, include_provenance),
     )
-    .about(subject, slot_ids)
+    .about(Some(subject), slot_ids)
 }
 
 fn set_state_items(
@@ -696,13 +710,14 @@ fn order_state_items(
                 subject_key: item.subject_key,
                 slot_ids: item.slot_ids,
                 source_text: None,
+                admit: 0,
             }
         })
         .partition(|item| item.kind == "state_resolved")
 }
 
 /// Adds coverage items after the answer targets and their proof, taking at most half of the
-/// remaining budget so retrieved evidence keeps the other half of the packet.
+/// remaining budget. The budget admits them after the retrieved hits.
 fn push_capped_coverage(
     items: &mut Vec<RenderedContextItem>,
     coverage_items: Vec<RenderedContextItem>,
@@ -720,7 +735,10 @@ fn push_capped_coverage(
             continue;
         }
         coverage_used += tokens;
-        items.push(item);
+        items.push(RenderedContextItem {
+            admit: ADMIT_COVERAGE,
+            ..item
+        });
     }
 }
 
@@ -744,7 +762,8 @@ fn support_span_ids<'a>(
 }
 
 /// Retrieved hits after the proof: the ones supporting the packed state, then every hit, each
-/// group chronological. Withheld spans and already packed proof spans are skipped.
+/// group chronological. A short budget admits the supporting hits first, then the other hits in
+/// retrieval order. Withheld spans and already packed proof spans are skipped.
 fn evidence_span_items(
     hits: &[SpanSearchHit],
     targets: &AnswerTargets<'_>,
@@ -758,22 +777,32 @@ fn evidence_span_items(
         .collect::<HashSet<_>>();
     let mut raw_hits = hits
         .iter()
-        .filter(|hit| !targets.withheld_raw_span_ids.contains(hit.span.id.as_str()))
+        .enumerate()
+        .filter(|(_, hit)| !targets.withheld_raw_span_ids.contains(hit.span.id.as_str()))
+        .map(|(rank, hit)| {
+            let admit = ADMIT_RANKED
+                .saturating_add(u32::try_from(rank).unwrap_or(u32::MAX))
+                .min(ADMIT_COVERAGE - 1);
+            (admit, hit)
+        })
         .collect::<Vec<_>>();
     let mut supporting_hits = raw_hits
         .iter()
-        .copied()
-        .filter(|hit| {
+        .filter(|(_, hit)| {
             support_span_ids.contains(hit.span.id.as_str())
                 && !target_proof_span_ids.contains(hit.span.id.as_str())
         })
+        .map(|(_, hit)| (ADMIT_SUPPORTING, *hit))
         .collect::<Vec<_>>();
-    sort_hits_chronologically(&mut supporting_hits);
-    sort_hits_chronologically(&mut raw_hits);
+    supporting_hits.sort_by(|a, b| chronological(a.1, b.1));
+    raw_hits.sort_by(|a, b| chronological(a.1, b.1));
     supporting_hits
         .into_iter()
         .chain(raw_hits)
-        .map(|hit| span_item(hit, include_provenance))
+        .map(|(admit, hit)| RenderedContextItem {
+            admit,
+            ..span_item(hit, include_provenance)
+        })
         .collect()
 }
 
@@ -796,6 +825,7 @@ fn slot_history_items(
                 subject_key: subject_key_of(history.subject.as_deref()),
                 slot_ids: vec![history.slot_id.clone()],
                 source_text: None,
+                admit: ADMIT_TRAILING,
             }
         })
         .collect()
@@ -813,7 +843,13 @@ fn profile_and_artifact_items(
         let rendered = render_artifact(artifact, include_provenance);
         RenderedContextItem::from((artifact.id.clone(), "artifact", rendered))
     });
-    profiles.chain(artifacts).collect()
+    profiles
+        .chain(artifacts)
+        .map(|item| RenderedContextItem {
+            admit: ADMIT_TRAILING,
+            ..item
+        })
+        .collect()
 }
 
 fn span_item(hit: &SpanSearchHit, include_provenance: bool) -> RenderedContextItem {
@@ -824,12 +860,23 @@ fn span_item(hit: &SpanSearchHit, include_provenance: bool) -> RenderedContextIt
         subject_key: None,
         slot_ids: Vec::new(),
         source_text: Some(hit.span.text.clone()),
+        admit: 0,
     }
 }
 
 fn current_target_withholds_competing_raw(slot: &ResolvedAnswerSlot) -> bool {
     matches!(slot.read_view, crate::StateReadView::Current)
         && !matches!(slot.support_state, crate::AnswerSupportState::Supported)
+}
+
+/// An unsupported target names its own source spans, so withholding them is enough. A deleted
+/// target, and a target without evidence, has no such list that covers its old value.
+fn current_target_hides_other_evidence(slot: &ResolvedAnswerSlot) -> bool {
+    matches!(slot.read_view, crate::StateReadView::Current)
+        && matches!(
+            slot.support_state,
+            crate::AnswerSupportState::Deleted | crate::AnswerSupportState::NoEvidence
+        )
 }
 
 fn append_answer_target_role(rendered: &mut String) {
@@ -839,24 +886,13 @@ fn append_answer_target_role(rendered: &mut String) {
     rendered.push_str("read_role: answer_target\n");
 }
 
-fn sort_hits_chronologically(hits: &mut [&SpanSearchHit]) {
-    hits.sort_by(|a, b| {
-        a.span
-            .valid_from_ms
-            .cmp(&b.span.valid_from_ms)
-            .then_with(|| a.span.source_id.cmp(&b.span.source_id))
-            .then_with(|| a.span.span_index.cmp(&b.span.span_index))
-            .then_with(|| a.span.id.cmp(&b.span.id))
-    });
-}
-
-#[cfg(test)]
-fn claim_is_grounded_in_hits(claim: &ClaimRecord, hit_ids: &HashSet<&str>) -> bool {
-    claim.source_span_ids.is_empty()
-        || claim
-            .source_span_ids
-            .iter()
-            .any(|source_span_id| hit_ids.contains(source_span_id.as_str()))
+fn chronological(a: &SpanSearchHit, b: &SpanSearchHit) -> std::cmp::Ordering {
+    a.span
+        .valid_from_ms
+        .cmp(&b.span.valid_from_ms)
+        .then_with(|| a.span.source_id.cmp(&b.span.source_id))
+        .then_with(|| a.span.span_index.cmp(&b.span.span_index))
+        .then_with(|| a.span.id.cmp(&b.span.id))
 }
 
 fn claim_subject_key(

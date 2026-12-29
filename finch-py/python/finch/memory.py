@@ -22,14 +22,18 @@ def _ms(value: object) -> Optional[int]:
         raise TypeError("timestamp must not be bool")
     if isinstance(value, int):
         return value
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
     if isinstance(value, datetime):
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
         return int(value.timestamp() * 1000)
-    if isinstance(value, str):
-        text = value[:-1] + "+00:00" if value.endswith("Z") else value
-        return int(datetime.fromisoformat(text).timestamp() * 1000)
     raise TypeError("timestamp must be datetime, RFC3339 string, epoch ms, or None")
+
+
+def _ms_or_now(value: object) -> int:
+    at_ms = _ms(value)
+    return _now_ms() if at_ms is None else at_ms
 
 
 def _raw(value: object) -> Dict[str, Any]:
@@ -46,17 +50,15 @@ def _json(value: object) -> str:
 
 def _scope(value: Union["MemoryScope", Mapping[str, Any]]) -> Dict[str, Any]:
     raw = _raw(value)
-    space = raw.pop("space", None) or raw.pop("space_id", None)
+    space = raw.pop("space", None)
+    space = space or raw.pop("space_id", None)
     if not space:
         raise ValueError("scope.space is required")
-    return {
-        "space_id": space,
-        "tenant_id": raw.get("tenant_id"),
-        "user_id": raw.get("user_id"),
-        "agent_id": raw.get("agent_id"),
-        "project_id": raw.get("project_id"),
-        "thread_id": raw.get("thread_id"),
-    }
+    ids = ("tenant_id", "user_id", "agent_id", "project_id", "thread_id")
+    unknown = sorted(set(raw) - set(ids) - {"space_id"})
+    if unknown:
+        raise ValueError(f"scope has unknown keys: {', '.join(unknown)}")
+    return {"space_id": space, **{name: raw.get(name) for name in ids}}
 
 
 def _parse(raw: str) -> Any:
@@ -72,15 +74,6 @@ def _state_selections(values: Sequence[object]) -> List[Dict[str, str]]:
             raise ValueError("state selection slot_id is required")
         selections.append({"slot_id": str(slot_id), "view": str(raw.get("view", "current"))})
     return selections
-
-
-def _native_memory_store() -> Any:
-    from . import _finch
-
-    store_type = getattr(_finch, "MemoryStore", None) or getattr(_finch, "PyMemoryStore", None)
-    if store_type is None:
-        raise RuntimeError("finch memory bindings are not available in this build")
-    return store_type
 
 
 @dataclass(frozen=True)
@@ -154,6 +147,7 @@ class SearchRequest:
     at: object = None
     query_embedding: Sequence[float] = field(default_factory=list)
     include_neighbors: bool = False
+    scan_limit: int = 1000
 
 
 @dataclass(frozen=True)
@@ -171,6 +165,7 @@ class PackContextRequest:
     at: object = None
     query_embedding: Sequence[float] = field(default_factory=list)
     include_provenance: bool = True
+    scan_limit: int = 1000
     complete_evidence: bool = True
     preferred_slot_ids: Sequence[str] = field(default_factory=list)
     state_selections: Sequence[Union[StateReadSelection, Mapping[str, Any]]] = field(
@@ -226,6 +221,8 @@ class ExtractionLeaseRequest:
     lease_ms: int = 60_000
     max_attempts: int = 3
     now: object = None
+    tenant_id: Optional[str] = None
+    episode_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -234,6 +231,7 @@ class ExtractionFailure:
     worker_id: str
     error: str
     max_attempts: int = 3
+    tenant_id: Optional[str] = None
 
 
 class _EvalApi:
@@ -276,9 +274,10 @@ class FinchMemory:
         tenant_isolation: bool = False,
     ) -> "FinchMemory":
         """Create a store in the new Postgres schema `name` at `url`."""
-        store_type = _native_memory_store()
+        from ._finch import PyMemoryStore
+
         return cls(
-            store_type.create(
+            PyMemoryStore.create(
                 url, name, embedding_dim, vector_index, max_connections, tenant_isolation
             )
         )
@@ -288,8 +287,9 @@ class FinchMemory:
         cls, url: str, name: str, max_connections: int = 8, tenant_isolation: bool = False
     ) -> "FinchMemory":
         """Open the store in the Postgres schema `name` at `url`."""
-        store_type = _native_memory_store()
-        return cls(store_type.open(url, name, max_connections, tenant_isolation))
+        from ._finch import PyMemoryStore
+
+        return cls(PyMemoryStore.open(url, name, max_connections, tenant_isolation))
 
     def apply_state_mutation_batch(self, batch: Mapping[str, Any]) -> Dict[str, Any]:
         return _parse(self._store.apply_state_mutation_batch_json(_json(dict(batch))))
@@ -325,7 +325,7 @@ class FinchMemory:
 
     def ingest_episode(self, input: Union[EpisodeInput, Mapping[str, Any]]) -> Dict[str, Any]:
         raw = _raw(input)
-        at_ms = _ms(raw.get("event_time")) or _now_ms()
+        at_ms = _ms_or_now(raw.get("event_time"))
         payload = {
             "id": raw.get("id"),
             "scope": _scope(raw["scope"]),
@@ -348,17 +348,23 @@ class FinchMemory:
     def ingest_artifact(self, input: Union[ArtifactInput, Mapping[str, Any]]) -> Dict[str, Any]:
         raw = _raw(input)
         text = raw.get("text") or ""
-        at_ms = _ms(raw.get("event_time")) or _now_ms()
-        title = raw.get("title") or raw.get("uri") or "artifact"
+        at_ms = _ms_or_now(raw.get("event_time"))
+        uri = raw.get("uri")
+        title = raw["title"] if raw.get("title") is not None else (uri or "artifact")
+        scope = _scope(raw["scope"])
         payload = {
-            "id": raw.get("id") or "artifact_" + hashlib.sha256((title + text).encode()).hexdigest()[:16],
-            "scope": _scope(raw["scope"]),
+            "id": raw.get("id")
+            or "artifact_"
+            + hashlib.sha256(
+                json.dumps([scope, title, uri, text], separators=(",", ":"), ensure_ascii=False).encode()
+            ).hexdigest()[:16],
+            "scope": scope,
             "status": "active",
             "visibility": raw.get("visibility", "private"),
             "policy_tags": raw.get("policy_tags", []),
-            "artifact_kind": raw.get("artifact_kind") or ("url" if raw.get("uri") else "document"),
+            "artifact_kind": raw.get("artifact_kind") or ("url" if uri else "document"),
             "title": title,
-            "uri": raw.get("uri"),
+            "uri": uri,
             "blob_ref": raw.get("blob_ref"),
             "mime_type": raw.get("mime_type"),
             "content_hash": hashlib.sha256(text.encode()).hexdigest(),
@@ -384,12 +390,16 @@ class FinchMemory:
             "lease_ms": int(raw.get("lease_ms", 60_000)),
             "max_attempts": int(raw.get("max_attempts", 3)),
             "now_ms": _ms(raw.get("now")),
+            "tenant_id": raw.get("tenant_id"),
+            "episode_id": raw.get("episode_id"),
         }
         return {"jobs": _parse(self._store.lease_extraction_jobs_json(_json(payload)))}
 
-    def complete_extraction_job(self, job_id: str, worker_id: str) -> Dict[str, Any]:
-        """Mark a leased extraction job done."""
-        return _parse(self._store.complete_extraction_job_json(job_id, worker_id))
+    def complete_extraction_job(
+        self, job_id: str, worker_id: str, tenant_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Mark a leased extraction job done. A store with tenant isolation needs `tenant_id`."""
+        return _parse(self._store.complete_extraction_job_json(job_id, worker_id, tenant_id))
 
     def fail_extraction_job(
         self, input: Union[ExtractionFailure, Mapping[str, Any]]
@@ -401,16 +411,23 @@ class FinchMemory:
             "worker_id": raw["worker_id"],
             "error": str(raw["error"]),
             "max_attempts": int(raw.get("max_attempts", 3)),
+            "tenant_id": raw.get("tenant_id"),
         }
         return _parse(self._store.fail_extraction_job_json(_json(payload)))
 
-    def retry_extraction_job(self, job_id: str) -> Dict[str, Any]:
-        """Return a failed extraction job to pending."""
-        return _parse(self._store.retry_extraction_job_json(job_id))
+    def retry_extraction_job(self, job_id: str, tenant_id: Optional[str] = None) -> Dict[str, Any]:
+        """Return a failed extraction job to pending.
 
-    def skip_extraction_job(self, job_id: str) -> Dict[str, Any]:
-        """Mark a failed extraction job skipped, so later jobs of its scope can run."""
-        return _parse(self._store.skip_extraction_job_json(job_id))
+        A store with tenant isolation needs `tenant_id`.
+        """
+        return _parse(self._store.retry_extraction_job_json(job_id, tenant_id))
+
+    def skip_extraction_job(self, job_id: str, tenant_id: Optional[str] = None) -> Dict[str, Any]:
+        """Mark a failed extraction job skipped, so later jobs of its scope can run.
+
+        A store with tenant isolation needs `tenant_id`.
+        """
+        return _parse(self._store.skip_extraction_job_json(job_id, tenant_id))
 
     def extraction_backlog(self, scope: Union[MemoryScope, Mapping[str, Any]]) -> Dict[str, Any]:
         """Count the jobs of `scope` that wait for extraction or failed."""
@@ -434,7 +451,7 @@ class FinchMemory:
             "source_episode_ids": raw.get("source_episode_ids", []),
             "asserted_by": raw.get("asserted_by", "user"),
             "confidence": raw.get("confidence"),
-            "observed_at_ms": _ms(raw.get("observed_at")) or now,
+            "observed_at_ms": now if raw.get("observed_at") is None else _ms(raw.get("observed_at")),
             "valid_from_ms": _ms(raw.get("valid_from")),
             "valid_to_ms": _ms(raw.get("valid_to")),
         }
@@ -445,11 +462,11 @@ class FinchMemory:
         claims = _parse(self._store.scan_current_claims_json(scope, int(input.get("limit", 1000)), _ms(input.get("at"))))
         return {"claims": claims}
 
-    def get_claim(self, id: str, scope: Union[MemoryScope, Mapping[str, Any]], limit: int = 1000) -> Optional[Dict[str, Any]]:
-        for claim in _parse(self._store.scan_claims_json(_json(_scope(scope)), limit, None)):
-            if claim.get("id") == id:
-                return claim
-        return None
+    def get_claim(
+        self, id: str, scope: Union[MemoryScope, Mapping[str, Any]], limit: Optional[int] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Return the claim `id` of `scope`, or None. `limit` has no effect."""
+        return _parse(self._store.get_claim_json(_json(_scope(scope)), id, None))
 
     def add_correction(self, input: Union[CorrectionInput, Mapping[str, Any]]) -> Dict[str, Any]:
         raw = _raw(input)
@@ -524,15 +541,16 @@ class FinchMemory:
         mode = raw.get("mode", "hybrid")
         embedding = list(raw.get("query_embedding", []))
         query = raw["query"]
+        scan_limit = int(raw.get("scan_limit", 1000))
         if mode == "keyword":
-            hits = self._store.keyword_search_spans_json(scope, query, k, 1000, at_ms)
+            hits = self._store.keyword_search_spans_json(scope, query, k, scan_limit, at_ms)
         elif mode == "vector":
             hits = self._store.query_spans_json(scope, embedding, k, at_ms)
         else:
-            hits = self._store.hybrid_search_spans_json(scope, embedding, query, k, 1000, at_ms)
+            hits = self._store.hybrid_search_spans_json(scope, embedding, query, k, scan_limit, at_ms)
         items = _parse(hits)
         if raw.get("include_neighbors"):
-            items = _parse(self._store.complete_span_evidence_json(scope, _json(items), 1, 1, 1000, at_ms))
+            items = _parse(self._store.complete_span_evidence_json(scope, _json(items), 1, 1, scan_limit, at_ms))
         return {"hits": items}
 
     def pack_context(self, input: Union[PackContextRequest, Mapping[str, Any]]) -> Dict[str, Any]:
@@ -545,6 +563,7 @@ class FinchMemory:
             "at": raw.get("at"),
             "query_embedding": raw.get("query_embedding", []),
             "include_neighbors": raw.get("complete_evidence", True),
+            "scan_limit": raw.get("scan_limit", 1000),
         })
         preferred_slot_ids = list(raw.get("preferred_slot_ids", []))
         state_selections = _state_selections(raw.get("state_selections", []))
@@ -566,8 +585,10 @@ class FinchMemory:
         }))
         return _parse(packed)
 
-    def validate_answer(
+    def _answer_context(
         self,
+        name: str,
+        method: Any,
         input: Union[ValidateAnswerRequest, Mapping[str, Any]],
     ) -> Dict[str, Any]:
         raw = _raw(input)
@@ -576,29 +597,20 @@ class FinchMemory:
             emission = asdict(emission)
         scope_json = _json(_scope(raw["scope"]))
         if raw.get("context") is None:
-            raise ValueError("validate_answer requires the packed context returned by pack_context")
-        return _parse(self._store.validate_answer_context_json(
-            scope_json,
-            _json(raw["context"]),
-            _json(emission),
-        ))
+            raise ValueError(f"{name} requires the packed context returned by pack_context")
+        return _parse(method(scope_json, _json(raw["context"]), _json(emission)))
+
+    def validate_answer(
+        self,
+        input: Union[ValidateAnswerRequest, Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        return self._answer_context("validate_answer", self._store.validate_answer_context_json, input)
 
     def finalize_answer(
         self,
         input: Union[ValidateAnswerRequest, Mapping[str, Any]],
     ) -> Dict[str, Any]:
-        raw = _raw(input)
-        emission = raw["emission"]
-        if is_dataclass(emission):
-            emission = asdict(emission)
-        scope_json = _json(_scope(raw["scope"]))
-        if raw.get("context") is None:
-            raise ValueError("finalize_answer requires the packed context returned by pack_context")
-        return _parse(self._store.finalize_answer_context_json(
-            scope_json,
-            _json(raw["context"]),
-            _json(emission),
-        ))
+        return self._answer_context("finalize_answer", self._store.finalize_answer_context_json, input)
 
     def compare_search_modes(self, input: Mapping[str, Any]) -> Dict[str, Any]:
         scope = _json(_scope(input["scope"]))

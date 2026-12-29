@@ -1,8 +1,12 @@
-use super::lifecycle::correction_targets_claim;
+use super::lifecycle::{
+    claim_correction_order, claim_facet_lifecycle_key, correction_targets_claim,
+    lifecycle_corrections, order_id, MARKER_FORGET_SUFFIX,
+};
 use super::*;
 use finch_types::Value;
+use std::borrow::Borrow;
 
-const SCOPE_FIELDS: &[&str] = &[
+pub(super) const SCOPE_FIELDS: &[&str] = &[
     "id",
     "space_id",
     "tenant_id",
@@ -32,7 +36,10 @@ pub struct PurgeReport {
 #[derive(Debug, Default)]
 pub(crate) struct ForgetPlan {
     claim_ids: BTreeSet<MemoryId>,
-    markers: Vec<ClaimRecord>,
+    /// Corrections that the purge deleted or renamed. The states that cite them go too.
+    correction_ids: BTreeSet<MemoryId>,
+    /// Each marker, and whether the writer of the claim it replaces named the subject entity.
+    markers: Vec<(ClaimRecord, bool)>,
 }
 
 /// Ids of the rows to delete, by table name.
@@ -68,6 +75,9 @@ impl ErasedIds {
 impl MemoryStore {
     /// Deletes every row of `scope` and of each scope inside it, in every table, as one write.
     /// Rows of broader and sibling scopes stay unchanged.
+    ///
+    /// Deletes rows with SQL `DELETE`. Postgres keeps the old row data in its files until
+    /// `VACUUM` reuses that space.
     pub fn erase_scope(&self, scope: &MemoryScope) -> ZResult<ErasureReport> {
         self.with_state_mutation(scope, true, || {
             let filter = scope_filter(scope);
@@ -84,7 +94,11 @@ impl MemoryStore {
 
     /// Deletes the episodes of `scope` or a scope inside it, their spans, the claims, rules, and
     /// corrections that cite them, and every record derived from those. Then projects the state
-    /// of each affected scope again.
+    /// of each affected scope again. The spans of an episode go also when the store holds only
+    /// its spans.
+    ///
+    /// Deletes rows with SQL `DELETE`. Postgres keeps the old row data in its files until
+    /// `VACUUM` reuses that space.
     pub fn erase_episodes(
         &self,
         scope: &MemoryScope,
@@ -92,40 +106,55 @@ impl MemoryStore {
     ) -> ZResult<ErasureReport> {
         self.with_state_mutation(scope, true, || {
             let ids = episode_ids.iter().map(String::as_str).collect::<Vec<_>>();
-            let episodes =
-                scan_in_chunks(&self.episodes, &ids, usize::MAX, SCOPE_FIELDS, |chunk| {
-                    scoped_field_in(scope, "id", chunk)
-                })?;
+            let episodes = scan_in_chunks(
+                &self.episodes,
+                &ids,
+                usize::MAX,
+                Some(SCOPE_FIELDS),
+                |chunk| scoped_field_in(scope, "id", chunk),
+            )?;
             let mut erased = ErasedIds::default();
             let mut scopes = BTreeSet::new();
             for doc in &episodes {
                 erased.insert(EPISODES_COLLECTION, doc.pk.clone());
                 scopes.insert(doc_scope(doc));
             }
-            let found = erased.of(EPISODES_COLLECTION).clone();
-            let found = found.iter().map(String::as_str).collect::<Vec<_>>();
-            let spans = scan_in_chunks(&self.spans, &found, usize::MAX, &["id"], |chunk| {
-                format!(
-                    "{} AND source_type = 'episode'",
-                    scoped_field_in(scope, "source_id", chunk)
-                )
-            })?;
-            for doc in spans {
+            let spans =
+                scan_in_chunks(&self.spans, &ids, usize::MAX, Some(SCOPE_FIELDS), |chunk| {
+                    format!(
+                        "{} AND source_type = 'episode'",
+                        scoped_field_in(scope, "source_id", chunk)
+                    )
+                })?;
+            for doc in &spans {
                 erased.insert(SPANS_COLLECTION, doc.pk.clone());
+                scopes.insert(doc_scope(doc));
             }
             let jobs = scan_in_chunks(
                 &self.extraction_jobs,
-                &found,
+                &ids,
                 usize::MAX,
-                &["episode_id"],
+                Some(&["episode_id"]),
                 |chunk| scoped_field_in(scope, "episode_id", chunk),
             )?;
             for doc in jobs {
                 erased.insert(EXTRACTION_JOBS_COLLECTION, doc.pk.clone());
             }
+            if erased.is_empty() {
+                return Ok(ErasureReport::default());
+            }
             let erased = self.erase_with_dependents(scope, erased)?;
-            for scope in &scopes {
-                self.rebuild_state_projection(scope, None)?;
+            let evidence_only = erased.0.iter().all(|(table, ids)| {
+                ids.is_empty()
+                    || matches!(
+                        *table,
+                        EPISODES_COLLECTION | SPANS_COLLECTION | EXTRACTION_JOBS_COLLECTION
+                    )
+            });
+            if !evidence_only {
+                for scope in &scopes {
+                    self.rebuild_state_projection(scope, None, system_time_ms())?;
+                }
             }
             Ok(erased.report())
         })
@@ -133,53 +162,361 @@ impl MemoryStore {
 
     /// Physically deletes what the forget corrections of `scope` hide, for each that took effect
     /// before `before_ms`: the forgotten claims, every record derived from them, and the
-    /// forgotten values in the spans that cite them. A second purge finds nothing more to delete.
+    /// forgotten values in the text of every span and episode of the scope of the forget. Every
+    /// forget that names a deleted claim, a later one too, loses the text of its value. A second
+    /// purge finds nothing more to delete.
+    ///
+    /// Deletes rows with SQL `DELETE`. Postgres keeps the old row data in its files until
+    /// `VACUUM` reuses that space.
     pub fn purge_forgotten(&self, scope: &MemoryScope, before_ms: i64) -> ZResult<PurgeReport> {
         self.with_state_mutation(scope, true, || {
-            let forgets = self.scan_corrections_with_filter(
-                scope,
-                usize::MAX,
-                Some(format!(
-                    "status = 'active' AND operation = 'forget' AND target_type = 'claim' \
-                     AND effective_at_ms < {before_ms}"
-                )),
-            )?;
+            let snapshot = self.forget_snapshot(scope)?;
+            let purged = purged_claim_ids(&snapshot, before_ms);
+            if purged.is_empty() {
+                return Ok(PurgeReport::default());
+            }
+            let renamed = renamed_ids(&snapshot, &purged);
+            let deleted_restores = self.strip_restores(&snapshot, &purged, &renamed)?;
+            let (mut plans, values) =
+                self.strip_forgets(&snapshot, &purged, &renamed, before_ms)?;
+            for (restore_scope, ids) in deleted_restores {
+                plans
+                    .entry(restore_scope)
+                    .or_default()
+                    .correction_ids
+                    .extend(ids);
+            }
             let mut report = PurgeReport::default();
-            let mut redacted = BTreeSet::new();
-            for correction in forgets {
-                let targets = self.forget_targets(&correction)?;
-                let mut plan = ForgetPlan::default();
-                let stripped = self.plan_forget(correction.clone(), &mut plan)?;
-                if plan.claim_ids.is_empty() {
-                    continue;
-                }
-                let span_ids = targets
-                    .iter()
-                    .flat_map(|claim| claim.source_span_ids.iter().cloned())
-                    .collect::<BTreeSet<_>>();
-                let episode_ids = targets
-                    .iter()
-                    .flat_map(|claim| claim.source_episode_ids.iter().cloned())
-                    .collect::<BTreeSet<_>>();
-                let values = forgotten_values(&targets);
-                redacted.extend(self.redact_spans(&correction.scope, &span_ids, &values)?);
-                self.redact_episodes(&correction.scope, &episode_ids, &values)?;
-                if stripped.id != correction.id {
-                    self.corrections
-                        .delete(&format!("id = '{}'", sql_escape(&correction.id)))?;
-                }
-                upsert_many(
-                    &self.corrections,
-                    vec![correction_doc(&stripped).map_err(json_error)?],
-                )?;
-                let erased = self.apply_forget(&correction.scope, plan)?;
+            for (forget_scope, plan) in plans {
+                let erased = self.apply_forget(&forget_scope, plan)?;
                 for (table, count) in erased.report().deleted_rows {
                     *report.deleted_rows.entry(table).or_default() += count;
                 }
             }
+            let mut redacted = BTreeSet::new();
+            for (forget_scope, values) in &values {
+                redacted.extend(self.redact_spans(forget_scope, values)?);
+                self.redact_episodes(forget_scope, values)?;
+            }
             report.redacted_span_ids = redacted.into_iter().collect();
             Ok(report)
         })
+    }
+
+    /// The active claim corrections and the claims of `scope`, as a purge reads them.
+    fn forget_snapshot(&self, scope: &MemoryScope) -> ZResult<ForgetSnapshot> {
+        let mut corrections = self.scan_corrections_with_filter(
+            scope,
+            usize::MAX,
+            Some("status = 'active' AND target_type = 'claim'".to_string()),
+        )?;
+        corrections.sort_by(claim_correction_order);
+        let rows = self.scope_rows(&self.claims, scope)?;
+        let claims = rows
+            .iter()
+            .map(|doc| claim_from_doc(doc))
+            .collect::<ZResult<Vec<_>>>()?;
+        let marker_ids = corrections
+            .iter()
+            .filter(|correction| correction.operation == CorrectionOperation::Forget)
+            .flat_map(|forget| forget.target_ids.iter().cloned())
+            .collect();
+        let stored_markers = claims
+            .iter()
+            .filter(|claim| is_forget_marker(claim, &marker_ids))
+            .map(|claim| claim.id.clone())
+            .collect();
+        let multi_slots = multi_valued_slot_keys(&apply_corrections_to_claims(
+            claims.clone(),
+            &[],
+            &corrections,
+            None,
+        ));
+        Ok(ForgetSnapshot {
+            restores: corrections
+                .iter()
+                .filter(|correction| correction.operation == CorrectionOperation::Restore)
+                .cloned()
+                .collect(),
+            lifecycle: lifecycle_corrections(&claims, &corrections),
+            explicit_subject_entities: rows
+                .iter()
+                .filter(|doc| has_explicit_subject_entity(doc))
+                .map(|doc| doc.pk.clone())
+                .collect(),
+            corrections,
+            claims,
+            multi_slots,
+            marker_ids,
+            stored_markers,
+            traces: self.scope_rows(&self.dependency_traces, scope)?,
+        })
+    }
+
+    /// Writes each forget that names a `purged` claim without the text of the purged values.
+    /// Returns the plan that deletes the purged claims and the values to redact, by scope. Only a
+    /// forget that took effect before `before_ms` writes markers.
+    fn strip_forgets(
+        &self,
+        snapshot: &ForgetSnapshot,
+        purged: &BTreeSet<MemoryId>,
+        renamed: &BTreeMap<MemoryId, MemoryId>,
+        before_ms: i64,
+    ) -> ZResult<(
+        BTreeMap<MemoryScope, ForgetPlan>,
+        BTreeMap<MemoryScope, ForgottenValues>,
+    )> {
+        let (mut plans, mut values) = (BTreeMap::new(), BTreeMap::<_, ForgottenValues>::new());
+        for forget in snapshot.forgets() {
+            if snapshot.is_marker_forget(forget) {
+                continue;
+            }
+            let (mut targets, kept): (Vec<&ClaimRecord>, Vec<&ClaimRecord>) = snapshot
+                .targets_of(forget)
+                .into_iter()
+                .partition(|claim| purged.contains(&claim.id));
+            let deleted_values = snapshot.deleted_values(&forget.scope, purged);
+            let text = [
+                forget.reason.as_deref(),
+                forget.metadata_json.as_deref(),
+                forget.target_selector.as_deref(),
+                forget.new_value.as_deref(),
+            ];
+            if targets.is_empty()
+                && !text
+                    .into_iter()
+                    .flatten()
+                    .chain([forget.id.as_str()])
+                    .any(|text| names_any(&deleted_values, text))
+            {
+                continue;
+            }
+            let hides_others = snapshot.hidden_by(forget).into_iter().any(|claim| {
+                !purged.contains(&claim.id) && !restored_after(forget, claim, &snapshot.restores)
+            });
+            let forget_names_none = targets.is_empty();
+            let tombstoned =
+                collect_tombstoned_targets(snapshot, forget, purged, before_ms, &mut targets);
+            let explicit_subject_entities = targets
+                .iter()
+                .filter(|claim| snapshot.explicit_subject_entities.contains(&claim.id))
+                .map(|claim| claim.id.clone())
+                .collect();
+            let targets = snapshot.owned_targets(targets);
+            values
+                .entry(forget.scope.clone())
+                .or_default()
+                .add(&forget.scope, &targets);
+            let forgotten = ForgottenTargets {
+                claims: targets,
+                tombstoned,
+                explicit_subject_entities,
+                earlier_markers: forget
+                    .target_ids
+                    .iter()
+                    .filter(|id| snapshot.stored_markers.contains(*id))
+                    .cloned()
+                    .collect(),
+                reaches_others: forget_names_none || !kept.is_empty(),
+                hides_others,
+                deleted_values,
+            };
+            let id = renamed.get(&forget.id).unwrap_or(&forget.id).clone();
+            let (marker_id, stored) = self.resolve_marker_forget_id(snapshot, forget, &id)?;
+            let plan = plans.entry(forget.scope.clone()).or_default();
+            let (stripped, mut marker_forget) =
+                plan_forget(forget.clone(), (id, marker_id.clone()), forgotten, plan);
+            self.merge_stored_marker_forgets(
+                &stored,
+                &marker_id,
+                stripped.id != forget.id,
+                &mut marker_forget,
+                plan,
+            )?;
+            if stripped.id != forget.id {
+                self.corrections
+                    .delete(&format!("id = '{}'", sql_escape(&forget.id)))?;
+                plan.correction_ids.insert(forget.id.clone());
+            }
+            let docs = std::iter::once(stripped)
+                .chain(marker_forget)
+                .map(|correction| correction_doc(&correction).map_err(json_error))
+                .collect::<ZResult<Vec<_>>>()?;
+            upsert_many(&self.corrections, docs)?;
+        }
+        Ok((plans, values))
+    }
+
+    fn resolve_marker_forget_id(
+        &self,
+        snapshot: &ForgetSnapshot,
+        forget: &CorrectionRecord,
+        id: &str,
+    ) -> ZResult<(MemoryId, Vec<CorrectionRecord>)> {
+        let (stored_id, stored) = self.marker_forget_of(snapshot, forget)?;
+        let marker_id = if id == forget.id {
+            stored_id
+        } else {
+            self.marker_forget_of(
+                snapshot,
+                &CorrectionRecord {
+                    id: id.to_string(),
+                    ..forget.clone()
+                },
+            )?
+            .0
+        };
+        Ok((marker_id, stored))
+    }
+
+    fn merge_stored_marker_forgets(
+        &self,
+        stored: &[CorrectionRecord],
+        marker_id: &str,
+        forget_renamed: bool,
+        marker_forget: &mut Option<CorrectionRecord>,
+        plan: &mut ForgetPlan,
+    ) -> ZResult<()> {
+        let Some(first) = stored.first() else {
+            return Ok(());
+        };
+        let mut held = Vec::new();
+        for record in stored {
+            extend_unique(&mut held, record.target_ids.clone());
+        }
+        match marker_forget.as_mut() {
+            Some(new) => {
+                let ids = std::mem::replace(&mut new.target_ids, held);
+                extend_unique(&mut new.target_ids, ids);
+            }
+            None if forget_renamed => {
+                *marker_forget = Some(CorrectionRecord {
+                    id: marker_id.to_string(),
+                    target_ids: held,
+                    ..first.clone()
+                });
+            }
+            None => {}
+        }
+        if let Some(new) = marker_forget.as_ref() {
+            for old in stored.iter().filter(|old| old.id != new.id) {
+                self.corrections
+                    .delete(&format!("id = '{}'", sql_escape(&old.id)))?;
+                plan.correction_ids.insert(old.id.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes each restore that names a value of a `purged` claim without the text of that value.
+    /// A restore that then reaches only deleted claims changes nothing, so the purge deletes it.
+    /// Returns the ids of the restores it deleted or renamed, by scope.
+    fn strip_restores(
+        &self,
+        snapshot: &ForgetSnapshot,
+        purged: &BTreeSet<MemoryId>,
+        renamed: &BTreeMap<MemoryId, MemoryId>,
+    ) -> ZResult<BTreeMap<MemoryScope, BTreeSet<MemoryId>>> {
+        let mut deleted = BTreeMap::<MemoryScope, BTreeSet<MemoryId>>::new();
+        for restore in &snapshot.restores {
+            let values = snapshot.deleted_values(&restore.scope, purged);
+            let names_value = |text: &str| names_any(&values, text);
+            let text = [
+                restore.reason.as_deref(),
+                restore.metadata_json.as_deref(),
+                restore.target_selector.as_deref(),
+                restore.new_value.as_deref(),
+            ];
+            if !text
+                .into_iter()
+                .flatten()
+                .chain(restore.target_ids.iter().map(String::as_str))
+                .chain([restore.id.as_str()])
+                .any(names_value)
+                && !restore.target_ids.iter().any(|id| purged.contains(id))
+            {
+                continue;
+            }
+            let mut stripped = restore.clone();
+            stripped.id = renamed.get(&restore.id).unwrap_or(&restore.id).clone();
+            stripped.reason = stripped.reason.filter(|text| !names_value(text));
+            stripped.metadata_json = stripped.metadata_json.filter(|text| !names_value(text));
+            stripped.new_value = None;
+            stripped.target_ids.retain(|id| !purged.contains(id));
+            let chooses = restore.target_match == CorrectionTargetMatch::ClaimVersions
+                && (!restore.target_ids.is_empty() || restore.target_selector.is_some());
+            if stripped.target_selector.as_deref().is_some_and(names_value) {
+                stripped.target_selector = None;
+                if chooses && restore.target_ids.is_empty() {
+                    stripped.target_ids = snapshot
+                        .claims
+                        .iter()
+                        .filter(|claim| !purged.contains(&claim.id))
+                        .filter(|claim| correction_targets_claim(restore, claim))
+                        .map(|claim| claim.id.clone())
+                        .collect();
+                }
+            }
+            if chooses && !restore.target_ids.is_empty() && stripped.target_ids.is_empty() {
+                stripped.target_selector = None;
+            }
+            let reaches_nothing =
+                chooses && stripped.target_ids.is_empty() && stripped.target_selector.is_none();
+            if stripped.id != restore.id || reaches_nothing {
+                self.corrections
+                    .delete(&format!("id = '{}'", sql_escape(&restore.id)))?;
+                deleted
+                    .entry(restore.scope.clone())
+                    .or_default()
+                    .insert(restore.id.clone());
+            }
+            if !reaches_nothing {
+                upsert_many(
+                    &self.corrections,
+                    vec![correction_doc(&stripped).map_err(json_error)?],
+                )?;
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// The id of the forget that holds the markers of `forget`, and the marker forgets of
+    /// `forget` that earlier purges wrote, first the one with that id. A record of a caller can
+    /// hold an id, so the purge then takes the next one.
+    fn marker_forget_of(
+        &self,
+        snapshot: &ForgetSnapshot,
+        forget: &CorrectionRecord,
+    ) -> ZResult<(MemoryId, Vec<CorrectionRecord>)> {
+        let mut stored = snapshot
+            .forgets()
+            .filter(|record| {
+                record
+                    .id
+                    .strip_prefix(forget.id.as_str())
+                    .is_some_and(|rest| {
+                        !rest.is_empty() && rest.trim_start_matches(MARKER_FORGET_SUFFIX).is_empty()
+                    })
+                    && record.scope == forget.scope
+                    && record.effective_at_ms == forget.effective_at_ms
+                    && record.source_sequence_no == forget.source_sequence_no
+                    && snapshot.is_marker_forget(record)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        stored.sort_by_key(|record| record.id.len());
+        if let Some(first) = stored.first() {
+            return Ok((first.id.clone(), stored));
+        }
+        let mut id = marker_forget_id(&forget.id);
+        while self
+            .corrections
+            .fetch(vec![id.clone()], false)?
+            .contains_key(&id)
+        {
+            id = marker_forget_id(&id);
+        }
+        Ok((id, stored))
     }
 
     /// Search hits with every value that an active forget correction hides replaced by
@@ -193,60 +530,221 @@ impl MemoryStore {
         if hits.is_empty() {
             return Ok(hits);
         }
-        let forgets = self.scan_corrections_with_filter(
-            scope,
-            usize::MAX,
-            Some(format!(
-                "{} AND operation = 'forget' AND target_type = 'claim'",
-                active_correction_filter(at_ms)
-            )),
-        )?;
-        let mut values = BTreeSet::new();
-        for correction in &forgets {
-            let targets = if correction.target_ids.is_empty() {
-                named_slot_targets(correction, self.forget_targets(correction)?)
-            } else {
-                self.claims_by_ids(&correction.scope, &correction.target_ids)?
-            };
-            values.extend(forgotten_values(&targets));
-        }
+        let values = self.forgotten_text_values(scope, at_ms)?;
         if values.is_empty() {
             return Ok(hits);
         }
+        let source_ends = self.source_ends(hits.iter().map(|hit| &hit.span))?;
         Ok(hits
             .into_iter()
             .map(|mut hit| {
-                hit.span.text = mask_values(&hit.span.text, &values);
-                hit.span.lexical_text = mask_values(&hit.span.lexical_text, &values);
+                let sources = [hit.span.id.as_str(), hit.span.source_id.as_str()];
+                let source_end = source_ends
+                    .get(&(hit.span.scope.clone(), hit.span.source_id.clone()))
+                    .copied();
+                let (scope, cut) = (&hit.span.scope, CutEdges::of(&hit.span, source_end));
+                hit.span.text = values.mask(scope, &sources, &hit.span.text, cut);
+                hit.span.lexical_text = values.mask(scope, &sources, &hit.span.lexical_text, cut);
                 hit
             })
             .collect())
     }
 
-    /// Masks `values` in the text of the spans of `scope`, clears their vectors, and returns the
-    /// spans it changed.
+    /// The end of the last span of the source of each of `spans`, by span scope and source id.
+    pub(crate) fn source_ends<'s>(
+        &self,
+        spans: impl Iterator<Item = &'s SpanRecord>,
+    ) -> ZResult<BTreeMap<(MemoryScope, MemoryId), i64>> {
+        let mut sources = BTreeMap::<&MemoryScope, BTreeSet<&str>>::new();
+        for span in spans {
+            sources
+                .entry(&span.scope)
+                .or_default()
+                .insert(span.source_id.as_str());
+        }
+        let mut fields = SCOPE_FIELDS.to_vec();
+        fields.extend(["source_id", "char_end"]);
+        let mut ends = BTreeMap::new();
+        for (scope, source_ids) in sources {
+            let source_ids = source_ids.into_iter().collect::<Vec<_>>();
+            let docs = scan_in_chunks(
+                &self.spans,
+                &source_ids,
+                usize::MAX,
+                Some(&fields),
+                |chunk| {
+                    format!(
+                        "{} AND {}",
+                        scope_filter(scope),
+                        sql_or_eq_list("source_id", chunk.iter().copied())
+                    )
+                },
+            )?;
+            for doc in &docs {
+                let (Some(source_id), Some(Value::I64(end))) = (
+                    doc.fields.get("source_id").and_then(Value::as_str),
+                    doc.fields.get("char_end"),
+                ) else {
+                    continue;
+                };
+                let end_of_source = ends
+                    .entry((doc_scope(doc), source_id.to_string()))
+                    .or_insert(*end);
+                *end_of_source = (*end_of_source).max(*end);
+            }
+        }
+        Ok(ends)
+    }
+
+    /// The values that the active forget corrections of `scope` hide in raw text at `at_ms`.
+    pub(crate) fn forgotten_text_values(
+        &self,
+        scope: &MemoryScope,
+        at_ms: Option<i64>,
+    ) -> ZResult<ForgottenValues> {
+        let mut values = ForgottenValues::default();
+        let reaching = |operation: &str| {
+            let broader = [
+                ("tenant_id", &scope.tenant_id),
+                ("user_id", &scope.user_id),
+                ("agent_id", &scope.agent_id),
+                ("project_id", &scope.project_id),
+                ("thread_id", &scope.thread_id),
+            ]
+            .into_iter()
+            .filter_map(|(field, value)| {
+                let value = sql_escape(value.as_deref()?);
+                Some(format!(" AND ({field} IS NULL OR {field} = '{value}')"))
+            })
+            .collect::<String>();
+            self.scan_corrections_with_filter(
+                &MemoryScope::new(scope.space_id.clone()),
+                usize::MAX,
+                Some(format!(
+                    "{} AND operation = '{operation}' AND target_type = 'claim'{broader}",
+                    active_correction_filter(at_ms)
+                )),
+            )
+        };
+        let forgets = reaching("forget")?;
+        if forgets.is_empty() {
+            return Ok(values);
+        }
+        let restores = reaching("restore")?;
+        for correction in &forgets {
+            values.add(
+                &correction.scope,
+                &self.hidden_claims(correction, &restores)?,
+            );
+        }
+        Ok(values)
+    }
+
+    /// The claims whose values a forget hides from a reader: the claims it names by id. Without
+    /// ids, the claims that its selector names, or every claim it targets when it names none. A
+    /// claim that one of `restores` brought back after the forget is not hidden.
+    fn hidden_claims(
+        &self,
+        correction: &CorrectionRecord,
+        restores: &[CorrectionRecord],
+    ) -> ZResult<Vec<ClaimRecord>> {
+        let mut claims = if correction.target_ids.is_empty() {
+            named_slot_targets(correction, self.forget_targets(correction)?)
+        } else {
+            let mut claims = self.claims_by_ids(&correction.scope, &correction.target_ids)?;
+            claims.retain(|claim| correction_targets_claim(correction, claim));
+            claims
+        };
+        claims.retain(|claim| !restored_after(correction, claim, restores));
+        Ok(claims)
+    }
+
+    /// `records` without the values that an active forget correction hides at `at_ms`: a version
+    /// that holds the value of a hidden claim goes, and a set loses the members that its hidden
+    /// claims state.
+    pub(crate) fn without_forgotten_states(
+        &self,
+        scope: &MemoryScope,
+        mut records: Vec<StateRecord>,
+        at_ms: Option<i64>,
+    ) -> ZResult<Vec<StateRecord>> {
+        if records.is_empty() {
+            return Ok(records);
+        }
+        let forgets = self.active_claim_corrections(scope, "forget", at_ms)?;
+        if forgets.is_empty() {
+            return Ok(records);
+        }
+        let mut forgotten = BTreeMap::<MemoryId, String>::new();
+        let restores = self.active_claim_corrections(scope, "restore", at_ms)?;
+        for correction in &forgets {
+            for claim in self.hidden_claims(correction, &restores)? {
+                let value = claim.object_value.as_deref().unwrap_or_default();
+                forgotten.insert(claim.id, canonical_slot_part(value));
+            }
+        }
+        records.retain_mut(|record| {
+            let hidden = record
+                .claim_ids
+                .iter()
+                .filter_map(|id| forgotten.get(id))
+                .collect::<BTreeSet<_>>();
+            if hidden.is_empty() {
+                return true;
+            }
+            if record.members.is_empty() {
+                return record.object_value.is_none();
+            }
+            record
+                .members
+                .retain(|member| !hidden.contains(&canonical_slot_part(member)));
+            !record.members.is_empty()
+        });
+        Ok(records)
+    }
+
+    /// The claim corrections of `scope` with `operation` that are in effect at `at_ms`.
+    fn active_claim_corrections(
+        &self,
+        scope: &MemoryScope,
+        operation: &'static str,
+        at_ms: Option<i64>,
+    ) -> ZResult<Vec<CorrectionRecord>> {
+        self.scan_corrections_with_filter(
+            scope,
+            usize::MAX,
+            Some(format!(
+                "{} AND operation = '{operation}' AND target_type = 'claim'",
+                active_correction_filter(at_ms)
+            )),
+        )
+    }
+
+    /// Masks `values` in the text of every span of `scope`, clears the vectors of the spans it
+    /// changed, and returns their ids in order.
     fn redact_spans(
         &self,
         scope: &MemoryScope,
-        span_ids: &BTreeSet<MemoryId>,
-        values: &BTreeSet<String>,
+        values: &ForgottenValues,
     ) -> ZResult<Vec<MemoryId>> {
-        if span_ids.is_empty() || values.is_empty() {
+        if values.is_empty() {
             return Ok(Vec::new());
         }
-        let mut changed = Vec::new();
-        let mut docs = Vec::new();
-        for doc in self
-            .spans
-            .fetch(span_ids.iter().cloned().collect())?
-            .values()
-        {
-            let mut span = span_from_doc(doc)?;
-            if !span.scope.matches_filter(scope) {
-                continue;
-            }
-            let text = mask_values(&span.text, values);
-            let lexical_text = mask_values(&span.lexical_text, values);
+        let rows = self.scope_rows(&self.spans, scope)?;
+        let spans = rows
+            .iter()
+            .map(|doc| span_from_doc(doc))
+            .collect::<ZResult<Vec<_>>>()?;
+        let source_ends = source_ends_of(&spans);
+        let mut docs = BTreeMap::new();
+        for (doc, mut span) in rows.iter().zip(spans) {
+            let sources = [span.id.as_str(), span.source_id.as_str()];
+            let source_end = source_ends
+                .get(&(span.scope.clone(), span.source_id.clone()))
+                .copied();
+            let cut = CutEdges::of(&span, source_end);
+            let text = values.mask(&span.scope, &sources, &span.text, cut);
+            let lexical_text = values.mask(&span.scope, &sources, &span.lexical_text, cut);
             if text == span.text && lexical_text == span.lexical_text {
                 continue;
             }
@@ -256,92 +754,30 @@ impl MemoryStore {
             );
             span.text = text;
             span.lexical_text = lexical_text;
-            docs.push(span_doc(&span, None, keyword_indexed).map_err(json_error)?);
-            changed.push(span.id);
+            let doc = span_doc(&span, None, keyword_indexed).map_err(json_error)?;
+            docs.insert(span.id, doc);
         }
-        upsert_many(&self.spans, docs)?;
+        let changed = docs.keys().cloned().collect();
+        upsert_many(&self.spans, docs.into_values().collect())?;
         Ok(changed)
     }
 
-    /// Masks `values` in the raw text of the episodes of `scope`. Every other column stays.
-    fn redact_episodes(
-        &self,
-        scope: &MemoryScope,
-        episode_ids: &BTreeSet<MemoryId>,
-        values: &BTreeSet<String>,
-    ) -> ZResult<()> {
-        if episode_ids.is_empty() || values.is_empty() {
+    /// Masks `values` in the raw text of every episode of `scope`. Every other column stays.
+    fn redact_episodes(&self, scope: &MemoryScope, values: &ForgottenValues) -> ZResult<()> {
+        if values.is_empty() {
             return Ok(());
         }
-        let mut docs = Vec::new();
-        for doc in self
-            .episodes
-            .fetch(episode_ids.iter().cloned().collect())?
-            .values()
-        {
+        let mut docs = BTreeMap::new();
+        for doc in self.scope_rows(&self.episodes, scope)?.iter() {
             let Some(text) = doc.fields.get("raw_text").and_then(Value::as_str) else {
                 continue;
             };
-            let masked = mask_values(text, values);
-            if masked != text && doc_scope(doc).matches_filter(scope) {
-                docs.push((**doc).clone().set("raw_text", masked));
+            let masked = values.mask(&doc_scope(doc), &[doc.pk.as_str()], text, CutEdges::NONE);
+            if masked != text {
+                docs.insert(doc.pk.clone(), (**doc).clone().set("raw_text", masked));
             }
         }
-        upsert_many(&self.episodes, docs)
-    }
-
-    /// The correction without any text of the claims it forgets, and the plan that deletes
-    /// them. The record drops its selector and new value, and any reason or metadata that names
-    /// a forgotten value. An id that names one becomes a hash of the scope, slot, and times. The
-    /// target ids then name only forget markers, so the record reaches no other claim. Any other
-    /// correction returns unchanged.
-    pub(crate) fn plan_forget(
-        &self,
-        mut correction: CorrectionRecord,
-        plan: &mut ForgetPlan,
-    ) -> ZResult<CorrectionRecord> {
-        if !forgets_claims(&correction) {
-            return Ok(correction);
-        }
-        let targets = self.forget_targets(&correction)?;
-        if targets.is_empty() {
-            return Ok(correction);
-        }
-        let values = targets
-            .iter()
-            .filter_map(|claim| claim.object_value.as_deref())
-            .map(str::to_lowercase)
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>();
-        let names_value = |text: &str| {
-            let text = text.to_lowercase();
-            values.iter().any(|value| text.contains(value.as_str()))
-        };
-        if correction.reason.as_deref().is_some_and(names_value) {
-            correction.reason = None;
-        }
-        if correction.metadata_json.as_deref().is_some_and(names_value) {
-            correction.metadata_json = None;
-        }
-        if names_value(&correction.id) {
-            correction.id = format!(
-                "forget_{}",
-                crate::ingest::stable_hash_hex(&[
-                    &format!("{:?}", correction.scope),
-                    correction.target_slot_id.as_deref().unwrap_or_default(),
-                    &correction.effective_at_ms.to_string(),
-                    &correction.created_at_ms.to_string(),
-                ])
-            );
-        }
-        let (marker_ids, markers) = forget_markers(&correction, &targets);
-        correction.target_ids = marker_ids;
-        correction.target_selector = None;
-        correction.new_value = None;
-        plan.claim_ids
-            .extend(targets.into_iter().map(|claim| claim.id));
-        plan.markers.extend(markers);
-        Ok(correction)
+        upsert_many(&self.episodes, docs.into_values().collect())
     }
 
     /// Deletes the planned claims with every record derived from them, writes the forget markers
@@ -351,6 +787,9 @@ impl MemoryStore {
         for id in plan.claim_ids {
             seed.insert(CLAIMS_COLLECTION, id);
         }
+        for id in plan.correction_ids {
+            seed.insert(CORRECTIONS_COLLECTION, id);
+        }
         if seed.is_empty() {
             return Ok(seed);
         }
@@ -358,28 +797,41 @@ impl MemoryStore {
         let marker_docs = plan
             .markers
             .iter()
-            .map(|claim| claim_doc(claim, None).map_err(json_error))
+            .map(|(claim, explicit)| claim_doc(claim, None, *explicit).map_err(json_error))
             .collect::<ZResult<Vec<_>>>()?;
         upsert_many(&self.claims, marker_docs)?;
-        self.rebuild_state_projection(scope, None)?;
+        self.rebuild_state_projection(scope, None, system_time_ms())?;
         Ok(erased)
     }
 
     /// Every stored claim version the correction targets, whatever its status or validity.
     fn forget_targets(&self, correction: &CorrectionRecord) -> ZResult<Vec<ClaimRecord>> {
-        self.scope_rows(&self.claims, &correction.scope)?
-            .iter()
-            .map(|doc| claim_from_doc(doc))
-            .filter(|claim| {
-                claim
-                    .as_ref()
-                    .map_or(true, |claim| correction_targets_claim(correction, claim))
-            })
-            .collect()
+        let claims = match (correction.target_match, &correction.target_slot_id) {
+            (CorrectionTargetMatch::CanonicalSlot, Some(slot_id)) => self
+                .scan_claim_versions_for_slot_ids(
+                    &correction.scope,
+                    &BTreeSet::from([slot_id.clone()]),
+                    usize::MAX,
+                    None,
+                )?,
+            _ => self
+                .scope_rows(&self.claims, &correction.scope)?
+                .iter()
+                .map(|doc| claim_from_doc(doc))
+                .collect::<ZResult<Vec<_>>>()?,
+        };
+        Ok(claims
+            .into_iter()
+            .filter(|claim| correction_targets_claim(correction, claim))
+            .collect())
     }
 
     /// Adds to `erased` every row that cites an erased row, and deletes them all. Entities,
     /// aliases, and slots that keep other evidence stay, without the erased ids.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "walks one ordered erasure dependency cascade across all tables in a single pass"
+    )]
     fn erase_with_dependents(
         &self,
         scope: &MemoryScope,
@@ -419,7 +871,7 @@ impl MemoryStore {
         }
 
         let traces = self.scope_rows(&self.dependency_traces, scope)?;
-        self.add_derived_claims(&traces, &mut erased)?;
+        add_derived_claims(&traces, &mut erased);
         for doc in traces.iter() {
             let cites_claim = [
                 "trigger_claim_id",
@@ -517,29 +969,9 @@ impl MemoryStore {
             }
         }
         for (rows, docs) in rewrites {
-            upsert_many(rows.as_ref(), docs)?;
+            upsert_many(rows, docs)?;
         }
         Ok(erased)
-    }
-
-    /// Adds each claim that a rule derived from an erased claim or an erased rule, transitively.
-    fn add_derived_claims(&self, traces: &[Arc<Doc>], erased: &mut ErasedIds) -> ZResult<()> {
-        loop {
-            let mut grew = false;
-            for doc in traces {
-                let from_erased = string_in(doc, "trigger_claim_id", erased.of(CLAIMS_COLLECTION))
-                    || string_in(doc, "rule_id", erased.of(RULES_COLLECTION));
-                if let Some(derived) = from_erased
-                    .then(|| doc.fields.get("derived_claim_id").and_then(Value::as_str))
-                    .flatten()
-                {
-                    grew |= erased.insert(CLAIMS_COLLECTION, derived.to_string());
-                }
-            }
-            if !grew {
-                return Ok(());
-            }
-        }
     }
 
     /// Removes the erased ids from the id lists of each row of `rows` that cites one. A row left
@@ -562,8 +994,7 @@ impl MemoryStore {
                 citing.push(doc.pk.clone());
             }
         }
-        // A fetch returns the vector fields too, so the rewrite keeps them.
-        let full = rows.fetch(citing.clone())?;
+        let full = rows.fetch(citing.clone(), true)?;
         let mut kept = Vec::new();
         for pk in citing {
             let Some(doc) = full.get(&pk) else {
@@ -621,20 +1052,428 @@ impl MemoryStore {
     }
 }
 
-/// One forget id per slot of the forgotten claims, and a marker claim with that id for each
-/// single-valued slot. A marker has no value and holds from the forget, and the forget targets
-/// it, so the slot projects a tombstone and an older claim does not become current. A set
-/// member is forgotten alone, so a set-valued slot gets no marker.
+/// The claims that a forget of `snapshot` hides and that took effect before `before_ms`, with
+/// every claim that a rule derived from them.
+fn purged_claim_ids(snapshot: &ForgetSnapshot, before_ms: i64) -> BTreeSet<MemoryId> {
+    let mut purged = ErasedIds::default();
+    for forget in snapshot.forgets() {
+        if forget.effective_at_ms >= before_ms {
+            continue;
+        }
+        for claim in snapshot.hidden_by(forget) {
+            if !restored_after(forget, claim, &snapshot.restores) {
+                purged.insert(CLAIMS_COLLECTION, claim.id.clone());
+            }
+        }
+    }
+    if purged.is_empty() {
+        return BTreeSet::new();
+    }
+    add_derived_claims(&snapshot.traces, &mut purged);
+    purged.of(CLAIMS_COLLECTION).clone()
+}
+
+fn collect_tombstoned_targets<'a>(
+    snapshot: &'a ForgetSnapshot,
+    forget: &CorrectionRecord,
+    purged: &BTreeSet<MemoryId>,
+    before_ms: i64,
+    targets: &mut Vec<&'a ClaimRecord>,
+) -> BTreeSet<MemoryId> {
+    let mut tombstoned = targets
+        .iter()
+        .filter(|claim| {
+            let key = (claim.id.clone(), forget.id.clone());
+            forget.effective_at_ms < before_ms
+                && snapshot.lifecycle.contains(&key)
+                && !restored_after(forget, claim, &snapshot.restores)
+        })
+        .map(|claim| claim.id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut derived = ErasedIds::default();
+    for id in &tombstoned {
+        derived.insert(CLAIMS_COLLECTION, id.clone());
+    }
+    add_derived_claims(&snapshot.traces, &mut derived);
+    for claim in &snapshot.claims {
+        if derived.of(CLAIMS_COLLECTION).contains(&claim.id)
+            && purged.contains(&claim.id)
+            && claim.scope == forget.scope
+            && tombstoned.insert(claim.id.clone())
+        {
+            targets.push(claim);
+        }
+    }
+    tombstoned
+}
+
+/// Adds each claim that a rule derived from an erased claim or an erased rule, transitively.
+fn add_derived_claims(traces: &[Arc<Doc>], erased: &mut ErasedIds) {
+    loop {
+        let mut grew = false;
+        for doc in traces {
+            let from_erased = string_in(doc, "trigger_claim_id", erased.of(CLAIMS_COLLECTION))
+                || string_in(doc, "rule_id", erased.of(RULES_COLLECTION));
+            if let Some(derived) = from_erased
+                .then(|| doc.fields.get("derived_claim_id").and_then(Value::as_str))
+                .flatten()
+            {
+                grew |= erased.insert(CLAIMS_COLLECTION, derived.to_string());
+            }
+        }
+        if !grew {
+            return;
+        }
+    }
+}
+
+/// What a purge reads before it deletes anything.
+struct ForgetSnapshot {
+    /// The active claim corrections, in the order they take effect.
+    corrections: Vec<CorrectionRecord>,
+    restores: Vec<CorrectionRecord>,
+    claims: Vec<ClaimRecord>,
+    multi_slots: MultiValuedSlotKeys,
+    /// The ids that forgets target, which name the markers of earlier purges.
+    marker_ids: BTreeSet<MemoryId>,
+    /// The markers that earlier purges wrote.
+    stored_markers: BTreeSet<MemoryId>,
+    /// Each claim id with each correction that set the claim's effective time.
+    lifecycle: BTreeSet<(MemoryId, MemoryId)>,
+    /// The claims whose writer named the subject entity.
+    explicit_subject_entities: BTreeSet<MemoryId>,
+    traces: Vec<Arc<Doc>>,
+}
+
+impl ForgetSnapshot {
+    fn owned_targets(&self, targets: Vec<&ClaimRecord>) -> Vec<ClaimRecord> {
+        let mut owned = targets.into_iter().cloned().collect::<Vec<_>>();
+        apply_slot_cardinality(&mut owned, &self.multi_slots);
+        owned
+    }
+
+    fn forgets(&self) -> impl Iterator<Item = &CorrectionRecord> {
+        self.corrections
+            .iter()
+            .filter(|correction| correction.operation == CorrectionOperation::Forget)
+    }
+
+    /// The claims that `forget` targets. A marker holds no value, so no purge deletes it.
+    fn targets_of(&self, forget: &CorrectionRecord) -> Vec<&ClaimRecord> {
+        self.claims
+            .iter()
+            .filter(|claim| correction_targets_claim(forget, claim))
+            .filter(|claim| !is_forget_marker(claim, &self.marker_ids))
+            .collect()
+    }
+
+    /// The lowercase values of the `purged` claims of `scope` and the scopes inside it. As in span
+    /// text, a value deleted in one scope stays in the records of other scopes.
+    fn deleted_values(&self, scope: &MemoryScope, purged: &BTreeSet<MemoryId>) -> BTreeSet<String> {
+        self.claims
+            .iter()
+            .filter(|claim| purged.contains(&claim.id) && scope.matches_filter(&claim.scope))
+            .filter_map(|claim| claim.object_value.as_deref())
+            .map(str::to_lowercase)
+            .filter(|value| !value.is_empty())
+            .collect()
+    }
+
+    /// Whether `correction` has the form of a forget that a purge wrote to hold markers, and its
+    /// id extends the id of a forget of its scope, time and sequence. A caller forget can take
+    /// that form after a purge.
+    fn is_marker_forget(&self, correction: &CorrectionRecord) -> bool {
+        correction.operation == CorrectionOperation::Forget
+            && correction.target_match == CorrectionTargetMatch::ClaimVersions
+            && correction.target_selector.is_none()
+            && correction.applies_valid_from_ms.is_none()
+            && correction.applies_valid_to_ms.is_none()
+            && correction.reason.is_none()
+            && correction.metadata_json.is_none()
+            && correction.new_value.is_none()
+            && !correction.target_ids.is_empty()
+            && correction
+                .target_ids
+                .iter()
+                .all(|id| self.stored_markers.contains(id))
+            && std::iter::successors(correction.id.strip_suffix(MARKER_FORGET_SUFFIX), |id| {
+                id.strip_suffix(MARKER_FORGET_SUFFIX)
+            })
+            .any(|parent| {
+                self.forgets().any(|forget| {
+                    forget.id == parent
+                        && forget.scope == correction.scope
+                        && forget.effective_at_ms == correction.effective_at_ms
+                        && forget.source_sequence_no == correction.source_sequence_no
+                })
+            })
+    }
+
+    /// The targets whose values `forget` hides, as `hidden_claims` reads them: the ones it names
+    /// by id, or without ids the ones that its selector names.
+    fn hidden_by(&self, forget: &CorrectionRecord) -> Vec<&ClaimRecord> {
+        let targets = self.targets_of(forget);
+        if forget.target_ids.is_empty() {
+            return named_slot_targets(forget, targets);
+        }
+        targets
+            .into_iter()
+            .filter(|claim| forget.target_ids.contains(&claim.id))
+            .collect()
+    }
+}
+
+/// The purged claims that one forget names.
+struct ForgottenTargets {
+    claims: Vec<ClaimRecord>,
+    /// The claims whose slot the forget keeps a tombstone after the purge.
+    tombstoned: BTreeSet<MemoryId>,
+    /// The claims whose writer named the subject entity, so their markers keep the link.
+    explicit_subject_entities: BTreeSet<MemoryId>,
+    /// The markers that an earlier purge of the forget wrote.
+    earlier_markers: Vec<MemoryId>,
+    /// Whether the forget also reaches a claim that the purge keeps.
+    reaches_others: bool,
+    /// Whether the forget also hides a claim that the purge keeps.
+    hides_others: bool,
+    /// The lowercase values that the purge deletes in the scope of the forget.
+    deleted_values: BTreeSet<String>,
+}
+
+/// The forget correction without any text of the values that the purge deletes, and the plan
+/// that deletes the purged claims it names. The record drops its new value, any reason or
+/// metadata that names a deleted value, and a selector that names one when the selector chooses
+/// neither the claims that the forget reaches nor the claims that it hides. It takes the id `id`,
+/// and its marker forget the id `marker_id`. A slot forget without ids that hides no kept
+/// claim gets the ids of its markers, so it hides only them. When the forget reaches no other claim,
+/// it also drops its selector and its validity window, and its target ids then name only forget
+/// markers, so the record reaches no other claim. The second record is a forget of the markers
+/// that the first one does not name and reach.
+fn plan_forget(
+    mut correction: CorrectionRecord,
+    (id, marker_id): (MemoryId, MemoryId),
+    targets: ForgottenTargets,
+    plan: &mut ForgetPlan,
+) -> (CorrectionRecord, Option<CorrectionRecord>) {
+    let names_value = |text: &str| names_any(&targets.deleted_values, text);
+    if correction.reason.as_deref().is_some_and(names_value) {
+        correction.reason = None;
+    }
+    if correction.metadata_json.as_deref().is_some_and(names_value) {
+        correction.metadata_json = None;
+    }
+    correction.id = id;
+    let (marker_ids, markers) = forget_markers(&correction, &targets);
+    if correction.target_match == CorrectionTargetMatch::CanonicalSlot
+        && correction.target_ids.is_empty()
+        && !targets.hides_others
+    {
+        correction.target_ids = marker_ids.clone();
+    }
+    let selector_used = correction.target_ids.is_empty()
+        || match correction.target_match {
+            CorrectionTargetMatch::ClaimVersions => false,
+            CorrectionTargetMatch::CanonicalSlot => correction.target_slot_id.is_none(),
+        };
+    if targets.reaches_others
+        && !selector_used
+        && correction
+            .target_selector
+            .as_deref()
+            .is_some_and(names_value)
+    {
+        correction.target_selector = None;
+    }
+    correction.new_value = None;
+    let purged = targets
+        .claims
+        .into_iter()
+        .map(|claim| claim.id)
+        .collect::<BTreeSet<_>>();
+    if !targets.reaches_others {
+        correction.target_ids = targets.earlier_markers;
+        correction.target_match = CorrectionTargetMatch::ClaimVersions;
+        correction.target_selector = None;
+        correction.applies_valid_from_ms = None;
+        correction.applies_valid_to_ms = None;
+        extend_unique(&mut correction.target_ids, marker_ids);
+    } else if !correction.target_ids.is_empty() {
+        correction.target_ids.retain(|id| !purged.contains(id));
+        extend_unique(&mut correction.target_ids, marker_ids);
+    }
+    let unreached = markers
+        .iter()
+        .filter(|(marker, _)| {
+            !correction.target_ids.contains(&marker.id)
+                || !correction_targets_claim(&correction, marker)
+        })
+        .map(|(marker, _)| marker.id.clone())
+        .collect::<Vec<_>>();
+    let marker_forget = (!unreached.is_empty()).then(|| CorrectionRecord {
+        id: marker_id,
+        target_match: CorrectionTargetMatch::ClaimVersions,
+        target_ids: unreached,
+        target_selector: None,
+        applies_valid_from_ms: None,
+        applies_valid_to_ms: None,
+        reason: None,
+        metadata_json: None,
+        ..correction.clone()
+    });
+    plan.markers.extend(markers);
+    plan.claim_ids.extend(purged);
+    (correction, marker_forget)
+}
+
+/// Whether `text` names one of the lowercase `values`, in any case.
+fn names_any(values: &BTreeSet<String>, text: &str) -> bool {
+    let text = text.to_lowercase();
+    values.iter().any(|value| text.contains(value.as_str()))
+}
+
+/// The new id of each forget and restore whose id names a value of a `purged` claim of its scope.
+/// The new id names no value and keeps the place of the record among the records that take effect
+/// at the same time and sequence, which take effect in id order.
+fn renamed_ids(
+    snapshot: &ForgetSnapshot,
+    purged: &BTreeSet<MemoryId>,
+) -> BTreeMap<MemoryId, MemoryId> {
+    let mut renamed = BTreeMap::<MemoryId, MemoryId>::new();
+    for (index, correction) in snapshot.corrections.iter().enumerate() {
+        let values = snapshot.deleted_values(&correction.scope, purged);
+        let operation = match correction.operation {
+            CorrectionOperation::Forget if !snapshot.is_marker_forget(correction) => "forget",
+            CorrectionOperation::Restore => "restore",
+            _ => continue,
+        };
+        if !names_any(&values, &correction.id) {
+            continue;
+        }
+        let base = order_id(correction).0;
+        let tied = |other: &&CorrectionRecord| {
+            other.effective_at_ms == correction.effective_at_ms
+                && other.source_sequence_no == correction.source_sequence_no
+                && order_id(other).0 != base
+        };
+        let before = snapshot.corrections[..index]
+            .iter()
+            .rev()
+            .find(tied)
+            .map(|other| order_id(other).0)
+            .map(|id| renamed.get(id).map_or(id, String::as_str));
+        let after = snapshot.corrections[index + 1..]
+            .iter()
+            .find(tied)
+            .map(|other| order_id(other).0);
+        let plain = (0..64u32)
+            .flat_map(|attempt| {
+                let hash = crate::ingest::stable_hash_hex(&[
+                    &format!("{:?}", correction.scope),
+                    &correction.id,
+                    &correction.effective_at_ms.to_string(),
+                    &attempt.to_string(),
+                ]);
+                [format!("{operation}_{hash}"), hash]
+            })
+            .find(|id| !names_any(&values, id))
+            .unwrap_or_else(|| {
+                crate::ingest::stable_hash_hex(&[
+                    &format!("{:?}", correction.scope),
+                    &correction.id,
+                ])
+            });
+        let id = id_between(before, after, &plain, |id| !names_any(&values, id)).unwrap_or(plain);
+        renamed.insert(correction.id.clone(), id);
+    }
+    renamed
+}
+
+/// `plain`, or else an id that ends in `plain`, sorts after `low` and before `high`, and that
+/// `allowed` accepts.
+fn id_between(
+    low: Option<&str>,
+    high: Option<&str>,
+    plain: &str,
+    allowed: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let fits = |id: &str| {
+        low.is_none_or(|low| low < id) && high.is_none_or(|high| id < high) && allowed(id)
+    };
+    if fits(plain) {
+        return Some(plain.to_string());
+    }
+    let low = low.unwrap_or_default();
+    let extended = match high.and_then(|high| high.strip_prefix(low)) {
+        Some(rest) => rest
+            .as_bytes()
+            .first()
+            .and_then(|first| first.checked_sub(1))
+            .map(char::from)
+            .filter(char::is_ascii_graphic)
+            .map(|below| format!("{low}{below}{plain}")),
+        None => Some(format!("{low}_{plain}")),
+    };
+    let raised = (0..low.len())
+        .filter(|&index| low.is_char_boundary(index))
+        .filter_map(|index| {
+            let next = char::from(low.as_bytes()[index].checked_add(1)?);
+            next.is_ascii_graphic()
+                .then(|| format!("{}{next}{plain}", &low[..index]))
+        });
+    extended.into_iter().chain(raised).find(|id| fits(id))
+}
+
+/// The id of the forget that holds the markers of the forget `forget_id`.
+fn marker_forget_id(forget_id: &str) -> MemoryId {
+    format!("{forget_id}{MARKER_FORGET_SUFFIX}")
+}
+
+/// Appends each of `ids` that `list` does not hold yet.
+fn extend_unique(list: &mut Vec<MemoryId>, ids: Vec<MemoryId>) {
+    for id in ids {
+        if !list.contains(&id) {
+            list.push(id);
+        }
+    }
+}
+
+/// Whether one of `restores` brings `claim` back after `forget` took effect.
+fn restored_after(
+    forget: &CorrectionRecord,
+    claim: &ClaimRecord,
+    restores: &[CorrectionRecord],
+) -> bool {
+    restores.iter().any(|restore| {
+        claim_correction_order(forget, restore).is_lt() && correction_targets_claim(restore, claim)
+    })
+}
+
+/// A claim that a purge wrote in place of the claims it deleted: a forget names it in
+/// `marker_ids`.
+fn is_forget_marker(claim: &ClaimRecord, marker_ids: &BTreeSet<MemoryId>) -> bool {
+    marker_ids.contains(&claim.id) && claim.claim_text.is_empty() && claim.object_value.is_none()
+}
+
+/// One forget id per slot facet of the forgotten claims, and a marker claim with that id for each
+/// single-valued slot facet with a tombstoned claim. A marker has no value and holds from the time
+/// of the newest tombstoned claim of its facet, and the forget targets it, so the facet projects a
+/// tombstone and an older claim does not become current. A set member is forgotten alone, so a
+/// set-valued slot gets no marker.
 fn forget_markers(
     correction: &CorrectionRecord,
-    targets: &[ClaimRecord],
-) -> (Vec<MemoryId>, Vec<ClaimRecord>) {
+    targets: &ForgottenTargets,
+) -> (Vec<MemoryId>, Vec<(ClaimRecord, bool)>) {
     let mut newest = BTreeMap::<String, Option<&ClaimRecord>>::new();
-    for claim in targets {
-        // A claim with no slot gets its own id, hashed so the id names no value.
-        let key = claim.slot_id.clone().unwrap_or_else(|| claim.id.clone());
+    for claim in &targets.claims {
+        let key = match claim.slot_id {
+            Some(_) => claim_facet_lifecycle_key(claim),
+            None => claim.id.clone(),
+        };
         let entry = newest.entry(key).or_default();
-        if !is_set_valued(claim) && entry.is_none_or(|current| claim_is_newer(claim, current)) {
+        if !claim.is_set_valued()
+            && targets.tombstoned.contains(&claim.id)
+            && entry.is_none_or(|current| claim_is_newer(claim, current))
+        {
             *entry = Some(claim);
         }
     }
@@ -646,7 +1485,8 @@ fn forget_markers(
             crate::ingest::stable_hash_hex(&[&correction.id, &key])
         );
         if let Some(claim) = claim {
-            markers.push(ClaimRecord {
+            let explicit = targets.explicit_subject_entities.contains(&claim.id);
+            let marker = ClaimRecord {
                 id: id.clone(),
                 status: MemoryStatus::Active,
                 claim_text: String::new(),
@@ -655,112 +1495,233 @@ fn forget_markers(
                 source_episode_ids: Vec::new(),
                 source_sequence_no: None,
                 confidence: None,
-                observed_at_ms: correction.effective_at_ms,
-                valid_from_ms: Some(correction.effective_at_ms),
-                valid_to_ms: None,
                 correction_ids: Vec::new(),
                 ..claim.clone()
-            });
+            };
+            markers.push((marker, explicit));
         }
         ids.push(id);
     }
     (ids, markers)
 }
 
-/// Claims of these kinds are members of a set, one lifecycle per value.
-fn is_set_valued(claim: &ClaimRecord) -> bool {
-    matches!(
-        claim.claim_kind,
-        ClaimKind::Relationship | ClaimKind::Event | ClaimKind::Preference
-    )
-}
-
-/// The claims that a forget without claim ids hides in raw text: the targets its selector names,
-/// or every target when they hold one value. A slot with several values keeps the values that
-/// the forget does not name.
-fn named_slot_targets(
+/// The claims that a forget without claim ids hides: the targets its selector names, or every
+/// target when it names none of them.
+pub(super) fn named_slot_targets<C: Borrow<ClaimRecord>>(
     correction: &CorrectionRecord,
-    targets: Vec<ClaimRecord>,
-) -> Vec<ClaimRecord> {
-    let named = |claim: &ClaimRecord| {
+    targets: Vec<C>,
+) -> Vec<C> {
+    let named = |claim: &C| {
         correction
             .target_selector
             .as_deref()
-            .is_some_and(|selector| claim_matches_selector(claim, selector))
+            .is_some_and(|selector| claim_matches_selector(claim.borrow(), selector))
     };
     if targets.iter().any(named) {
         return targets.into_iter().filter(named).collect();
     }
-    let values = targets
-        .iter()
-        .filter_map(|claim| claim.object_value.as_deref().map(canonical_slot_part))
-        .collect::<BTreeSet<_>>();
-    if values.len() == 1 {
-        targets
-    } else {
-        Vec::new()
+    targets
+}
+
+/// A value this short can also be a common word, so it is hidden only in the text that states it.
+const MIN_CHARS_HIDDEN_ANYWHERE: usize = 3;
+
+/// The lowercase values that forget corrections hide in raw text.
+#[derive(Debug, Default)]
+pub(crate) struct ForgottenValues {
+    /// Values hidden wherever they occur in the text of a scope, by the scope of the forget.
+    anywhere: BTreeMap<MemoryScope, BTreeSet<String>>,
+    /// Short values with the scope of their forget, by the id of each span and episode that a
+    /// forgotten claim cites. Two scopes can hold a source with the same id.
+    in_source: BTreeMap<MemoryId, BTreeSet<(MemoryScope, String)>>,
+}
+
+impl ForgottenValues {
+    /// Adds the values of `claims`, which a forget of `scope` hides.
+    fn add(&mut self, scope: &MemoryScope, claims: &[ClaimRecord]) {
+        for claim in claims {
+            let Some(value) = claim.object_value.as_deref().map(str::trim) else {
+                continue;
+            };
+            let value = value.to_lowercase();
+            if value.chars().count() >= MIN_CHARS_HIDDEN_ANYWHERE {
+                self.anywhere
+                    .entry(scope.clone())
+                    .or_default()
+                    .insert(value);
+            } else if !value.is_empty() {
+                for id in claim
+                    .source_span_ids
+                    .iter()
+                    .chain(&claim.source_episode_ids)
+                {
+                    self.in_source
+                        .entry(id.clone())
+                        .or_default()
+                        .insert((scope.clone(), value.clone()));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.anywhere.is_empty() && self.in_source.is_empty()
+    }
+
+    /// `text` of the record of `scope` with ids `sources`, with every value masked that a forget
+    /// of `scope` or of a scope around it hides.
+    pub(crate) fn mask(
+        &self,
+        scope: &MemoryScope,
+        sources: &[&str],
+        text: &str,
+        cut: CutEdges,
+    ) -> String {
+        let values = self
+            .anywhere
+            .iter()
+            .flat_map(|(forget_scope, values)| values.iter().map(move |v| (forget_scope, v)))
+            .chain(
+                sources
+                    .iter()
+                    .filter_map(|id| self.in_source.get(*id))
+                    .flatten()
+                    .map(|(forget_scope, value)| (forget_scope, value)),
+            )
+            .filter(|(forget_scope, _)| scope.matches_filter(forget_scope))
+            .map(|(_, value)| value.clone())
+            .collect();
+        mask_values(text, &values, cut)
     }
 }
 
-/// The lowercase values of the claims, skipping values shorter than 3 characters, which would
-/// mask common words.
-fn forgotten_values(claims: &[ClaimRecord]) -> BTreeSet<String> {
-    claims
-        .iter()
-        .filter_map(|claim| claim.object_value.as_deref())
-        .map(|value| value.trim().to_lowercase())
-        .filter(|value| value.chars().count() >= 3)
-        .collect()
+/// The ends of a text where the chunker can have cut its source, so a value can lie across them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CutEdges {
+    pub(crate) start: bool,
+    pub(crate) end: bool,
+}
+
+impl CutEdges {
+    /// A whole source text.
+    pub(crate) const NONE: Self = Self {
+        start: false,
+        end: false,
+    };
+
+    /// A span starts at a cut unless it starts its source, and ends at a cut when it ends before
+    /// `source_end`, the end of the last span of its source.
+    pub(crate) fn of(span: &SpanRecord, source_end: Option<i64>) -> Self {
+        Self {
+            start: span.char_start > 0,
+            end: source_end.is_some_and(|end| span.char_end < end),
+        }
+    }
+}
+
+/// The end of the last span of each source of `spans`, by span scope and source id.
+fn source_ends_of(spans: &[SpanRecord]) -> BTreeMap<(MemoryScope, MemoryId), i64> {
+    let mut ends = BTreeMap::new();
+    for span in spans {
+        let end = ends
+            .entry((span.scope.clone(), span.source_id.clone()))
+            .or_insert(span.char_end);
+        *end = (*end).max(span.char_end);
+    }
+    ends
 }
 
 /// `text` with each whole-word, case-insensitive occurrence of a value replaced by
-/// `[forgotten]`.
-pub(crate) fn mask_values(text: &str, values: &BTreeSet<String>) -> String {
+/// `[forgotten]`. At a `cut` edge, the longest piece of a value that the cut split is replaced
+/// too: it touches the edge, ends or starts at a word boundary, and has at least
+/// `MIN_CHARS_HIDDEN_ANYWHERE` letters or digits.
+pub(crate) fn mask_values(text: &str, values: &BTreeSet<String>, cut: CutEdges) -> String {
+    if values.is_empty() {
+        return text.to_string();
+    }
     let chars = text.chars().collect::<Vec<_>>();
-    let lower = chars
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect::<Vec<_>>();
+    let mut lower = Vec::new();
+    let mut start = vec![0];
+    for c in &chars {
+        lower.extend(fold_case(*c));
+        start.push(lower.len());
+    }
     let values = values
         .iter()
-        .map(|value| value.chars().collect::<Vec<_>>())
+        .map(|value| value.chars().flat_map(fold_case).collect::<Vec<_>>())
         .filter(|value| !value.is_empty())
         .collect::<Vec<_>>();
     let boundary = |i: Option<usize>| {
         i.and_then(|i| chars.get(i))
             .is_none_or(|c| !c.is_alphanumeric())
     };
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let hit = values
+    let piece_of = |from: usize, to: usize, split: fn(&[char], &[char]) -> bool| {
+        let piece = &lower[start[from]..start[to]];
+        chars[from..to]
             .iter()
-            .filter(|value| {
-                lower.get(i..i + value.len()) == Some(value.as_slice())
-                    && boundary(i.checked_sub(1))
-                    && boundary(Some(i + value.len()))
-            })
-            .map(Vec::len)
-            .max();
-        match hit {
-            Some(len) => {
-                out.push_str("[forgotten]");
-                i += len;
-            }
-            None => {
-                out.push(chars[i]);
-                i += 1;
+            .filter(|c| c.is_alphanumeric())
+            .count()
+            >= MIN_CHARS_HIDDEN_ANYWHERE
+            && values
+                .iter()
+                .any(|value| piece.len() < value.len() && split(value.as_slice(), piece))
+    };
+    let longest = values.iter().map(Vec::len).max().unwrap_or_default();
+    let head_end = (1..=chars.len().min(longest))
+        .rev()
+        .find(|&to| cut.start && boundary(Some(to)) && piece_of(0, to, <[char]>::ends_with))
+        .unwrap_or(0);
+    let tail_start = (chars.len().saturating_sub(longest)..chars.len())
+        .find(|&from| {
+            cut.end
+                && boundary(from.checked_sub(1))
+                && piece_of(from, chars.len(), <[char]>::starts_with)
+        })
+        .unwrap_or(chars.len());
+    let mut hidden = Vec::new();
+    if head_end > 0 {
+        hidden.push((0, head_end));
+    }
+    if tail_start < chars.len() {
+        hidden.push((tail_start, chars.len()));
+    }
+    for i in 0..chars.len() {
+        for value in &values {
+            let from = start[i];
+            let Ok(end) = start.binary_search(&(from + value.len())) else {
+                continue;
+            };
+            if lower.get(from..from + value.len()) == Some(value.as_slice())
+                && boundary(i.checked_sub(1))
+                && boundary(Some(end))
+            {
+                hidden.push((i, end));
             }
         }
     }
+    hidden.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    for (from, to) in hidden {
+        if to <= i {
+            continue;
+        }
+        if from >= i {
+            out.extend(&chars[i..from]);
+            out.push_str("[forgotten]");
+        }
+        i = to;
+    }
+    out.extend(&chars[i..]);
     out
 }
 
-fn forgets_claims(correction: &CorrectionRecord) -> bool {
-    correction.operation == CorrectionOperation::Forget && correction.target_type == "claim"
+/// `c` in lowercase. A final sigma becomes a plain one, since the chars after it choose the form.
+fn fold_case(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c })
 }
 
-fn doc_scope(doc: &Doc) -> MemoryScope {
+pub(super) fn doc_scope(doc: &Doc) -> MemoryScope {
     let field = |name: &str| {
         doc.fields
             .get(name)

@@ -282,6 +282,7 @@ impl SlotBindingSources<'_> {
             subject: slot.subject.unwrap_or(slot.subject_key),
             predicate: slot.predicate.unwrap_or(slot.predicate_key),
             subject_entity_id: slot.subject_entity_id,
+            cardinality: slot.cardinality,
         }
     }
 
@@ -567,121 +568,119 @@ pub(crate) fn canonicalize_claim(
     let predicate_key = canonical_slot_part(predicate);
     let resolved_entity_id = registry.subject_entity_id(Some(subject));
     let entity_newly_resolved = claim.subject_entity_id.is_none() && resolved_entity_id.is_some();
-    let subject_entity_id = claim
-        .subject_entity_id
-        .take()
-        .or_else(|| resolved_entity_id.clone());
-    let aliased_slot_id =
-        registry.slot_id(subject_entity_id.as_deref(), &subject_key, &predicate_key);
+    claim.subject_entity_id = claim.subject_entity_id.take().or(resolved_entity_id);
+    let own_slot_id = canonical_slot_id(
+        claim.subject_entity_id.as_deref(),
+        &subject_key,
+        &predicate_key,
+    );
+    let aliased_slot_id = registry.slot_id(
+        claim.subject_entity_id.as_deref(),
+        &subject_key,
+        &predicate_key,
+    );
     let alias_resolved = aliased_slot_id.is_some();
-    let slot_id = if alias_resolved {
+    claim.slot_id = if alias_resolved {
         aliased_slot_id
     } else if entity_newly_resolved {
-        Some(canonical_slot_id(
-            resolved_entity_id.as_deref(),
-            &subject_key,
-            &predicate_key,
-        ))
+        Some(own_slot_id.clone())
     } else {
-        claim.slot_id.take().or_else(|| {
-            Some(canonical_slot_id(
-                subject_entity_id.as_deref(),
-                &subject_key,
-                &predicate_key,
-            ))
-        })
+        claim.slot_id.take().or_else(|| Some(own_slot_id.clone()))
     };
-    let own_slot_id = canonical_slot_id(subject_entity_id.as_deref(), &subject_key, &predicate_key);
-    // An alias-resolved binding is evidence-backed identity; any other preset slot that differs
-    // from the claim's own surface slot is a proposed merge and stays a co-current facet.
-    let slot_facet = if alias_resolved {
+    claim.slot_facet = if alias_resolved {
         None
     } else {
-        slot_id
+        claim
+            .slot_id
             .as_deref()
             .filter(|bound| *bound != own_slot_id)
             .map(|_| own_slot_id)
     };
-    claim.subject_entity_id = subject_entity_id;
-    claim.slot_id = slot_id;
-    claim.slot_facet = slot_facet;
     claim
 }
 
-pub(crate) fn canonicalize_rule(mut rule: RuleRecord, registry: &CanonicalRegistry) -> RuleRecord {
-    let resolved_trigger_entity_id = registry.subject_entity_id(rule.trigger_subject.as_deref());
-    let resolved_target_entity_id = registry.subject_entity_id(rule.target_subject.as_deref());
-    let trigger_entity_newly_resolved =
-        rule.trigger_subject_entity_id.is_none() && resolved_trigger_entity_id.is_some();
-    let target_entity_newly_resolved =
-        rule.target_subject_entity_id.is_none() && resolved_target_entity_id.is_some();
-    rule.trigger_subject_entity_id = rule
-        .trigger_subject_entity_id
-        .take()
-        .or(resolved_trigger_entity_id);
-    rule.target_subject_entity_id = rule
-        .target_subject_entity_id
-        .take()
-        .or(resolved_target_entity_id);
-    let aliased_trigger_slot_id = registry.slot_id(
-        rule.trigger_subject_entity_id.as_deref(),
-        &rule.trigger_subject_key,
-        &rule.trigger_predicate_key,
+struct RuleEndpoint<'a> {
+    subject: Option<&'a str>,
+    subject_key: &'a str,
+    predicate_key: &'a str,
+    subject_entity_id: &'a mut Option<MemoryId>,
+    slot_id: &'a mut Option<MemoryId>,
+    binding_status: &'a mut RuleBindingStatus,
+    allow_subject_only: bool,
+}
+
+fn canonicalize_rule_endpoint(endpoint: RuleEndpoint<'_>, registry: &CanonicalRegistry) {
+    let resolved_entity_id = registry.subject_entity_id(endpoint.subject);
+    let entity_newly_resolved =
+        endpoint.subject_entity_id.is_none() && resolved_entity_id.is_some();
+    *endpoint.subject_entity_id = endpoint.subject_entity_id.take().or(resolved_entity_id);
+    let aliased_slot_id = registry.slot_id(
+        endpoint.subject_entity_id.as_deref(),
+        endpoint.subject_key,
+        endpoint.predicate_key,
     );
-    rule.trigger_slot_id = aliased_trigger_slot_id.or_else(|| {
-        if trigger_entity_newly_resolved {
+    *endpoint.slot_id = aliased_slot_id.or_else(|| {
+        if entity_newly_resolved {
             Some(canonical_slot_id(
-                rule.trigger_subject_entity_id.as_deref(),
-                &rule.trigger_subject_key,
-                &rule.trigger_predicate_key,
+                endpoint.subject_entity_id.as_deref(),
+                endpoint.subject_key,
+                endpoint.predicate_key,
             ))
         } else {
-            rule.trigger_slot_id.take()
+            endpoint.slot_id.take()
         }
     });
-    rule.trigger_binding_status = if registry.subject_is_ambiguous(rule.trigger_subject.as_deref())
+    let subject_ambiguous = registry.subject_is_ambiguous(endpoint.subject);
+    *endpoint.binding_status = if subject_ambiguous
         || registry.slot_is_ambiguous(
-            rule.trigger_subject_entity_id.as_deref(),
-            &rule.trigger_subject_key,
-            &rule.trigger_predicate_key,
+            endpoint.subject_entity_id.as_deref(),
+            endpoint.subject_key,
+            endpoint.predicate_key,
         ) {
         RuleBindingStatus::Ambiguous
-    } else if rule.trigger_slot_id.is_some() {
-        RuleBindingStatus::Bound
-    } else {
-        RuleBindingStatus::Pending
-    };
-    let aliased_target_slot_id = registry.slot_id(
-        rule.target_subject_entity_id.as_deref(),
-        &rule.target_subject_key,
-        &rule.target_predicate_key,
-    );
-    rule.target_slot_id = aliased_target_slot_id.or_else(|| {
-        if target_entity_newly_resolved {
-            Some(canonical_slot_id(
-                rule.target_subject_entity_id.as_deref(),
-                &rule.target_subject_key,
-                &rule.target_predicate_key,
-            ))
-        } else {
-            rule.target_slot_id.take()
-        }
-    });
-    rule.target_binding_status = if registry.subject_is_ambiguous(rule.target_subject.as_deref())
-        || registry.slot_is_ambiguous(
-            rule.target_subject_entity_id.as_deref(),
-            &rule.target_subject_key,
-            &rule.target_predicate_key,
-        ) {
-        RuleBindingStatus::Ambiguous
-    } else if rule.target_slot_id.is_some()
-        || (matches!(rule.target_match, RuleTargetMatch::AnyActiveSlotForSubject)
-            && rule.target_subject_entity_id.is_some())
+    } else if endpoint.slot_id.is_some()
+        || (endpoint.allow_subject_only && endpoint.subject_entity_id.is_some())
     {
         RuleBindingStatus::Bound
     } else {
         RuleBindingStatus::Pending
     };
+    if matches!(*endpoint.binding_status, RuleBindingStatus::Ambiguous) {
+        *endpoint.slot_id = None;
+    }
+    if subject_ambiguous {
+        *endpoint.subject_entity_id = None;
+    }
+}
+
+pub(crate) fn canonicalize_rule(mut rule: RuleRecord, registry: &CanonicalRegistry) -> RuleRecord {
+    canonicalize_rule_endpoint(
+        RuleEndpoint {
+            subject: rule.trigger_subject.as_deref(),
+            subject_key: &rule.trigger_subject_key,
+            predicate_key: &rule.trigger_predicate_key,
+            subject_entity_id: &mut rule.trigger_subject_entity_id,
+            slot_id: &mut rule.trigger_slot_id,
+            binding_status: &mut rule.trigger_binding_status,
+            allow_subject_only: false,
+        },
+        registry,
+    );
+    canonicalize_rule_endpoint(
+        RuleEndpoint {
+            subject: rule.target_subject.as_deref(),
+            subject_key: &rule.target_subject_key,
+            predicate_key: &rule.target_predicate_key,
+            subject_entity_id: &mut rule.target_subject_entity_id,
+            slot_id: &mut rule.target_slot_id,
+            binding_status: &mut rule.target_binding_status,
+            allow_subject_only: matches!(
+                rule.target_match,
+                RuleTargetMatch::AnyActiveSlotForSubject
+            ),
+        },
+        registry,
+    );
     rule
 }
 

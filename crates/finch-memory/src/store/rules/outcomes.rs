@@ -24,11 +24,27 @@ impl MemoryStore {
             rule_targets: BTreeSet::new(),
             rules: Vec::new(),
         };
-        let subject_wide_target_slots = self
-            .scan_slots(scope, usize::MAX, at_ms)?
-            .into_iter()
-            .filter(|slot| subject_wide_target_slot_ids.contains(&slot.slot_key))
-            .collect::<Vec<_>>();
+        let has_subject_wide_rule = rules
+            .iter()
+            .any(|rule| matches!(rule.target_match, RuleTargetMatch::AnyActiveSlotForSubject));
+        let subject_wide_target_slots =
+            if has_subject_wide_rule && !subject_wide_target_slot_ids.is_empty() {
+                let slot_keys = subject_wide_target_slot_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                self.scan_slots_bitemporal_where_in(
+                    scope,
+                    "slot_key",
+                    &slot_keys,
+                    BiTemporalQuery {
+                        valid_at_ms: at_ms,
+                        transaction_at_ms: None,
+                    },
+                )?
+            } else {
+                Vec::new()
+            };
 
         for _ in 0..max_hops {
             let mut next = BTreeSet::new();
@@ -242,17 +258,13 @@ impl<'r> ChainCompletion<'r> {
             .claims
             .iter()
             .find(|claim| rule_target_matches_claim(rule, claim));
-        let (activated, prior_trigger, block_reason) = store
-            .rule_activation_evidence_with_reason_for_target(
-                rule,
-                &trigger,
-                target.map(claim_effective_from_ms),
-            )?;
+        let (activated, prior_trigger, block_reason) =
+            store.rule_activation_evidence(rule, &trigger, target.map(claim_effective_from_ms))?;
         if !activated {
             self.record_unresolved(outcome_key, rule, block_reason);
             return Ok(false);
         }
-        let firing = RuleFiring::new(rule, &trigger, target).materialize(&self.known_ids)?;
+        let firing = RuleFiring::new(rule, &trigger, target).materialize(&self.known_ids);
         let mut claim = match firing {
             Ok(Some(claim)) => claim,
             Ok(None) => return Ok(false),
@@ -385,9 +397,11 @@ impl<'r> ChainCompletion<'r> {
                 continue;
             };
             let outcome_key = (rule.id.clone(), Some(target_slot_id.clone()));
-            if self.outcomes.get(&outcome_key).is_some_and(|outcome| {
-                matches!(outcome.status, RuleResolutionStatus::MissingTrigger)
-            }) {
+            if matches!(rule.action, RuleAction::DeriveValue)
+                && self.outcomes.get(&outcome_key).is_some_and(|outcome| {
+                    matches!(outcome.status, RuleResolutionStatus::MissingTrigger)
+                })
+            {
                 grouped
                     .entry(target_slot_id.clone())
                     .or_default()
@@ -482,17 +496,11 @@ impl<'r> ChainCompletion<'r> {
                     unresolved_rule_outcome(rule, RuleResolutionStatus::NotApplicable)
                 });
         }
-        let mut outcomes = self.outcomes.into_values().collect::<Vec<_>>();
-        outcomes.sort_by(|a, b| {
-            a.rule_id
-                .cmp(&b.rule_id)
-                .then_with(|| a.target_slot_id.cmp(&b.target_slot_id))
-        });
         DependencyChainResolution {
             applications: self.applications,
             projected_claims: self.unresolved_claims,
             suppressed_claim_ids: self.suppressed_claim_ids,
-            outcomes,
+            outcomes: self.outcomes.into_values().collect(),
         }
     }
 }
@@ -554,7 +562,7 @@ impl<'a> RuleFiring<'a> {
         }
     }
 
-    fn materialize(&self, known_ids: &BTreeSet<MemoryId>) -> ZResult<RuleFiringResult> {
+    fn materialize(&self, known_ids: &BTreeSet<MemoryId>) -> RuleFiringResult {
         let trigger_supports_value = matches!(self.trigger.status, MemoryStatus::Active)
             && matches!(self.trigger.polarity, ClaimPolarity::Affirmative)
             && self.trigger.object_value.is_some();
@@ -565,21 +573,16 @@ impl<'a> RuleFiring<'a> {
         }
     }
 
-    fn derive_from_value(&self) -> ZResult<RuleFiringResult> {
+    fn derive_from_value(&self) -> RuleFiringResult {
         if rule_trigger_interval(self.rule, self.trigger).is_none() {
-            return Ok(Err(RuleResolutionStatus::OutsideValidityWindow));
+            return Err(RuleResolutionStatus::OutsideValidityWindow);
         }
-        Ok(Ok(materialize_rule_application(
-            self.trigger,
-            self.rule,
-            false,
-            &BTreeSet::new(),
-        )?))
+        Ok(materialize_rule_application(self.trigger, self.rule, false))
     }
 
     /// A trigger with no value leaves the target unsupported, unless the target was
     /// independently re-asserted after the value was lost or the rule does not govern.
-    fn derive_without_value(&self) -> ZResult<RuleFiringResult> {
+    fn derive_without_value(&self) -> RuleFiringResult {
         let (boundary_ms, boundary_sequence_no) = if matches!(
             (self.trigger.status, self.trigger.polarity),
             (MemoryStatus::Active, ClaimPolarity::Affirmative)
@@ -592,26 +595,20 @@ impl<'a> RuleFiring<'a> {
             independently_supports_slot_after(claim, boundary_ms, boundary_sequence_no)
         });
         if independently_reasserted || !self.governs {
-            return Ok(Err(RuleResolutionStatus::MissingTriggerValue));
+            return Err(RuleResolutionStatus::MissingTriggerValue);
         }
-        Ok(Ok(materialize_rule_application(
-            self.trigger,
-            self.rule,
-            true,
-            &BTreeSet::new(),
-        )?))
+        Ok(materialize_rule_application(self.trigger, self.rule, true))
     }
 
     /// An unsupported mark already applied stands; otherwise it applies only over a target
     /// the trigger's transition made stale.
-    fn mark_unsupported(&self, known_ids: &BTreeSet<MemoryId>) -> ZResult<RuleFiringResult> {
-        let materialized =
-            materialize_rule_application(self.trigger, self.rule, true, &BTreeSet::new())?;
+    fn mark_unsupported(&self, known_ids: &BTreeSet<MemoryId>) -> RuleFiringResult {
+        let materialized = materialize_rule_application(self.trigger, self.rule, true);
         if materialized
             .as_ref()
             .is_some_and(|claim| known_ids.contains(&claim.id))
         {
-            return Ok(Ok(materialized));
+            return Ok(materialized);
         }
         let stale_target = self.target.is_some_and(|claim| {
             matches!(claim.status, MemoryStatus::Active)
@@ -624,9 +621,9 @@ impl<'a> RuleFiring<'a> {
                 )
         });
         if stale_target && self.governs {
-            Ok(Ok(materialized))
+            Ok(materialized)
         } else {
-            Ok(Err(RuleResolutionStatus::NotApplicable))
+            Err(RuleResolutionStatus::NotApplicable)
         }
     }
 }
@@ -680,7 +677,7 @@ fn independently_supports_slot_after(
     boundary_ms: i64,
     boundary_sequence_no: Option<i64>,
 ) -> bool {
-    !matches!(claim.claim_kind, ClaimKind::Relationship | ClaimKind::Event)
+    !claim.is_set_valued()
         && matches!(claim.status, MemoryStatus::Active)
         && matches!(claim.polarity, ClaimPolarity::Affirmative)
         && claim.object_value.is_some()
@@ -781,6 +778,7 @@ fn materialize_missing_trigger_state(
         claim_kind: current_target
             .map(|claim| claim.claim_kind)
             .unwrap_or(ClaimKind::Fact),
+        cardinality: current_target.and_then(|claim| claim.cardinality),
         polarity: ClaimPolarity::Uncertain,
         source_span_ids,
         source_episode_ids,
@@ -912,22 +910,44 @@ fn closure_candidates(
         .collect()
 }
 
-/// Whether an active, bound rule in force at `at_ms` targets `slot`, exactly or subject-wide.
 #[cfg(test)]
-pub(super) fn rule_governs_target_slot(
-    rule: &RuleRecord,
-    scope: &MemoryScope,
-    slot: &CanonicalSlot,
-    at_ms: Option<i64>,
-) -> bool {
-    let subject_wide_match = matches!(rule.target_match, RuleTargetMatch::AnyActiveSlotForSubject)
-        && rule
-            .target_subject_entity_id
-            .as_deref()
-            .unwrap_or(&rule.target_subject_key)
-            == slot.subject_key;
-    rule.scope.matches_filter(scope)
-        && matches!(rule.status, MemoryStatus::Active)
-        && rule_bound_and_in_force(rule, at_ms)
-        && (rule_target_slot(rule) == *slot || subject_wide_match)
+mod tests {
+    use super::*;
+    use crate::ingest::{create_manual_claim, ManualClaimInput};
+
+    #[test]
+    fn a_set_member_alone_does_not_support_its_slot_after_a_rule_boundary() {
+        let supports = |claim_kind: ClaimKind| {
+            let claim = create_manual_claim(ManualClaimInput {
+                id: Some("claim_after".to_string()),
+                scope: MemoryScope::new("default"),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                claim_text: "user diet is vegan".to_string(),
+                subject: Some("user".to_string()),
+                predicate: Some("diet".to_string()),
+                object_value: Some("vegan".to_string()),
+                claim_kind,
+                cardinality: None,
+                polarity: ClaimPolarity::Affirmative,
+                source_span_ids: vec!["span_after".to_string()],
+                source_episode_ids: vec!["ep_after".to_string()],
+                asserted_by: "user".to_string(),
+                confidence: Some(1.0),
+                observed_at_ms: 20,
+                valid_from_ms: Some(20),
+                valid_to_ms: None,
+            });
+            independently_supports_slot_after(&claim, 10, None)
+        };
+
+        assert!(supports(ClaimKind::Fact));
+        for set_kind in [
+            ClaimKind::Relationship,
+            ClaimKind::Event,
+            ClaimKind::Preference,
+        ] {
+            assert!(!supports(set_kind), "{set_kind:?}");
+        }
+    }
 }

@@ -12,6 +12,7 @@ impl MemoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let temporal = at_read_time(temporal);
         let query = VectorQuery::new("", Vec::new(), limit)
             .with_filter(scope_filter(scope))
             .with_output_fields(output_fields(STATE_RECORD_OUTPUT_FIELDS));
@@ -29,6 +30,29 @@ impl MemoryStore {
         Ok(records)
     }
 
+    /// Every version of `scope`'s own state that is not superseded, whether or not it has ended.
+    pub(super) fn scan_unsuperseded_state_records(
+        &self,
+        scope: &MemoryScope,
+    ) -> ZResult<Vec<StateRecord>> {
+        let _state_guard = self.lock_state_read(scope)?;
+        let query = VectorQuery::new("", Vec::new(), usize::MAX)
+            .with_filter(scope_filter(scope))
+            .with_output_fields(output_fields(STATE_RECORD_OUTPUT_FIELDS));
+        Ok(self
+            .state_records
+            .scan_filter_only(query)?
+            .into_iter()
+            .map(|doc| state_record_from_doc(&doc))
+            .collect::<ZResult<Vec<_>>>()?
+            .into_iter()
+            .filter(|record| {
+                record.scope == *scope
+                    && transaction_visible_at(record.recorded_at_ms, record.superseded_at_ms, None)
+            })
+            .collect())
+    }
+
     /// The state records visible at `temporal` that share one of `terms`, and the terms they were
     /// read for. A term in more than `COMMON_STATE_TERM_ROWS` stored records is left out: it
     /// reads too many rows and tells too few slots apart.
@@ -38,78 +62,47 @@ impl MemoryStore {
         terms: &BTreeSet<String>,
         temporal: BiTemporalQuery,
     ) -> ZResult<(BTreeSet<String>, Vec<StateRecord>)> {
-        let mut rare = BTreeSet::new();
+        if terms.is_empty() {
+            return Ok((BTreeSet::new(), Vec::new()));
+        }
+        let temporal = at_read_time(temporal);
+        let term_list = terms.iter().cloned().collect::<Vec<_>>();
+        let query = VectorQuery::new("", Vec::new(), usize::MAX)
+            .with_filter(scope_filter(scope))
+            .with_output_fields(output_fields(STATE_RECORD_OUTPUT_FIELDS));
+        let (rare_vec, docs) =
+            self.state_records
+                .scan_rare_terms(query, &term_list, COMMON_STATE_TERM_ROWS)?;
+        let rare = rare_vec.into_iter().collect::<BTreeSet<_>>();
         let mut seen = BTreeSet::new();
         let mut records = Vec::new();
-        for term in terms {
-            let query = VectorQuery::new("", Vec::new(), usize::MAX)
-                .with_filter(format!(
-                    "{} AND lexical_terms contain_any ({})",
-                    scope_filter(scope),
-                    sql_string_list(std::iter::once(term.as_str()))
-                ))
-                .with_output_fields(output_fields(STATE_RECORD_OUTPUT_FIELDS));
-            let docs = self
-                .state_records
-                .scan_prefix(query, COMMON_STATE_TERM_ROWS + 1)?;
-            if docs.len() > COMMON_STATE_TERM_ROWS {
-                continue;
-            }
-            rare.insert(term.clone());
-            for doc in docs.iter().filter(|doc| seen.insert(doc.pk.clone())) {
-                let record = state_record_from_doc(doc)?;
-                if state_record_visible_at(&record, scope, temporal) {
-                    records.push(record);
-                }
+        for doc in docs.iter().filter(|doc| seen.insert(doc.pk.clone())) {
+            let record = state_record_from_doc(doc)?;
+            if state_record_visible_at(&record, scope, temporal) {
+                records.push(record);
             }
         }
         Ok((rare, records))
     }
 
-    pub(crate) fn scan_state_records_bitemporal_for_slot_ids(
-        &self,
-        scope: &MemoryScope,
-        slot_ids: &BTreeSet<MemoryId>,
-        limit: usize,
-        temporal: BiTemporalQuery,
-    ) -> ZResult<Vec<StateRecord>> {
-        self.scan_visible_state_records_where_in(scope, "slot_id", slot_ids, limit, temporal)
-    }
-
-    pub(super) fn scan_state_records_bitemporal_for_subject_entity_ids(
-        &self,
-        scope: &MemoryScope,
-        subject_entity_ids: &BTreeSet<MemoryId>,
-        limit: usize,
-        temporal: BiTemporalQuery,
-    ) -> ZResult<Vec<StateRecord>> {
-        self.scan_visible_state_records_where_in(
-            scope,
-            "subject_entity_id",
-            subject_entity_ids,
-            limit,
-            temporal,
-        )
-    }
-
     /// Visible states whose `field` is one of `values`, highest priority first.
-    fn scan_visible_state_records_where_in(
+    pub(crate) fn scan_visible_state_records_where_in(
         &self,
         scope: &MemoryScope,
         field: &str,
         values: &BTreeSet<MemoryId>,
-        limit: usize,
         temporal: BiTemporalQuery,
     ) -> ZResult<Vec<StateRecord>> {
-        if values.is_empty() || limit == 0 {
+        if values.is_empty() {
             return Ok(Vec::new());
         }
+        let temporal = at_read_time(temporal);
         let values = values.iter().map(String::as_str).collect::<Vec<_>>();
         let docs = scan_in_chunks(
             &self.state_records,
             &values,
-            limit,
-            STATE_RECORD_OUTPUT_FIELDS,
+            usize::MAX,
+            Some(STATE_RECORD_OUTPUT_FIELDS),
             |chunk| scoped_field_in(scope, field, chunk),
         )?;
         let by_id = docs
@@ -122,7 +115,6 @@ impl MemoryStore {
             .collect::<BTreeMap<_, _>>();
         let mut records = by_id.into_values().collect::<Vec<_>>();
         sort_by_state_priority(&mut records);
-        records.truncate(limit);
         Ok(records)
     }
 
@@ -146,6 +138,17 @@ impl MemoryStore {
             .len())
     }
 
+    /// Returns every non-forgotten state record version for `slot_ids` visible at `temporal`.
+    pub fn scan_slot_state_history(
+        &self,
+        scope: &MemoryScope,
+        slot_ids: &BTreeSet<MemoryId>,
+        temporal: BiTemporalQuery,
+    ) -> ZResult<Vec<StateRecord>> {
+        let _state_guard = self.lock_state_read(scope)?;
+        self.scan_state_record_history_for_slot_ids(scope, slot_ids, temporal)
+    }
+
     /// Every version of the slots' states recorded by `temporal.transaction_at_ms` that began by
     /// `temporal.valid_at_ms`, oldest first.
     pub(super) fn scan_state_record_history_for_slot_ids(
@@ -162,7 +165,7 @@ impl MemoryStore {
             &self.state_records,
             &slot_ids,
             usize::MAX,
-            STATE_RECORD_OUTPUT_FIELDS,
+            Some(STATE_RECORD_OUTPUT_FIELDS),
             |chunk| scoped_field_in(scope, "slot_id", chunk),
         )?;
         let by_id = docs
@@ -173,7 +176,8 @@ impl MemoryStore {
             .filter(|record| state_record_in_history_at(record, scope, temporal))
             .map(|record| (record.id.clone(), record))
             .collect::<BTreeMap<_, _>>();
-        let mut records = by_id.into_values().collect::<Vec<_>>();
+        let records = by_id.into_values().collect::<Vec<_>>();
+        let mut records = self.without_forgotten_states(scope, records, temporal.valid_at_ms)?;
         records.sort_by(|a, b| {
             a.observed_at_ms
                 .cmp(&b.observed_at_ms)
@@ -195,7 +199,7 @@ impl MemoryStore {
             &self.state_records,
             &values,
             usize::MAX,
-            STATE_RECORD_OUTPUT_FIELDS,
+            Some(STATE_RECORD_OUTPUT_FIELDS),
             |chunk| scoped_field_in(scope, "slot_id", chunk),
         )?;
         let by_id = docs
@@ -235,9 +239,7 @@ impl MemoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let query = VectorQuery::new("", Vec::new(), limit)
-            .with_filter(scope_filter(scope))
-            .with_output_fields(output_fields(DEPENDENCY_TRACE_OUTPUT_FIELDS));
+        let query = VectorQuery::new("", Vec::new(), limit).with_filter(scope_filter(scope));
         let mut records = self
             .dependency_traces
             .scan_filter_only(query)?
@@ -257,28 +259,30 @@ impl MemoryStore {
         Ok(records)
     }
 
-    pub(crate) fn current_dependency_traces_for_slot_ids(
+    /// The active traces of `scope` whose `link` is one of `ids`.
+    pub(crate) fn current_dependency_traces(
         &self,
         scope: &MemoryScope,
-        slot_ids: &BTreeSet<MemoryId>,
+        link: TraceLink,
+        ids: &BTreeSet<MemoryId>,
     ) -> ZResult<Vec<DependencyTraceRecord>> {
-        if slot_ids.is_empty() {
+        if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let values = slot_ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let values = ids.iter().map(String::as_str).collect::<Vec<_>>();
         let docs = scan_in_chunks(
             &self.dependency_traces,
             &values,
             usize::MAX,
-            DEPENDENCY_TRACE_OUTPUT_FIELDS,
-            |chunk| scoped_field_in(scope, "target_slot_id", chunk),
+            None,
+            |chunk| scoped_field_in(scope, link.field(), chunk),
         )?;
         let by_id = docs
             .iter()
             .map(|doc| dependency_trace_from_doc(doc))
             .collect::<ZResult<Vec<_>>>()?
             .into_iter()
-            .filter(|record| current_trace_on_slots(record, scope, slot_ids))
+            .filter(|record| current_trace_linked_to(record, scope, link, ids))
             .map(|record| (record.id.clone(), record))
             .collect::<BTreeMap<_, _>>();
         let mut records = by_id.into_values().collect::<Vec<_>>();
@@ -318,50 +322,25 @@ impl MemoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let query = VectorQuery::new("", Vec::new(), usize::MAX)
-            .with_filter(scope_filter(scope))
-            .with_output_fields(output_fields(SLOT_OUTPUT_FIELDS));
-        let mut stored_by_scope = BTreeMap::<MemoryScope, Vec<CanonicalSlotRecord>>::new();
-        for record in self
-            .slots
-            .scan_filter_only(query)?
-            .into_iter()
-            .map(|doc| slot_from_doc(&doc))
-            .collect::<ZResult<Vec<_>>>()?
-            .into_iter()
-            .filter(|record| record.scope.matches_filter(scope))
-            .filter(|record| {
-                interval_holds_at(
-                    record.valid_from_ms,
-                    record.valid_to_ms,
-                    temporal.valid_at_ms,
-                )
-            })
-            .filter(|record| {
-                temporal
-                    .transaction_at_ms
-                    .is_none_or(|at| record.recorded_at_ms <= at)
-            })
-        {
-            stored_by_scope
-                .entry(record.scope.clone())
-                .or_default()
-                .push(record);
+        let query = VectorQuery::new("", Vec::new(), usize::MAX).with_filter(scope_filter(scope));
+        let docs = self.slots.scan_filter_only(query)?;
+        merge_visible_slot_docs(docs, scope, temporal, limit)
+    }
+
+    pub(in crate::store) fn scan_slots_bitemporal_where_in(
+        &self,
+        scope: &MemoryScope,
+        field: &str,
+        values: &[&str],
+        temporal: BiTemporalQuery,
+    ) -> ZResult<Vec<CanonicalSlotRecord>> {
+        if values.is_empty() {
+            return Ok(Vec::new());
         }
-        // Versions merge within a scope; two scopes on one slot key stay two identities.
-        let mut records = Vec::new();
-        for stored_records in stored_by_scope.into_values() {
-            let mut identities = Vec::new();
-            merge_slot_identity_records(&mut identities, stored_records);
-            records.extend(identities);
-        }
-        records.sort_by(|a, b| {
-            a.slot_key
-                .cmp(&b.slot_key)
-                .then_with(|| a.scope.cmp(&b.scope))
-        });
-        records.truncate(limit);
-        Ok(records)
+        let docs = scan_in_chunks(&self.slots, values, usize::MAX, None, |chunk| {
+            scoped_field_in(scope, field, chunk)
+        })?;
+        merge_visible_slot_docs(docs, scope, temporal, usize::MAX)
     }
 
     pub(in crate::store) fn current_slots_for_slot_keys(
@@ -372,45 +351,19 @@ impl MemoryStore {
         if slot_keys.is_empty() {
             return Ok(Vec::new());
         }
-        let mut records = Vec::new();
-        let slot_keys = slot_keys.iter().cloned().collect::<Vec<_>>();
-        for chunk in slot_keys.chunks(MAX_CONTAINS_FILTER_VALUES) {
-            let filter = format!(
-                "{} AND ({})",
-                scope_filter(scope),
-                sql_or_eq_list("slot_key", chunk.iter().map(String::as_str)),
-            );
-            let query = VectorQuery::new("", Vec::new(), usize::MAX)
-                .with_filter(filter)
-                .with_output_fields(output_fields(SLOT_OUTPUT_FIELDS));
-            for record in self
-                .slots
-                .scan_filter_only(query)?
-                .into_iter()
-                .map(|doc| slot_from_doc(&doc))
-                .collect::<ZResult<Vec<_>>>()?
-            {
-                // Writes merge and bind these identities, so a narrower scope's must not reach them.
-                if record.scope == *scope && slot_keys.contains(&record.slot_key) {
-                    records.push(record);
-                }
-            }
-        }
+        let keys: Vec<&str> = slot_keys.iter().map(String::as_str).collect();
+        let records = scan_in_chunks(&self.slots, &keys, usize::MAX, None, |chunk| {
+            scoped_field_in(scope, "slot_key", chunk)
+        })?
+        .into_iter()
+        .map(|doc| slot_from_doc(&doc))
+        .collect::<ZResult<Vec<_>>>()?
+        .into_iter()
+        .filter(|record| record.scope == *scope && slot_keys.contains(&record.slot_key))
+        .collect::<Vec<_>>();
         let mut identities = Vec::new();
         merge_slot_identity_records(&mut identities, records);
         Ok(identities)
-    }
-
-    pub(crate) fn canonical_registry_for_names<I, S>(
-        &self,
-        scope: &MemoryScope,
-        names: I,
-    ) -> ZResult<CanonicalRegistry>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        self.canonical_registry_for_names_at(scope, names, None)
     }
 
     pub(crate) fn canonical_registry_for_names_at<I, S>(
@@ -441,6 +394,52 @@ impl MemoryStore {
     }
 }
 
+fn merge_visible_slot_docs(
+    docs: Vec<Arc<Doc>>,
+    scope: &MemoryScope,
+    temporal: BiTemporalQuery,
+    limit: usize,
+) -> ZResult<Vec<CanonicalSlotRecord>> {
+    let mut stored_by_scope = BTreeMap::<MemoryScope, Vec<CanonicalSlotRecord>>::new();
+    for record in docs
+        .into_iter()
+        .map(|doc| slot_from_doc(&doc))
+        .collect::<ZResult<Vec<_>>>()?
+        .into_iter()
+        .filter(|record| record.scope.matches_filter(scope))
+        .filter(|record| {
+            interval_holds_at(
+                record.valid_from_ms,
+                record.valid_to_ms,
+                temporal.valid_at_ms,
+            )
+        })
+        .filter(|record| {
+            temporal
+                .transaction_at_ms
+                .is_none_or(|at| record.recorded_at_ms <= at)
+        })
+    {
+        stored_by_scope
+            .entry(record.scope.clone())
+            .or_default()
+            .push(record);
+    }
+    let mut records = Vec::new();
+    for stored_records in stored_by_scope.into_values() {
+        let mut identities = Vec::new();
+        merge_slot_identity_records(&mut identities, stored_records);
+        records.extend(identities);
+    }
+    records.sort_by(|a, b| {
+        a.slot_key
+            .cmp(&b.slot_key)
+            .then_with(|| a.scope.cmp(&b.scope))
+    });
+    records.truncate(limit);
+    Ok(records)
+}
+
 fn sort_by_state_priority(records: &mut [StateRecord]) {
     records.sort_by(|a, b| {
         state_record_priority(a.state_kind)
@@ -452,6 +451,16 @@ fn sort_by_state_priority(records: &mut [StateRecord]) {
 
 /// A state version recorded by `temporal.transaction_at_ms` that began by `temporal.valid_at_ms`,
 /// whether or not it has ended since.
+/// `temporal` with the clock time as its valid time when it has none. A read without a time
+/// then takes the state that holds now: a state with a later end time, and no state that starts
+/// later.
+fn at_read_time(temporal: BiTemporalQuery) -> BiTemporalQuery {
+    BiTemporalQuery {
+        valid_at_ms: temporal.valid_at_ms.or_else(|| Some(system_time_ms())),
+        ..temporal
+    }
+}
+
 fn state_record_in_history_at(
     record: &StateRecord,
     scope: &MemoryScope,
@@ -477,16 +486,37 @@ fn current_state_on_slots(
         && transaction_visible_at(record.recorded_at_ms, record.superseded_at_ms, None)
 }
 
-fn current_trace_on_slots(
+/// The link of a dependency trace that a scan matches.
+#[derive(Clone, Copy)]
+pub(crate) enum TraceLink {
+    TargetSlot,
+    DerivedClaim,
+}
+
+impl TraceLink {
+    fn field(self) -> &'static str {
+        match self {
+            Self::TargetSlot => "target_slot_id",
+            Self::DerivedClaim => "derived_claim_id",
+        }
+    }
+
+    fn id(self, record: &DependencyTraceRecord) -> Option<&MemoryId> {
+        match self {
+            Self::TargetSlot => record.target_slot_id.as_ref(),
+            Self::DerivedClaim => Some(&record.derived_claim_id),
+        }
+    }
+}
+
+fn current_trace_linked_to(
     record: &DependencyTraceRecord,
     scope: &MemoryScope,
-    slot_ids: &BTreeSet<MemoryId>,
+    link: TraceLink,
+    ids: &BTreeSet<MemoryId>,
 ) -> bool {
     record.scope == *scope
-        && record
-            .target_slot_id
-            .as_ref()
-            .is_some_and(|slot_id| slot_ids.contains(slot_id))
+        && link.id(record).is_some_and(|id| ids.contains(id))
         && transaction_visible_at(record.recorded_at_ms, record.superseded_at_ms, None)
 }
 

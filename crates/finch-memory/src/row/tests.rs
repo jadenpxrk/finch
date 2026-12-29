@@ -6,7 +6,9 @@ use crate::schema::{
 };
 use crate::types::{
     ActorKind, ArtifactKind, ClaimKind, ClaimPolarity, CorrectionAuthority, CorrectionOperation,
-    MemoryStatus, SourceKind, SourceType, StateRecordKind, TemporalFields,
+    CorrectionTargetMatch, MemoryScope, MemoryStatus, RuleAction, RuleActivation,
+    RuleBindingStatus, RuleTargetMatch, SourceKind, SourceType, StateRecordKind, TemporalFields,
+    Visibility,
 };
 
 fn scope() -> MemoryScope {
@@ -50,38 +52,6 @@ fn episode_doc_validates_against_schema() {
 }
 
 #[test]
-fn span_doc_validates_with_embedding() {
-    let record = SpanRecord {
-        id: "span_1".to_string(),
-        scope: scope(),
-        status: MemoryStatus::Active,
-        visibility: Visibility::Private,
-        policy_tags: Vec::new(),
-        source_type: SourceType::Episode,
-        source_id: "ep_1".to_string(),
-        byte_start: 0,
-        byte_end: 12,
-        char_start: 0,
-        char_end: 12,
-        token_start: None,
-        token_end: None,
-        span_index: 0,
-        text: "Rust repo".to_string(),
-        text_hash: "hash_2".to_string(),
-        chunker_version: "v1".to_string(),
-        embedding_model: Some("test".to_string()),
-        embedding_version: Some("1".to_string()),
-        lexical_text: "rust repo".to_string(),
-        created_at_ms: 3,
-        valid_from_ms: Some(3),
-        valid_to_ms: None,
-        provenance: Vec::new(),
-    };
-    let doc = span_doc(&record, Some(&[0.0, 1.0, 0.0]), true).unwrap();
-    doc.validate(&span_schema(3), false).unwrap();
-}
-
-#[test]
 fn span_from_doc_round_trips_scalar_fields() {
     let record = SpanRecord {
         id: "span_1".to_string(),
@@ -115,6 +85,7 @@ fn span_from_doc_round_trips_scalar_fields() {
         }],
     };
     let doc = span_doc(&record, Some(&[0.0, 1.0, 0.0]), true).unwrap();
+    doc.validate(&span_schema(3), false).unwrap();
     assert_eq!(span_from_doc(&doc).unwrap(), record);
 }
 
@@ -207,6 +178,7 @@ fn claim_doc_validates_and_round_trips() {
         slot_id: Some("slot_user_prefers".to_string()),
         slot_facet: None,
         claim_kind: ClaimKind::Preference,
+        cardinality: Some(crate::SlotCardinality::Multi),
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: vec!["span_1".to_string()],
         source_episode_ids: vec!["ep_1".to_string()],
@@ -219,7 +191,7 @@ fn claim_doc_validates_and_round_trips() {
         valid_to_ms: None,
         correction_ids: Vec::new(),
     };
-    let doc = claim_doc(&record, Some(&[1.0, 0.0, 0.0])).unwrap();
+    let doc = claim_doc(&record, Some(&[1.0, 0.0, 0.0]), false).unwrap();
     doc.validate(&claim_schema(3), false).unwrap();
     assert_eq!(claim_from_doc(&doc).unwrap(), record);
 }
@@ -235,6 +207,7 @@ fn state_record_doc_validates_and_round_trips() {
         policy_tags: Vec::new(),
         state_kind: StateRecordKind::Current,
         claim_kind: ClaimKind::Fact,
+        cardinality: Some(crate::SlotCardinality::Single),
         subject: Some("project".to_string()),
         predicate: Some("owner".to_string()),
         object_value: Some("Dana".to_string()),
@@ -350,6 +323,7 @@ fn slot_doc_validates_and_round_trips() {
         subject_entity_id: Some("entity_project".to_string()),
         subject: Some("project".to_string()),
         predicate: Some("owner".to_string()),
+        cardinality: Some(crate::SlotCardinality::Single),
         source_claim_ids: vec!["claim_1".to_string()],
         source_rule_ids: vec!["rule_1".to_string()],
         source_entity_ids: vec!["entity_project".to_string()],

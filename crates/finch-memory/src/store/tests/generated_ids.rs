@@ -184,6 +184,7 @@ fn space_only_generated_ids_keep_their_stored_values() {
         predicate: Some("language".to_string()),
         object_value: Some("Rust".to_string()),
         claim_kind: ClaimKind::Fact,
+        cardinality: None,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: vec!["span_a".to_string()],
         source_episode_ids: vec!["ep_a".to_string()],
@@ -292,6 +293,7 @@ fn identical_tenant_writes_project_distinct_derived_ids() {
                     predicate: Some("status".to_string()),
                     object_value: Some("green".to_string()),
                     claim_kind: ClaimKind::Fact,
+                    cardinality: None,
                     polarity: ClaimPolarity::Affirmative,
                     source_span_ids: Vec::new(),
                     source_episode_ids: Vec::new(),
@@ -455,6 +457,7 @@ fn generated_manual_claim_ids_differ_between_tenants() {
         predicate: Some("language".to_string()),
         object_value: Some("Rust".to_string()),
         claim_kind: ClaimKind::Fact,
+        cardinality: None,
         polarity: ClaimPolarity::Affirmative,
         source_span_ids: Vec::new(),
         source_episode_ids: Vec::new(),
@@ -531,8 +534,9 @@ fn distinct_selector_corrections_created_together_get_distinct_ids() {
     let reopened = crate::reopen_test_store(&path).unwrap();
     let stored = reopened.scan_corrections(&scope(), 10).unwrap();
     let visible = reopened
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30))
-        .unwrap();
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30), None)
+        .unwrap()
+        .hits;
     drop(reopened);
     std::fs::remove_dir_all(path).unwrap();
     drop(guard);

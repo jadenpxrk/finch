@@ -715,6 +715,76 @@ fn answer_ready_projection_fails_closed_for_an_unresolved_dependency_until_direc
 }
 
 #[test]
+fn mark_unsupported_rule_keeps_its_target_while_its_trigger_was_never_stated() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("mark_unsupported_missing_trigger");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+    let target = make_claim(
+        &scope,
+        "claim_badge_color",
+        "badge",
+        "color",
+        Some("green"),
+        10,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    let mut rule = exact_dependency_rule(
+        "rule_office_badge",
+        "office",
+        "city",
+        "badge",
+        "color",
+        RuleAction::MarkUnsupported,
+        None,
+    );
+    rule.valid_from_ms = Some(15);
+    store
+        .apply_state_mutation_batch(StateMutationBatch {
+            extraction_job: None,
+            scope: scope.clone(),
+            transaction_time_ms: 20,
+            propagation_seed: "mark-unsupported-missing-trigger".to_string(),
+            max_rule_hops: 8,
+            claims: vec![target],
+            entities: Vec::new(),
+            rules: vec![rule],
+            slot_aliases: Vec::new(),
+            corrections: Vec::new(),
+        })
+        .unwrap();
+    let target_slot_id = store
+        .scan_slots(&scope, usize::MAX, Some(20))
+        .unwrap()
+        .into_iter()
+        .find(|slot| slot.subject.as_deref() == Some("badge"))
+        .unwrap()
+        .slot_key;
+    let projection = store
+        .project_answer_ready_state(
+            &scope,
+            &AnswerReadyStateRequest {
+                selections: &StateReadSelection::answer_targets(&[target_slot_id]),
+                ..answer_request(
+                    "mark-unsupported-missing-trigger",
+                    "What color is the badge?",
+                    &[],
+                    20,
+                    0,
+                    Some(20),
+                )
+            },
+        )
+        .unwrap();
+
+    assert_eq!(projection.support.state, AnswerSupportState::Supported);
+    assert!(projection
+        .claims
+        .iter()
+        .any(|claim| claim.object_value.as_deref() == Some("green")));
+}
+
+#[test]
 fn unresolved_dependency_propagates_unsupported_state_through_multiple_hops() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("unresolved_dependency_multihop");
@@ -852,9 +922,7 @@ fn dependency_completion_validates_an_existing_materialized_claim() {
         (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let rule = store.add_rule(make_derived_rule_inputs()).unwrap();
-    let materialized = materialize_rule_application(&trigger, &rule, false, &BTreeSet::new())
-        .unwrap()
-        .unwrap();
+    let materialized = materialize_rule_application(&trigger, &rule, false).unwrap();
 
     let completion = store
         .complete_target_dependency_chains(
@@ -894,9 +962,7 @@ fn answer_context_only_emits_proof_for_the_projected_rule_result() {
         (ClaimKind::Fact, ClaimPolarity::Affirmative),
     );
     let rule = store.add_rule(make_derived_rule_inputs()).unwrap();
-    let materialized = materialize_rule_application(&trigger, &rule, false, &BTreeSet::new())
-        .unwrap()
-        .unwrap();
+    let materialized = materialize_rule_application(&trigger, &rule, false).unwrap();
     let outcome = RuleResolutionOutcome {
         rule_id: rule.id.clone(),
         trigger_slot_id: rule.trigger_slot_id.clone(),
@@ -981,9 +1047,7 @@ fn dependency_completion_validates_an_existing_unsupported_claim() {
     input.action = RuleAction::MarkUnsupported;
     input.value_template = None;
     let rule = store.add_rule(input).unwrap();
-    let unsupported = materialize_rule_application(&trigger, &rule, true, &BTreeSet::new())
-        .unwrap()
-        .unwrap();
+    let unsupported = materialize_rule_application(&trigger, &rule, true).unwrap();
 
     let completion = store
         .complete_target_dependency_chains(
@@ -1437,15 +1501,11 @@ fn dependency_rule_projects_from_current_and_later_trigger_versions() {
     );
 
     assert_eq!(
-        materialize_rule_application(&baseline, &rule, false, &BTreeSet::new(),)
-            .unwrap()
-            .and_then(|claim| claim.object_value),
+        materialize_rule_application(&baseline, &rule, false).and_then(|claim| claim.object_value),
         Some("Mina".to_string())
     );
     assert_eq!(
-        materialize_rule_application(&changed, &rule, false, &BTreeSet::new(),)
-            .unwrap()
-            .and_then(|claim| claim.object_value),
+        materialize_rule_application(&changed, &rule, false).and_then(|claim| claim.object_value),
         Some("Mina".to_string())
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -1515,8 +1575,21 @@ fn memory_store_resolves_selected_target_from_indexed_trigger_at_read_time() {
             .and_then(|claim| claim.object_value.as_deref()),
         Some("Ana")
     );
+    assert!(
+        claims.iter().any(|claim| {
+            claim.predicate.as_deref() == Some("reviewer")
+                && matches!(claim.polarity, ClaimPolarity::Uncertain)
+        }),
+        "add_rule marks the target unsupported at write time: {claims:?}"
+    );
+    let direct_claims = store
+        .scan_claims(&scope, usize::MAX, Some(30))
+        .unwrap()
+        .into_iter()
+        .filter(crate::state::is_direct_state_claim)
+        .collect::<Vec<_>>();
     let completion = store
-        .complete_target_dependency_chains(&rules, &claims, &[], 8)
+        .complete_target_dependency_chains(&rules, &direct_claims, &[], 8)
         .unwrap();
     assert!(
         completion.applications.iter().any(|application| {
@@ -1758,7 +1831,7 @@ fn memory_store_projects_answer_ready_state_from_core() {
         .iter()
         .any(|id| id == "span_claim_project_member_answer_ready"));
     assert!(!set_state.members.iter().any(|member| member == "Eli"));
-    assert_eq!(set_state.valid_from_ms, Some(11));
+    assert_eq!(set_state.valid_from_ms, Some(12));
     assert_eq!(set_state.valid_to_ms, None);
     let persisted_states = store
         .scan_state_records(&scope, state_scan(20, Some(13)))
@@ -1831,7 +1904,10 @@ fn memory_store_projects_answer_ready_state_from_core() {
 
     let context =
         build_answer_ready_state_context(&[], &projection, &[], &hits, ContextOptions::default());
-    assert!(context.body.contains("### TombstoneState"));
+    assert!(
+        context.body.contains("### TombstoneState")
+            || context.body.contains("state_kind: tombstone")
+    );
     assert!(context.body.contains("support_state: unsupported"));
     assert!(
         context.body.contains("state_kind: derived") || context.body.contains("### DerivedState")
@@ -2051,6 +2127,7 @@ fn memory_store_canonical_entity_alias_collision_fails_closed_for_slots() {
                 predicate: Some("owner".to_string()),
                 object_value: Some("Dana".to_string()),
                 claim_kind: ClaimKind::Fact,
+                cardinality: None,
                 polarity: ClaimPolarity::Affirmative,
                 source_span_ids: vec!["span_claim_project_owner_collision".to_string()],
                 source_episode_ids: vec!["ep_claim_project_owner_collision".to_string()],
@@ -2712,10 +2789,7 @@ fn write_time_resolution_does_not_invalidate_an_already_known_derivation() {
         vec![rule_doc(&derive).unwrap(), rule_doc(&invalidate).unwrap()],
     )
     .unwrap();
-    let known_derived =
-        materialize_rule_application(&current_trigger, &derive, false, &BTreeSet::new())
-            .unwrap()
-            .unwrap();
+    let known_derived = materialize_rule_application(&current_trigger, &derive, false).unwrap();
     let existing_ids = BTreeSet::from([
         previous_trigger.id.clone(),
         stale_target.id.clone(),
@@ -2905,4 +2979,94 @@ fn dependency_completion_keeps_invalidation_when_derivation_has_no_value() {
         outcome.rule_id == "rule_owner_invalidates_reviewer"
             && matches!(outcome.status, RuleResolutionStatus::AppliedUnsupported)
     }));
+}
+
+#[test]
+fn targeted_state_read_resolves_aliased_entity_and_populates_referenced_entities() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("targeted_state_read_aliased_entity");
+    let store = EvidencedStore::create(&dir, 3).unwrap();
+    let scope = scope();
+
+    for i in 0..6 {
+        store
+            .add_entity(
+                EntityInput {
+                    id: Some(format!("entity_aaa_{i}")),
+                    scope: scope.clone(),
+                    visibility: Visibility::Private,
+                    policy_tags: Vec::new(),
+                    entity_type: "project".to_string(),
+                    canonical_name: format!("Distractor {i}"),
+                    aliases: Vec::new(),
+                    source_claim_ids: Vec::new(),
+                    merge_parent_ids: Vec::new(),
+                    split_from_id: None,
+                    confidence: Some(1.0),
+                },
+                None,
+            )
+            .unwrap();
+    }
+    let claim = make_claim(
+        &scope,
+        "claim_zephyr_lead",
+        "Zephyr Launch",
+        "release lead",
+        Some("Nadia"),
+        20,
+        (ClaimKind::Fact, ClaimPolarity::Affirmative),
+    );
+    store.append_claim(&claim, None).unwrap();
+    store
+        .add_entity(
+            EntityInput {
+                id: Some("entity_zzz_target".to_string()),
+                scope: scope.clone(),
+                visibility: Visibility::Private,
+                policy_tags: Vec::new(),
+                entity_type: "project".to_string(),
+                canonical_name: "Zephyr Launch".to_string(),
+                aliases: vec!["Codename Falcon".to_string()],
+                source_claim_ids: vec!["claim_zephyr_lead".to_string()],
+                merge_parent_ids: Vec::new(),
+                split_from_id: None,
+                confidence: Some(1.0),
+            },
+            None,
+        )
+        .unwrap();
+
+    let projection = store
+        .project_answer_ready_state(
+            &scope,
+            &AnswerReadyStateRequest {
+                projection_seed: "targeted_test",
+                query_text: "Who is the Codename Falcon release lead?",
+                evidence_hits: &[],
+                selections: &[],
+                target_selections: None,
+                claim_limit: 8,
+                entity_limit: 2,
+                temporal: BiTemporalQuery {
+                    valid_at_ms: Some(25),
+                    transaction_at_ms: None,
+                },
+            },
+        )
+        .unwrap();
+
+    assert!(projection
+        .claims
+        .iter()
+        .any(|c| c.id == "claim_zephyr_lead" && c.object_value.as_deref() == Some("Nadia")));
+    assert_eq!(
+        projection
+            .entities
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["entity_zzz_target"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

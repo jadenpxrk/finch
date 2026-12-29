@@ -1,14 +1,66 @@
 use super::*;
 use std::borrow::Borrow;
 
+pub(super) type MultiValuedSlotKeys = BTreeSet<(MemoryId, MemoryScope)>;
+
+pub(super) fn multi_valued_slot_keys(claims: &[ClaimRecord]) -> MultiValuedSlotKeys {
+    claims
+        .iter()
+        .filter(|claim| {
+            matches!(claim.status, MemoryStatus::Active)
+                && matches!(claim.polarity, ClaimPolarity::Affirmative)
+                && crate::is_direct_state_claim(claim)
+                && claim.is_set_valued()
+        })
+        .map(|claim| (claim_slot_lifecycle_key(claim), claim.scope.clone()))
+        .collect()
+}
+
+pub(super) fn can_promote_to_multi_slot(
+    claim: &ClaimRecord,
+    multi_slots: &MultiValuedSlotKeys,
+) -> bool {
+    claim.cardinality.is_none()
+        && matches!(
+            claim.status,
+            MemoryStatus::Active
+                | MemoryStatus::Retracted
+                | MemoryStatus::Tombstoned
+                | MemoryStatus::Redacted
+                | MemoryStatus::Superseded
+        )
+        && matches!(claim.polarity, ClaimPolarity::Affirmative)
+        && crate::is_direct_state_claim(claim)
+        && !matches!(claim.claim_kind, ClaimKind::Constraint)
+        && claim.object_value.is_some()
+        && multi_slots.contains(&(claim_slot_lifecycle_key(claim), claim.scope.clone()))
+}
+
+pub(super) fn apply_slot_cardinality(
+    claims: &mut [ClaimRecord],
+    multi_slots: &MultiValuedSlotKeys,
+) {
+    if multi_slots.is_empty() {
+        return;
+    }
+    for claim in claims {
+        if can_promote_to_multi_slot(claim, multi_slots) {
+            claim.cardinality = Some(SlotCardinality::Multi);
+        }
+    }
+}
+
 pub(super) fn state_records_from_claims(
     scope: &MemoryScope,
     claims: &[ClaimRecord],
     rule_ids_by_claim: &BTreeMap<MemoryId, Vec<MemoryId>>,
     projected_at_ms: i64,
 ) -> Vec<StateRecord> {
-    let mut set_states = project_set_states(scope, claims);
-    let scalar_claims = current_scalar_lifecycle_claims(claims);
+    let multi_slots = multi_valued_slot_keys(claims);
+    let mut resolved_claims = claims.to_vec();
+    apply_slot_cardinality(&mut resolved_claims, &multi_slots);
+    let mut set_states = project_set_states(scope, &resolved_claims);
+    let scalar_claims = current_scalar_lifecycle_claims(&resolved_claims);
     reconcile_set_states_with_slot_lifecycle(&scalar_claims, &mut set_states);
     let mut records = set_states
         .into_iter()
@@ -32,9 +84,13 @@ pub(super) fn same_instant_predecessors<'a>(
 ) -> impl Iterator<Item = ClaimRecord> + 'a {
     let start = |claim: &ClaimRecord| claim.valid_from_ms.unwrap_or(claim.observed_at_ms);
     // A value a later message replaced held until then; a retracted or deleted one never did.
-    let as_held = move |claim: &ClaimRecord| {
+    let as_held = move |claim: &ClaimRecord, winner_seq: Option<i64>| {
         let mut claim = claim.clone();
-        if matches!(claim.status, MemoryStatus::Superseded) {
+        let strictly_earlier = matches!(
+            (claim.source_sequence_no, winner_seq),
+            (Some(claim_seq), Some(winner_seq)) if claim_seq < winner_seq
+        );
+        if strictly_earlier && matches!(claim.status, MemoryStatus::Superseded) {
             claim.status = MemoryStatus::Active;
         }
         claim.valid_to_ms = Some(start(&claim));
@@ -47,19 +103,22 @@ pub(super) fn same_instant_predecessors<'a>(
                 && matches!(claim_state_record_kind(winner), StateRecordKind::Current)
         })
         .flat_map(move |winner| {
-            versions.iter().map(as_held).filter(move |claim| {
-                claim.id != winner.id
-                    && !is_projectable_set_member(claim)
-                    && claim_facet_lifecycle_key(claim) == claim_facet_lifecycle_key(winner)
-                    && matches!(claim_state_record_kind(claim), StateRecordKind::Current)
-                    && start(claim) == start(winner)
-                    && matches!(
-                        (claim.source_sequence_no, winner.source_sequence_no),
-                        (Some(claim_sequence), Some(winner_sequence)) if claim_sequence < winner_sequence
-                    )
-                    && claim.object_value.as_deref().map(canonical_slot_part)
-                        != winner.object_value.as_deref().map(canonical_slot_part)
-            })
+            versions
+                .iter()
+                .map(move |claim| as_held(claim, winner.source_sequence_no))
+                .filter(move |claim| {
+                    claim.id != winner.id
+                        && !is_projectable_set_member(claim)
+                        && claim_facet_lifecycle_key(claim) == claim_facet_lifecycle_key(winner)
+                        && matches!(claim_state_record_kind(claim), StateRecordKind::Current)
+                        && start(claim) == start(winner)
+                        && matches!(
+                            (claim.source_sequence_no, winner.source_sequence_no),
+                            (Some(claim_sequence), Some(winner_sequence)) if claim_sequence <= winner_sequence
+                        )
+                        && claim.object_value.as_deref().map(canonical_slot_part)
+                            != winner.object_value.as_deref().map(canonical_slot_part)
+                })
         })
 }
 
@@ -72,6 +131,9 @@ pub(super) fn sorted_unique_ids<'a>(ids: impl IntoIterator<Item = &'a MemoryId>)
 }
 
 pub(super) fn current_scalar_lifecycle_claims(claims: &[ClaimRecord]) -> Vec<ClaimRecord> {
+    let is_inactive_set = |claim: &ClaimRecord| {
+        claim.is_set_valued() && !matches!(claim.status, MemoryStatus::Active)
+    };
     let mut by_slot = BTreeMap::<String, &ClaimRecord>::new();
     for claim in claims {
         if is_projectable_set_member(claim) {
@@ -80,7 +142,12 @@ pub(super) fn current_scalar_lifecycle_claims(claims: &[ClaimRecord]) -> Vec<Cla
         by_slot
             .entry(claim_facet_lifecycle_key(claim))
             .and_modify(|current| {
-                if claim_is_newer(claim, current) {
+                let replaces = match (is_inactive_set(current), is_inactive_set(claim)) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => claim_is_newer(claim, current),
+                };
+                if replaces {
                     *current = claim;
                 }
             })
@@ -101,11 +168,11 @@ pub(super) fn slot_records_from_projection(
     rules: &[RuleRecord],
     applications: &[ResolvedRuleApplication],
     projected_at_ms: i64,
-    _valid_at_ms: Option<i64>,
 ) -> Vec<CanonicalSlotRecord> {
+    let removals = SetMemberRemovals::from_claims(claims);
     let mut by_id = BTreeMap::<MemoryId, CanonicalSlotRecord>::new();
     for claim in claims {
-        add_claim_slot_source(&mut by_id, scope, claim, projected_at_ms);
+        add_claim_slot_source(&mut by_id, scope, claim, &removals, projected_at_ms);
     }
     for rule in rules {
         add_rule_slot_sources(&mut by_id, scope, rule, projected_at_ms);
@@ -141,6 +208,7 @@ fn add_claim_slot_source(
     by_id: &mut BTreeMap<MemoryId, CanonicalSlotRecord>,
     scope: &MemoryScope,
     claim: &ClaimRecord,
+    removals: &SetMemberRemovals,
     projected_at_ms: i64,
 ) {
     let Some((slot_id, slot)) = claim_slot_identity(claim) else {
@@ -161,6 +229,14 @@ fn add_claim_slot_source(
         .or_insert_with(|| new_slot_identity(scope, slot_id, &endpoint, projected_at_ms));
     record.source_claim_ids.push(claim.id.clone());
     record.observed_at_ms = record.observed_at_ms.min(claim.observed_at_ms);
+    let active_set_member = claim.is_set_valued()
+        && matches!(claim.status, MemoryStatus::Active)
+        && !removals.removes(&claim_slot_lifecycle_key(claim), claim);
+    if active_set_member {
+        record.cardinality = Some(SlotCardinality::Multi);
+    } else if record.cardinality.is_none() {
+        record.cardinality = Some(SlotCardinality::Single);
+    }
 }
 
 fn add_rule_slot_sources(
@@ -234,6 +310,7 @@ fn new_slot_identity(
         subject_entity_id: endpoint.subject_entity_id.cloned(),
         subject: endpoint.subject.cloned(),
         predicate: endpoint.predicate.cloned(),
+        cardinality: None,
         source_claim_ids: Vec::new(),
         source_rule_ids: Vec::new(),
         source_entity_ids: endpoint.subject_entity_id.cloned().into_iter().collect(),
@@ -263,11 +340,29 @@ pub(super) fn merge_slot_identity_records(
         .drain(..)
         .map(|record| (record.slot_key.clone(), record))
         .collect::<BTreeMap<_, _>>();
-    for prior in existing {
-        match by_slot.get_mut(&prior.slot_key) {
+    let mut existing_by_slot = BTreeMap::<MemoryId, CanonicalSlotRecord>::new();
+    for record in existing {
+        match existing_by_slot.entry(record.slot_key.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(record);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let incoming_newer = (record.projected_at_ms, record.recorded_at_ms)
+                    >= (entry.get().projected_at_ms, entry.get().recorded_at_ms);
+                if incoming_newer {
+                    let prior = entry.insert(record);
+                    absorb_prior_slot_identity(entry.get_mut(), prior);
+                } else {
+                    absorb_prior_slot_identity(entry.get_mut(), record);
+                }
+            }
+        }
+    }
+    for (slot_key, prior) in existing_by_slot {
+        match by_slot.get_mut(&slot_key) {
             Some(current) => absorb_prior_slot_identity(current, prior),
             None => {
-                by_slot.insert(prior.slot_key.clone(), prior);
+                by_slot.insert(slot_key, prior);
             }
         }
     }
@@ -299,6 +394,9 @@ fn absorb_prior_slot_identity(current: &mut CanonicalSlotRecord, prior: Canonica
     if current.predicate.is_none() {
         current.predicate = prior.predicate;
     }
+    if current.cardinality.is_none() {
+        current.cardinality = prior.cardinality;
+    }
 }
 
 pub(super) fn prepare_slot_identity_revisions(
@@ -313,6 +411,11 @@ pub(super) fn prepare_slot_identity_revisions(
                 &record.source_claim_ids.join("\u{0}"),
                 &record.source_rule_ids.join("\u{0}"),
                 &record.source_entity_ids.join("\u{0}"),
+                match record.cardinality {
+                    Some(SlotCardinality::Single) => "single",
+                    Some(SlotCardinality::Multi) => "multi",
+                    None => "",
+                },
             ],
         );
         record.projected_at_ms = write.time_ms;
@@ -358,6 +461,7 @@ pub(super) fn state_record_from_claim(
         policy_tags: claim.policy_tags,
         state_kind,
         claim_kind: claim.claim_kind,
+        cardinality: claim.cardinality,
         subject: claim.subject,
         predicate: claim.predicate,
         object_value: if hides_value {
@@ -416,6 +520,7 @@ pub(super) fn state_record_from_set_state(
         policy_tags: Vec::new(),
         state_kind: StateRecordKind::Set,
         claim_kind: state.claim_kind,
+        cardinality: Some(SlotCardinality::Multi),
         subject: state.subject,
         predicate: state.predicate,
         object_value: None,
@@ -464,15 +569,7 @@ pub(super) fn claim_state_record_kind(claim: &ClaimRecord) -> StateRecordKind {
 }
 
 pub(super) fn scalar_state_record_id(claim: &ClaimRecord, state_kind: StateRecordKind) -> MemoryId {
-    let slot_key = claim.slot_id.clone().unwrap_or_else(|| {
-        let subject_key = canonical_slot_part(claim.subject.as_deref().unwrap_or_default());
-        let predicate_key = canonical_slot_part(claim.predicate.as_deref().unwrap_or_default());
-        canonical_slot_id(
-            claim.subject_entity_id.as_deref(),
-            &subject_key,
-            &predicate_key,
-        )
-    });
+    let slot_key = claim_slot_lifecycle_key(claim);
     let slot_hash = match claim.slot_facet.as_deref() {
         Some(facet) => stable_hash_hex(&[&slot_key, state_kind.as_str(), facet]),
         None => stable_hash_hex(&[&slot_key, state_kind.as_str()]),
@@ -556,6 +653,8 @@ pub(super) fn transaction_visible_at(
     }
 }
 
+/// Without a time, a record is valid when it has no end time. The projector uses that form, so
+/// its writes do not depend on the clock. A read gives the time it reads at.
 pub(super) fn state_record_valid_at(record: &StateRecord, valid_at_ms: Option<i64>) -> bool {
     match valid_at_ms {
         Some(at) => {
@@ -585,6 +684,7 @@ pub(super) fn state_records_semantically_equal(left: &StateRecord, right: &State
         && left.status == right.status
         && left.state_kind == right.state_kind
         && left.claim_kind == right.claim_kind
+        && left.cardinality == right.cardinality
         && left.subject == right.subject
         && left.predicate == right.predicate
         && left.object_value == right.object_value
@@ -667,18 +767,14 @@ pub(super) fn state_record_visible_at(
     temporal: BiTemporalQuery,
 ) -> bool {
     state_record_recorded_at(record, scope, temporal)
-        && temporal.valid_at_ms.is_none_or(|at| {
-            record.valid_from_ms.is_none_or(|from| from <= at)
-                && record.valid_to_ms.is_none_or(|to| at < to)
-        })
-        && (temporal.valid_at_ms.is_some() || record.valid_to_ms.is_none())
+        && state_record_valid_at(record, temporal.valid_at_ms)
 }
 
 /// The query-side signals state records are scored against.
 pub(super) struct StateSelectionQuery<'a> {
     pub query_text: &'a str,
     pub evidence_hits: &'a [SpanSearchHit],
-    pub entities: &'a [EntityRecord],
+    pub mentioned_entity_ids: &'a BTreeSet<MemoryId>,
     pub preferred_slot_ids: &'a BTreeSet<MemoryId>,
     pub evidence_slot_ids: &'a BTreeSet<MemoryId>,
 }
@@ -732,9 +828,7 @@ pub(super) fn mentioned_entity_ids(
     entities
         .iter()
         .filter(|entity| {
-            std::iter::once(entity.canonical_name.as_str())
-                .chain(entity.aliases.iter().map(String::as_str))
-                .any(|alias| normalized_phrase_present(&normalized_query, alias))
+            entity_names(entity).any(|alias| normalized_phrase_present(&normalized_query, alias))
         })
         .map(|entity| entity.id.clone())
         .collect()
@@ -757,7 +851,7 @@ struct StateSelectionContext<'a> {
     evidence_slot_ids: &'a BTreeSet<MemoryId>,
     evidence_span_ids: BTreeSet<&'a str>,
     normalized_query: String,
-    mentioned_entity_ids: BTreeSet<MemoryId>,
+    mentioned_entity_ids: &'a BTreeSet<MemoryId>,
     /// Subjects of the states the evidence spans prove.
     evidence_subjects: BTreeSet<String>,
 }
@@ -776,7 +870,7 @@ impl<'a> StateSelectionContext<'a> {
             .collect();
         Self {
             normalized_query: canonical_slot_part(query.query_text),
-            mentioned_entity_ids: mentioned_entity_ids(query.query_text, query.entities),
+            mentioned_entity_ids: query.mentioned_entity_ids,
             preferred_slot_ids: query.preferred_slot_ids,
             evidence_slot_ids: query.evidence_slot_ids,
             evidence_span_ids,
@@ -835,14 +929,57 @@ fn phrase_named(normalized_query: &str, surface: Option<&str>) -> bool {
     surface.is_some_and(|surface| normalized_phrase_present(normalized_query, surface))
 }
 
+/// Maximum token count for exact contiguous phrase enumeration against indexed alias/slot keys.
+const MAX_EXACT_QUERY_NGRAM_TOKENS: usize = 40;
+
+/// Every contiguous whitespace-separated phrase in an ASCII `normalized_query`, or `None` when
+/// non-ASCII substring matching or a very long query requires the full-scan fallback.
+pub(super) fn normalized_query_ngrams(normalized_query: &str) -> Option<Vec<String>> {
+    if !normalized_query.is_ascii() {
+        return None;
+    }
+    let tokens = normalized_query
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>();
+    if tokens.is_empty() {
+        return Some(Vec::new());
+    }
+    if tokens.len() > MAX_EXACT_QUERY_NGRAM_TOKENS {
+        return None;
+    }
+    let mut phrases = BTreeSet::new();
+    for start in 0..tokens.len() {
+        for end in start..tokens.len() {
+            phrases.insert(tokens[start..=end].join(" "));
+        }
+    }
+    Some(phrases.into_iter().collect())
+}
+
 pub(super) fn normalized_phrase_present(normalized_query: &str, phrase: &str) -> bool {
     let phrase = canonical_slot_part(phrase);
     if phrase.is_empty() {
         return false;
     }
-    let query = format!(" {normalized_query} ");
-    query.contains(&format!(" {phrase} "))
-        || (!phrase.is_ascii() && normalized_query.contains(&phrase))
+    if !phrase.is_ascii() && normalized_query.contains(&phrase) {
+        return true;
+    }
+    let query_bytes = normalized_query.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = normalized_query[offset..].find(&phrase) {
+        let start = offset + pos;
+        let end = start + phrase.len();
+        let left_ok = start == 0 || query_bytes[start - 1] == b' ';
+        let right_ok = end == query_bytes.len() || query_bytes[end] == b' ';
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+        while !normalized_query.is_char_boundary(offset) {
+            offset += 1;
+        }
+    }
+    false
 }
 
 /// How well a record's fields match the query: 4 for each field the whole query contains as a
@@ -941,7 +1078,7 @@ pub(super) fn state_records_to_projection(records: Vec<StateRecord>) -> AnswerRe
             claims.push(claim_from_state_record(record));
         }
     }
-    let proof_span_ids = proof_span_ids_for_claims(&claims);
+    let proof_span_ids = sorted_unique_ids(claims.iter().flat_map(|claim| &claim.source_span_ids));
     AnswerReadyStateProjection {
         claims,
         set_states,
@@ -1030,20 +1167,13 @@ pub(super) fn support_contract_for_state_records(records: &[StateRecord]) -> Ans
         .iter()
         .filter(|record| !matches!(record.state_kind, StateRecordKind::Rule))
         .collect::<Vec<_>>();
-    let mut source_claim_ids = records
-        .iter()
-        .filter(|record| !matches!(record.state_kind, StateRecordKind::Rule))
-        .flat_map(|record| record.claim_ids.iter().cloned())
-        .collect::<Vec<_>>();
-    let mut source_span_ids = records
-        .iter()
-        .filter(|record| !matches!(record.state_kind, StateRecordKind::Rule))
-        .flat_map(|record| record.source_span_ids.iter().cloned())
-        .collect::<Vec<_>>();
-    source_claim_ids.sort();
-    source_claim_ids.dedup();
-    source_span_ids.sort();
-    source_span_ids.dedup();
+    let source_claim_ids =
+        sorted_unique_ids(visible_records.iter().flat_map(|record| &record.claim_ids));
+    let source_span_ids = sorted_unique_ids(
+        visible_records
+            .iter()
+            .flat_map(|record| &record.source_span_ids),
+    );
     let mut by_slot = BTreeMap::<MemoryId, Vec<&StateRecord>>::new();
     for record in &visible_records {
         if let Some(slot_id) = record.slot_id.as_ref() {
@@ -1053,18 +1183,10 @@ pub(super) fn support_contract_for_state_records(records: &[StateRecord]) -> Ans
     let slots = by_slot
         .into_iter()
         .map(|(slot_id, records)| {
-            let mut source_claim_ids = records
-                .iter()
-                .flat_map(|record| record.claim_ids.iter().cloned())
-                .collect::<Vec<_>>();
-            let mut source_span_ids = records
-                .iter()
-                .flat_map(|record| record.source_span_ids.iter().cloned())
-                .collect::<Vec<_>>();
-            source_claim_ids.sort();
-            source_claim_ids.dedup();
-            source_span_ids.sort();
-            source_span_ids.dedup();
+            let source_claim_ids =
+                sorted_unique_ids(records.iter().flat_map(|record| &record.claim_ids));
+            let source_span_ids =
+                sorted_unique_ids(records.iter().flat_map(|record| &record.source_span_ids));
             let subject = records.iter().find_map(|record| record.subject.clone());
             let predicate = records.iter().find_map(|record| record.predicate.clone());
             AnswerSlotSupport {
@@ -1191,17 +1313,11 @@ fn slot_support_from_claims(
 
 fn support_state_for_state_records(records: &[&StateRecord]) -> AnswerSupportState {
     if records.iter().any(|record| {
-        !matches!(
-            record.claim_kind,
-            ClaimKind::Relationship | ClaimKind::Event
-        ) && matches!(record.state_kind, StateRecordKind::Tombstone)
+        !record.is_set_valued() && matches!(record.state_kind, StateRecordKind::Tombstone)
     }) {
         AnswerSupportState::Deleted
     } else if records.iter().any(|record| {
-        !matches!(
-            record.claim_kind,
-            ClaimKind::Relationship | ClaimKind::Event
-        ) && matches!(record.state_kind, StateRecordKind::Unsupported)
+        !record.is_set_valued() && matches!(record.state_kind, StateRecordKind::Unsupported)
     }) {
         AnswerSupportState::Unsupported
     } else if records.iter().any(|record| {
@@ -1299,6 +1415,7 @@ pub(super) fn claim_from_state_record(record: StateRecord) -> ClaimRecord {
         slot_id: record.slot_id,
         slot_facet: record.slot_facet,
         claim_kind: record.claim_kind,
+        cardinality: record.cardinality,
         polarity,
         source_span_ids: record.source_span_ids,
         source_episode_ids: record.source_episode_ids,
@@ -1319,95 +1436,125 @@ pub(super) fn project_set_states(
 ) -> Vec<SetStateRecord> {
     let removals = SetMemberRemovals::from_claims(claims);
     let mut grouped = BTreeMap::<(String, String, u8), (&ClaimRecord, Vec<&ClaimRecord>)>::new();
+    let mut removed_from_group = BTreeMap::<(String, String, u8), i64>::new();
     for claim in claims {
         if !is_projectable_set_member(claim) {
             continue;
         }
         let slot_key = claim_slot_lifecycle_key(claim);
-        if removals.removes(&slot_key, claim) {
+        let predicate_key = canonical_slot_part(claim.predicate.as_deref().unwrap_or_default());
+        let kind = set_claim_kind_key(claim.claim_kind);
+        if let Some(removed_at) = removals.removal_time(&slot_key, claim) {
+            removed_from_group
+                .entry((slot_key, predicate_key, kind))
+                .and_modify(|at| *at = (*at).max(removed_at))
+                .or_insert(removed_at);
             continue;
         }
-        let predicate_key = canonical_slot_part(claim.predicate.as_deref().unwrap_or_default());
         grouped
-            .entry((
-                slot_key,
-                predicate_key,
-                set_claim_kind_key(claim.claim_kind),
-            ))
+            .entry((slot_key, predicate_key, kind))
             .and_modify(|(_, members)| members.push(claim))
             .or_insert((claim, vec![claim]));
     }
     grouped
         .into_iter()
-        .map(|((slot_id, predicate_key, _), (first, members))| {
-            set_state_from_members(scope, slot_id, &predicate_key, first, &members)
+        .map(|((slot_id, predicate_key, kind), (first, members))| {
+            let group_key = (slot_id.clone(), predicate_key.clone(), kind);
+            let last_removal = removals
+                .last_member_removal(&slot_id, kind)
+                .max(removed_from_group.get(&group_key).copied());
+            let mut state = set_state_from_members(scope, slot_id, &predicate_key, first, &members);
+            state.valid_from_ms = state.valid_from_ms.max(last_removal);
+            state
         })
         .collect()
 }
 
-/// Set-member removals the claims record: whole-slot invalidations and per-member deletions,
-/// each with the time it took effect.
-struct SetMemberRemovals {
+pub(super) struct SetMemberRemovals {
     invalidated_slots: BTreeMap<MemoryId, i64>,
-    removed_members: BTreeMap<(String, String, u8), i64>,
+    removed_members: BTreeMap<(String, String), [Option<i64>; 4]>,
+    superseded_members: BTreeMap<(String, u8), i64>,
 }
 
 impl SetMemberRemovals {
-    fn from_claims(claims: &[ClaimRecord]) -> Self {
+    pub(super) fn from_claims(claims: &[ClaimRecord]) -> Self {
         let mut removals = Self {
             invalidated_slots: BTreeMap::new(),
             removed_members: BTreeMap::new(),
+            superseded_members: BTreeMap::new(),
         };
         for claim in claims {
+            let at = claim_lifecycle_time(claim);
             if claim_invalidates_entire_set_slot(claim) {
-                let invalidated_at = claim_lifecycle_time(claim);
                 removals
                     .invalidated_slots
                     .entry(claim_slot_lifecycle_key(claim))
-                    .and_modify(|at| *at = (*at).max(invalidated_at))
-                    .or_insert(invalidated_at);
+                    .and_modify(|prev| *prev = (*prev).max(at))
+                    .or_insert(at);
             }
-            if let Some(member_key) = removed_set_member_key(claim) {
-                let removed_at = claim.valid_from_ms.unwrap_or(claim.observed_at_ms);
-                removals.removed_members.insert(member_key, removed_at);
+            if claim.status == MemoryStatus::Superseded && claim.is_set_valued() {
+                removals
+                    .superseded_members
+                    .entry((
+                        claim_slot_lifecycle_key(claim),
+                        set_claim_kind_key(claim.claim_kind),
+                    ))
+                    .and_modify(|prev| *prev = (*prev).max(at))
+                    .or_insert(at);
+            }
+            if let Some((slot, val, kind)) = removed_set_member_key(claim) {
+                let entry =
+                    &mut removals.removed_members.entry((slot, val)).or_default()[kind as usize];
+                *entry = Some(entry.map_or(at, |prev| prev.max(at)));
             }
         }
         removals
     }
 
-    /// Whether a removal at or after the member claim takes it out of the set.
-    fn removes(&self, slot_key: &str, claim: &ClaimRecord) -> bool {
-        if self
+    fn last_member_removal(&self, slot_key: &str, kind: u8) -> Option<i64> {
+        self.removed_members
+            .iter()
+            .filter(|((slot, _), _)| slot == slot_key)
+            .filter_map(|(_, by_kind)| by_kind[kind as usize])
+            .chain(
+                self.superseded_members
+                    .get(&(slot_key.to_owned(), kind))
+                    .copied(),
+            )
+            .max()
+    }
+
+    fn removal_time(&self, slot_key: &str, claim: &ClaimRecord) -> Option<i64> {
+        let start = claim_lifecycle_time(claim);
+        if let Some(&at) = self
             .invalidated_slots
             .get(slot_key)
-            .is_some_and(|invalidated_at| *invalidated_at >= claim_lifecycle_time(claim))
+            .filter(|at| **at >= start)
         {
-            return true;
+            return Some(at);
         }
-        let member_key = (
-            slot_key.to_owned(),
-            canonical_slot_part(claim.object_value.as_deref().unwrap_or_default()),
-            set_claim_kind_key(claim.claim_kind),
-        );
-        self.removed_members
-            .get(&member_key)
-            .is_some_and(|removed_at| {
-                *removed_at >= claim.valid_from_ms.unwrap_or(claim.observed_at_ms)
-            })
+        let value = canonical_slot_part(claim.object_value.as_deref().unwrap_or_default());
+        let by_kind = self.removed_members.get(&(slot_key.to_owned(), value))?;
+        let kind = set_claim_kind_key(claim.claim_kind) as usize;
+        let removed_at = if kind == 3 {
+            by_kind.iter().copied().flatten().max()
+        } else {
+            by_kind[kind].max(by_kind[3])
+        }?;
+        (removed_at >= start).then_some(removed_at)
+    }
+
+    pub(super) fn removes(&self, slot_key: &str, claim: &ClaimRecord) -> bool {
+        self.removal_time(slot_key, claim).is_some()
     }
 }
 
-/// The (slot, member value, kind) a retracted, tombstoned, or redacted relationship or event
-/// claim removes from its set.
 fn removed_set_member_key(claim: &ClaimRecord) -> Option<(String, String, u8)> {
     let removed = matches!(
         claim.status,
         MemoryStatus::Retracted | MemoryStatus::Tombstoned | MemoryStatus::Redacted
-    ) && matches!(claim.claim_kind, ClaimKind::Relationship | ClaimKind::Event);
-    if !removed {
-        return None;
-    }
-    let value = claim.object_value.as_deref()?;
+    ) && claim.is_set_valued();
+    let value = removed.then_some(claim.object_value.as_deref()).flatten()?;
     Some((
         claim_slot_lifecycle_key(claim),
         canonical_slot_part(value),
@@ -1468,6 +1615,38 @@ fn set_state_from_members(
     }
 }
 
+/// Starts each set state no earlier than the last end of a member that left it, because the
+/// set held other members before that end.
+pub(super) fn start_set_states_after_member_ends(
+    records: &mut [StateRecord],
+    ended_members: &[ClaimRecord],
+) {
+    for record in records
+        .iter_mut()
+        .filter(|record| matches!(record.state_kind, StateRecordKind::Set))
+    {
+        let predicate_key = canonical_slot_part(record.predicate.as_deref().unwrap_or_default());
+        let last_end = ended_members
+            .iter()
+            .filter(|claim| {
+                is_projectable_set_member(claim)
+                    && record.slot_id.as_deref() == Some(claim_slot_lifecycle_key(claim).as_str())
+                    && set_claim_kind_key(claim.claim_kind) == set_claim_kind_key(record.claim_kind)
+                    && canonical_slot_part(claim.predicate.as_deref().unwrap_or_default())
+                        == predicate_key
+            })
+            .filter_map(|claim| claim.valid_to_ms)
+            .max();
+        if let Some(last_end) = last_end {
+            record.valid_from_ms = Some(
+                record
+                    .valid_from_ms
+                    .map_or(last_end, |from| from.max(last_end)),
+            );
+        }
+    }
+}
+
 pub(super) fn reconcile_set_states_with_slot_lifecycle(
     claims: &[ClaimRecord],
     set_states: &mut Vec<SetStateRecord>,
@@ -1500,10 +1679,10 @@ pub(super) fn reconcile_set_states_with_slot_lifecycle(
 }
 
 fn claim_invalidates_entire_set_slot(claim: &ClaimRecord) -> bool {
-    !matches!(claim.claim_kind, ClaimKind::Relationship | ClaimKind::Event)
+    !claim.is_set_valued()
         && matches!(
             claim_state_record_kind(claim),
-            StateRecordKind::Tombstone | StateRecordKind::Unsupported
+            StateRecordKind::Tombstone | StateRecordKind::Unsupported | StateRecordKind::Derived
         )
 }
 
@@ -1522,10 +1701,7 @@ pub(super) fn is_projectable_set_member(claim: &ClaimRecord) -> bool {
     matches!(claim.status, MemoryStatus::Active)
         && matches!(claim.polarity, ClaimPolarity::Affirmative)
         && crate::is_direct_state_claim(claim)
-        && matches!(
-            claim.claim_kind,
-            ClaimKind::Relationship | ClaimKind::Event | ClaimKind::Preference
-        )
+        && claim.is_set_valued()
         && claim.object_value.is_some()
 }
 
@@ -1538,12 +1714,41 @@ pub(super) fn set_claim_kind_key(claim_kind: ClaimKind) -> u8 {
     }
 }
 
-pub(super) fn proof_span_ids_for_claims(claims: &[ClaimRecord]) -> Vec<MemoryId> {
-    let mut ids = claims
-        .iter()
-        .flat_map(|claim| claim.source_span_ids.iter().cloned())
-        .collect::<Vec<_>>();
-    ids.sort();
-    ids.dedup();
-    ids
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_query_ngrams_enumerates_ascii_phrases_and_falls_back_for_unicode_or_long() {
+        let phrases =
+            normalized_query_ngrams(&canonical_slot_part("Project Alpha owner?")).unwrap();
+        assert_eq!(
+            phrases,
+            vec![
+                "alpha",
+                "alpha owner",
+                "owner",
+                "project",
+                "project alpha",
+                "project alpha owner",
+            ]
+        );
+        assert_eq!(normalized_query_ngrams(""), Some(Vec::new()));
+        assert_eq!(normalized_query_ngrams("契約 担当"), None);
+        let long = (0..=MAX_EXACT_QUERY_NGRAM_TOKENS)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(normalized_query_ngrams(&long), None);
+    }
+
+    #[test]
+    fn normalized_phrase_present_enforces_ascii_boundaries_and_allows_unicode_substrings() {
+        let q = canonical_slot_part("who is project alpha owner today");
+        assert!(normalized_phrase_present(&q, "Project Alpha"));
+        assert!(normalized_phrase_present(&q, "owner"));
+        assert!(!normalized_phrase_present(&q, "own"));
+        assert!(!normalized_phrase_present(&q, "alp"));
+        assert!(normalized_phrase_present("契約の担当は誰", "契約"));
+    }
 }

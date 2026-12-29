@@ -2,8 +2,8 @@ pub use crate::types::EntityInput;
 use crate::types::{
     ActorKind, ArtifactRecord, ClaimKind, ClaimPolarity, ClaimRecord, CorrectionAuthority,
     CorrectionOperation, CorrectionRecord, EdgeRecord, EntityRecord, EpisodeRecord, MemoryId,
-    MemoryScope, MemoryStatus, ProfileRecord, ProvenanceRef, SourceKind, SourceType, SpanRecord,
-    TemporalFields, Visibility,
+    MemoryScope, MemoryStatus, ProfileRecord, ProvenanceRef, SlotCardinality, SourceKind,
+    SourceType, SpanRecord, TemporalFields, Visibility,
 };
 pub(crate) use crate::types::{EdgeInput, ProfileInput};
 use serde::{Deserialize, Serialize};
@@ -153,7 +153,10 @@ pub struct ManualClaimInput {
     pub object_value: Option<String>,
     /// Category of the claim.
     pub claim_kind: ClaimKind,
-    /// Whether the claim asserts, denies, or is not certain.
+    #[doc = "Explicit slot cardinality override. None defaults to claim_kind."]
+    #[serde(default)]
+    pub cardinality: Option<SlotCardinality>,
+    #[doc = "Whether the claim asserts, denies, or is not certain."]
     pub polarity: ClaimPolarity,
     /// Ids of the evidence spans that support the record.
     pub source_span_ids: Vec<MemoryId>,
@@ -267,28 +270,6 @@ pub(crate) fn chunk_artifact_text(
     )
 }
 
-#[cfg(test)]
-pub(crate) fn chunk_episode(
-    episode: &EpisodeRecord,
-    chunk_options: &ChunkOptions,
-) -> Vec<SpanRecord> {
-    chunk_text(
-        &ChunkSource {
-            source_type: SourceType::Episode,
-            source_id: &episode.id,
-            source_actor: Some(episode.actor),
-            scope: &episode.scope,
-            visibility: episode.visibility,
-            policy_tags: &episode.policy_tags,
-            valid_from_ms: episode.temporal.valid_from_ms,
-            valid_to_ms: episode.temporal.valid_to_ms,
-            created_at_ms: episode.temporal.ingested_at_ms,
-        },
-        &episode.raw_text,
-        chunk_options,
-    )
-}
-
 /// Makes a correction record from the input. It writes nothing.
 pub fn add_correction(input: CorrectionInput, created_at_ms: i64) -> CorrectionRecord {
     let target_hash = stable_hash_hex(
@@ -368,6 +349,7 @@ pub fn create_manual_claim(input: ManualClaimInput) -> ClaimRecord {
         slot_id: None,
         slot_facet: None,
         claim_kind: input.claim_kind,
+        cardinality: input.cardinality,
         polarity: input.polarity,
         source_span_ids: input.source_span_ids,
         source_episode_ids: input.source_episode_ids,
@@ -447,9 +429,6 @@ fn chunk_text(source: &ChunkSource<'_>, text: &str, options: &ChunkOptions) -> V
     let options = options.normalized();
     let char_starts: Vec<usize> = text.char_indices().map(|(idx, _)| idx).collect();
     let total_chars = char_starts.len();
-    if total_chars == 0 {
-        return Vec::new();
-    }
     let mut spans = Vec::new();
     let mut char_start = 0usize;
     while char_start < total_chars {
@@ -465,12 +444,7 @@ fn chunk_text(source: &ChunkSource<'_>, text: &str, options: &ChunkOptions) -> V
         if char_end == total_chars {
             break;
         }
-        let next_start = char_end.saturating_sub(options.overlap_chars);
-        char_start = if next_start <= char_start {
-            char_end
-        } else {
-            next_start
-        };
+        char_start = char_end - options.overlap_chars;
     }
     spans
 }
@@ -607,11 +581,6 @@ mod tests {
         assert_eq!(first.spans[2].text, "ef");
         assert_eq!(first.spans[0].valid_from_ms, Some(100));
         assert_eq!(first.spans[0].provenance[0].actor, Some(ActorKind::User));
-        assert_eq!(
-            chunk_episode(&first.episode, &options),
-            first.spans,
-            "explicit chunk_episode helper should match ingest output"
-        );
     }
 
     #[test]
@@ -729,6 +698,7 @@ mod tests {
             predicate: Some("likes".to_string()),
             object_value: Some("compact output".to_string()),
             claim_kind: ClaimKind::Preference,
+            cardinality: None,
             polarity: ClaimPolarity::Affirmative,
             source_span_ids: Vec::new(),
             source_episode_ids: Vec::new(),

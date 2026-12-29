@@ -63,7 +63,7 @@ fn memory_store_persists_active_records() {
     let reopened = crate::reopen_test_store(&dir).unwrap();
     assert!(reopened
         .episodes
-        .fetch(vec!["ep_store".to_string()])
+        .fetch(vec!["ep_store".to_string()], true)
         .unwrap()
         .contains_key("ep_store"));
 }
@@ -192,8 +192,9 @@ fn memory_store_appends_persistent_vector_only_spans() {
 
     let reopened = crate::reopen_test_store(&dir).unwrap();
     let vector_hits = reopened
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, None)
-        .unwrap();
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, None, None)
+        .unwrap()
+        .hits;
     assert_eq!(vector_hits[0].span.source_id, "external_document");
     assert!(reopened
         .keyword_search_spans(&scope(), "external", 10, 100, None)
@@ -349,30 +350,6 @@ fn memory_store_completes_span_evidence_with_neighbors() {
 }
 
 #[test]
-fn memory_store_source_diverse_search_limits_repeated_documents() {
-    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
-    let dir = temp_dir("source_diverse_search");
-    let store = crate::test_store(&dir, 3).unwrap();
-
-    for (id, source_id, embedding) in [
-        ("alpha_0", "document_alpha", [1.0, 0.0, 0.0]),
-        ("alpha_1", "document_alpha", [0.99, 0.01, 0.0]),
-        ("beta_0", "document_beta", [0.98, 0.02, 0.0]),
-        ("gamma_0", "document_gamma", [0.97, 0.03, 0.0]),
-    ] {
-        let mut span = span_record(id, MemoryStatus::Active, Some(1));
-        span.source_id = source_id.to_string();
-        store.append_span(&span, Some(&embedding)).unwrap();
-    }
-
-    let hits = store
-        .query_source_diverse_spans(&scope(), vec![1.0, 0.0, 0.0], 4, 2, 1, Some(2))
-        .unwrap();
-    assert_eq!(hits.len(), 2);
-    assert_ne!(hits[0].span.source_id, hits[1].span.source_id);
-}
-
-#[test]
 fn memory_store_hybrid_source_diverse_search_fuses_lexical_sources_and_hydrates_spans() {
     let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
     let dir = temp_dir("hybrid_source_diverse_search");
@@ -423,9 +400,11 @@ fn memory_store_hybrid_source_diverse_search_fuses_lexical_sources_and_hydrates_
         .add_source(IndexedSource {
             source_id: "document_alpha",
             title: "",
+            metadata: "",
             directory: "",
             body: "general overview more detail",
             date_ms: None,
+            summary: "",
             span_ids: vec!["alpha_0".to_string(), "alpha_1".to_string()],
         })
         .unwrap();
@@ -433,9 +412,11 @@ fn memory_store_hybrid_source_diverse_search_fuses_lexical_sources_and_hydrates_
         .add_source(IndexedSource {
             source_id: "document_beta",
             title: "",
+            metadata: "",
             directory: "",
             body: "kestrel failover runbook kestrel steps",
             date_ms: None,
+            summary: "",
             span_ids: vec!["beta_0".to_string(), "beta_1".to_string()],
         })
         .unwrap();
@@ -521,9 +502,11 @@ fn memory_store_hybrid_source_diverse_search_fuses_expansion_lexical_sources() {
         .add_source(IndexedSource {
             source_id: "document_overview",
             title: "",
+            metadata: "",
             directory: "",
             body: "general orientation",
             date_ms: None,
+            summary: "",
             span_ids: vec!["overview_0".to_string()],
         })
         .unwrap();
@@ -531,9 +514,11 @@ fn memory_store_hybrid_source_diverse_search_fuses_expansion_lexical_sources() {
         .add_source(IndexedSource {
             source_id: "document_checklist",
             title: "",
+            metadata: "",
             directory: "",
             body: "avionics checklist",
             date_ms: None,
+            summary: "",
             span_ids: vec!["checklist_0".to_string()],
         })
         .unwrap();
@@ -541,9 +526,11 @@ fn memory_store_hybrid_source_diverse_search_fuses_expansion_lexical_sources() {
         .add_source(IndexedSource {
             source_id: "document_release",
             title: "",
+            metadata: "",
             directory: "",
             body: "deployment playbook",
             date_ms: None,
+            summary: "",
             span_ids: vec!["release_0".to_string()],
         })
         .unwrap();
@@ -644,9 +631,11 @@ fn memory_store_hybrid_source_diverse_search_appends_supplemental_sources() {
         .add_source(IndexedSource {
             source_id: "document_handbook",
             title: "",
+            metadata: "",
             directory: "",
             body: "incident response handbook",
             date_ms: None,
+            summary: "",
             span_ids: vec!["handbook_0".to_string()],
         })
         .unwrap();
@@ -654,9 +643,11 @@ fn memory_store_hybrid_source_diverse_search_appends_supplemental_sources() {
         .add_source(IndexedSource {
             source_id: "document_runbook",
             title: "",
+            metadata: "",
             directory: "",
             body: "incident response runbook",
             date_ms: None,
+            summary: "",
             span_ids: vec!["runbook_0".to_string()],
         })
         .unwrap();
@@ -664,9 +655,11 @@ fn memory_store_hybrid_source_diverse_search_appends_supplemental_sources() {
         .add_source(IndexedSource {
             source_id: "document_release",
             title: "",
+            metadata: "",
             directory: "",
             body: "quarterly release schedule",
             date_ms: None,
+            summary: "",
             span_ids: vec!["release_0".to_string()],
         })
         .unwrap();
@@ -815,9 +808,11 @@ fn memory_store_searches_matching_passages_inside_selected_sources() {
             .add_source(IndexedSource {
                 source_id,
                 title: "",
+                metadata: "",
                 directory: "",
                 body: &texts.join(" "),
                 date_ms: None,
+                summary: "",
                 span_ids: ids,
             })
             .unwrap();
@@ -942,9 +937,11 @@ fn memory_store_hydrates_explicit_source_selections_in_round_robin_order() {
             .add_source(IndexedSource {
                 source_id,
                 title: "",
+                metadata: "",
                 directory: "",
                 body: source_id,
                 date_ms: None,
+                summary: "",
                 span_ids: (0..span_count)
                     .map(|span_index| format!("{source_id}_{span_index}"))
                     .collect(),
@@ -1075,8 +1072,9 @@ fn memory_store_queries_persisted_spans_and_applies_corrections() {
 
     let reopened = crate::reopen_test_store(&dir).unwrap();
     let hits = reopened
-        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(10))
-        .unwrap();
+        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(10), None)
+        .unwrap()
+        .hits;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].span.id, "active");
 
@@ -1103,8 +1101,9 @@ fn memory_store_queries_persisted_spans_and_applies_corrections() {
     assert_eq!(hybrid_hits[0].span.id, "active");
 
     let recall_20_hits = reopened
-        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 20, Some(10))
-        .unwrap();
+        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 20, Some(10), None)
+        .unwrap()
+        .hits;
     assert_eq!(recall_20_hits.len(), 1);
     assert_eq!(recall_20_hits[0].span.id, "active");
 
@@ -1157,24 +1156,15 @@ fn memory_store_queries_persisted_spans_and_applies_corrections() {
     }
     reopened.add_correction(&correction).unwrap();
     let historical_hits = reopened
-        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(10))
-        .unwrap();
+        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(10), None)
+        .unwrap()
+        .hits;
     assert_eq!(historical_hits.len(), 1);
 
     let hits = reopened
-        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(12))
-        .unwrap();
-    assert!(hits.is_empty());
-
-    let hits = reopened
-        .query_spans_with_corrections(
-            &query_scope,
-            vec![1.0, 0.0, 0.0],
-            10,
-            Some(12),
-            &[correction],
-        )
-        .unwrap();
+        .query_spans(&query_scope, vec![1.0, 0.0, 0.0], 10, Some(12), None)
+        .unwrap()
+        .hits;
     assert!(hits.is_empty());
 }
 
@@ -1198,8 +1188,9 @@ fn memory_store_vector_span_limit_applies_after_scope_filtering() {
     store.append_span(&target, Some(&[1.0, 0.0, 0.0])).unwrap();
 
     let hits = store
-        .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 1, Some(2))
-        .unwrap();
+        .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 1, Some(2), None)
+        .unwrap()
+        .hits;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].span.id, "span_target_vector");
 }
@@ -1267,12 +1258,14 @@ fn memory_store_span_selector_tombstone_survives_future_correction_saturation() 
     store.add_correction(&tombstone).unwrap();
 
     let historical = store
-        .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 10, Some(10))
-        .unwrap();
+        .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 10, Some(10), None)
+        .unwrap()
+        .hits;
     assert_eq!(historical.len(), 1);
     let current = store
-        .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 10, Some(12))
-        .unwrap();
+        .query_spans(&target_scope, vec![1.0, 0.0, 0.0], 10, Some(12), None)
+        .unwrap()
+        .hits;
     assert!(current.is_empty());
 }
 
@@ -1372,9 +1365,11 @@ fn selected_source_hydration_skips_forgotten_span() {
         .add_source(IndexedSource {
             source_id: &span.source_id,
             title: "",
+            metadata: "",
             directory: "",
             body: &span.text,
             date_ms: None,
+            summary: "",
             span_ids: vec![span.id.clone()],
         })
         .unwrap();
@@ -1405,8 +1400,9 @@ fn selected_source_hydration_skips_forgotten_span() {
     drop(store);
     let reopened = crate::reopen_test_store(&path).unwrap();
     let direct = reopened
-        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30))
-        .unwrap();
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 10, Some(30), None)
+        .unwrap()
+        .hits;
     let index = crate::source_index::SourceLexicalIndex::open(&index_path).unwrap();
     let hydrated = reopened
         .hydrate_selected_sources(
@@ -1489,9 +1485,11 @@ fn memory_store_rebuilds_source_text_and_ranks_whole_sources() {
             .add_source(IndexedSource {
                 source_id: id,
                 title,
+                metadata: "",
                 directory: "docs",
                 body: text,
                 date_ms: Some(1_000 * sequence_no as i64),
+                summary: "",
                 span_ids: ingested.spans.iter().map(|span| span.id.clone()).collect(),
             })
             .unwrap();
@@ -1500,7 +1498,7 @@ fn memory_store_rebuilds_source_text_and_ranks_whole_sources() {
     let index = crate::source_index::SourceLexicalIndex::open(&index_dir).unwrap();
     assert!(index.span_ids_for_source("policy").unwrap().len() > 1);
 
-    let texts = store
+    let hydrated = store
         .source_texts(
             &scope(),
             &index,
@@ -1508,8 +1506,9 @@ fn memory_store_rebuilds_source_text_and_ranks_whole_sources() {
             None,
         )
         .unwrap();
-    assert_eq!(texts.len(), 1);
-    assert_eq!(texts["policy"], long_text);
+    assert_eq!(hydrated.texts.len(), 1);
+    assert_eq!(hydrated.incomplete_sources, 1);
+    assert_eq!(hydrated.texts["policy"], long_text);
 
     let info = index.source_info("runbook").unwrap();
     assert_eq!(
@@ -1542,4 +1541,113 @@ fn memory_store_rebuilds_source_text_and_ranks_whole_sources() {
     fused.sort();
     assert_eq!(fused, vec!["policy", "runbook"]);
     let _ = std::fs::remove_dir_all(&index_dir);
+}
+
+#[test]
+fn query_spans_reports_truncation_when_candidates_fill_fetch_window() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("query_spans_truncated");
+    let store = crate::test_store(&dir, 3).unwrap();
+    let spans = (0..10)
+        .map(|i| {
+            (
+                span_record(&format!("sp_{i}"), MemoryStatus::Active, Some(10)),
+                vec![1.0, 0.0, 0.0],
+            )
+        })
+        .collect::<Vec<_>>();
+    store.append_vector_spans(&spans).unwrap();
+
+    let all = store
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 20, Some(20), None)
+        .unwrap();
+    assert_eq!(all.hits.len(), 10);
+    assert!(!all.truncated);
+
+    let one = store
+        .query_spans(&scope(), vec![1.0, 0.0, 0.0], 1, Some(20), None)
+        .unwrap();
+    assert_eq!(one.hits.len(), 1);
+    assert!(one.truncated);
+}
+
+#[test]
+fn query_spans_pushes_date_and_source_filters_before_topk_limit() {
+    let _guard = crate::TEST_STORE_MUTEX.lock().unwrap();
+    let dir = temp_dir("query_spans_pushed_filters");
+    let store = crate::test_store(&dir, 3).unwrap();
+    let mut early = span_record("sp_early", MemoryStatus::Active, Some(100));
+    early.source_id = "doc_early".to_string();
+    let mut mid = span_record("sp_mid", MemoryStatus::Active, Some(500));
+    mid.source_id = "doc_mid".to_string();
+    let mut late = span_record("sp_late", MemoryStatus::Active, Some(900));
+    late.source_id = "doc_late".to_string();
+    store
+        .append_vector_spans(&[
+            (early, vec![1.0, 0.0, 0.0]),
+            (late, vec![0.99, 0.14, 0.0]),
+            (mid, vec![0.7, 0.7, 0.0]),
+        ])
+        .unwrap();
+
+    let by_date = store
+        .query_spans(
+            &scope(),
+            vec![1.0, 0.0, 0.0],
+            1,
+            None,
+            Some(crate::SpanQueryFilter {
+                source_ids: None,
+                after_ms: Some(400),
+                before_ms: Some(600),
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        by_date
+            .hits
+            .iter()
+            .map(|hit| hit.span.source_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["doc_mid"]
+    );
+
+    let allowed = vec!["doc_mid".to_string()];
+    let by_source = store
+        .query_spans(
+            &scope(),
+            vec![1.0, 0.0, 0.0],
+            1,
+            None,
+            Some(crate::SpanQueryFilter {
+                source_ids: Some(&allowed),
+                after_ms: None,
+                before_ms: None,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        by_source
+            .hits
+            .iter()
+            .map(|hit| hit.span.source_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["doc_mid"]
+    );
+
+    let empty_allowed: Vec<String> = Vec::new();
+    let empty = store
+        .query_spans(
+            &scope(),
+            vec![1.0, 0.0, 0.0],
+            1,
+            None,
+            Some(crate::SpanQueryFilter {
+                source_ids: Some(&empty_allowed),
+                after_ms: None,
+                before_ms: None,
+            }),
+        )
+        .unwrap();
+    assert!(empty.hits.is_empty());
 }
