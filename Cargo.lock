@@ -275,6 +275,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "finch-memory-bench"
+version = "0.1.0"
+dependencies = [
+ "finch-memory",
+ "finch-types",
+ "pgvector",
+ "postgres",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio-postgres-rustls",
+ "webpki-roots 1.0.9",
+]
+
+[[package]]
 name = "finch-node"
 version = "0.1.0"
 dependencies = [
