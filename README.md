@@ -1,36 +1,35 @@
 # Finch
 
-Finch is a memory layer for language-model agents, written in Rust. It does these things:
+Finch is a memory and document search engine for language-model agents, written in Rust and backed by Postgres with pgvector.
 
-- It stores conversation episodes and the claims extracted from them in Postgres with pgvector.
-- It records when each claim held and when each correction or replacement of it happened.
-- It packs the current claims and their source text into a context for a model to answer
-  from.
+It covers two workflows:
 
-## Layout
+- Structured temporal memory (`finch-memory`, Python, and Node.js): stores conversation episodes, extracted claims, corrections, validity windows, and dependency rules, then packs current facts and their source text into context for a model.
+- Document search (`finch` CLI and `finch-mcp`): indexes local text files for hybrid keyword and vector search, chronological timelines, built-in agent Q&A (`finch ask`), and MCP tool integration.
 
-| Path | What it is |
-|---|---|
-| `crates/finch-types` | Value and error types |
-| `crates/finch-memory` | The memory layer, stored in Postgres with pgvector |
-| `finch-py`, `finch-node` | Python and Node.js bindings |
+## Quick start
 
-## Postgres
-
-Finch keeps its stores in Postgres with the pgvector extension. Start a server:
+Start Postgres with pgvector:
 
 ```bash
-docker run -d --name finch-pg --shm-size=1g -p 55432:5432 -e POSTGRES_USER=finch \
-  -e POSTGRES_PASSWORD=finch -e POSTGRES_DB=finch pgvector/pgvector:pg17
+docker run -d --name finch-pg --shm-size=1g -p 55432:5432 \
+  -e POSTGRES_USER=finch -e POSTGRES_PASSWORD=finch -e POSTGRES_DB=finch \
+  pgvector/pgvector:pg17
 ```
 
-Run the tests against that server:
+### Search documents from the CLI
 
 ```bash
-FINCH_MEMORY_TEST_POSTGRES_URL=postgres://finch:finch@localhost:55432/finch cargo test --workspace
+cargo build --release -p finch-cli
+export FINCH_POSTGRES_URL=postgres://finch:finch@localhost:55432/finch
+
+./target/release/finch add ./notes
+./target/release/finch context "how does billing work"
 ```
 
-## Python
+See [docs/cli.md](docs/cli.md) for indexing, incremental sync, structured facts, local embeddings, and `finch ask`. See [docs/mcp.md](docs/mcp.md) to expose Finch as an MCP server.
+
+### Use the memory store from Python
 
 ```bash
 cd finch-py
@@ -51,58 +50,48 @@ result = memory.search({"scope": {"space": "team"}, "query": "payments", "mode":
 print(result["hits"][0])
 ```
 
-The Python API follows the Rust one. Its definitions are in `finch-py/python/finch/memory.py`.
+The Python API mirrors the Rust API (`finch-py/python/finch/memory.py`). Node.js bindings live in `finch-node`.
+
+## Repository layout
+
+| Path | Description |
+|---|---|
+| `crates/finch-types` | Shared value, query, and error types |
+| `crates/finch-memory` | Temporal memory store and lexical source index |
+| `crates/finch-cli` | `finch` CLI for indexing, search, facts, and `finch ask` |
+| `crates/finch-mcp` | Isolated stdio MCP server wrapping `finch` |
+| `finch-py`, `finch-node` | Python and Node.js bindings |
+| `bench/`, `scripts/` | Benchmark harness (`finch-memory-bench`), adapters, and runner scripts |
 
 ## Documentation
 
-`docs/architecture.md` describes how the memory layer stores, corrects, and packs claims.
+- [CLI and document search](docs/cli.md): indexing, syncing, `finch ask`, structured facts, and local embeddings
+- [MCP server](docs/mcp.md): running `finch-mcp` with Claude Code or other MCP clients
+- [Benchmarks](docs/benchmarks.md): full MEME, EnterpriseRAG-Bench, and BEAM breakdowns
+- Rust API reference: run `cargo doc --workspace --no-deps`
 
 ## Benchmarks
 
-These numbers come from Finch runs through a benchmark harness that is not part of this
-repository. Each run used the benchmark's own evaluator. No product code reads a benchmark
-name, question id, label, or gold answer.
+Headline scores from runs through `bench/` and `scripts/` using each benchmark's official evaluator. See [docs/benchmarks.md](docs/benchmarks.md) for per-task breakdowns, models, and run notes.
 
-### MEME
+| Benchmark | Setup | Score |
+|---|---|---|
+| MEME (694 questions, 100 episodes) | `claude-sonnet-5-5` | 85.45% (593 / 694) |
+| EnterpriseRAG-Bench (500 questions, 512k docs) | `finch ask --verify` (`claude-haiku-5-5`) | 91.17 combined (93.20% correct, 94.41% recall) |
+| BEAM (10M tokens, 200 questions) | `finch consolidate` + `finch ask --verify` (`claude-haiku-5-5`) | 66.29% |
 
-MEME tests whether an agent's memory keeps up with facts that change. Each of its 100 episodes
-is a conversation with 32k tokens of filler text, followed by questions in five task types.
-Finch extracted and selected memories with `gpt-6-luna`. Two models answered the questions with
-the official answer prompt: `gpt-4.1-mini` and `gpt-6-luna`. The official MEME evaluator judged
-the answers with `gpt-4o`.
+## Running tests
 
-| Task | `gpt-4.1-mini` answers | `gpt-6-luna` answers | What the task checks |
-|---|---:|---:|---|
-| All | 543 / 694 (78.2%) | 570 / 694 (82.1%) | |
-| Deletion | 95 / 100 | 93 / 100 | The agent drops a fact the user retracted. |
-| Absence | 104 / 130 | 110 / 130 | The agent says a fact was never stated. |
-| Tracking | 87 / 100 | 85 / 100 | The agent reports the current value after many updates. |
-| Cascade | 137 / 164 | 137 / 164 | A changed fact updates the facts that depend on it. |
-| Aggregation | 21 / 100 | 48 / 100 | The agent combines several remembered items into one answer. |
+All tests use synthetic data and run against Postgres with pgvector:
 
-### EnterpriseRAG-Bench
-
-Finch retrieved and packed the context for each question. `gpt-5.6-luna` expanded the
-queries, reranked the results, and wrote the answers.
-
-| Metric | Score |
-|---|---|
-| Combined (headline) | 69.05 |
-| Correct | 76.8% |
-| Completeness | 76.0% |
-| Recall | 69.9% |
+```bash
+FINCH_MEMORY_TEST_POSTGRES_URL=postgres://finch:finch@localhost:55432/finch cargo test --workspace
+```
 
 ## Related
 
-[finch-db](https://github.com/jadenpxrk/finch-db) is an in-process vector database in Rust.
+- [finch-db](https://github.com/jadenpxrk/finch-db): an in-process vector database in Rust.
 
-## Status
+## Status and license
 
-The crates have 411 tests. The memory tests run against a Postgres server with pgvector. All
-tests use synthetic data. The repository contains no cached benchmark replays.
-
-The project has not had a public release.
-
-## License
-
-AGPL-3.0-only. See `LICENSE`.
+Finch has not had a public release yet. Licensed under AGPL-3.0-only (see [LICENSE](LICENSE)).
