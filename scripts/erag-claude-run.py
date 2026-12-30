@@ -64,24 +64,31 @@ SYNTH_SYSTEM = (
     "qualifier in the question (named document, playbook, title, person, team, system, event, and "
     "timeframe). Cite ONLY the primary supporting document IDs and prune tangential, background, "
     "older, superseded, or loosely related sibling documents from both the answer and "
-    "document_ids; do not present an uncommitted catalog of unrelated documents when specific "
-    "matching documents answer the question. If the hydrated documents do not contain a requested "
-    "past fact or specific detail, state clearly that the documents do not contain that "
-    "information rather than guessing. "
+    "document_ids (when two passes ran, prefer documents corroborated by both passes over noisy "
+    "single-pass background PRs, tickets, or threads when canonical specs establish the answer); "
+    "do not present an uncommitted catalog of unrelated documents when specific matching "
+    "documents answer the question. If the hydrated documents do not contain a requested past "
+    "fact or specific detail, state clearly that the documents do not contain that information "
+    "rather than guessing. "
     "3. If the question requires combining multiple complementary documents, merge every unique "
     "verified fact, value, condition, step, count, and exception supported by the documents into "
     "one thorough, concrete answer without omitting any sub-question or double-counting. "
     "4. Resolve apparent conflicts by checking specificity to the question's exact scope or title, "
-    "document authority (accepted ADR, RFC, standard, or published policy over PRs, tickets, "
-    "incident notes, chat threads, drafts, or proposals), and sequence order: a canonical accepted "
-    "specification, ADR, or published policy takes precedence over operational notes, individual "
-    "PRs, tickets, drafts, or brainstorms unless explicitly superseded by an equally authoritative "
-    "replacement; only among equally authoritative, same-scope documents defining the same "
-    "standing rule does the latest updated document establish the current value (combine standing "
-    "normative rules with newer operational findings rather than letting a newer note or partial "
-    "PR override a standing standard). Lead with the authoritative answer clearly, and only report "
-    "an unresolved contradiction when equally authoritative, same-scope current documents "
-    "genuinely contradict each other, citing both sides. "
+    "document authority (accepted ADR, RFC, standard, runbook, or published policy over PRs, "
+    "tickets, postmortems, incident notes, chat threads, drafts, or proposals), and sequence "
+    "order: a canonical accepted specification, ADR, or published policy takes precedence over "
+    "operational notes, postmortems describing past broken implementations, individual PRs, "
+    "tickets, drafts, or brainstorms unless explicitly superseded by an equally authoritative "
+    "replacement; when two equally authoritative current documents appear to conflict (such as a "
+    "broad general standard and a narrower technical decision record), check whether the narrower "
+    "document defines an explicit bounded exception or scoped implementation and combine both "
+    "faithfully rather than declaring one invalid; only among equally authoritative, same-scope "
+    "documents defining the same standing rule does the latest updated document establish the "
+    "current value (combine standing normative rules with newer operational findings rather than "
+    "letting a newer note or partial PR override a standing standard). Lead with the "
+    "authoritative answer clearly, and only report an unresolved contradiction when equally "
+    "authoritative, same-scope current documents genuinely contradict each other, citing both "
+    "sides. "
     "Do not call any tools. Return ONLY the final JSON object matching the schema with your "
     "verified answer and ONLY the primary supporting document IDs from the hydrated documents "
     "below."
@@ -513,47 +520,136 @@ def invoke_agent_call(
     raise RuntimeError(f"{qid} failed after {args.retries + 1} attempts: {last_error}")
 
 
-def hydrate_documents(
-    bin_dir: Path, doc_ids: list[str], max_total_chars: int
-) -> list[tuple[str, str]]:
-    finch_bin = str(bin_dir / "finch")
-    env = {k: v for k, v in os.environ.items() if k not in ("FINCH_MAX_CALLS", "FINCH_CALL_COUNTER")}
+def parse_batched_show(stdout: str, batch_ids: list[str]) -> dict[str, str]:
+    results: dict[str, str] = {}
+    current_id: str | None = None
+    current_lines: list[str] = []
+    next_idx = 0
 
-    def fetch_one(doc_id: str) -> tuple[str, str] | None:
+    def flush() -> None:
+        if current_id is None:
+            return
+        body = "\n".join(current_lines).strip()
+        if not body or body == f"# {current_id}\n(document not found)":
+            return
+        if len(body) > SYNTH_DOC_CHARS:
+            body = body[:SYNTH_DOC_CHARS] + "\n[truncated]"
+        results[current_id] = body
+
+    for line in stdout.splitlines():
+        matched_idx: int | None = None
+        for idx in range(next_idx, len(batch_ids)):
+            candidate = batch_ids[idx]
+            if line == f"# {candidate}" or line.startswith(f"# {candidate}  "):
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            flush()
+            current_id = batch_ids[matched_idx]
+            current_lines = [line]
+            next_idx = matched_idx + 1
+        elif current_id is not None:
+            current_lines.append(line)
+    flush()
+    return results
+
+
+def extract_referenced_doc_ids(text: str, limit: int = 2) -> list[tuple[str, str]]:
+    marker = "Referenced documents (run links for all):"
+    pos = text.rfind(marker)
+    if pos < 0:
+        return []
+    refs: list[tuple[str, str]] = []
+    for line in text[pos + len(marker) :].splitlines():
+        if not line.startswith("  - "):
+            if refs and line.strip():
+                break
+            continue
+        rest = line[4:].strip()
+        doc_id = rest.split("  ", 1)[0].strip()
+        via = ""
+        via_idx = rest.rfind("(via ")
+        if via_idx >= 0 and rest.endswith(")"):
+            via = rest[via_idx + 5 : -1].strip()
+        if doc_id:
+            refs.append((doc_id, via))
+            if len(refs) >= limit:
+                break
+    return refs
+
+
+def fetch_show_batch(
+    finch_bin: str, doc_ids: list[str], env: dict[str, str]
+) -> dict[str, str]:
+    results: dict[str, str] = {}
+    for start in range(0, len(doc_ids), 20):
+        chunk = doc_ids[start : start + 20]
         proc = subprocess.run(
-            [finch_bin, "show", doc_id],
+            [finch_bin, "show", "--", *chunk],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=60,
             check=False,
             env=env,
         )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return None
-        text = proc.stdout.strip()
-        if len(text) > SYNTH_DOC_CHARS:
-            text = text[:SYNTH_DOC_CHARS] + "\n[truncated]"
-        return doc_id, text
+        if proc.returncode == 0 and proc.stdout.strip():
+            results.update(parse_batched_show(proc.stdout, chunk))
+    return results
 
-    unique_ids = list(dict.fromkeys(doc_ids))[:SYNTH_MAX_DOCS]
-    if not unique_ids:
+
+def hydrate_documents(
+    bin_dir: Path,
+    docs_a: list[str],
+    docs_b: list[str],
+    max_total_chars: int,
+) -> list[tuple[str, str, str]]:
+    finch_bin = str(bin_dir / "finch")
+    env = {k: v for k, v in os.environ.items() if k not in ("FINCH_MAX_CALLS", "FINCH_CALL_COUNTER")}
+    uniq_a = list(dict.fromkeys(docs_a))
+    uniq_b = list(dict.fromkeys(docs_b))
+    set_a, set_b = set(uniq_a), set(uniq_b)
+    has_two = bool(uniq_b)
+    prioritized: list[tuple[str, str]] = []
+    for doc_id in uniq_a:
+        if doc_id in set_b:
+            prioritized.append((doc_id, "Cited by both passes"))
+    for doc_id in uniq_a:
+        if doc_id not in set_b:
+            prioritized.append((doc_id, "Cited by pass 1 only" if has_two else ""))
+    for doc_id in uniq_b:
+        if doc_id not in set_a:
+            prioritized.append((doc_id, "Cited by pass 2 only"))
+    prioritized = prioritized[:SYNTH_MAX_DOCS]
+    if not prioritized:
         return []
-    results: dict[str, str] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(unique_ids))) as pool:
-        futs = {pool.submit(fetch_one, doc_id): doc_id for doc_id in unique_ids}
-        for fut in concurrent.futures.as_completed(futs):
-            fetched = fut.result()
-            if fetched is not None:
-                results[fetched[0]] = fetched[1]
-    ordered: list[tuple[str, str]] = []
+    primary_ids = [doc_id for doc_id, _ in prioritized]
+    results = fetch_show_batch(finch_bin, primary_ids, env)
+    seen_ids = set(primary_ids)
+    linked_entries: list[tuple[str, str]] = []
+    for doc_id in primary_ids[:6]:
+        if len(linked_entries) >= 3:
+            break
+        text = results.get(doc_id)
+        if not text:
+            continue
+        for target_id, via in extract_referenced_doc_ids(text, limit=2):
+            if len(linked_entries) >= 3:
+                break
+            if target_id not in seen_ids:
+                seen_ids.add(target_id)
+                label = f"Referenced by {doc_id} via {via}" if via else f"Referenced by {doc_id}"
+                linked_entries.append((target_id, label))
+    if linked_entries:
+        results.update(fetch_show_batch(finch_bin, [d for d, _ in linked_entries], env))
+    ordered: list[tuple[str, str, str]] = []
     used_chars = 0
-    for doc_id in unique_ids:
+    for doc_id, badge in prioritized + linked_entries:
         text = results.get(doc_id)
         if text is None:
             continue
         if used_chars + len(text) > max_total_chars and ordered:
             break
-        ordered.append((doc_id, text))
+        ordered.append((doc_id, badge, text))
         used_chars += len(text)
     return ordered
 
@@ -562,7 +658,7 @@ def build_synthesis_prompt(
     question: str,
     cand_a: tuple[str, list[str]],
     cand_b: tuple[str, list[str]] | None,
-    hydrated: list[tuple[str, str]],
+    hydrated: list[tuple[str, str, str]],
 ) -> str:
     parts = [
         f"## Question\n{question}",
@@ -572,7 +668,10 @@ def build_synthesis_prompt(
         parts.append(
             f"## Candidate B\nCited IDs: {', '.join(cand_b[1]) or '(none)'}\nAnswer:\n{cand_b[0]}"
         )
-    doc_blocks = [f"### Document: {doc_id}\n{text}" for doc_id, text in hydrated]
+    doc_blocks = [
+        f"### Document: {doc_id} [{badge}]\n{text}" if badge else f"### Document: {doc_id}\n{text}"
+        for doc_id, badge, text in hydrated
+    ]
     parts.append("## Hydrated Documents\n" + "\n\n".join(doc_blocks))
     return "\n\n".join(parts)
 
@@ -637,7 +736,9 @@ def run_one(
             pass2_q = (
                 f"{item['question']}\n\n"
                 "Verification search notes (check whether a more directly matching, authoritative, "
-                "or linked primary document exists):\n"
+                "or linked primary document exists; if a pass-1 candidate is a lookalike decoy "
+                "missing a required qualifier, re-run finch context or finch find with "
+                "--exclude on those IDs plus --alt rewrites):\n"
                 f"- Already cited IDs from pass 1: {', '.join(docs_a[:30])}"
             )
         else:
@@ -661,7 +762,8 @@ def run_one(
         except Exception:
             cand_b = None
 
-    union_ids = list(dict.fromkeys(docs_a + (cand_b[1] if cand_b is not None else [])))
+    docs_b = cand_b[1] if cand_b is not None else []
+    union_ids = list(dict.fromkeys(docs_a + docs_b))
     run_synth = bool(union_ids) and (
         args.verify_mode == "full"
         or cand_b is not None
@@ -670,7 +772,7 @@ def run_one(
     max_total_chars = (
         SYNTH_MAX_TOTAL_CHARS_CLAUDE if args.backend == "claude" else SYNTH_MAX_TOTAL_CHARS_AGY
     )
-    hydrated = hydrate_documents(bin_dir, union_ids, max_total_chars) if run_synth else []
+    hydrated = hydrate_documents(bin_dir, docs_a, docs_b, max_total_chars) if run_synth else []
     final_ans, final_docs = ans_a, docs_a
     env_s: dict[str, Any] = {}
     if hydrated:
@@ -687,7 +789,7 @@ def run_one(
                 stop_event,
                 allow_tools=False,
             )
-            hydrated_set = {doc_id for doc_id, _ in hydrated}
+            hydrated_set = {doc_id for doc_id, _, _ in hydrated}
             filtered_docs = [doc_id for doc_id in s_docs if doc_id in hydrated_set]
             final_ans = s_ans
             final_docs = filtered_docs
@@ -716,8 +818,8 @@ def run_one(
         "elapsed_s": elapsed,
         "num_turns": env_a.get("num_turns"),
         "pass1_docs": docs_a,
-        "pass2_docs": cand_b[1] if cand_b is not None else [],
-        "hydrated_docs": [doc_id for doc_id, _ in hydrated],
+        "pass2_docs": docs_b,
+        "hydrated_docs": [doc_id for doc_id, _, _ in hydrated],
         "pass1_usage": env_a.get("usage"),
         "pass2_usage": env_b.get("usage"),
         "synth_usage": env_s.get("usage"),

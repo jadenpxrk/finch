@@ -13,6 +13,19 @@ from finch_memory_codex_command import (
 )
 
 
+def is_refusal(stdout: str, envelope: object) -> bool:
+    if isinstance(envelope, dict) and envelope.get("stop_reason") == "refusal":
+        return True
+    return any(
+        marker in stdout
+        for marker in (
+            "real-time-cyber-safeguards",
+            "https://www.anthropic.com/legal/aup",
+            "can't help with this",
+        )
+    )
+
+
 def call_claude(model, effort, system, user, schema, timeout_s):
     env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDECODE")}
     env.pop("ANTHROPIC_API_KEY", None)
@@ -41,8 +54,8 @@ def call_claude(model, effort, system, user, schema, timeout_s):
                 envelope = json.loads(proc.stdout)
             except json.JSONDecodeError:
                 envelope = None
-            if "real-time-cyber-safeguards" in proc.stdout:
-                print("claude refused the request (cyber safeguard); returning an empty response", file=sys.stderr)
+            if is_refusal(proc.stdout, envelope):
+                print("claude refused the request (safeguard/AUP); returning an empty response", file=sys.stderr)
                 return {**empty_response_for(schema), "_claude_refused": True}, None
             if proc.returncode != 0 or not isinstance(envelope, dict) or envelope.get("is_error"):
                 last_err = f"exit {proc.returncode}: stderr={proc.stderr[-400:]!r} stdout={proc.stdout[-400:]!r}"

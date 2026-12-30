@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import finch_memory_claude_command as claude_command
 import finch_memory_codex_command as command
 
 SCHEMA = {
@@ -78,6 +79,17 @@ class SchemaHardening(unittest.TestCase):
         self.assertEqual(
             command.empty_response_for(SCHEMA), {"claims": [], "note": "", "done": False}
         )
+
+    def test_claude_refusal_detects_aup_safeguards_and_stop_reason(self):
+        self.assertTrue(
+            claude_command.is_refusal(
+                "Haiku 5.5 can't help with this.\nLearn more: https://www.anthropic.com/legal/aup\nDetails: `[bio]`",
+                None,
+            )
+        )
+        self.assertTrue(claude_command.is_refusal("real-time-cyber-safeguards", None))
+        self.assertTrue(claude_command.is_refusal("", {"stop_reason": "refusal"}))
+        self.assertFalse(claude_command.is_refusal('{"result":"ok"}', {"stop_reason": "end_turn"}))
 
 
 if __name__ == "__main__":
