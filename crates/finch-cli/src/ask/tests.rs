@@ -344,12 +344,12 @@ fn select_relevant_excerpts_preserves_dense_matching_turns_across_languages() {
 
 #[test]
 fn citation_pruning_inspected_extraction_and_duplicate_collapsing_work_deterministically() {
-    assert!(extract_inspected_id("context", &json!({}), false).is_none());
+    assert!(extract_inspected_ids("context", &json!({}), false).is_empty());
     assert_eq!(
-        extract_inspected_id("show", &json!({"id": "doc_9"}), false).as_deref(),
-        Some("doc_9")
+        extract_inspected_ids("show", &json!({"id": "doc_9"}), false),
+        vec!["doc_9".to_string()]
     );
-    assert!(extract_inspected_id("show", &json!({"id": "doc_9"}), true).is_none());
+    assert!(extract_inspected_ids("show", &json!({"id": "doc_9"}), true).is_empty());
 
     let mut ids = Vec::new();
     let mut texts = BTreeMap::new();
@@ -895,4 +895,45 @@ fn ask_model_ignores_empty_flag_and_falls_back() {
     let opts = crate::Options::parse(&args).unwrap();
     let model = providers::ask_model(&opts);
     assert!(!model.is_empty());
+}
+
+#[test]
+fn tool_args_and_nudge_support_context_alt_and_batched_show_ids() {
+    let ctx_args = tool_args(
+        "context",
+        &json!({
+            "question": "canary halt",
+            "alt": ["rollout abort threshold", "deploy freeze"],
+            "sources": 10
+        }),
+    )
+    .unwrap();
+    let ctx_opts = crate::Options::parse(&ctx_args).unwrap();
+    assert_eq!(ctx_opts.text(), "canary halt");
+    assert_eq!(
+        ctx_opts.flag_values("alt"),
+        &[
+            "rollout abort threshold".to_string(),
+            "deploy freeze".to_string()
+        ]
+    );
+    assert_eq!(ctx_opts.flag("sources"), Some("10"));
+
+    let show_input = json!({"ids": ["d1", "d2"], "grep": "threshold"});
+    let show_args = tool_args("show", &show_input).unwrap();
+    let show_opts = crate::Options::parse(&show_args).unwrap();
+    assert_eq!(show_opts.words, vec!["d1", "d2"]);
+    assert_eq!(show_opts.flag("grep"), Some("threshold"));
+    assert_eq!(
+        extract_inspected_ids("show", &show_input, false),
+        vec!["d1".to_string(), "d2".to_string()]
+    );
+
+    let trace = vec![json!({
+        "tool": "show",
+        "input": show_input,
+        "is_error": false
+    })];
+    let answer = json!({"answer": "ok", "document_ids": ["d1", "d2"]});
+    assert!(answer_followup_nudge(&answer, &trace).is_none());
 }

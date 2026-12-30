@@ -72,17 +72,16 @@ SYNTH_SYSTEM = (
     "verified fact, value, condition, step, count, and exception supported by the documents into "
     "one thorough, concrete answer without omitting any sub-question or double-counting. "
     "4. Resolve apparent conflicts by checking specificity to the question's exact scope or title, "
-    "document metadata (status, version, and date), and sequence order: a published, approved, or "
-    "merged policy, decision, or specification takes precedence over a draft, proposal, or "
-    "brainstorm unless explicitly superseded; among equally authoritative documents defining the "
-    "same standing policy or rule without an explicit scope difference, the latest updated or "
-    "effective document establishes the current value; a later document that explicitly updates, "
-    "corrects, or supersedes an earlier one establishes the latest value; a newer note, report, "
-    "or draft does not implicitly supersede an established rule, policy, or decision unless it "
-    "says it replaces it (combine standing rules with newer observations). Lead with the current "
-    "authoritative answer clearly, and only report an unresolved contradiction when equally "
-    "authoritative, same-scope current documents genuinely contradict each other, citing both "
-    "sides. "
+    "document authority (accepted ADR, RFC, standard, or published policy over PRs, tickets, "
+    "incident notes, chat threads, drafts, or proposals), and sequence order: a canonical accepted "
+    "specification, ADR, or published policy takes precedence over operational notes, individual "
+    "PRs, tickets, drafts, or brainstorms unless explicitly superseded by an equally authoritative "
+    "replacement; only among equally authoritative, same-scope documents defining the same "
+    "standing rule does the latest updated document establish the current value (combine standing "
+    "normative rules with newer operational findings rather than letting a newer note or partial "
+    "PR override a standing standard). Lead with the authoritative answer clearly, and only report "
+    "an unresolved contradiction when equally authoritative, same-scope current documents "
+    "genuinely contradict each other, citing both sides. "
     "Do not call any tools. Return ONLY the final JSON object matching the schema with your "
     "verified answer and ONLY the primary supporting document IDs from the hydrated documents "
     "below."
@@ -104,9 +103,11 @@ HEDGE_MARKERS = (
 )
 VERIFY_PASS2_MIN_CALLS = 7
 
-SYNTH_DOC_CHARS = 12_000
-SYNTH_MAX_TOTAL_CHARS = 120_000
-SYNTH_MAX_DOCS = 25
+SYNTH_DOC_CHARS = 14_000
+SYNTH_MAX_TOTAL_CHARS_AGY = 120_000
+SYNTH_MAX_TOTAL_CHARS_CLAUDE = 220_000
+SYNTH_MAX_DOCS = 30
+SYNTH_MULTIDOC_MIN_DOCS = 3
 
 
 def parse_args() -> argparse.Namespace:
@@ -123,6 +124,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", default="opus")
     parser.add_argument("--synth-model")
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--verify-mode", choices=("full", "synth-multidoc"), default="full")
     parser.add_argument("--always-pass2", action="store_true")
     parser.add_argument("--ssh-reverse-port", type=int)
     parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default="high")
@@ -511,7 +513,9 @@ def invoke_agent_call(
     raise RuntimeError(f"{qid} failed after {args.retries + 1} attempts: {last_error}")
 
 
-def hydrate_documents(bin_dir: Path, doc_ids: list[str]) -> list[tuple[str, str]]:
+def hydrate_documents(
+    bin_dir: Path, doc_ids: list[str], max_total_chars: int
+) -> list[tuple[str, str]]:
     finch_bin = str(bin_dir / "finch")
     env = {k: v for k, v in os.environ.items() if k not in ("FINCH_MAX_CALLS", "FINCH_CALL_COUNTER")}
 
@@ -547,7 +551,7 @@ def hydrate_documents(bin_dir: Path, doc_ids: list[str]) -> list[tuple[str, str]
         text = results.get(doc_id)
         if text is None:
             continue
-        if used_chars + len(text) > SYNTH_MAX_TOTAL_CHARS and ordered:
+        if used_chars + len(text) > max_total_chars and ordered:
             break
         ordered.append((doc_id, text))
         used_chars += len(text)
@@ -614,12 +618,16 @@ def run_one(
         return answer_row, trace_row
 
     low_a = ans_a.lower()
-    needs_pass2 = (
-        args.always_pass2
-        or not docs_a
-        or calls_a >= VERIFY_PASS2_MIN_CALLS
-        or any(marker in low_a for marker in HEDGE_MARKERS)
-    )
+    hedged_a = any(marker in low_a for marker in HEDGE_MARKERS)
+    if args.verify_mode == "synth-multidoc":
+        needs_pass2 = args.always_pass2 or not docs_a or hedged_a
+    else:
+        needs_pass2 = (
+            args.always_pass2
+            or not docs_a
+            or calls_a >= VERIFY_PASS2_MIN_CALLS
+            or hedged_a
+        )
     cand_b: tuple[str, list[str]] | None = None
     env_b: dict[str, Any] = {}
     calls_b = 0
@@ -654,7 +662,15 @@ def run_one(
             cand_b = None
 
     union_ids = list(dict.fromkeys(docs_a + (cand_b[1] if cand_b is not None else [])))
-    hydrated = hydrate_documents(bin_dir, union_ids)
+    run_synth = bool(union_ids) and (
+        args.verify_mode == "full"
+        or cand_b is not None
+        or len(union_ids) >= SYNTH_MULTIDOC_MIN_DOCS
+    )
+    max_total_chars = (
+        SYNTH_MAX_TOTAL_CHARS_CLAUDE if args.backend == "claude" else SYNTH_MAX_TOTAL_CHARS_AGY
+    )
+    hydrated = hydrate_documents(bin_dir, union_ids, max_total_chars) if run_synth else []
     final_ans, final_docs = ans_a, docs_a
     env_s: dict[str, Any] = {}
     if hydrated:
@@ -691,7 +707,9 @@ def run_one(
         "synth_model": args.synth_model or args.model,
         "effort": args.effort,
         "verify": True,
+        "verify_mode": args.verify_mode,
         "ran_pass2": needs_pass2,
+        "ran_synth": bool(hydrated),
         "attempts": att_a,
         "calls_a": calls_a,
         "calls_b": calls_b,

@@ -152,16 +152,16 @@ state clearly that the documents do not contain that information rather than gue
 verified fact, value, condition, step, count, and exception supported by the documents into one \
 thorough, concrete answer without omitting any sub-question or double-counting.
 4. Resolve apparent conflicts by checking specificity to the question's exact scope or title, \
-document metadata (status, version, and date), and sequence order: a published, approved, or \
-merged policy, decision, or specification takes precedence over a draft, proposal, or brainstorm \
-unless explicitly superseded; among equally authoritative documents defining the same standing \
-policy or rule without an explicit scope difference, the latest updated or effective document \
-establishes the current value; a later document that explicitly updates, corrects, or supersedes \
-an earlier one establishes the latest value; a newer note, report, or draft does not implicitly \
-supersede an established rule, policy, or decision unless it says it replaces it (combine \
-standing rules with newer observations). Lead with the current authoritative answer clearly, and \
-only report an unresolved contradiction when equally authoritative, same-scope current documents \
-genuinely contradict each other, citing both sides.
+document authority (accepted ADR, RFC, standard, or published policy over PRs, tickets, \
+incident notes, chat threads, drafts, or proposals), and sequence order: a canonical accepted \
+specification, ADR, or published policy takes precedence over operational notes, individual PRs, \
+tickets, drafts, or brainstorms unless explicitly superseded by an equally authoritative \
+replacement; only among equally authoritative, same-scope documents defining the same standing \
+rule does the latest updated document establish the current value (combine standing normative \
+rules with newer operational findings rather than letting a newer note or partial PR override a \
+standing standard). Lead with the authoritative answer clearly, and only report an unresolved \
+contradiction when equally authoritative, same-scope current documents genuinely contradict each \
+other, citing both sides.
 Finish by calling the answer tool once with the final answer and ONLY the supporting document IDs \
 from the hydrated documents below.";
 
@@ -206,7 +206,8 @@ pub(super) fn ask(memory: &Memory, options: &Options) -> ZResult<String> {
             pass1.merge(pass2);
         }
     }
-    let do_synth = distinct_synth || (verify && pass2_answer.is_some());
+    let cited_count = pass1_answer["document_ids"].as_array().map_or(0, Vec::len);
+    let do_synth = distinct_synth || (verify && (pass2_answer.is_some() || cited_count >= 3));
     if let Some(ref s_auth) = synth_auth.filter(|_| do_synth) {
         let synth_target = ApiTarget {
             model: &s_model,
@@ -380,7 +381,7 @@ fn run_tool_turn(
                             is_error: true,
                         },
                         trace_entry: None,
-                        inspected_id: None,
+                        inspected_ids: Vec::new(),
                     })
                 })
                 .collect::<Vec<_>>()
@@ -400,7 +401,7 @@ fn run_tool_turn(
         {
             accum.facts_notes.push(outcome.item.content.clone());
         }
-        accum.inspected_ids.extend(outcome.inspected_id);
+        accum.inspected_ids.extend(outcome.inspected_ids);
         items.push(outcome.item);
     }
     let trailing = if uses.is_empty() {
@@ -416,17 +417,25 @@ fn run_tool_turn(
 struct ToolOutcome {
     item: ToolResultItem,
     trace_entry: Option<Value>,
-    inspected_id: Option<String>,
+    inspected_ids: Vec<String>,
 }
 
-fn extract_inspected_id(tool: &str, input: &Value, is_error: bool) -> Option<String> {
+fn extract_inspected_ids(tool: &str, input: &Value, is_error: bool) -> Vec<String> {
     if is_error || !matches!(tool, "show" | "check") {
-        return None;
+        return Vec::new();
     }
-    input["id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
+    let mut ids = Vec::new();
+    if let Some(id) = input["id"].as_str().filter(|id| !id.is_empty()) {
+        ids.push(id.to_string());
+    }
+    if let Some(arr) = input["ids"].as_array() {
+        for item in arr {
+            if let Some(id) = item.as_str().filter(|id| !id.is_empty()) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    ids
 }
 
 fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize) -> ToolOutcome {
@@ -444,7 +453,7 @@ fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize)
                 is_error: true,
             },
             trace_entry: None,
-            inspected_id: None,
+            inspected_ids: Vec::new(),
         };
     }
     if step >= steps {
@@ -456,15 +465,17 @@ fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize)
                 is_error: true,
             },
             trace_entry: None,
-            inspected_id: None,
+            inspected_ids: Vec::new(),
         };
     }
     let (text, is_error) = match run_tool(memory, block) {
         Ok(text) => (text, false),
         Err(error) => (format!("error: {}", error.message()), true),
     };
-    let inspected_id = extract_inspected_id(&name, &block["input"], is_error)
-        .filter(|id| memory.index.contains_source(id));
+    let inspected_ids = extract_inspected_ids(&name, &block["input"], is_error)
+        .into_iter()
+        .filter(|id| memory.index.contains_source(id))
+        .collect::<Vec<_>>();
     let has_facts = name == "facts" && !is_error && !text.starts_with("0 facts");
     ToolOutcome {
         trace_entry: Some(json!({
@@ -481,7 +492,7 @@ fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize)
             content: text,
             is_error,
         },
-        inspected_id,
+        inspected_ids,
     }
 }
 
@@ -506,7 +517,15 @@ fn answer_followup_nudge(input: &Value, trace: &[Value]) -> Option<String> {
         let shown = trace
             .iter()
             .filter(|t| t["tool"] == "show" && t["is_error"].as_bool() != Some(true))
-            .filter_map(|t| t["input"]["id"].as_str())
+            .flat_map(|t| {
+                let single = t["input"]["id"].as_str().into_iter();
+                let many = t["input"]["ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str);
+                single.chain(many)
+            })
             .collect::<std::collections::BTreeSet<_>>();
         let unread = ids
             .iter()
@@ -637,7 +656,8 @@ fn tool_args(name: &str, input: &Value) -> ZResult<Vec<String>> {
         "context" => &["question"],
         "find" => &["query"],
         "list" => &["source"],
-        "show" | "similar" | "links" => &["id"],
+        "show" => &["id", "ids"],
+        "similar" | "links" => &["id"],
         "grep" => &["regex"],
         "facts" => &["query"],
         "check" => &["id", "text"],
@@ -648,16 +668,36 @@ fn tool_args(name: &str, input: &Value) -> ZResult<Vec<String>> {
         if positional.contains(&field.as_str()) || value.is_null() || value == &json!(false) {
             continue;
         }
+        if let Some(items) = value.as_array() {
+            for item in items {
+                if !item.is_null() {
+                    args.push(format!("--{field}"));
+                    args.push(text_field(item));
+                }
+            }
+            continue;
+        }
         args.push(format!("--{field}"));
         if value != &json!(true) {
             args.push(text_field(value));
         }
     }
-    let pos_values = positional
-        .iter()
-        .filter(|&&field| !input[field].is_null())
-        .map(|field| text_field(&input[field]))
-        .collect::<Vec<_>>();
+    let mut pos_values = Vec::new();
+    for &field in positional {
+        let value = &input[field];
+        if value.is_null() {
+            continue;
+        }
+        if let Some(items) = value.as_array() {
+            for item in items {
+                if !item.is_null() {
+                    pos_values.push(text_field(item));
+                }
+            }
+        } else {
+            pos_values.push(text_field(value));
+        }
+    }
     if !pos_values.is_empty() {
         args.push("--".to_string());
         args.extend(pos_values);
@@ -679,8 +719,9 @@ fn tools() -> Value {
                "input_schema": {"type": "object", "properties": properties, "required": required, "additionalProperties": false}})
     };
     json!([
-        tool("context", "The best reranked passages of documents matching the query (optionally filtered by source or date, widened with sources, or ordered chronologically with sort). Follow the system instructions for query phrasing and follow-up rewrites.",
+        tool("context", "The best reranked passages of documents matching the query (optionally with alternate phrasings in alt, filtered by source or date, widened with sources, or ordered chronologically with sort). Follow the system instructions for query phrasing and follow-up rewrites.",
              json!({"question": text("The question or rewritten search query."),
+                    "alt": {"type": "array", "items": {"type": "string"}, "description": "Up to 3 alternate phrasings, synonyms, or domain jargon to fuse into the candidate pool before reranking."},
                     "source": text("Only documents in this folder prefix."),
                     "after": text("Only documents dated on or after YYYY-MM-DD."),
                     "before": text("Only documents dated on or before YYYY-MM-DD."),
@@ -706,10 +747,11 @@ fn tools() -> Value {
                     "group": {"type": "string", "enum": ["day", "week", "month"], "description": "With timeline: true, group documents by day, week, or month with date ranges and sample highlights to scan long timelines in one call."},
                     "limit": number("Number of documents. The default is 30 (100 with timeline: true)."),
                     "offset": number("Skip this number of documents.")}), &[]),
-        tool("show", "Prints one document with its date, title, and metadata.",
-             json!({"id": text("Document ID."),
+        tool("show", "Prints one or more documents with their dates, titles, and metadata in a single batched fetch.",
+             json!({"id": text("Single document ID."),
+                    "ids": {"type": "array", "items": {"type": "string"}, "description": "Multiple document IDs to fetch in one batch (up to 20)."},
                     "grep": text("Print only the paragraphs that contain this term."),
-                    "lines": text("Print only lines A-B, such as 40-120.")}), &["id"]),
+                    "lines": text("Print only lines A-B, such as 40-120.")}), &[]),
         tool("links", "Lists outbound references, incoming backlinks and shared metadata/entity links across sources, plus siblings in small folders.",
              json!({"id": text("Document ID."), "limit": number("Number of documents.")}), &["id"]),
         tool("similar", "Lists documents similar by rare words and by meaning: other versions, events, customers, or notes on the same topic.",
