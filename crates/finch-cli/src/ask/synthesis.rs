@@ -6,6 +6,7 @@ use super::{
     add_usage, invalid_answer_ids, PassResult, ToolResultItem, SYNTH_DOC_CHARS,
     SYNTH_MAX_TOTAL_CHARS, SYNTH_SYSTEM, VERIFY_MIN_TOOLS,
 };
+use crate::links::resolve_references;
 use crate::{
     clip, excerpt_query_terms, resolve_backlinks_and_shared, sort_by_date, source_heading,
     window_around_match, Memory,
@@ -107,29 +108,73 @@ pub(super) fn verification_handoff_prompt(
     Some(prompt)
 }
 
-fn collect_auto_backlinks(memory: &Memory, id_list: &mut Vec<String>) -> BTreeMap<String, String> {
+fn collect_auto_links(
+    memory: &Memory,
+    shared_ids: &BTreeSet<String>,
+    id_list: &mut Vec<String>,
+    hydrated: &mut SourceTexts,
+) -> ZResult<BTreeMap<String, String>> {
     let mut auto_linked = BTreeMap::<String, String>::new();
-    if id_list.len() > 8 {
-        return auto_linked;
-    }
+    let initial_len = id_list.len();
     let mut exclude = id_list.iter().cloned().collect::<BTreeSet<_>>();
-    for id in id_list.clone() {
-        if auto_linked.len() >= 2 {
+    let mut added = Vec::new();
+    let seeds = id_list
+        .iter()
+        .filter(|id| shared_ids.contains(*id))
+        .chain(id_list.iter().filter(|id| !shared_ids.contains(*id)))
+        .take(6)
+        .cloned()
+        .collect::<Vec<_>>();
+    for id in seeds {
+        if added.len() >= 3 {
             break;
         }
-        if let Ok(extra) = resolve_backlinks_and_shared(&memory.index, &id, 2, &exclude, true) {
-            for (linked_id, via) in extra {
-                if auto_linked.len() >= 2 {
+        let Some(body) = hydrated.texts.get(&id) else {
+            continue;
+        };
+        let meta = memory
+            .index
+            .source_info(&id)
+            .map_or("", |info| info.metadata);
+        if let Ok(refs) = resolve_references(&memory.index, &id, meta, body, 2, true) {
+            for (linked_id, via) in refs {
+                if added.len() >= 3 {
                     break;
                 }
                 if exclude.insert(linked_id.clone()) {
                     auto_linked.insert(linked_id.clone(), via);
-                    id_list.push(linked_id);
+                    added.push(linked_id);
                 }
             }
         }
     }
-    auto_linked
+    if initial_len <= 8 {
+        let mut backlinks = 0usize;
+        for id in id_list.clone() {
+            if backlinks >= 2 {
+                break;
+            }
+            if let Ok(extra) = resolve_backlinks_and_shared(&memory.index, &id, 2, &exclude, true) {
+                for (linked_id, via) in extra {
+                    if backlinks >= 2 {
+                        break;
+                    }
+                    if exclude.insert(linked_id.clone()) {
+                        auto_linked.insert(linked_id.clone(), via);
+                        added.push(linked_id);
+                        backlinks += 1;
+                    }
+                }
+            }
+        }
+    }
+    if !added.is_empty() {
+        let linked_texts = memory.source_texts(&added)?;
+        hydrated.texts.extend(linked_texts.texts);
+        hydrated.incomplete_sources += linked_texts.incomplete_sources;
+        id_list.extend(added);
+    }
+    Ok(auto_linked)
 }
 
 pub(super) struct SynthesisContext<'a> {
@@ -157,15 +202,16 @@ pub(super) fn synthesize_answers(
     let shared_ids = ids_a.intersection(&ids_b).cloned().collect::<BTreeSet<_>>();
     let all_cited_ids = ids_a.union(&ids_b).cloned().collect::<BTreeSet<_>>();
     let mut id_list = all_cited_ids.iter().cloned().collect::<Vec<_>>();
-    let auto_linked = collect_auto_backlinks(memory, &mut id_list);
-    let SourceTexts {
-        texts,
-        incomplete_sources,
-    } = if id_list.is_empty() {
+    let mut hydrated = if id_list.is_empty() {
         SourceTexts::default()
     } else {
         memory.source_texts(&id_list)?
     };
+    let auto_linked = collect_auto_links(memory, &shared_ids, &mut id_list, &mut hydrated)?;
+    let SourceTexts {
+        texts,
+        incomplete_sources,
+    } = hydrated;
     let query_terms = lexical_terms(question);
     let answer_terms = candidate_answer_terms(cand_a, cand_b, Some(&memory.index));
     let mut ordered_ids = prune_cited_ids(
@@ -453,6 +499,9 @@ pub(super) fn format_synthesis_prompt(
         .map(|idx| {
             let id = &ctx.id_list[idx];
             let mut heading = source_heading(index, id);
+            if cand_b.is_some() && ctx.shared_ids.contains(id) {
+                heading.push_str("  [Cited by both passes]");
+            }
             if let Some(via) = ctx.auto_linked.get(id) {
                 heading.push_str(&format!("  [Linked reference via {via}]"));
             }

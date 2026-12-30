@@ -317,12 +317,14 @@ fn context_candidates(
     filter: SourceFilter<'_>,
 ) -> ZResult<ContextCandidates> {
     let exact = options.flag("exact").is_some();
-    let scan_limit = pool.max(1_000);
+    let excluded = options.excluded_ids();
+    let scan_limit = pool.saturating_add(excluded.len()).max(1_000);
     let primary_lex = memory
         .index
         .search(question, scan_limit, 1.0, filter)?
         .into_iter()
         .map(|hit| hit.source_id)
+        .filter(|id| !excluded.contains(id))
         .collect::<Vec<_>>();
     let queries = context_queries(memory, question, options, exact)?;
     let passage_query = queries.join(" ");
@@ -333,11 +335,12 @@ fn context_candidates(
     };
     let query_vec = vectors.first().cloned().unwrap_or_default();
     let primary_dense_hits = match vectors.first() {
-        Some(vec) => {
-            memory
-                .query_dense_spans(vec.clone(), scan_limit, filter)?
-                .hits
-        }
+        Some(vec) => memory
+            .query_dense_spans(vec.clone(), scan_limit, filter)?
+            .hits
+            .into_iter()
+            .filter(|hit| !excluded.contains(&hit.span.source_id))
+            .collect(),
         None => Vec::new(),
     };
     let primary_dense = filtered_dense_ids(memory, &primary_dense_hits, filter);
@@ -369,9 +372,9 @@ fn context_candidates(
         memory,
         &queries[1..],
         vectors.get(1..).unwrap_or(&[]),
-        scan_limit,
-        pool,
+        (scan_limit, pool),
         filter,
+        &excluded,
         &mut dense_lists,
     )?;
     let primary_quota = (pool * 7 / 10).max(1).min(primary_pool.len());
@@ -432,9 +435,9 @@ fn expand_candidate_pool(
     memory: &Memory,
     expansions: &[String],
     vectors: &[Vec<f32>],
-    scan_limit: usize,
-    pool: usize,
+    (scan_limit, pool): (usize, usize),
     filter: SourceFilter<'_>,
+    excluded: &BTreeSet<String>,
     dense_lists: &mut Vec<Vec<SpanSearchHit>>,
 ) -> ZResult<Vec<String>> {
     let mut exp_dense = Vec::new();
@@ -445,12 +448,16 @@ fn expand_candidate_pool(
             .search(q, scan_limit, 1.0, filter)?
             .into_iter()
             .map(|hit| hit.source_id)
+            .filter(|id| !excluded.contains(id))
             .collect::<Vec<_>>();
         exp_lex.push(lex);
         if let Some(vec) = vectors.get(idx) {
-            let hits = memory
+            let hits: Vec<SpanSearchHit> = memory
                 .query_dense_spans(vec.clone(), scan_limit, filter)?
-                .hits;
+                .hits
+                .into_iter()
+                .filter(|hit| !excluded.contains(&hit.span.source_id))
+                .collect();
             exp_dense.push(filtered_dense_ids(memory, &hits, filter));
             dense_lists.push(hits);
         }

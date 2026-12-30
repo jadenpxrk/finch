@@ -801,6 +801,19 @@ fn priority_orders_cited_docs_above_uncited_auto_linked_backlinks() {
     assert!(prompt.contains("Omitted (not hydrated"), "{prompt}");
     assert!(prompt.contains("doc_pruned"), "{prompt}");
     assert!(prompt.contains("(1 of 2 cited, chronological)"), "{prompt}");
+    assert!(!prompt.contains("[Cited by both passes]"), "{prompt}");
+
+    let shared_ctx = SynthesisContext {
+        shared_ids: &BTreeSet::from(["doc_cited".to_string()]),
+        ..prompt_ctx
+    };
+    let cand_b = json!({"answer": "Answer B", "document_ids": ["doc_cited"]});
+    let (two_pass_prompt, _) =
+        format_synthesis_prompt(&index, "question", &cand_a, Some(&cand_b), &shared_ctx);
+    assert!(
+        two_pass_prompt.contains("[Cited by both passes]"),
+        "{two_pass_prompt}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -904,6 +917,7 @@ fn tool_args_and_nudge_support_context_alt_and_batched_show_ids() {
         &json!({
             "question": "canary halt",
             "alt": ["rollout abort threshold", "deploy freeze"],
+            "exclude": ["decoy_1", "decoy_2"],
             "sources": 10
         }),
     )
@@ -917,7 +931,19 @@ fn tool_args_and_nudge_support_context_alt_and_batched_show_ids() {
             "deploy freeze".to_string()
         ]
     );
+    assert_eq!(
+        ctx_opts.excluded_ids(),
+        BTreeSet::from(["decoy_1".to_string(), "decoy_2".to_string()])
+    );
     assert_eq!(ctx_opts.flag("sources"), Some("10"));
+
+    let find_args = tool_args(
+        "find",
+        &json!({"query": "canary halt", "exclude": ["decoy_1"]}),
+    )
+    .unwrap();
+    let find_opts = crate::Options::parse(&find_args).unwrap();
+    assert_eq!(find_opts.excluded_ids(), BTreeSet::from(["decoy_1".to_string()]));
 
     let show_input = json!({"ids": ["d1", "d2"], "grep": "threshold"});
     let show_args = tool_args("show", &show_input).unwrap();

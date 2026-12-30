@@ -49,8 +49,8 @@ Put `finch` on the agent's `PATH` and allow network access to Postgres. In Codex
 
 Common read commands:
 
-- `finch context "QUESTION" [--alt "QUERY"]...`: returns the best matching passages with compact document metadata headers (short scalar fields first), plus matching resolved facts from `finch-memory` when extracted or manual facts exist. Repeat `--alt` to fuse alternate phrasings into the candidate pool before reranking. Start here when answering a question.
-- `finch find "QUERY"`: lists matching documents with id, date, folder, title, and best matching line (`--exact` for keywords only, `--semantic` for vector search only).
+- `finch context "QUESTION" [--alt "QUERY"]... [--exclude ID]...`: returns the best matching passages with compact document metadata headers (short scalar fields first), plus matching resolved facts from `finch-memory` when extracted or manual facts exist. Repeat `--alt` to fuse alternate phrasings into the candidate pool before reranking, and `--exclude` to omit already-checked document IDs. Start here when answering a question.
+- `finch find "QUERY" [--exclude ID]...`: lists matching documents with id, date, folder, title, and best matching line (`--exact` for keywords only, `--semantic` for vector search only, `--exclude` to omit specific IDs).
 - `finch list [DIR]`: lists folders with counts, or documents inside `DIR`. Add `--timeline` to scan documents chronologically (oldest first, default limit 100) with stored summaries directly from the local index without connecting to Postgres; add `--group day|week|month` to aggregate long timelines into dated buckets.
 - `finch show ID [ID2 ...]`: prints one or more documents with metadata and outbound links in a single batched fetch (supports `--grep` and `--lines A-B`).
 - `finch links ID` and `finch similar ID`: follow references, backlinks, shared metadata, and similar documents.

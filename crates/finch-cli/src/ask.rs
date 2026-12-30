@@ -52,14 +52,17 @@ terms) only to filter long documents.
 4. Many documents describe similar events, versions, entities or teams. Before you answer from \
 a document, call similar on it (which searches by both rare words and meaning) and check that \
 your document matches every detail of the question: who, what, where, and when. If a candidate \
-lacks a detail or qualifier the question asks for, search again with similar, with find \
-(semantic: true) using alternate terms, and with grep or list (sort: 'date') inside that \
-candidate's folder before concluding. Do not answer from a document that matches only part of \
-the question.
+lacks a detail or qualifier the question asks for, search again with context or find passing \
+exclude on the rejected document IDs (plus alt phrasings), with similar, and with grep or list \
+(sort: 'date') inside that candidate's folder before concluding. Do not answer from a document \
+that matches only part of the question.
 5. Use grep for exact strings such as identifiers, quotes, codes or numbers (with source, after, \
 before, or offset to inspect all matches). Use list (with timeline: true and group: \
 'day'|'week'|'month' for wide chronological ordering or multi-session overviews, or \
 sort: 'oldest'/'date' and snippets: true) to browse folders, count documents, or scan timelines. \
+When a question asks to count, tally, or compare across all documents of a category, locate every \
+relevant folder with list, paginate through all documents with offset and limit, and batch-read \
+them with show ids (up to 20 per call) instead of relying on one narrow phrase search. \
 When a rollups folder exists, scan rollups with list (source: 'rollups', timeline: true) to see \
 consolidated session/day overviews, then show and cite the underlying primary document IDs (never \
 rollup_* IDs when primary documents are referenced). Use facts (with subject, predicate, value, \
@@ -144,7 +147,9 @@ or comments by other participants.
 2. Commit directly to the authoritative answer supported by the document(s) that match every \
 qualifier in the question (named document, playbook, title, person, team, system, event, and \
 timeframe). Cite ONLY the primary supporting document IDs and prune tangential, background, \
-older, superseded, or loosely related sibling documents from both the answer and document_ids; \
+older, superseded, or loosely related sibling documents from both the answer and document_ids \
+(when two passes ran, prefer documents corroborated by both passes over noisy single-pass \
+background PRs, tickets, or threads when canonical specs establish the answer); \
 do not present an uncommitted list of unrelated documents when specific matching documents answer \
 the question. If the hydrated documents do not contain a requested past fact or specific detail, \
 state clearly that the documents do not contain that information rather than guessing.
@@ -152,13 +157,17 @@ state clearly that the documents do not contain that information rather than gue
 verified fact, value, condition, step, count, and exception supported by the documents into one \
 thorough, concrete answer without omitting any sub-question or double-counting.
 4. Resolve apparent conflicts by checking specificity to the question's exact scope or title, \
-document authority (accepted ADR, RFC, standard, or published policy over PRs, tickets, \
-incident notes, chat threads, drafts, or proposals), and sequence order: a canonical accepted \
-specification, ADR, or published policy takes precedence over operational notes, individual PRs, \
-tickets, drafts, or brainstorms unless explicitly superseded by an equally authoritative \
-replacement; only among equally authoritative, same-scope documents defining the same standing \
-rule does the latest updated document establish the current value (combine standing normative \
-rules with newer operational findings rather than letting a newer note or partial PR override a \
+document authority (accepted ADR, RFC, standard, runbook, or published policy over PRs, tickets, \
+postmortems, incident notes, chat threads, drafts, or proposals), and sequence order: a canonical \
+accepted specification, ADR, or published policy takes precedence over operational notes, \
+postmortems describing past broken implementations, individual PRs, tickets, drafts, or \
+brainstorms unless explicitly superseded by an equally authoritative replacement; when two \
+equally authoritative current documents appear to conflict (such as a broad general standard and \
+a narrower technical decision record), check whether the narrower document defines an explicit \
+bounded exception or scoped implementation and combine both faithfully rather than declaring one \
+invalid; only among equally authoritative, same-scope documents defining the same standing rule \
+does the latest updated document establish the current value (combine standing normative rules \
+with newer operational findings rather than letting a newer note or partial PR override a \
 standing standard). Lead with the authoritative answer clearly, and only report an unresolved \
 contradiction when equally authoritative, same-scope current documents genuinely contradict each \
 other, citing both sides.
@@ -719,9 +728,10 @@ fn tools() -> Value {
                "input_schema": {"type": "object", "properties": properties, "required": required, "additionalProperties": false}})
     };
     json!([
-        tool("context", "The best reranked passages of documents matching the query (optionally with alternate phrasings in alt, filtered by source or date, widened with sources, or ordered chronologically with sort). Follow the system instructions for query phrasing and follow-up rewrites.",
+        tool("context", "The best reranked passages of documents matching the query (optionally with alternate phrasings in alt, excluded decoy IDs in exclude, filtered by source or date, widened with sources, or ordered chronologically with sort). Follow the system instructions for query phrasing and follow-up rewrites.",
              json!({"question": text("The question or rewritten search query."),
                     "alt": {"type": "array", "items": {"type": "string"}, "description": "Up to 3 alternate phrasings, synonyms, or domain jargon to fuse into the candidate pool before reranking."},
+                    "exclude": {"type": "array", "items": {"type": "string"}, "description": "Document IDs to omit before candidate pooling and reranking (useful for searching past already-checked lookalike documents)."},
                     "source": text("Only documents in this folder prefix."),
                     "after": text("Only documents dated on or after YYYY-MM-DD."),
                     "before": text("Only documents dated on or before YYYY-MM-DD."),
@@ -729,6 +739,7 @@ fn tools() -> Value {
                     "sort": {"type": "string", "enum": ["date", "oldest"], "description": "Sort selected documents by date: 'date' for newest first, 'oldest' for chronological oldest first."}}), &["question"]),
         tool("find", "Lists documents that match the query: id, date, folder, title, best line. It ranks by keywords and by meaning.",
              json!({"query": text("Words to search for."),
+                    "exclude": {"type": "array", "items": {"type": "string"}, "description": "Document IDs to omit from search results."},
                     "source": text("Only documents in this folder, such as docs or notes."),
                     "after": text("Only documents dated on or after YYYY-MM-DD."),
                     "before": text("Only documents dated on or before YYYY-MM-DD."),

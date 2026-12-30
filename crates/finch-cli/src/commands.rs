@@ -47,12 +47,13 @@ pub(crate) fn find(memory: &Memory, options: &Options) -> ZResult<String> {
         offset + limit
     };
     let filter = memory.filter_from(options)?;
+    let excluded = options.excluded_ids();
     let RankedDocs {
         mut ids,
         lexical_truncated,
         dense_truncated,
         rrf_truncated,
-    } = memory.ranked(&query, k, mode, filter)?;
+    } = memory.ranked(&query, k, mode, filter, &excluded)?;
     let relevance_capped = sort.is_some() && mode != RankMode::Exact && ids.len() >= k;
     apply_sort_flag(&mut ids, sort, |id| memory.index.source_date_ms(id))?;
     let query_terms = lexical_terms(&query);

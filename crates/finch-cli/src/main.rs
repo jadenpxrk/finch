@@ -53,12 +53,13 @@ finch: search and read a store of documents.
       --synth-model overrides the model used only for that final synthesis call.
   finch prompt
       Prints the system instructions that finch ask gives the agent.
-  finch context \"QUESTION\" [--alt \"QUERY\"]... [--source DIR] [--after YYYY-MM-DD]
+  finch context \"QUESTION\" [--alt \"QUERY\"]... [--exclude ID]... [--source DIR] [--after YYYY-MM-DD]
                 [--before YYYY-MM-DD] [--sort date|oldest] [--sources N] [--pool N] [--chars N]
       Prints the best passages of the documents that match QUESTION. Read it first.
       Repeat --alt to fuse alternate query phrasings into the candidate pool before reranking.
+      Repeat --exclude to omit already-checked document IDs before pooling and reranking.
       With a rerank command, it reranks the best N documents (default 120) first.
-  finch find \"QUERY\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
+  finch find \"QUERY\" [--exclude ID]... [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
              [--sort date|oldest] [--limit N] [--offset N] [--exact | --semantic]
       Lists the documents that match QUERY: id, date, folder, title, best line.
       It ranks by keywords and by meaning. --exact uses keywords only; --semantic uses meaning only.
@@ -239,6 +240,15 @@ impl Options {
 
     fn flag_values(&self, name: &str) -> &[String] {
         self.flags.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    fn excluded_ids(&self) -> BTreeSet<String> {
+        self.flag_values("exclude")
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 
     fn number(&self, name: &str, default: usize) -> ZResult<usize> {
@@ -544,15 +554,17 @@ impl Memory {
         k: usize,
         mode: RankMode,
         filter: SourceFilter<'_>,
+        excluded: &BTreeSet<String>,
     ) -> ZResult<RankedDocs> {
-        let scan_limit = k.max(1_000);
-        let lexical_ids = if mode == RankMode::Semantic {
+        let scan_limit = k.saturating_add(excluded.len()).max(1_000);
+        let lexical_ids: Vec<String> = if mode == RankMode::Semantic {
             Vec::new()
         } else {
             self.index
                 .search(query, scan_limit, 1.0, filter)?
                 .into_iter()
                 .map(|hit| hit.source_id)
+                .filter(|id| !excluded.contains(id))
                 .collect()
         };
         let (dense_hits, dense_truncated) = match (&self.settings.embed_command, mode) {
@@ -576,8 +588,11 @@ impl Memory {
             }
             _ => (Vec::new(), false),
         };
-        let lexical_truncated = lexical_ids.len() >= scan_limit;
-        let dense_ids = context::filtered_dense_ids(self, &dense_hits, filter);
+        let lexical_truncated = lexical_ids.len() + excluded.len() >= scan_limit;
+        let dense_ids: Vec<String> = context::filtered_dense_ids(self, &dense_hits, filter)
+            .into_iter()
+            .filter(|id| !excluded.contains(id))
+            .collect();
         let mut rrf_truncated = false;
         let ids = match mode {
             RankMode::Exact => lexical_ids.into_iter().take(k).collect(),

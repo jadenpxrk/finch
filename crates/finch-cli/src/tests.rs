@@ -698,21 +698,14 @@ fn add_and_search_without_embed_command_runs_fully_locally() {
         let memory = Memory::open(settings).unwrap();
         let found = find(&memory, &parse_opts(&["lexical", "mode"])).unwrap();
         assert!(found.contains("granola/standup"), "{found}");
-        let ctx = context(
-            &memory,
-            &parse_opts(&["--alt", "canary rollout", "local lexical mode"]),
-        )
-        .unwrap();
-        assert!(
-            ctx.contains("Ship local lexical mode without embeddings")
-                && ctx.contains("Postmortem action items for canary rollout"),
-            "{ctx}"
-        );
+        let excluded_find = find(&memory, &parse_opts(&["--exclude", "granola/standup", "lexical", "mode"])).unwrap();
+        assert!(!excluded_find.contains("granola/standup"), "{excluded_find}");
+        let ctx = context(&memory, &parse_opts(&["--alt", "canary rollout", "local lexical mode"])).unwrap();
+        assert!(ctx.contains("Ship local lexical mode without embeddings") && ctx.contains("Postmortem action items for canary rollout"), "{ctx}");
+        let excluded_ctx = context(&memory, &parse_opts(&["--exclude", "granola/standup", "--alt", "canary rollout", "local lexical mode"])).unwrap();
+        assert!(!excluded_ctx.contains("granola/standup") && excluded_ctx.contains("Postmortem action items for canary rollout"), "{excluded_ctx}");
         let shown = show(&memory, &parse_opts(&["granola/standup", "granola/retro"])).unwrap();
-        assert!(
-            shown.contains("Weekly Standup") && shown.contains("Sprint Retro"),
-            "{shown}"
-        );
+        assert!(shown.contains("Weekly Standup") && shown.contains("Sprint Retro"), "{shown}");
         let sim = similar(&memory, &parse_opts(&["granola/standup"])).unwrap();
         assert!(!sim.contains("error:"), "{sim}");
         let _ = finch_memory::drop_store(&store_cfg);
@@ -3017,6 +3010,10 @@ fn options_preserves_repeated_flag_values_and_last_single_value() {
         "first rewrite",
         "--alt",
         "second rewrite",
+        "--exclude",
+        "doc_a",
+        "--exclude",
+        "doc_b",
         "--limit",
         "5",
         "--limit",
@@ -3026,6 +3023,10 @@ fn options_preserves_repeated_flag_values_and_last_single_value() {
     assert_eq!(
         opts.flag_values("alt"),
         &["first rewrite".to_string(), "second rewrite".to_string()]
+    );
+    assert_eq!(
+        opts.excluded_ids(),
+        BTreeSet::from(["doc_a".to_string(), "doc_b".to_string()])
     );
     assert_eq!(opts.flag("alt"), Some("second rewrite"));
     assert_eq!(opts.flag("limit"), Some("10"));
