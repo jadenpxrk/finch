@@ -23,7 +23,7 @@ DEFAULT_QUESTIONS = (
 DEFAULT_PROMPT = Path(__file__).resolve().with_name("erag-claude-prompt.txt")
 DEFAULT_SSH_KEY = Path(os.environ["FINCH_SSH_KEY"]) if os.environ.get("FINCH_SSH_KEY") else None
 DEFAULT_EC2_INSTANCE = os.environ.get("FINCH_EC2_INSTANCE")
-DEFAULT_REMOTE_FINCH = os.environ.get("FINCH_REMOTE_BIN", "/home/ubuntu/work/finch-run-rerank.sh")
+DEFAULT_REMOTE_FINCH = os.environ.get("FINCH_REMOTE_BIN", "finch")
 ALLOWED_SUBCOMMANDS = frozenset({"context", "find", "show", "links", "similar", "grep", "list", "check", "facts"})
 
 ANSWER_SCHEMA = json.dumps(

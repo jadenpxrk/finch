@@ -943,7 +943,10 @@ fn tool_args_and_nudge_support_context_alt_and_batched_show_ids() {
     )
     .unwrap();
     let find_opts = crate::Options::parse(&find_args).unwrap();
-    assert_eq!(find_opts.excluded_ids(), BTreeSet::from(["decoy_1".to_string()]));
+    assert_eq!(
+        find_opts.excluded_ids(),
+        BTreeSet::from(["decoy_1".to_string()])
+    );
 
     let show_input = json!({"ids": ["d1", "d2"], "grep": "threshold"});
     let show_args = tool_args("show", &show_input).unwrap();

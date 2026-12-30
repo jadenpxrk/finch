@@ -98,7 +98,7 @@ def main() -> int:
     ap.add_argument(
         "--finch-bin",
         type=Path,
-        default=Path("/home/ubuntu/work/src/finch/target/release/finch"),
+        default=Path("target/release/finch"),
     )
     ap.add_argument("--mode", choices=("slice50", "slice50b", "half-a", "half-b", "hard185", "all"), default="slice50")
     ap.add_argument("--model", default="claude-haiku-5-5")
@@ -132,9 +132,9 @@ def main() -> int:
     env = os.environ.copy()
     env.setdefault("FINCH_POSTGRES_URL", "postgres://finch:finch@localhost:55447/finch")
     env.setdefault("FINCH_STORE", "finch_documents")
-    env.setdefault("FINCH_INDEX", "/home/ubuntu/work/finch-index")
+    env.setdefault("FINCH_INDEX", "target/finch-index")
     env.setdefault("FINCH_SPACE", "memory")
-    env.setdefault("FINCH_EMBED_COMMAND", "python3 /home/ubuntu/work/embed_query.py")
+    env.setdefault("FINCH_EMBED_COMMAND", "python3 bench/tools/embed_query.py")
 
     write_lock = threading.Lock()
     stop_event = threading.Event()

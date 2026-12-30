@@ -698,14 +698,21 @@ fn add_and_search_without_embed_command_runs_fully_locally() {
         let memory = Memory::open(settings).unwrap();
         let found = find(&memory, &parse_opts(&["lexical", "mode"])).unwrap();
         assert!(found.contains("granola/standup"), "{found}");
-        let excluded_find = find(&memory, &parse_opts(&["--exclude", "granola/standup", "lexical", "mode"])).unwrap();
-        assert!(!excluded_find.contains("granola/standup"), "{excluded_find}");
-        let ctx = context(&memory, &parse_opts(&["--alt", "canary rollout", "local lexical mode"])).unwrap();
-        assert!(ctx.contains("Ship local lexical mode without embeddings") && ctx.contains("Postmortem action items for canary rollout"), "{ctx}");
-        let excluded_ctx = context(&memory, &parse_opts(&["--exclude", "granola/standup", "--alt", "canary rollout", "local lexical mode"])).unwrap();
-        assert!(!excluded_ctx.contains("granola/standup") && excluded_ctx.contains("Postmortem action items for canary rollout"), "{excluded_ctx}");
+        let ctx = context(
+            &memory,
+            &parse_opts(&["--alt", "canary rollout", "local lexical mode"]),
+        )
+        .unwrap();
+        assert!(
+            ctx.contains("Ship local lexical mode without embeddings")
+                && ctx.contains("Postmortem action items for canary rollout"),
+            "{ctx}"
+        );
         let shown = show(&memory, &parse_opts(&["granola/standup", "granola/retro"])).unwrap();
-        assert!(shown.contains("Weekly Standup") && shown.contains("Sprint Retro"), "{shown}");
+        assert!(
+            shown.contains("Weekly Standup") && shown.contains("Sprint Retro"),
+            "{shown}"
+        );
         let sim = similar(&memory, &parse_opts(&["granola/standup"])).unwrap();
         assert!(!sim.contains("error:"), "{sim}");
         let _ = finch_memory::drop_store(&store_cfg);
@@ -726,6 +733,62 @@ fn add_and_search_without_embed_command_runs_fully_locally() {
             "add should not require FINCH_EMBED_COMMAND: {err}"
         );
     }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn exclude_flag_omits_documents_from_find_and_context() {
+    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let base = std::env::temp_dir().join(format!("finch_cli_exclude_{}", std::process::id()));
+    let docs_dir = base.join("docs");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(docs_dir.join("notes")).unwrap();
+    std::fs::write(
+        docs_dir.join("notes/a.md"),
+        "title: Canary A\ndate: 2025-07-16\n\nCanary rollout threshold alpha.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        docs_dir.join("notes/b.md"),
+        "title: Canary B\ndate: 2025-07-17\n\nCanary rollout threshold beta.\n",
+    )
+    .unwrap();
+    let store_cfg = PostgresStore::new(&url, "t_cli_exclude_flag");
+    let _ = finch_memory::drop_store(&store_cfg);
+    let settings = Settings {
+        store: store_cfg.clone(),
+        index_dir: base.join("index"),
+        scope: MemoryScope::new("local"),
+        embed_command: None,
+        rerank_command: None,
+        expand_command: None,
+        extract_command: None,
+        consolidate_command: None,
+    };
+    let docs_arg = docs_dir.display().to_string();
+    add(&settings, &parse_opts(&[&docs_arg])).unwrap();
+    let memory = Memory::open(settings).unwrap();
+    let found = find(
+        &memory,
+        &parse_opts(&["--exclude", "notes/a", "canary", "rollout"]),
+    )
+    .unwrap();
+    assert!(
+        !found.contains("notes/a") && found.contains("notes/b"),
+        "{found}"
+    );
+    let ctx = context(
+        &memory,
+        &parse_opts(&["--exclude", "notes/a", "canary rollout"]),
+    )
+    .unwrap();
+    assert!(
+        !ctx.contains("notes/a") && ctx.contains("Canary rollout threshold beta"),
+        "{ctx}"
+    );
+    let _ = finch_memory::drop_store(&store_cfg);
     let _ = std::fs::remove_dir_all(&base);
 }
 

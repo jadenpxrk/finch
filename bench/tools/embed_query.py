@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-DB_PATH = Path(os.environ.get("FINCH_QUERY_EMBED_DB", "/home/ubuntu/work/query-embed-cache.sqlite"))
+DB_PATH = Path(os.environ.get("FINCH_QUERY_EMBED_DB", "target/query-embed-cache.sqlite"))
 API_URL = "https://api.openai.com/v1/embeddings"
 MODEL = os.environ.get("FINCH_EMBED_MODEL", "text-embedding-3-large")
 MAX_ITEM_CHARS = 20_000
