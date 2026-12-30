@@ -673,6 +673,11 @@ fn add_and_search_without_embed_command_runs_fully_locally() {
         "title: Weekly Standup\ndate: 2025-07-16\n\nShip local lexical mode without embeddings.\n",
     )
     .unwrap();
+    std::fs::write(
+        docs_dir.join("granola/retro.md"),
+        "title: Sprint Retro\ndate: 2025-07-17\n\nPostmortem action items for canary rollout.\n",
+    )
+    .unwrap();
     let docs_arg = docs_dir.display().to_string();
     let add_opts = parse_opts(&[&docs_arg]);
     if let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") {
@@ -689,17 +694,25 @@ fn add_and_search_without_embed_command_runs_fully_locally() {
             consolidate_command: None,
         };
         let added = add(&settings, &add_opts).unwrap();
-        assert!(added.contains("added 1 documents"), "{added}");
+        assert!(added.contains("added 2 documents"), "{added}");
         let memory = Memory::open(settings).unwrap();
         let found = find(&memory, &parse_opts(&["lexical", "mode"])).unwrap();
         assert!(found.contains("granola/standup"), "{found}");
-        let ctx = context(&memory, &parse_opts(&["local lexical mode"])).unwrap();
+        let ctx = context(
+            &memory,
+            &parse_opts(&["--alt", "canary rollout", "local lexical mode"]),
+        )
+        .unwrap();
         assert!(
-            ctx.contains("Ship local lexical mode without embeddings"),
+            ctx.contains("Ship local lexical mode without embeddings")
+                && ctx.contains("Postmortem action items for canary rollout"),
             "{ctx}"
         );
-        let shown = show(&memory, &parse_opts(&["granola/standup"])).unwrap();
-        assert!(shown.contains("Weekly Standup"), "{shown}");
+        let shown = show(&memory, &parse_opts(&["granola/standup", "granola/retro"])).unwrap();
+        assert!(
+            shown.contains("Weekly Standup") && shown.contains("Sprint Retro"),
+            "{shown}"
+        );
         let sim = similar(&memory, &parse_opts(&["granola/standup"])).unwrap();
         assert!(!sim.contains("error:"), "{sim}");
         let _ = finch_memory::drop_store(&store_cfg);
@@ -2995,4 +3008,26 @@ fn span_embed_text_prepends_context_header_with_short_scalar_metadata_first() {
         text: "Raw body.".to_string(),
     };
     assert_eq!(ingest::span_embed_text(&bare, "Raw body."), "Raw body.");
+}
+
+#[test]
+fn options_preserves_repeated_flag_values_and_last_single_value() {
+    let opts = parse_opts(&[
+        "--alt",
+        "first rewrite",
+        "--alt",
+        "second rewrite",
+        "--limit",
+        "5",
+        "--limit",
+        "10",
+        "primary query",
+    ]);
+    assert_eq!(
+        opts.flag_values("alt"),
+        &["first rewrite".to_string(), "second rewrite".to_string()]
+    );
+    assert_eq!(opts.flag("alt"), Some("second rewrite"));
+    assert_eq!(opts.flag("limit"), Some("10"));
+    assert_eq!(opts.text(), "primary query");
 }

@@ -53,9 +53,10 @@ finch: search and read a store of documents.
       --synth-model overrides the model used only for that final synthesis call.
   finch prompt
       Prints the system instructions that finch ask gives the agent.
-  finch context \"QUESTION\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
-                [--sort date|oldest] [--sources N] [--pool N] [--chars N]
+  finch context \"QUESTION\" [--alt \"QUERY\"]... [--source DIR] [--after YYYY-MM-DD]
+                [--before YYYY-MM-DD] [--sort date|oldest] [--sources N] [--pool N] [--chars N]
       Prints the best passages of the documents that match QUESTION. Read it first.
+      Repeat --alt to fuse alternate query phrasings into the candidate pool before reranking.
       With a rerank command, it reranks the best N documents (default 120) first.
   finch find \"QUERY\" [--source DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD]
              [--sort date|oldest] [--limit N] [--offset N] [--exact | --semantic]
@@ -75,8 +76,8 @@ finch: search and read a store of documents.
       Lists folders with document counts, or documents inside DIR. --snippets adds a first-line
       preview; --timeline scans documents chronologically with stored summaries from the index
       (add --group day|week|month to aggregate long timelines into dated buckets).
-  finch show ID [--grep TERM] [--lines A-B]
-      Prints one document with its metadata. --grep prints only the paragraphs that contain TERM.
+  finch show ID [ID2 ...] [--grep TERM] [--lines A-B]
+      Prints one or more documents with metadata in one batch. --grep prints only matching paragraphs.
   finch links ID [--limit N]
       Lists outbound references, incoming backlinks and shared metadata/entity links, and small-folder siblings.
   finch similar ID [--limit N]
@@ -194,13 +195,13 @@ fn run(args: &[String]) -> ZResult<String> {
 /// Positional words and `--name value` flags; `--exact`, `--index-only`, and `--json` take no value.
 struct Options {
     words: Vec<String>,
-    flags: BTreeMap<String, String>,
+    flags: BTreeMap<String, Vec<String>>,
 }
 
 impl Options {
     fn parse(args: &[String]) -> ZResult<Self> {
         let mut words = Vec::new();
-        let mut flags = BTreeMap::new();
+        let mut flags = BTreeMap::<String, Vec<String>>::new();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             if arg == "--" {
@@ -220,7 +221,7 @@ impl Options {
                     .cloned()
                     .ok_or_else(|| Status::invalid_argument(format!("--{name} needs a value")))?,
             };
-            flags.insert(name.to_string(), value);
+            flags.entry(name.to_string()).or_default().push(value);
         }
         Ok(Self { words, flags })
     }
@@ -230,7 +231,14 @@ impl Options {
     }
 
     fn flag(&self, name: &str) -> Option<&str> {
-        self.flags.get(name).map(String::as_str)
+        self.flags
+            .get(name)
+            .and_then(|values| values.last())
+            .map(String::as_str)
+    }
+
+    fn flag_values(&self, name: &str) -> &[String] {
+        self.flags.get(name).map_or(&[], Vec::as_slice)
     }
 
     fn number(&self, name: &str, default: usize) -> ZResult<usize> {

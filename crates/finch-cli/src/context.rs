@@ -54,14 +54,8 @@ pub(crate) fn context(memory: &Memory, options: &Options) -> ZResult<String> {
         None => sources.saturating_mul(2).min(CONTEXT_POOL).max(sources),
     };
     let filter = memory.filter_from(options)?;
-    let candidates = context_candidates(
-        memory,
-        &question,
-        pool,
-        options.flag("exact").is_some(),
-        rerank.is_some(),
-        filter,
-    )?;
+    let candidates =
+        context_candidates(memory, &question, options, pool, rerank.is_some(), filter)?;
     let selections: Vec<SourceSpanSelection> = candidates
         .ids
         .into_iter()
@@ -290,14 +284,39 @@ pub(crate) fn compact_metadata(memory: &Memory, id: &str, max_chars: usize) -> S
     compact_metadata_str(raw, max_chars)
 }
 
+fn context_queries(
+    memory: &Memory,
+    question: &str,
+    options: &Options,
+    exact: bool,
+) -> ZResult<Vec<String>> {
+    let mut expansions = options
+        .flag_values("alt")
+        .iter()
+        .map(|q| q.trim().to_string())
+        .filter(|q| !q.is_empty() && q != question)
+        .take(3)
+        .collect::<Vec<_>>();
+    if expansions.is_empty() {
+        if let Some(cmd) = memory.settings.expand_command.as_deref().filter(|_| !exact) {
+            expansions = memory.settings.expand(cmd, question)?;
+        }
+    }
+    let mut queries = Vec::with_capacity(1 + expansions.len());
+    queries.push(question.to_string());
+    queries.extend(expansions);
+    Ok(queries)
+}
+
 fn context_candidates(
     memory: &Memory,
     question: &str,
+    options: &Options,
     pool: usize,
-    exact: bool,
     use_rerank: bool,
     filter: SourceFilter<'_>,
 ) -> ZResult<ContextCandidates> {
+    let exact = options.flag("exact").is_some();
     let scan_limit = pool.max(1_000);
     let primary_lex = memory
         .index
@@ -305,13 +324,7 @@ fn context_candidates(
         .into_iter()
         .map(|hit| hit.source_id)
         .collect::<Vec<_>>();
-    let expansions = match memory.settings.expand_command.as_deref() {
-        Some(cmd) if !exact => memory.settings.expand(cmd, question)?,
-        _ => Vec::new(),
-    };
-    let mut queries = Vec::with_capacity(1 + expansions.len());
-    queries.push(question.to_string());
-    queries.extend(expansions);
+    let queries = context_queries(memory, question, options, exact)?;
     let passage_query = queries.join(" ");
     let vectors = if memory.settings.embed_command.is_some() && !exact {
         memory.settings.embed(&queries, EmbedKind::Query)?

@@ -303,13 +303,48 @@ fn format_directory_listing(
 }
 
 pub(crate) fn show(memory: &Memory, options: &Options) -> ZResult<String> {
-    let id = options.text();
-    let text = memory.text(&id)?;
+    let joined = options.text();
+    if options.words.len() <= 1 || memory.index.contains_source(&joined) {
+        let text = memory.text(&joined)?;
+        return render_show_document(memory, &joined, &text, options);
+    }
+    let mut seen = BTreeSet::new();
+    let ids = options
+        .words
+        .iter()
+        .map(|w| w.trim())
+        .filter(|w| !w.is_empty() && seen.insert((*w).to_string()))
+        .take(20)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let texts = memory.source_texts(&ids)?.texts;
+    let mut blocks = Vec::new();
+    let mut found = 0usize;
+    for id in &ids {
+        if let Some(text) = texts.get(id) {
+            found += 1;
+            blocks.push(render_show_document(memory, id, text, options)?);
+        } else {
+            blocks.push(format!("# {id}\n(document not found)\n"));
+        }
+    }
+    if found == 0 {
+        return Err(Status::not_found(format!("no document {}", ids.join(", "))));
+    }
+    Ok(blocks.join("\n"))
+}
+
+fn render_show_document(
+    memory: &Memory,
+    id: &str,
+    text: &str,
+    options: &Options,
+) -> ZResult<String> {
     let lines = text.lines().collect::<Vec<_>>();
-    let mut output = format!("# {}\n", memory.heading(&id));
+    let mut output = format!("# {}\n", memory.heading(id));
     let meta = memory
         .index
-        .source_info(&id)
+        .source_info(id)
         .map(|info| info.metadata)
         .unwrap_or("");
     if !meta.is_empty() {
@@ -338,16 +373,16 @@ pub(crate) fn show(memory: &Memory, options: &Options) -> ZResult<String> {
         ));
     }
     if options.flag("lines").is_none() {
-        let mut inline_links = resolve_references(&memory.index, &id, meta, &text, 8, true)?;
+        let mut inline_links = resolve_references(&memory.index, id, meta, text, 8, true)?;
         if inline_links.len() < 8 {
             let mut exclude = inline_links
                 .iter()
                 .map(|(target, _)| target.clone())
                 .collect::<BTreeSet<_>>();
-            exclude.insert(id.clone());
+            exclude.insert(id.to_string());
             let remaining = (8 - inline_links.len()).min(4);
             let strict_backlinks =
-                resolve_backlinks_and_shared(&memory.index, &id, remaining, &exclude, true)?;
+                resolve_backlinks_and_shared(&memory.index, id, remaining, &exclude, true)?;
             inline_links.extend(strict_backlinks);
         }
         if !inline_links.is_empty() {
