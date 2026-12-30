@@ -20,19 +20,28 @@ Finch extracted, selected, and answered with `claude-sonnet-5-5` using the offic
 
 ## EnterpriseRAG-Bench
 
-EnterpriseRAG-Bench tests retrieval and answering across 500 questions over a 512k-document enterprise corpus. Every run below was judged by the official EnterpriseRAG-Bench evaluator using `claude-opus-5-6`.
+EnterpriseRAG-Bench tests retrieval and answering across 500 questions over a 512k-document enterprise corpus. Every run below covered all 500 questions end-to-end and was judged by the official EnterpriseRAG-Bench evaluator using `claude-opus-5-6`.
 
-| Run | Scope | Combined | Correct | Completeness | Recall |
-|---|---|---:|---:|---:|---:|
-| `finch ask --verify` (`claude-haiku-5-5`, with rerank) | All 500 | 91.17 | 93.20% | 93.37% | 94.41% |
-| `finch` CLI + Confluence extraction (`gemini-4-neon-high` via `agy`, no rerank) | All 500 | 88.81 | 89.60% | 91.02% | 91.16% |
-| `finch ask --verify` + Confluence extraction (`claude-haiku-5-5`, with rerank) | First 265 (`basic` + `semantic`) | 91.53 | 93.21% | 92.72% | 94.91% |
-| `finch` CLI + Confluence extraction (`claude-sonnet-5-6`, no rerank) | Remaining 235 | 89.43 | 93.19% | 91.65% | 94.95% |
-| Combined 265 Haiku + 235 Sonnet (Confluence extraction) | All 500 | 90.54 | 93.20% | 92.22% | 94.92% |
+| Run | Combined | Correct | Completeness | Recall | Avg invalid extra |
+|---|---:|---:|---:|---:|---:|
+| `finch` CLI + local FP16 `BAAI/bge-reranker-v2-m3` (`claude-opus-5-6`, high effort) | 95.29 | 96.80% | 96.60% | 97.86% | 0.82 |
+| `finch ask --verify` (`claude-haiku-5-5`, with rerank) | 91.17 | 93.20% | 93.37% | 94.41% | 1.50 |
+| `finch` CLI + Confluence extraction (`gemini-4-neon-high` via `agy`, no rerank) | 88.81 | 89.60% | 91.02% | 91.16% | 0.80 |
 
-Re-running the 34 Haiku misses from the baseline all-500 run with `claude-opus-5-6` driving the `finch` CLI (with rerank) solved 26 of the 34 misses (76.47% correct, 90.56% recall), projecting 96.19 combined (98.40% correct, 96.86% completeness, 97.38% recall) across all 500 questions assuming the 466 Haiku passes hold.
+Per-category breakdown for the full 500-question `claude-opus-5-6` + local `BAAI/bge-reranker-v2-m3` run:
 
-Re-running the 34 misses from the combined Confluence-extracted run with `claude-opus-5-6` driving the `finch` CLI (no rerank) also solved 26 of 34 (76.47% correct, 84.76% completeness, 92.35% recall), projecting 95.56 combined (98.40% correct, 96.31% completeness, 98.71% recall) across all 500 questions assuming the 466 first-pass answers hold.
+| Category | Questions | Combined | Correct | Completeness | Recall |
+|---|---:|---:|---:|---:|---:|
+| `basic` | 175 | 99.24 | 99.43% | 99.24% | 99.43% |
+| `semantic` | 125 | 95.16 | 96.00% | 95.96% | 96.80% |
+| `intra_document_reasoning` | 40 | 99.64 | 100.00% | 99.64% | 100.00% |
+| `project_related` | 40 | 76.53 | 87.50% | 85.63% | 94.08% |
+| `constrained` | 30 | 95.85 | 96.67% | 98.91% | 100.00% |
+| `conflicting_info` | 20 | 99.29 | 100.00% | 99.29% | 92.50% |
+| `completeness` | 20 | 79.66 | 85.00% | 84.66% | 94.15% |
+| `miscellaneous` | 20 | 100.00 | 100.00% | 100.00% | 100.00% |
+| `high_level` | 10 | 88.00 | 90.00% | 88.00% | N/A |
+| `info_not_found` | 20 | 100.00 | 100.00% | 100.00% | N/A |
 
 ## BEAM
 
