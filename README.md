@@ -76,7 +76,8 @@ Headline scores from runs through `bench/` and `scripts/` using each benchmark's
 
 | Benchmark | Setup | Score |
 |---|---|---|
-| MEME (694 questions, 100 episodes) | `claude-sonnet-5-5` | 85.45% (593 / 694) |
+| MEME (694 questions, 100 episodes) | `claude-sonnet-5-5`, official `gpt-4o` judge | 83.72% (581 / 694) |
+| MEME (694 questions, 100 episodes) | `claude-haiku-5-5`, official `gpt-4o` judge | 82.56% (573 / 694) |
 | EnterpriseRAG-Bench (500 questions, 512k docs) | `finch` CLI + local `bge-reranker-v2-m3` (`claude-opus-5-6`) | 95.29 combined (96.80% correct, 97.86% recall) |
 | EnterpriseRAG-Bench (500 questions, 512k docs) | `finch ask --verify` (`claude-haiku-5-5`) | 91.17 combined (93.20% correct, 94.41% recall) |
 | BEAM (10M tokens, 200 questions) | `finch consolidate` + `finch ask --verify` (`claude-haiku-5-5`) | 66.29% |

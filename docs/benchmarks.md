@@ -6,17 +6,17 @@ These numbers come from Finch runs through the benchmark harness in `bench/` and
 
 MEME tests whether an agent's memory keeps up with facts that change. Each of its 100 episodes is a conversation with 32k tokens of filler text, followed by questions across six task types.
 
-Finch extracted, selected, and answered with `claude-sonnet-5-5` using the official answer prompt, and judged with the official MEME evaluator (`claude-opus-5-5`).
+Finch extracted, selected, and answered with `claude-sonnet-5-5` or `claude-haiku-5-5` using the official answer prompt, and was judged with the official MEME `gpt-4o` evaluator.
 
-| Task | `claude-sonnet-5-5` | What it checks |
-|---|---:|---|
-| All | 593 / 694 (85.45%) | |
-| Exact recall | 100 / 100 | Recalls a stated entity fact verbatim |
-| Deletion | 100 / 100 | Drops a fact the user retracted |
-| Absence | 114 / 130 | Recognizes a fact was never stated |
-| Tracking | 96 / 100 | Reports the current value after updates |
-| Cascade | 135 / 164 | Propagates a changed fact to dependent facts |
-| Aggregation | 48 / 100 | Combines several remembered items into one answer |
+| Task | `claude-sonnet-5-5` (`gpt-4o` judge) | `claude-haiku-5-5` (`gpt-4o` judge) | What it checks |
+|---|---:|---:|---|
+| All | 581 / 694 (83.72%) | 573 / 694 (82.56%) | |
+| Exact recall | 100 / 100 | 98 / 100 | Recalls a stated entity fact verbatim |
+| Deletion | 98 / 100 | 89 / 100 | Drops a fact the user retracted |
+| Absence | 114 / 130 | 112 / 130 | Recognizes a fact was never stated |
+| Tracking | 85 / 100 | 88 / 100 | Reports the current value after updates |
+| Cascade | 135 / 164 | 131 / 164 | Propagates a changed fact to dependent facts |
+| Aggregation | 49 / 100 | 55 / 100 | Combines several remembered items into one answer |
 
 ## EnterpriseRAG-Bench
 
