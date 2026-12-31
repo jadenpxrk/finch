@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "bench" / "tools"))
+from finch_memory_claude_command import is_refusal
 from finch_memory_meme_answer_official import MEME_ANSWER_PROTOCOL, build_prompt
 
 
@@ -23,8 +24,7 @@ def main() -> int:
     parser.add_argument("--effort", default="medium")
     parser.add_argument("--timeout", type=int, default=180)
     args = parser.parse_args()
-    request = json.load(sys.stdin)
-    prompt = build_prompt(request)
+    prompt = build_prompt(json.load(sys.stdin))
     env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDECODE")}
     env.pop("ANTHROPIC_API_KEY", None)
     cmd = [
@@ -64,52 +64,27 @@ def main() -> int:
                 envelope = json.loads(proc.stdout)
             except json.JSONDecodeError:
                 envelope = None
-            if (
-                (isinstance(envelope, dict) and envelope.get("stop_reason") == "refusal")
-                or any(
-                    marker in proc.stdout
-                    for marker in (
-                        "real-time-cyber-safeguards",
-                        "https://www.anthropic.com/legal/aup",
-                        "can't help with this",
-                    )
-                )
-            ):
-                print(
-                    json.dumps(
-                        {
-                            "evidence_notes": [],
-                            "answer": "Refused by model safety policy.",
-                            "citations": [],
-                            "confidence": "low",
-                            "_claude_model": args.model,
-                            "_claude_refused": True,
-                            "_meme_answer_protocol": MEME_ANSWER_PROTOCOL,
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-                return 0
-            if (
+            refused = is_refusal(proc.stdout, envelope)
+            ok = (
                 proc.returncode == 0
                 and isinstance(envelope, dict)
                 and not envelope.get("is_error")
                 and isinstance(envelope.get("result"), str)
-            ):
-                print(
-                    json.dumps(
-                        {
-                            "evidence_notes": [],
-                            "answer": envelope["result"].strip(),
-                            "citations": [],
-                            "confidence": "medium",
-                            "_claude_model": args.model,
-                            "_claude_usage": envelope.get("usage") or {},
-                            "_meme_answer_protocol": MEME_ANSWER_PROTOCOL,
-                        },
-                        ensure_ascii=False,
-                    )
-                )
+            )
+            if refused or ok:
+                payload = {
+                    "evidence_notes": [],
+                    "answer": "Refused by model safety policy." if refused else envelope["result"].strip(),
+                    "citations": [],
+                    "confidence": "low" if refused else "medium",
+                    "_claude_model": args.model,
+                    "_meme_answer_protocol": MEME_ANSWER_PROTOCOL,
+                }
+                if refused:
+                    payload["_claude_refused"] = True
+                else:
+                    payload["_claude_usage"] = envelope.get("usage") or {}
+                print(json.dumps(payload, ensure_ascii=False))
                 return 0
             last_err = f"rc={proc.returncode} stderr={proc.stderr[-300:]!r} stdout={proc.stdout[-300:]!r}"
             time.sleep(min(5 * (attempt + 1), 30))

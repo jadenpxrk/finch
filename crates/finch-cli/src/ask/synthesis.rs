@@ -115,55 +115,48 @@ fn collect_auto_links(
     hydrated: &mut SourceTexts,
 ) -> ZResult<BTreeMap<String, String>> {
     let mut auto_linked = BTreeMap::<String, String>::new();
-    let initial_len = id_list.len();
     let mut exclude = id_list.iter().cloned().collect::<BTreeSet<_>>();
     let mut added = Vec::new();
     let seeds = id_list
         .iter()
         .filter(|id| shared_ids.contains(*id))
         .chain(id_list.iter().filter(|id| !shared_ids.contains(*id)))
-        .take(6)
-        .cloned()
-        .collect::<Vec<_>>();
+        .take(6);
     for id in seeds {
         if added.len() >= 3 {
             break;
         }
-        let Some(body) = hydrated.texts.get(&id) else {
+        let Some(body) = hydrated.texts.get(id) else {
             continue;
         };
         let meta = memory
             .index
-            .source_info(&id)
+            .source_info(id)
             .map_or("", |info| info.metadata);
-        if let Ok(refs) = resolve_references(&memory.index, &id, meta, body, 2, true) {
-            for (linked_id, via) in refs {
-                if added.len() >= 3 {
-                    break;
-                }
-                if exclude.insert(linked_id.clone()) {
-                    auto_linked.insert(linked_id.clone(), via);
-                    added.push(linked_id);
-                }
+        for (linked_id, via) in resolve_references(&memory.index, id, meta, body, 2, true)
+            .into_iter()
+            .flatten()
+        {
+            if added.len() < 3 && exclude.insert(linked_id.clone()) {
+                auto_linked.insert(linked_id.clone(), via);
+                added.push(linked_id);
             }
         }
     }
-    if initial_len <= 8 {
-        let mut backlinks = 0usize;
-        for id in id_list.clone() {
-            if backlinks >= 2 {
+    if id_list.len() <= 8 {
+        let backlink_cap = added.len() + 2;
+        for id in id_list.iter() {
+            if added.len() >= backlink_cap {
                 break;
             }
-            if let Ok(extra) = resolve_backlinks_and_shared(&memory.index, &id, 2, &exclude, true) {
-                for (linked_id, via) in extra {
-                    if backlinks >= 2 {
-                        break;
-                    }
-                    if exclude.insert(linked_id.clone()) {
-                        auto_linked.insert(linked_id.clone(), via);
-                        added.push(linked_id);
-                        backlinks += 1;
-                    }
+            for (linked_id, via) in
+                resolve_backlinks_and_shared(&memory.index, id, 2, &exclude, true)
+                    .into_iter()
+                    .flatten()
+            {
+                if added.len() < backlink_cap && exclude.insert(linked_id.clone()) {
+                    auto_linked.insert(linked_id.clone(), via);
+                    added.push(linked_id);
                 }
             }
         }

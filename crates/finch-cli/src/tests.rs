@@ -738,12 +738,11 @@ fn add_and_search_without_embed_command_runs_fully_locally() {
 
 #[test]
 fn exclude_flag_omits_documents_from_find_and_context() {
-    let Ok(url) = std::env::var("FINCH_MEMORY_TEST_POSTGRES_URL") else {
+    let Some(settings) = facts_test_settings("t_cli_exclude_flag") else {
         return;
     };
-    let base = std::env::temp_dir().join(format!("finch_cli_exclude_{}", std::process::id()));
-    let docs_dir = base.join("docs");
-    let _ = std::fs::remove_dir_all(&base);
+    let docs_dir = std::env::temp_dir().join(format!("finch_cli_exclude_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&docs_dir);
     std::fs::create_dir_all(docs_dir.join("notes")).unwrap();
     std::fs::write(
         docs_dir.join("notes/a.md"),
@@ -755,18 +754,7 @@ fn exclude_flag_omits_documents_from_find_and_context() {
         "title: Canary B\ndate: 2025-07-17\n\nCanary rollout threshold beta.\n",
     )
     .unwrap();
-    let store_cfg = PostgresStore::new(&url, "t_cli_exclude_flag");
-    let _ = finch_memory::drop_store(&store_cfg);
-    let settings = Settings {
-        store: store_cfg.clone(),
-        index_dir: base.join("index"),
-        scope: MemoryScope::new("local"),
-        embed_command: None,
-        rerank_command: None,
-        expand_command: None,
-        extract_command: None,
-        consolidate_command: None,
-    };
+    let store_cfg = settings.store.clone();
     let docs_arg = docs_dir.display().to_string();
     add(&settings, &parse_opts(&[&docs_arg])).unwrap();
     let memory = Memory::open(settings).unwrap();
@@ -789,7 +777,7 @@ fn exclude_flag_omits_documents_from_find_and_context() {
         "{ctx}"
     );
     let _ = finch_memory::drop_store(&store_cfg);
-    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&docs_dir);
 }
 
 #[test]

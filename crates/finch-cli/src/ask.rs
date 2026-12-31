@@ -433,18 +433,19 @@ fn extract_inspected_ids(tool: &str, input: &Value, is_error: bool) -> Vec<Strin
     if is_error || !matches!(tool, "show" | "check") {
         return Vec::new();
     }
-    let mut ids = Vec::new();
-    if let Some(id) = input["id"].as_str().filter(|id| !id.is_empty()) {
-        ids.push(id.to_string());
-    }
-    if let Some(arr) = input["ids"].as_array() {
-        for item in arr {
-            if let Some(id) = item.as_str().filter(|id| !id.is_empty()) {
-                ids.push(id.to_string());
-            }
-        }
-    }
-    ids
+    input["id"]
+        .as_str()
+        .into_iter()
+        .chain(
+            input["ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        )
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn execute_tool_block(memory: &Memory, block: &Value, step: usize, steps: usize) -> ToolOutcome {
@@ -525,21 +526,15 @@ fn answer_followup_nudge(input: &Value, trace: &[Value]) -> Option<String> {
     if ids.len() >= 2 {
         let shown = trace
             .iter()
-            .filter(|t| t["tool"] == "show" && t["is_error"].as_bool() != Some(true))
+            .filter(|t| t["tool"] == "show")
             .flat_map(|t| {
-                let single = t["input"]["id"].as_str().into_iter();
-                let many = t["input"]["ids"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str);
-                single.chain(many)
+                extract_inspected_ids("show", &t["input"], t["is_error"].as_bool() == Some(true))
             })
-            .collect::<std::collections::BTreeSet<_>>();
+            .collect::<BTreeSet<_>>();
         let unread = ids
             .iter()
             .copied()
-            .filter(|id| !shown.contains(id))
+            .filter(|id| !shown.contains(*id))
             .take(5)
             .collect::<Vec<_>>();
         if !unread.is_empty() {
@@ -691,22 +686,15 @@ fn tool_args(name: &str, input: &Value) -> ZResult<Vec<String>> {
             args.push(text_field(value));
         }
     }
-    let mut pos_values = Vec::new();
-    for &field in positional {
-        let value = &input[field];
-        if value.is_null() {
-            continue;
-        }
-        if let Some(items) = value.as_array() {
-            for item in items {
-                if !item.is_null() {
-                    pos_values.push(text_field(item));
-                }
-            }
-        } else {
-            pos_values.push(text_field(value));
-        }
-    }
+    let pos_values = positional
+        .iter()
+        .flat_map(|&field| match &input[field] {
+            Value::Array(items) => items.as_slice(),
+            value => std::slice::from_ref(value),
+        })
+        .filter(|value| !value.is_null())
+        .map(text_field)
+        .collect::<Vec<_>>();
     if !pos_values.is_empty() {
         args.push("--".to_string());
         args.extend(pos_values);

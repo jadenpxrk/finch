@@ -537,12 +537,14 @@ def parse_batched_show(stdout: str, batch_ids: list[str]) -> dict[str, str]:
         results[current_id] = body
 
     for line in stdout.splitlines():
-        matched_idx: int | None = None
-        for idx in range(next_idx, len(batch_ids)):
-            candidate = batch_ids[idx]
-            if line == f"# {candidate}" or line.startswith(f"# {candidate}  "):
-                matched_idx = idx
-                break
+        matched_idx = next(
+            (
+                idx
+                for idx in range(next_idx, len(batch_ids))
+                if line == f"# {batch_ids[idx]}" or line.startswith(f"# {batch_ids[idx]}  ")
+            ),
+            None,
+        )
         if matched_idx is not None:
             flush()
             current_id = batch_ids[matched_idx]
@@ -608,18 +610,12 @@ def hydrate_documents(
     uniq_a = list(dict.fromkeys(docs_a))
     uniq_b = list(dict.fromkeys(docs_b))
     set_a, set_b = set(uniq_a), set(uniq_b)
-    has_two = bool(uniq_b)
-    prioritized: list[tuple[str, str]] = []
-    for doc_id in uniq_a:
-        if doc_id in set_b:
-            prioritized.append((doc_id, "Cited by both passes"))
-    for doc_id in uniq_a:
-        if doc_id not in set_b:
-            prioritized.append((doc_id, "Cited by pass 1 only" if has_two else ""))
-    for doc_id in uniq_b:
-        if doc_id not in set_a:
-            prioritized.append((doc_id, "Cited by pass 2 only"))
-    prioritized = prioritized[:SYNTH_MAX_DOCS]
+    p1_badge = "Cited by pass 1 only" if uniq_b else ""
+    prioritized = (
+        [(d, "Cited by both passes") for d in uniq_a if d in set_b]
+        + [(d, p1_badge) for d in uniq_a if d not in set_b]
+        + [(d, "Cited by pass 2 only") for d in uniq_b if d not in set_a]
+    )[:SYNTH_MAX_DOCS]
     if not prioritized:
         return []
     primary_ids = [doc_id for doc_id, _ in prioritized]
@@ -718,15 +714,12 @@ def run_one(
 
     low_a = ans_a.lower()
     hedged_a = any(marker in low_a for marker in HEDGE_MARKERS)
-    if args.verify_mode == "synth-multidoc":
-        needs_pass2 = args.always_pass2 or not docs_a or hedged_a
-    else:
-        needs_pass2 = (
-            args.always_pass2
-            or not docs_a
-            or calls_a >= VERIFY_PASS2_MIN_CALLS
-            or hedged_a
-        )
+    needs_pass2 = (
+        args.always_pass2
+        or not docs_a
+        or hedged_a
+        or (args.verify_mode != "synth-multidoc" and calls_a >= VERIFY_PASS2_MIN_CALLS)
+    )
     cand_b: tuple[str, list[str]] | None = None
     env_b: dict[str, Any] = {}
     calls_b = 0
